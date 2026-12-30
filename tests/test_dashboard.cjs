@@ -13541,9 +13541,8 @@ test("same-named workspaces in two repos show each hex's own hover card, keyboar
   assert.deepEqual(dkPaths, [order[0].path, order[1].path], "dkAt(el) returns each hex's own puck across repos");
 });
 
-test("same-named workspaces isolate Next Step, live terminal resume, reset attempts, hover thumbs, pick, and steward", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const mkNoMoves = (repo, pathStr, iid, title, state, pipeline, extra = {}) => ({
+function mkDupNoMoves(repo, pathStr, iid, title, state, pipeline, extra = {}){
+  return {
     ...puck("fix-ci", title, "idle"),
     path: pathStr,
     project: repo,
@@ -13565,19 +13564,21 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
     sig: `${repo}-${iid}`,
     suggest_key: `key-${repo}`,
     ...extra,
-  });
+  };
+}
 
-  // 1. Hover & live swap across duplicate-repo workspaces with moves: [] shows explicit unavailable notice (no ambiguous name-only suggest post),
-  //    while pathed mc.suggest replies upgrade the hovered card's button and run that exact repo's prompt/path.
-  const repoA = mkNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", {resume: {harness: "claude", session: "old-sess-A"}});
-  const repoB = mkNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
+test("same-named workspaces isolate Next Step, live terminal resume, reset attempts, hover thumbs, pick, and steward", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const repoA = mkDupNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", {resume: {harness: "claude", session: "old-sess-A"}});
+  const repoB = mkDupNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
   await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA, repoB]});
   const cells = page.locator(".cell[data-name='fix-ci']");
   const order = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => ({project: e._p.project, path: e._p.path, iid: e._p.mr.iid})));
   const idxA = order.findIndex(o => o.project === "org/repoA");
   const idxB = order.findIndex(o => o.project === "org/repoB");
 
-  // Hover Repo A (cell 1) first — its card opens to the right, leaving Repo B (cell 0) unobstructed for a live swap.
+  // 1. Hover & live swap across duplicate-repo workspaces shows explicit unavailable notice with actionable Open terminal,
+  //    while pathed mc.suggest replies upgrade the hovered card's button and run that exact repo's prompt/path.
   await cells.nth(idxA).hover();
   await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
   assert.deepEqual(await posts(page, "suggest"), [], "duplicate-repo hover must not fire an ambiguous name-only suggest RPC");
@@ -13585,12 +13586,14 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
   await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
   assert.equal(await page.textContent("#hcard .btn.nx"), "Fix CI Repo A", "relabelCard upgrades Repo A's card when a pathed suggestion lands");
 
-  // Swap directly to Repo B (cell 0) while Repo A's card is open and cached: Repo B shows unavailable notice (not Repo A's prompt).
+  // Swap directly to Repo B (cell 0) while Repo A's card is open: Repo B shows unavailable notice with a working Open terminal button.
   await page.evaluate(() => { window.__posts = [] });
   await cells.nth(idxB).hover();
   await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
   assert.deepEqual(await posts(page, "suggest"), [], "live swap onto Repo B must not fire a name-only suggest RPC");
   assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"), "Repo B shows explicit unavailable state instead of Repo A's cached prompt");
+  await page.click("#hcard .he.nx button:has-text('Open terminal')");
+  assert.equal((await posts(page, "basement")).pop()?.path, "/w/repoB/fix-ci", "unavailable notice Open terminal targets Repo B's path");
   await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "key-org/repoB", label: "Review Repo B", prompt: "Review B prompt"}, ""));
   assert.equal(await page.textContent("#hcard .btn.nx"), "Review Repo B", "relabelCard updates the swapped card for Repo B");
 
@@ -13618,99 +13621,37 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
   assert.equal(termPost?.path, "/w/repoA/fix-ci", "Open terminal targets Repo A's path");
   assert.equal(termPost?.resume?.session, "new-sess-A", "Open terminal sends updated live resume session");
 
-  // 3. Equal suggest_key, pending retry ticket isolation, unmatched host, late removed-repo reply, and mc.ran cleanup.
+  // 3. Snapshot dupBlocked guard & live cardSyncSig transitions when a duplicate repo disappears or reappears while #hcard is open.
   const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key", suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A"}};
   const sameB = {...repoB, sig: "same-sig", suggest_key: "same-key"};
   await page.mouse.click(1, 1);
   await page.waitForSelector("#hcard", {state: "detached"});
   await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) }, {ts: now + 3, scanned: now + 3, pucks: [sameA, sameB]});
-  await cells.nth(idxB).hover();
-  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
-  assert.equal(await page.$("#hcard .btn.nx"), null, "un-pathed snapshot suggestion must not arm Repo B's Next step button");
+  // Hover Repo A itself (which carries the unpathed snapshot suggestion): dupBlocked must reject it.
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  assert.equal(await page.$("#hcard .btn.nx"), null, "un-pathed snapshot suggestion on Repo A must be rejected while duplicate repo exists");
   assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"));
-
-  // Pending retry ticket on Repo B: an ambiguous un-pathed reply with Repo B's exact ticket must clear ui.autorun and NEVER launch.
-  const ambigRetry = await page.evaluate(() => {
-    const b = ui.snap.pucks.find(x => x.project === "org/repoB");
-    const ak = wsKey(b);
-    ui.autorun.set(ak, {name: b.name, target: nextTarget(b), retry: "t-ambig", page: null});
-    window.__posts = [];
-    mc.suggest({name: "fix-ci", key: "same-key", label: "Run Repo A", prompt: "Prompt for Repo A"}, "t-ambig");
-    return {autorunLeft: ui.autorun.size, runs: window.__posts.filter(m => m.cmd === "run")};
-  });
-  assert.equal(ambigRetry.autorunLeft, 0, "ambiguous reply settles pending retry instead of stranding ui.autorun");
-  assert.deepEqual(ambigRetry.runs, [], "ambiguous reply with matching ticket must never run Repo A's prompt on Repo B");
-
-  // Pending retry ticket with mismatched key (matches only Repo A) settles Repo B cleanly instead of stranding Repo B in ui.autorun.
-  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) }, {ts: now + 3.1, scanned: now + 3.1, pucks: [repoA, repoB]});
-  const mismatchRes = await page.evaluate(() => {
-    const b = ui.snap.pucks.find(x => x.project === "org/repoB");
-    const ak = wsKey(b);
-    setSug(b, {name: b.name, loading: true, sig: skey(b)});
-    ui.autorun.set(ak, {name: b.name, target: nextTarget(b), retry: "t-mismatch", page: null});
-    mc.suggest({name: "fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "t-mismatch");
-    return {autorunLeft: ui.autorun.size, bLoading: !!sugOf(b)?.loading, runs: window.__posts.filter(m => m.cmd === "run")};
-  });
-  assert.equal(mismatchRes.autorunLeft, 0, "mismatched-key reply with Repo B's ticket clears Repo B's autorun");
-  assert.equal(mismatchRes.bLoading, false, "mismatched-key reply clears Repo B's loading flag");
-  assert.deepEqual(mismatchRes.runs, [], "mismatched-key reply does not launch");
-
-  // Explicit path shared across two hosts routes an exact retry ticket to host 2, and an unmatched explicit host never falls back to host 1.
-  const hostRes = await page.evaluate(([a, ts]) => {
-    const h1 = {...a, _runHost: "h1", mr: {...a.mr, pipeline_url: "https://ci.example/h1"}};
-    const h2 = {...a, _runHost: "h2", mr: {...a.mr, pipeline_url: "https://ci.example/h2"}};
-    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
-    mc.update({ts, scanned: ts, pucks: [h1, h2]});
-    const p2 = ui.snap.pucks.find(x => x._runHost === "h2");
-    ui.autorun.set(wsKey(p2), {name: p2.name, target: nextTarget(p2), retry: "t-h2", page: null});
-    mc.suggest({name: p2.name, path: p2.path, key: skey(p2), label: "Fix h2", prompt: "Fix h2 prompt"}, "t-h2");
-    const runsAfterH2 = window.__posts.filter(m => m.cmd === "run");
-    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
-    mc.suggest({name: p2.name, host: "h3", key: skey(p2), label: "Ghost", prompt: "Ghost prompt"}, "");
-    return {runsAfterH2, sugKeysAfterUnmatchedHost: Object.keys(ui.sug)};
-  }, [repoA, now + 3.2]);
-  assert.equal(hostRes.runsAfterH2.length, 1);
-  assert.equal(hostRes.runsAfterH2[0]?.host, "h2", "exact retry ticket routes shared-path reply to host 2");
-  assert.deepEqual(hostRes.sugKeysAfterUnmatchedHost, [], "unmatched explicit host must not fall back to another host");
-
-  // Late pathed mc.suggest for removed Repo A must NOT wipe surviving Repo B's cached suggestion,
-  // and mc.ran clears only the acting workspace (even pathless) without wiping surviving Repo B on obsolete explicit path.
-  const lateRes = await page.evaluate(([a, b, ts]) => {
-    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
-    mc.update({ts, scanned: ts, pucks: [a, b]});
-    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "");
-    mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "key-org/repoB", label: "Fix B", prompt: "Fix B prompt"}, "");
-    const pA = ui.snap.pucks.find(x => x.project === "org/repoA");
-    const pB = ui.snap.pucks.find(x => x.project === "org/repoB");
-    // Pathless mc.ran clears the acting workspace's wsKey-keyed suggestion while preserving Repo B's.
-    act(pA, "fail", moveRequest(pA, {kind: "suggest", prompt: "Fix A prompt"}));
-    mc.ran({name: "fix-ci", ok: true});
-    const afterPathlessRan = {aSug: !!sugOf(pA), bSug: sugOf(pB)?.prompt || null};
-    // Now Repo A disappears; late pathed mc.suggest and mc.ran for Repo A must preserve surviving Repo B's suggestion.
-    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [b]});
-    const liveB = ui.snap.pucks[0];
-    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", error: "gone"}, "");
-    const afterLateSuggest = sugOf(liveB)?.prompt || null;
-    mc.ran({name: "fix-ci", path: "/w/repoA/fix-ci", ok: true});
-    const afterLateRan = sugOf(liveB)?.prompt || null;
-    return {afterPathlessRan, afterLateSuggest, afterLateRan};
-  }, [repoA, repoB, now + 3.3]);
-  assert.deepEqual(lateRes.afterPathlessRan, {aSug: false, bSug: "Fix B prompt"}, "pathless mc.ran clears only acting Repo A's keyed suggestion");
-  assert.equal(lateRes.afterLateSuggest, "Fix B prompt", "late pathed mc.suggest for removed Repo A keeps surviving Repo B's suggestion");
-  assert.equal(lateRes.afterLateRan, "Fix B prompt", "late pathed mc.ran for removed Repo A keeps surviving Repo B's suggestion");
-
-  // Pathed mc.suggest on equal-key Repo B works and runs Repo B's exact prompt & path.
-  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) }, {ts: now + 3.4, scanned: now + 3.4, pucks: [sameA, sameB]});
+  // Mismatched suggestion.path is also rejected; matching suggestion.path arms Repo A while Repo B stays unavailable.
+  const badPathA = {...sameA, suggestion: {label: "Wrong Path", prompt: "Wrong", path: "/w/other/fix-ci"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 3.1, scanned: now + 3.1, pucks: [badPathA, sameB]});
+  assert.equal(await page.$("#hcard .btn.nx"), null, "mismatched snapshot suggestion.path must be rejected");
+  const goodPathA = {...sameA, suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A", path: "/w/repoA/fix-ci"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 3.2, scanned: now + 3.2, pucks: [goodPathA, sameB]});
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo A", "matching snapshot suggestion.path arms Repo A");
+  // While #hcard is open on Repo B (unavailable), removing Repo A immediately rebuilds the card and fires suggestCon; re-adding Repo A restores unavailable.
   await page.mouse.click(1, 1);
   await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.3, scanned: now + 3.3, pucks: [repoA, repoB]});
   await cells.nth(idxB).hover();
   await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
-  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "same-key", label: "Run Repo B", prompt: "Prompt for Repo B"}, ""));
-  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo B", "pathed suggest reply populates Repo B");
-  await page.click("#hcard .btn.nx");
-  const runB = (await posts(page, "run")).pop();
-  assert.equal(runB?.path, "/w/repoB/fix-ci");
-  assert.equal(runB?.prompt, "Prompt for Repo B");
+  assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"));
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 3.4, scanned: now + 3.4, pucks: [repoB]});
+  assert.equal(await page.$("#hcard .he.nx"), null, "removing duplicate repo rebuilds open #hcard out of unavailable state");
+  assert.ok(await page.$("#hcard .btn.nx"), "open #hcard restores Next step button when duplicate disappears");
+  assert.equal((await posts(page, "suggest")).length, 1, "removing duplicate starts suggestion request for surviving card");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.5, scanned: now + 3.5, pucks: [repoA, repoB]});
+  assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"), "re-adding duplicate repo rebuilds open #hcard into unavailable state");
 
   // 4. Reset attempts clears only the hovered repo's attempts (both pathed and pathless/disappeared edge cases).
   const stuckA = {...repoA, attempts: {stuck: true, count: 3, reason: "A failed"}};
@@ -13726,7 +13667,6 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
   const attState = await page.evaluate(() => ui.snap.pucks.map(p => [p.project, !!p.attempts]));
   assert.deepEqual(attState, [["org/repoA", false], ["org/repoB", true]], "only Repo A's attempts cleared");
 
-  // Pathless same-named workspaces in two repos: resetting Repo B leaves Repo A's attempts intact, and resetting a removed workspace leaves the other intact.
   const pathlessA = {...stuckA, state: "needs", path: ""};
   const pathlessB = {...stuckB, state: "needs", path: ""};
   const pathlessRes = await page.evaluate(([a, b, ts]) => {
@@ -13776,6 +13716,97 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
   await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
   await page.evaluate(() => mc.steward({name: "fix-ci", op: "on", steward: true}));
   assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "mc.steward keeps #hcard bound to cell 1");
+});
+
+test("same-named workspace callbacks handle host twins with distinct paths, cross-repo retry tickets, and late removal cleanup", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const repoA = mkDupNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed");
+  const repoB = mkDupNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
+
+  // 1. Same-project dual-host twins with different checkout paths are NOT treated as duplicate repos.
+  const twinMac = {...repoB, _runHost: "local", path: "/mac/w/fix-ci", suggestion: {label: "Review twin", prompt: "Review twin prompt"}};
+  const twinBox = {...repoB, _runHost: "devbox", path: "/box/w/fix-ci", state: "working", mr: null};
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) },
+    {ts: now, scanned: now, halves: [{host: "local", label: "Mac", ts: now, scanned: now}, {host: "devbox", label: "box", ts: now, scanned: now}], pucks: [twinMac, twinBox]});
+  assert.equal(await page.evaluate(() => dupRepoName("fix-ci")), false, "same-project twins with different paths are not duplicate repos");
+  await page.locator(".cell[data-name='fix-ci'][data-host='local']").hover();
+  await page.waitForSelector("#hcard");
+  assert.equal(await page.$("#hcard .he.nx"), null, "same-project twin with different path does not show duplicate-repo unavailable notice");
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Review twin", "same-project twin accepts ordinary snapshot suggestion");
+
+  // 2. Pending retry ticket on Repo B with ambiguous un-pathed reply, mismatched key, or cross-repo shared-path hostless reply settles cleanly without running.
+  const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key"};
+  const sameB = {...repoB, sig: "same-sig", suggest_key: "same-key"};
+  const retryRes = await page.evaluate(([sA, sB, rA, rB, ts]) => {
+    // 2a. Ambiguous un-pathed reply with Repo B's exact ticket.
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts, scanned: ts, pucks: [sA, sB]});
+    const b1 = ui.snap.pucks.find(x => x.project === "org/repoB");
+    ui.autorun.set(wsKey(b1), {name: b1.name, target: nextTarget(b1), retry: "t-ambig", page: null});
+    mc.suggest({name: "fix-ci", key: "same-key", label: "Run A", prompt: "Prompt A"}, "t-ambig");
+    const ambig = {autorunLeft: ui.autorun.size, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2b. Mismatched key (matches only Repo A) with Repo B's exact ticket settles Repo B cleanly.
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [rA, rB]});
+    const b2 = ui.snap.pucks.find(x => x.project === "org/repoB");
+    setSug(b2, {name: b2.name, loading: true, sig: skey(b2)});
+    ui.autorun.set(wsKey(b2), {name: b2.name, target: nextTarget(b2), retry: "t-mismatch", page: null});
+    mc.suggest({name: "fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "t-mismatch");
+    const mismatch = {autorunLeft: ui.autorun.size, bLoading: !!sugOf(b2)?.loading, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2c. Two DIFFERENT projects on separate hosts sharing the SAME path and key: hostless pathed reply with Repo B's ticket must NOT launch.
+    const crossA = {...sA, _runHost: "h1", path: "/shared/fix-ci"};
+    const crossB = {...sB, _runHost: "h2", path: "/shared/fix-ci"};
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 2, scanned: ts + 2, pucks: [crossA, crossB]});
+    const cb = ui.snap.pucks.find(x => x.project === "org/repoB");
+    ui.autorun.set(wsKey(cb), {name: cb.name, target: nextTarget(cb), retry: "t-cross", page: null});
+    mc.suggest({name: "fix-ci", path: "/shared/fix-ci", key: "same-key", label: "Run A", prompt: "Prompt A"}, "t-cross");
+    const crossHost = {autorunLeft: ui.autorun.size, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2d. Same-project twins sharing a path: exact retry ticket routes to host 2; unmatched explicit host never falls back.
+    const h1 = {...rA, _runHost: "h1", mr: {...rA.mr, pipeline_url: "https://ci.example/h1"}};
+    const h2 = {...rA, _runHost: "h2", mr: {...rA.mr, pipeline_url: "https://ci.example/h2"}};
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 3, scanned: ts + 3, pucks: [h1, h2]});
+    const p2 = ui.snap.pucks.find(x => x._runHost === "h2");
+    ui.autorun.set(wsKey(p2), {name: p2.name, target: nextTarget(p2), retry: "t-h2", page: null});
+    mc.suggest({name: p2.name, path: p2.path, key: skey(p2), label: "Fix h2", prompt: "Fix h2 prompt"}, "t-h2");
+    const runsAfterH2 = window.__posts.filter(m => m.cmd === "run");
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.suggest({name: p2.name, host: "h3", key: skey(p2), label: "Ghost", prompt: "Ghost prompt"}, "");
+    return {ambig, mismatch, crossHost, runsAfterH2, sugKeysAfterUnmatchedHost: Object.keys(ui.sug)};
+  }, [sameA, sameB, repoA, repoB, now + 1]);
+  assert.deepEqual(retryRes.ambig, {autorunLeft: 0, runs: []}, "ambiguous un-pathed reply settles retry without launching");
+  assert.deepEqual(retryRes.mismatch, {autorunLeft: 0, bLoading: false, runs: []}, "mismatched-key reply clears Repo B autorun and loading");
+  assert.deepEqual(retryRes.crossHost, {autorunLeft: 0, runs: []}, "hostless pathed reply across different projects settles retry without launching");
+  assert.equal(retryRes.runsAfterH2.length, 1);
+  assert.equal(retryRes.runsAfterH2[0]?.host, "h2", "exact retry ticket routes same-project shared-path reply to host 2");
+  assert.deepEqual(retryRes.sugKeysAfterUnmatchedHost, [], "unmatched explicit host never falls back to another host");
+
+  // 3. Late removed-repo mc.suggest / mc.ran preserve surviving Repo B's suggestion; pathless mc.ran clears acting Repo A's keyed suggestion.
+  const lateRes = await page.evaluate(([a, b, ts]) => {
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts, scanned: ts, pucks: [a, b]});
+    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "");
+    mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "key-org/repoB", label: "Fix B", prompt: "Fix B prompt"}, "");
+    const pA = ui.snap.pucks.find(x => x.project === "org/repoA");
+    const pB = ui.snap.pucks.find(x => x.project === "org/repoB");
+    act(pA, "fail", moveRequest(pA, {kind: "suggest", prompt: "Fix A prompt"}));
+    mc.ran({name: "fix-ci", ok: true});
+    const afterPathlessRan = {aSug: !!sugOf(pA), bSug: sugOf(pB)?.prompt || null};
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [b]});
+    const liveB = ui.snap.pucks[0];
+    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", error: "gone"}, "");
+    const afterLateSuggest = sugOf(liveB)?.prompt || null;
+    mc.ran({name: "fix-ci", path: "/w/repoA/fix-ci", ok: true});
+    const afterLateRan = sugOf(liveB)?.prompt || null;
+    return {afterPathlessRan, afterLateSuggest, afterLateRan};
+  }, [repoA, repoB, now + 10]);
+  assert.deepEqual(lateRes.afterPathlessRan, {aSug: false, bSug: "Fix B prompt"}, "pathless mc.ran clears only acting Repo A's keyed suggestion");
+  assert.equal(lateRes.afterLateSuggest, "Fix B prompt", "late pathed mc.suggest for removed Repo A preserves surviving Repo B");
+  assert.equal(lateRes.afterLateRan, "Fix B prompt", "late pathed mc.ran for removed Repo A preserves surviving Repo B");
 });
 
 (async () => {

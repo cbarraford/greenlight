@@ -2440,6 +2440,8 @@ function askedHere(q, p){
 }
 const wsHost = p => p?.host || p?._runHost || "";  // the scan's own host when present (survives dual-host merge tagging _runHost), else _runHost
 const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.project || p.repo || "", p.name || ""]) : "";
+const repoId = p => p ? (p.project || p.repo || p.path || "") : "";
+const DUP_NEXT_MSG = "Multiple repos share this workspace name. Open its terminal to act on this copy.";
 function livePuck(p){
   if (!p) return null;
   const k = wsKey(p);
@@ -2466,7 +2468,7 @@ function relift(){
   for (const p of ui.snap.pucks) {
     const k = wsKey(p); if (!sbk.has(k)) sbk.set(k, p);
     nc.set(p.name, (nc.get(p.name) || 0) + 1);
-    const rk = JSON.stringify([p.project || p.repo || "", p.path || ""]);
+    const rk = repoId(p);
     let rs = reposByName.get(p.name);
     if (!rs) reposByName.set(p.name, rs = new Set());
     rs.add(rk);
@@ -9312,7 +9314,7 @@ function agentBusy(p){
 function cardSyncSig(p){
   const busy = !!(agentBusy(p) || isActing(p));
   const stuck = !!(p.attempts && p.attempts.stuck && !busy);
-  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}`;
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}|${dupRepoName(p.name)}`;
 }
 function syncCard(){
   const old = document.getElementById("hcard");
@@ -9536,7 +9538,8 @@ function currentMoves(p){
 function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
-  const prepare = page && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
+  const s0 = sugOf(p), dupUnavail = dupRepoName(p.name) && !(s0?.sig === skey(p) && !s0.stale && s0.prompt);
+  const prepare = page && !dupUnavail && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
   if (page && !prepare && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
     prepare ? nextBtn(p, true) : null,
@@ -9552,7 +9555,6 @@ function nextBtn(p, page = false){
   if (!dup) suggestCon(p);  // normally already written or on its way; the app never asks twice at once
   const s0 = sugOf(p), sg = s0?.sig === skey(p) ? s0 : {}, hasPrompt = !sg.stale && !!sg.prompt;
   const ready = !sg.stale && !!(sg.prompt || (!dup && sg.error)), mv = p.life && p.life.suggestion || {};
-  const dupMsg = "Two repos share this workspace name. Open the workspace to run the next step for this copy.";
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -9562,14 +9564,15 @@ function nextBtn(p, page = false){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: dup && !hasPrompt ? dupMsg : ready ? sg.prompt || sg.error || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: dup && !hasPrompt ? DUP_NEXT_MSG : ready ? sg.prompt || sg.error || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
   if (dup && !hasPrompt) {
     if (page) return null;
     return h("div", {class: "he nx", role: "status"},
       h("span", {class: "hk"}, "Next step unavailable"),
-      h("span", {class: "hm"}, dupMsg));
+      h("span", {class: "hm"}, DUP_NEXT_MSG),
+      !fixCI(p) && p.path ? h("button", {type: "button", class: "btn sm", onclick: () => toBasement(p)}, "Open terminal") : null);
   }
   if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
     title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p)},
@@ -9995,7 +9998,7 @@ function dupRepoName(name){
   const rs = new Set();
   for (const p of arr(ui.snap?.pucks)) {
     if (p.name !== name) continue;
-    rs.add(JSON.stringify([p.project || p.repo || "", p.path || ""]));
+    rs.add(repoId(p));
     if (rs.size > 1) return true;
   }
   return false;
@@ -11065,8 +11068,7 @@ window.mc = {
     }
     const pendOwner = pending && ui.puckByKey?.get(pendKey);
     const sameKey = key ? matches.filter(x => skey(x) === key) : [];
-    const ambiguous = !r.path && matches.length > 1
-      && new Set(sameKey.map(x => JSON.stringify([x.project || x.repo || "", x.path || ""]))).size > 1;
+    const ambiguous = matches.length > 1 && new Set(sameKey.map(repoId)).size > 1;
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
     let p = null;
     if (matches.length) {
@@ -11107,7 +11109,7 @@ window.mc = {
     }
     if (ambiguous) {
       if (requested || sg?.loading) {
-        setSug(p, {name, error:r.error || "Two repos share this workspace name. Open the workspace to run the next step for this copy.", sig:skey(p)});
+        setSug(p, {name, error:r.error || DUP_NEXT_MSG, sig:skey(p)});
         relabelCard(name);
       }
       return;
