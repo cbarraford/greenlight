@@ -404,6 +404,25 @@ private func isForgeHost(_ raw: String) -> Bool {
     return forgeExactHosts.contains(h) || forgeRootDomains.contains { h == $0 || h.hasSuffix("." + $0) }
 }
 
+/// OpenSSH `match_pattern` semantics: only `*` and `?` are wildcards (`[...]` and `\` match literally).
+private func sshWildcardMatch(_ pattern: String, _ text: String) -> Bool {
+    let p = Array(pattern), t = Array(text)
+    var pi = 0, ti = 0, starIdx = -1, matchIdx = 0
+    while ti < t.count {
+        if pi < p.count && (p[pi] == "?" || p[pi] == t[ti]) {
+            pi += 1; ti += 1
+        } else if pi < p.count && p[pi] == "*" {
+            starIdx = pi; matchIdx = ti; pi += 1
+        } else if starIdx != -1 {
+            pi = starIdx + 1; matchIdx += 1; ti = matchIdx
+        } else {
+            return false
+        }
+    }
+    while pi < p.count && p[pi] == "*" { pi += 1 }
+    return pi == p.count
+}
+
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git forge hosts and the -ts (Tailscale) twin of a listed host.
 /// Follows `Include`. Cached in memory keyed on each file's `(ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
 func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
@@ -422,7 +441,7 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
         return cached.hosts
     }
     var names = [String](), firstHostName = [String: String](), firstUser = [String: String](), keys = [String: String]()
-    var visiting = Set<String>()
+    var visiting = Set<String>(), seenVisits = Set<String>(), fileCache = [String: String?](), visits = 0
     let baseDir = (configPath as NSString).deletingLastPathComponent
     func trackGlobDirs(_ pattern: String) {
         var dir = (pattern as NSString).deletingLastPathComponent, chain = [String]()
@@ -437,21 +456,36 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
             for m in globMatches(pat) where keys[m] == nil && isDirectory(m) { keys[m] = stamp(m) }
         }
     }
-    func read(_ path: String, depth: Int, inheritedHosts: [String] = []) {
-        guard visiting.insert(path).inserted else { return }
+    func read(_ path: String, depth: Int, inheritedHosts: [String] = [], scope: Set<String>? = nil) {
+        guard visits < 256 else { return }
+        let scopeKey = scope.map { $0.sorted().joined(separator: "\0") } ?? "*"
+        let visitKey = path + "\0" + inheritedHosts.joined(separator: "\0") + "\u{1}" + scopeKey
+        guard seenVisits.insert(visitKey).inserted, visiting.insert(path).inserted else { return }
+        visits += 1
         defer { visiting.remove(path) }
         if keys[path] == nil { keys[path] = stamp(path) }
-        guard let text = readRegularFile(path) else { return }
+        let text: String?
+        if let cachedText = fileCache[path] {
+            text = cachedText
+        } else {
+            let loaded = readRegularFile(path)
+            fileCache[path] = loaded
+            text = loaded
+        }
+        guard let text else { return }
         var currentHosts = inheritedHosts
         for l in text.split(whereSeparator: \.isNewline) {
             let w = sshConfigTokens(l)
             guard let kw = w.first?.lowercased() else { continue }
             if kw == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
+                let childScope: Set<String>? = currentHosts.isEmpty ? scope : Set(currentHosts)
                 for raw in w.dropFirst() where !raw.isEmpty {
                     let q = (raw as NSString).expandingTildeInPath
                     let p = q.hasPrefix("/") ? q : baseDir + "/" + q
                     trackGlobDirs(p)
-                    for f in globMatches(p) where !visiting.contains(f) { read(f, depth: depth + 1, inheritedHosts: currentHosts) }
+                    for f in globMatches(p) where !visiting.contains(f) {
+                        read(f, depth: depth + 1, inheritedHosts: currentHosts, scope: childScope)
+                    }
                 }
                 continue
             }
@@ -464,7 +498,8 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
                 let patterns = w.dropFirst()
                 let negated = patterns.filter { $0.hasPrefix("!") }.map { String($0.dropFirst()) }
                 for n in patterns where n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil {
-                    if negated.contains(where: { fnmatch($0, n, 0) == 0 }) { continue }
+                    if let scope, !scope.contains(n) { continue }
+                    if negated.contains(where: { sshWildcardMatch($0, n) }) { continue }
                     currentHosts.append(n)
                     if !isForgeHost(n) && !names.contains(n) { names.append(n) }
                 }

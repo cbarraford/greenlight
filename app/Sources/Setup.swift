@@ -9,6 +9,7 @@ struct SetupFacts: Equatable {
     var bare = false  // `python3` on its own is the one in `at`
     var oldPython = "", apt = false
     var versions = [String: String]()  // gh, glab, wt → parsed version string
+    var brewOwned = Set<String>()  // Darwin tools whose binary symlinks into Homebrew's Cellar
     var code = ""  // what's at the skill's path: "versions" (Setup's own), a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
     var slowAuth = [String]()  // gh or glab whose auth status timed out
@@ -88,6 +89,11 @@ struct SetupFacts: Equatable {
           q=$(locate "$n") || continue
           p "$n" "$q"
           case "$n" in wt) _p_wt=$q;; gh) _p_gh=$q;; glab) _p_glab=$q;; esac
+          case "$n" in wt|gh|glab)
+            if [ "$os" = Darwin ]; then
+              t=$(readlink "$q") && case "$t" in ../Cellar/*|*/Cellar/*) p brewowned "$n";; esac
+            fi
+          ;; esac
         done
         _slow=" "
         for n in gh glab; do
@@ -101,7 +107,6 @@ struct SetupFacts: Equatable {
           case "$n" in wt) q=$_p_wt;; gh) q=$_p_gh;; glab) q=$_p_glab;; esac
           [ -n "$q" ] || continue
           v=$(run_lim \(lim) "$q" --version)
-          [ "$?" -eq 124 ] && continue
           v=$(printf '%s\\n' "$v" | awk 'match($0, /[0-9]+\\.[0-9]+(\\.[0-9]+)?/) { print substr($0, RSTART, RLENGTH); exit }')
           [ -n "$v" ] && p ver "$n $v"
         done
@@ -130,6 +135,7 @@ struct SetupFacts: Equatable {
             case "ver":
                 let kv = p[1].split(separator: " ", maxSplits: 1).map(String.init)
                 if kv.count == 2 { versions[kv[0]] = kv[1] }
+            case "brewowned": brewOwned.insert(p[1])
             case "speaks":
                 let j = (try? JSONSerialization.jsonObject(with: Data(p[1].utf8))) as? [String: Any] ?? [:]
                 if let s = j["serves"] as? [Int] ?? (j["protocol"] as? Int).map({ [$0] }), !s.isEmpty { serves = s }
@@ -162,39 +168,48 @@ struct SetupFacts: Equatable {
         guard isOld(tool), let path = at[tool], let raw = versions[tool], let min = Self.minVersions[tool] else { return nil }
         return "\(tool) \(raw) is older than \(min.0).\(min.1) (\(path))"
     }
-    private func isBrewOwned(_ tool: String) -> Bool {
-        guard os == "Darwin", let brew = at["brew"], let path = at[tool] else { return false }
-        return (path as NSString).deletingLastPathComponent == (brew as NSString).deletingLastPathComponent
-    }
-    private func isLocalBin(_ tool: String) -> Bool {
-        at[tool]?.hasSuffix("/.local/bin/\(tool)") == true
-    }
-    private func canAutoUpgrade(_ tool: String) -> Bool {
+    private enum UpgradeAction: Equatable { case brew(String), worktrunkInstaller, aptGh, manual }
+    private func upgradeAction(_ tool: String) -> UpgradeAction {
+        let isBrew = os == "Darwin" && at["brew"] != nil && brewOwned.contains(tool)
         switch tool {
-        case "wt": return (os == "Darwin" && isBrewOwned("wt")) || ((os == "Darwin" || apt) && isLocalBin("wt"))
-        case "gh": return (os == "Darwin" && isBrewOwned("gh")) || (os != "Darwin" && apt && at["gh"] == "/usr/bin/gh")
-        case "glab": return os == "Darwin" && isBrewOwned("glab")
-        default: return false
+        case "wt":
+            if isBrew { return .brew("worktrunk") }
+            if (os == "Darwin" || apt) && at["wt"]?.hasSuffix("/.local/bin/wt") == true { return .worktrunkInstaller }
+            return .manual
+        case "gh":
+            if isBrew { return .brew("gh") }
+            if os != "Darwin" && apt && at["gh"] == "/usr/bin/gh" { return .aptGh }
+            return .manual
+        case "glab":
+            return isBrew ? .brew("glab") : .manual
+        default: return .manual
         }
     }
+    private var hasUsableForge: Bool { ["gh", "glab"].contains { at[$0] != nil && !isOld($0) } }
     /// Outdated tools Setup can't upgrade in place on a known package manager (for example glab on apt Linux, or a binary outside Homebrew/apt).
     var manualUpgrades: [String] {
         guard os == "Darwin" || apt else { return [] }
         var out = [String]()
-        if isOld("wt") && !canAutoUpgrade("wt") { out.append("wt") }
-        let hasUsableForge = ["gh", "glab"].contains { at[$0] != nil && !isOld($0) }
-        if !hasUsableForge, !["gh", "glab"].contains(where: { isOld($0) && canAutoUpgrade($0) }) {
+        if isOld("wt") && upgradeAction("wt") == .manual { out.append("wt") }
+        if !hasUsableForge, !["gh", "glab"].contains(where: { isOld($0) && upgradeAction($0) != .manual }) {
             out += ["gh", "glab"].filter { isOld($0) }
         }
         return out
     }
     var manualUpgradeNote: String {
-        let items = manualUpgrades.compactMap { tool -> String? in
+        let tools = manualUpgrades
+        guard !tools.isEmpty else { return "" }
+        func desc(_ tool: String) -> String? {
             guard let path = at[tool], let min = Self.minVersions[tool] else { return nil }
             return "\(tool) at \(path) to \(min.0).\(min.1)+"
         }
-        guard !items.isEmpty else { return "" }
-        return "Update \(items.joined(separator: " and ")) where you installed it (or remove the older copy), then check again."
+        var clauses = [String]()
+        if tools.contains("wt"), let d = desc("wt") { clauses.append(d) }
+        let forgeItems = ["gh", "glab"].filter { tools.contains($0) }.compactMap(desc)
+        if !forgeItems.isEmpty { clauses.append(forgeItems.joined(separator: " or ")) }
+        guard !clauses.isEmpty else { return "" }
+        let plural = clauses.count > 1
+        return "Update \(clauses.joined(separator: " and ")) where you installed \(plural ? "them" : "it") (or remove the older \(plural ? "copies" : "copy")), then check again."
     }
 
     var installed: Bool { !code.isEmpty && code != "other" }
@@ -244,11 +259,13 @@ struct SetupFacts: Equatable {
     var command: String {
         var steps = [String]()
         let missing = { (n: String) in self.at[n] == nil }
-        let hasUsableForge = ["gh", "glab"].contains { at[$0] != nil && !isOld($0) }
         let usableAuth = auth.filter { !isOld($0) }
         let installingGh = missing("gh") && missing("glab")
-        let autoUpgradeGh = !hasUsableForge && isOld("gh") && canAutoUpgrade("gh")
-        let autoUpgradeGlab = !hasUsableForge && isOld("glab") && canAutoUpgrade("glab")
+        let wtAction: UpgradeAction? = isOld("wt") ? upgradeAction("wt") : nil
+        let ghAction: UpgradeAction? = !hasUsableForge && isOld("gh") ? upgradeAction("gh") : nil
+        let glabAction: UpgradeAction? = !hasUsableForge && isOld("glab") ? upgradeAction("glab") : nil
+        let autoUpgradeGh = ghAction != nil && ghAction != .manual
+        let autoUpgradeGlab = glabAction != nil && glabAction != .manual
         let needGh = installingGh || autoUpgradeGh
         let agent = !at.keys.contains { Self.agents[$0] != nil }
         let defaultBrew = arch == "x86_64" ? "/usr/local/bin/brew" : "/opt/homebrew/bin/brew"
@@ -256,22 +273,20 @@ struct SetupFacts: Equatable {
         if os == "Darwin" {
             let installWant = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1)
                 + (installingGh ? ["gh"] : [])
-            let upgradeWant = (isOld("wt") && isBrewOwned("wt") ? ["worktrunk"] : [])
-                + (autoUpgradeGh ? ["gh"] : [])
-                + (autoUpgradeGlab ? ["glab"] : [])
+            let upgradeWant = [wtAction, ghAction, glabAction].compactMap { if case .brew(let pkg) = $0 { return pkg }; return nil }
             if !installWant.isEmpty || !upgradeWant.isEmpty {
                 if missing("brew") { steps.append("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"") }
                 let brew = Self.safeToken(at["brew"] ?? defaultBrew)
                 if !installWant.isEmpty { steps.append("\(brew) install " + installWant.joined(separator: " ")) }
                 if !upgradeWant.isEmpty { steps.append("\(brew) upgrade " + upgradeWant.joined(separator: " ")) }
             }
-            if isOld("wt") && !isBrewOwned("wt") && isLocalBin("wt") {
+            if wtAction == .worktrunkInstaller {
                 steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh")
             }
         } else if apt {
             let want = [("tmux", "tmux"), ("git", "git")].filter { missing($0.0) }.map(\.1)
             let uv = missing("python3")
-            let needWt = missing("wt") || (isOld("wt") && canAutoUpgrade("wt"))
+            let needWt = missing("wt") || wtAction == .worktrunkInstaller
             if !want.isEmpty || uv || needWt || needGh || agent {
                 steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils" + (want.isEmpty ? "" : " " + want.joined(separator: " "))]
             }
@@ -621,7 +636,7 @@ struct SetupView: View {
                 VStack(spacing: DS.Space.s4) { ForEach(f.rows, id: \.id) { row($0) } }
                 if !f.command.isEmpty { commandBox(f.command) }
                 if !f.manualUpgradeNote.isEmpty {
-                    banner(f.manualUpgradeNote, needs: f.command.isEmpty)
+                    banner(f.manualUpgradeNote, needs: true)
                 } else if f.command.isEmpty && f.unknownManager {
                     banner("Greenlight doesn’t know the package manager on \(here). Install what’s missing and sign in to gh or glab, then check again.")
                 }

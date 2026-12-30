@@ -1765,6 +1765,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let cfg = dir.appendingPathComponent("config")
         let forgeOpts = dir.appendingPathComponent("forge-opts")
         try? "HostName github.com\nUser git\n".write(to: forgeOpts, atomically: true, encoding: .utf8)
+        let scopedLeak = dir.appendingPathComponent("scoped-leak")
+        try? "Host leak-forge\n  User dev\n".write(to: scopedLeak, atomically: true, encoding: .utf8)
         let sample = """
         Host devbox
           HostName 10.0.0.2
@@ -1793,6 +1795,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           Include forge-opts
         Host included-gh-2
           Include forge-opts
+        Host other
+          Include scoped-leak
+        Host leak-forge
+          User git
         Host corp-forge
           HostName gitlab.corp.example
           User git
@@ -1807,13 +1813,27 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           User git
         Host neg-box
           User dev
+        Host box1 !box[0-9]
+          User dev
         Host *
           User git
         """
         try? sample.write(to: cfg, atomically: true, encoding: .utf8)
         let got = sshHosts(configPath: cfg.path)
-        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "selfhosted-gitlab", "first-wins", "neg-box"]
+        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "other", "selfhosted-gitlab", "first-wins", "neg-box", "box1"]
         check("hosts: sshHosts keeps git-prefixed dev hosts while filtering forge domains, HostName forges, User git, conditional Includes, Match, and first-wins/negation: got=\(got)", got == want)
+        // Diamond Include DAG (16 levels x 2 includes = 2^16 paths) completes swiftly without exponential traversal
+        let dagDir = dir.appendingPathComponent("dag")
+        try? FileManager.default.createDirectory(at: dagDir, withIntermediateDirectories: true)
+        for i in 0..<15 {
+            let next = dagDir.appendingPathComponent("l\(i + 1)").path
+            try? "Include \(next)\nInclude \(next)\n".write(to: dagDir.appendingPathComponent("l\(i)"), atomically: true, encoding: .utf8)
+        }
+        try? "Host dag-leaf\n  User dev\n".write(to: dagDir.appendingPathComponent("l15"), atomically: true, encoding: .utf8)
+        let tDag = Date()
+        let dagHosts = sshHosts(configPath: dagDir.appendingPathComponent("l0").path)
+        check("hosts: sshHosts bounds repeated diamond Include traversal without hanging: \(dagHosts) in \(Date().timeIntervalSince(tDag))s",
+              dagHosts == ["dag-leaf"] && Date().timeIntervalSince(tDag) < 2)
     }
     // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
     do {
