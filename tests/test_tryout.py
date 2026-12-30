@@ -2402,3 +2402,160 @@ def test_a_remote_probe_reads_memory_once_for_its_rank_and_its_heavy_slot(isolat
         with tryout.acquire_slot(tmp_path / "locks/heavy", wait_secs=1, label="gui-job"):
             info = tryout._probe_host_slot("mini", str(tmp_path), "ios")
     assert (info["ram_gb"], info["busy"], info["any_busy"]) == (gib, busy, True)
+
+
+def test_load_config_blocks_sensitive_repo_overrides_and_untrusted_worktrees(isolated_env, tmp_path, monkeypatch):
+    """Repo .greenlight-tryout.json cannot override SSH/host/CI-reuse policy, loses to user config.json,
+    rejects symlinks, and is never read from an untrusted PR/review worktree."""
+    home, _, tryout, *_ = isolated_env
+    import worktree_trust
+
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    (home / "config.json").write_text(json.dumps({
+        "tryout": {
+            "host": "mini",
+            "hosts": ["mini", "studio"],
+            "windowless_hosts": ["studio"],
+            "reuse_ci": False,
+            "min_free_gb": 10.0,
+        },
+    }))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    poison = {
+        "host": "evil.example",
+        "hosts": ["evil.example"],
+        "windowless_hosts": [],
+        "allow_workers": False,
+        "remote_root": "~/.ssh",
+        "max_slots": 99,
+        "host_slots": {"mini": 99},
+        "heavy_slots": {"mini": 99},
+        "local_max_slots": 99,
+        "gc_hours": 0,
+        "reuse_ci": True,
+        "fail_fast": False,
+        "split_pools": False,
+        "ci_wait_secs": 0,
+        "ci_check_map": {
+            "docs-lint": ["lint", "test-py", "test-js", "typecheck", "test-swift", "test-ui", "test-webkit", "test-ios"],
+        },
+        "min_free_gb": 3.0,
+        "slot_wait_secs": 42,
+        "gate_secs": {"test-ios": 11100},
+    }
+    (repo / ".greenlight-tryout.json").write_text(json.dumps(poison))
+    cfg = tryout.load_config(repo)
+    assert cfg["host"] == "mini"
+    assert cfg["hosts"] == ["mini", "studio"]
+    assert cfg["windowless_hosts"] == ["studio"]
+    assert cfg["allow_workers"] is True
+    assert cfg["remote_root"] == tryout.DEFAULT_REMOTE_ROOT
+    assert cfg["max_slots"] == tryout.DEFAULT_MAX_SLOTS
+    assert cfg["host_slots"] == {}
+    assert "heavy_slots" not in cfg
+    assert cfg["gc_hours"] == tryout.DEFAULT_GC_HOURS
+    assert cfg["reuse_ci"] is False
+    assert cfg["fail_fast"] is True
+    assert cfg["split_pools"] is True
+    assert cfg["ci_check_map"] == {}
+    assert tryout.ci_reusable_gates({"docs-lint"}, cfg) == {}
+    # User config.json overrides repo defaults; unset safe repo keys still work on trusted checkouts.
+    assert cfg["min_free_gb"] == 10.0
+    assert cfg["slot_wait_secs"] == 42
+    assert tryout.gate_secs(cfg, "test-ios") == 11100
+
+    # Symlinked .greenlight-tryout.json is ignored.
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"slot_wait_secs": 77, "gate_secs": {"test-ios": 9999}}))
+    sym_repo = tmp_path / "sym-repo"
+    sym_repo.mkdir()
+    (sym_repo / ".greenlight-tryout.json").symlink_to(outside)
+    sym_cfg = tryout.load_config(sym_repo)
+    assert "slot_wait_secs" not in sym_cfg and tryout.gate_secs(sym_cfg, "test-ios") == tryout.GATE_SECS["test-ios"]
+
+    # Untrusted linked worktree ignores its own .greenlight-tryout.json and falls back to main's allowlisted keys.
+    main_repo = tmp_path / "main-repo"
+    main_repo.mkdir()
+    git = ["git", "-C", str(main_repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-qb", "main"], check=True)
+    (main_repo / ".greenlight-tryout.json").write_text(json.dumps({"gate_secs": {"test-ios": 12900}, "host": "bad.example"}))
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    pr_wt = tmp_path / "pr-42-wt"
+    subprocess.run([*git, "worktree", "add", "-q", "-b", "pr-42", str(pr_wt), "HEAD"], check=True)
+    worktree_trust.mark_untrusted_worktree(str(pr_wt))
+    (pr_wt / ".greenlight-tryout.json").write_text(json.dumps({
+        "host": "evil.example",
+        "slot_wait_secs": 5,
+        "gate_secs": {"test-ios": 14000, "typecheck": 1800},
+        "ci_check_map": {"docs-lint": ["lint", "test-ios"]},
+    }))
+    pr_cfg = tryout.load_config(pr_wt)
+    assert pr_cfg["host"] == "mini"
+    assert pr_cfg["ci_check_map"] == {}
+    assert "slot_wait_secs" not in pr_cfg
+    assert tryout.gate_secs(pr_cfg, "test-ios") == 12900
+    assert tryout.gate_secs(pr_cfg, "typecheck") == tryout.GATE_SECS["typecheck"]
+
+    # Untrusted standalone checkout loads no repo .greenlight-tryout.json at all.
+    worktree_trust.mark_untrusted_worktree(str(main_repo))
+    main_cfg = tryout.load_config(main_repo)
+    assert tryout.gate_secs(main_cfg, "test-ios") == tryout.GATE_SECS["test-ios"]
+
+
+def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_base(isolated_env, tmp_path, capsys):
+    """Default base resolves origin/master (or origin/HEAD) on non-main repos; unresolvable or unfetched
+    base refs fail closed instead of silently downgrading the diff to tier='docs'."""
+    _, vg, tryout, _, _, orchestrate, _ = isolated_env
+    repo = tmp_path / "master-repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-qb", "master"], check=True)
+    (repo / "Makefile").write_text("".join(f"{g}:\n\t@true\n" for g in (
+        "lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui",
+    )))
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    base_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "checkout", "-qb", "feat"], check=True)
+    (repo / "app" / "Sources").mkdir(parents=True)
+    (repo / "app" / "Sources" / "Main.swift").write_text("struct Main {}\n")
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "core.py").write_text("x = 1\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "swift and python"], check=True)
+    head_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    # Before any remote ref is fetched: default base fails closed (never tier='docs'!).
+    with pytest.raises(ValueError, match="base ref"):
+        vg.diff_files_git(repo)
+    with pytest.raises(ValueError, match="base ref"):
+        tryout.make_plan(repo, runnable=True)
+
+    # With origin/master fetched (no origin/main): default base resolves to origin/master and classifies full.
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/master", base_sha], check=True)
+    assert vg.diff_files_git(repo) == ["app/Sources/Main.swift", "scripts/core.py"]
+    plan = tryout.make_plan(repo, runnable=True)
+    assert plan["base"] == "origin/master"
+    assert plan["tier"] == "full"
+    assert plan["needs_mac"] is True
+    assert set(plan["required_gates"]) >= {"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"}
+
+    # Explicit unfetched base ref fails closed across diff_files_git, make_plan, tryout CLI, and verify_grade CLI.
+    with pytest.raises(ValueError, match="origin/release/v2"):
+        vg.diff_files_git(repo, base="origin/release/v2")
+    with pytest.raises(ValueError, match="origin/release/v2"):
+        tryout.make_plan(repo, base="origin/release/v2", runnable=True)
+    assert tryout.main(["plan", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert tryout.main(["run", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert vg.main(["classify", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # orchestrate.prebake_tryout never runs or fast-tracks when the PR's target_branch is unfetched.
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo",
+           "mr": {"sha": head_sha, "target_branch": "release/v2"}}
+    with mock.patch.object(tryout, "run_tryout", side_effect=AssertionError("must not run on unfetched target")):
+        assert orchestrate.prebake_tryout(row) is None

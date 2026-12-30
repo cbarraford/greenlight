@@ -1068,7 +1068,11 @@ def prebake_tryout(r):
             return None
         target = mr.get("target_branch") or ""
         remote = greenlight.ade_common.base_remote_name(path)
-        base = local_gates.base_ref(path, target) or (f"{remote}/{target}" if target else f"{remote}/main")
+        if target:
+            target_cands = [*greenlight.ade_common.target_refs(path, target), target]
+            base = next((ref for ref in target_cands if ref and (local_gates._git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip()), f"{remote}/{target}")
+        else:
+            base = local_gates.base_ref(path) or f"{remote}/main"
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None

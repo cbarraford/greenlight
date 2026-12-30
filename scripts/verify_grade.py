@@ -295,19 +295,65 @@ def is_tests_only_diff(files: list[str]) -> bool:
     return len(rest) < len(cleaned) and (not rest or is_pure_docs_diff(rest))
 
 
-def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str]:
-    """List changed files relative to `base` plus uncommitted worktree changes."""
+DEFAULT_BASE = "origin/main"
+
+
+def _git_ref_exists(root: str, ref: str) -> bool:
+    if not ref or ref.startswith("-"):
+        return False
+    p = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+        capture_output=True, text=True, timeout=15,
+    )
+    return p.returncode == 0 and bool(p.stdout.strip())
+
+
+def _default_base_candidates(root: str) -> list[str]:
+    """Remote-tracking default-branch candidates, preferring a fork's base remote before origin."""
+    try:
+        import ade_common  # noqa: PLC0415
+        return list(ade_common.default_branch_refs(root))
+    except Exception:  # noqa: BLE001
+        return ["origin/HEAD", "origin/main", "origin/master"]
+
+
+def resolve_base_ref(cwd: str | Path = ".", base: str = DEFAULT_BASE) -> str:
+    """Resolve `base` to a commit-ish present in `cwd`.
+
+    Only the default base (`""` or `"origin/main"`) falls back to the repo's remote default branch
+    (`origin/HEAD`, `origin/master`, or a fork's base remote); an explicit non-default ref that isn't
+    fetched fails closed with ValueError so missing refs never silently downgrade a diff to empty/docs.
+    """
     root = str(cwd)
+    req = (base or "").strip()
+    if req.startswith("-"):
+        raise ValueError(f"invalid git base ref: {base!r}")
+    if req and _git_ref_exists(root, req):
+        return req
+    if not req or req == DEFAULT_BASE:
+        for cand in _default_base_candidates(root):
+            if cand != req and _git_ref_exists(root, cand):
+                return cand
+    raise ValueError(f"cannot resolve git base ref {base!r} in {root} (fetch it or pass --base)")
+
+
+def diff_files_git(cwd: str | Path = ".", base: str = DEFAULT_BASE) -> list[str]:
+    """List changed files relative to `base` plus uncommitted worktree changes.
+    Fails closed (raises ValueError/RuntimeError) if `base` cannot be resolved or git fails."""
+    root = str(cwd)
+    resolved = resolve_base_ref(root, base)
     out: set[str] = set()
     for argv in (
-        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{resolved}...HEAD"],  # a rename counts both sides
         ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames"],
         ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--no-renames"],
         ["git", "-C", root, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
     ):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
-        if p.returncode == 0:
-            out.update(line.strip() for line in p.stdout.splitlines() if line.strip())
+        if p.returncode != 0:
+            detail = (p.stderr or p.stdout or "").strip()
+            raise RuntimeError(f"git {argv[5]} failed (exit {p.returncode}): {detail or 'unknown error'}")
+        out.update(line.strip() for line in p.stdout.splitlines() if line.strip())
     return sorted(out)
 
 
@@ -940,7 +986,11 @@ def main(argv: list[str] | None = None) -> int:
 
     a = ap.parse_args(argv)
     if a.cmd == "classify":
-        files = a.files if a.files is not None else diff_files_git(a.cwd, a.base)
+        try:
+            files = a.files if a.files is not None else diff_files_git(a.cwd, a.base)
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+            print(json.dumps({"ok": False, "error": str(e)}, indent=2))
+            return 1
         res = classify_diff(files)
         print(json.dumps(res, indent=2))
         return 0

@@ -42,11 +42,13 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _gl import ssh_util, state_io  # noqa: E402
+from _gl import repo_config, ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import lifestage  # noqa: E402
+import trust  # noqa: E402
 import tryout_worker  # noqa: E402
 import verify_grade  # noqa: E402
+import worktree_trust  # noqa: E402
 
 WINDOWLESS_GATES = tryout_worker.WINDOWLESS_GATES
 needs_window = tryout_worker.needs_window
@@ -204,8 +206,70 @@ def validate_host(host: str) -> str:
     return h
 
 
+# Keys a repo's .greenlight-tryout.json may supply as defaults (never SSH/host/pool/CI-reuse policy).
+REPO_CONFIG_KEYS = frozenset({"gate_secs", "min_free_gb", "slot_wait_secs"})
+
+
+def _repo_tryout_path(root: Path) -> Path | None:
+    """Return `.greenlight-tryout.json` for `root`, skipping untrusted PR/review checkouts.
+
+    An untrusted linked worktree falls back to its trusted main checkout's `.greenlight-tryout.json`;
+    an untrusted standalone/main checkout supplies no repo tryout config at all.
+    """
+    cand = root / ".greenlight-tryout.json"
+    if not os.path.lexists(cand) and not (root / ".git").is_file():
+        return None
+    if not worktree_trust.is_untrusted_checkout(str(root)):
+        return cand if os.path.lexists(cand) else None
+    main = trust.main_of(root)
+    if not main:
+        return None
+    main_p = Path(main)
+    if main_p == root or worktree_trust.is_untrusted_checkout(str(main_p)):
+        return None
+    main_cand = main_p / ".greenlight-tryout.json"
+    return main_cand if os.path.lexists(main_cand) else None
+
+
+def _read_repo_tryout_config(root: Path) -> dict[str, Any]:
+    """Read validated allowlisted keys from a repo's `.greenlight-tryout.json` (no symlinks, <= 16 KiB)."""
+    path = _repo_tryout_path(root)
+    if path is None or path.is_symlink():
+        return {}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > repo_config.CAP:
+                return {}
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(repo_config.CAP + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(data) > repo_config.CAP:
+            return {}
+        raw = json.loads(data.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict) or repo_config.too_deep(raw):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(raw.get("gate_secs"), dict):
+        out["gate_secs"] = raw["gate_secs"]
+    min_free = raw.get("min_free_gb")
+    if isinstance(min_free, int | float) and not isinstance(min_free, bool) and math.isfinite(min_free) and 0 < min_free <= 1024:
+        out["min_free_gb"] = float(min_free)
+    slot_wait = raw.get("slot_wait_secs")
+    if isinstance(slot_wait, int) and not isinstance(slot_wait, bool) and 1 <= slot_wait <= MAX_GATE_SECS:
+        out["slot_wait_secs"] = slot_wait
+    return out
+
+
 def load_config(cwd: str | Path = ".") -> dict[str, Any]:
-    """Merged tryout config from $GREENLIGHT_HOME/config.json['tryout'], repo .greenlight-tryout.json, and env."""
+    """Merged tryout config: built-ins < repo `.greenlight-tryout.json` (allowlisted keys only) <
+    `$GREENLIGHT_HOME/config.json['tryout']` < env (`GREENLIGHT_TRYOUT_HOST`)."""
     cfg: dict[str, Any] = {
         "host": "",
         "hosts": [],
@@ -222,14 +286,14 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
         "split_pools": True,
         "ci_check_map": {},
     }
-    for path in (gl_home() / "config.json", Path(cwd).resolve() / ".greenlight-tryout.json"):
-        try:
-            raw = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        sec = raw.get("tryout") if path.name == "config.json" and isinstance(raw, dict) else raw
-        if isinstance(sec, dict):
-            cfg.update({k: v for k, v in sec.items() if v is not None})
+    cfg.update(_read_repo_tryout_config(Path(cwd).resolve()))
+    try:
+        raw = json.loads((gl_home() / "config.json").read_text())
+    except (OSError, ValueError):
+        raw = None
+    sec = raw.get("tryout") if isinstance(raw, dict) else None
+    if isinstance(sec, dict):
+        cfg.update({k: v for k, v in sec.items() if v is not None})
     if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
         cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
     return cfg
@@ -261,6 +325,12 @@ def workspace_slug(ws_path: str | Path) -> str:
 def _git_head(cwd: str | Path) -> str:
     p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
     return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _is_git_repo(cwd: str | Path) -> bool:
+    p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
+                       capture_output=True, text=True, timeout=15)
+    return p.returncode == 0 and p.stdout.strip() == "true"
 
 
 def _ssh_dir() -> Path:
@@ -2054,8 +2124,12 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
+    try:
+        resolved_base = verify_grade.resolve_base_ref(root, base)
+    except ValueError:
+        resolved_base = base
     info = verify_grade.classify_diff(files)
-    info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, base)  # green gates can't miss a deleted test
+    info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, resolved_base)  # green gates can't miss a deleted test
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
         have = verify_grade.repo_make_targets(root)
         info["tests_only"] = info["tests_only"] and have >= set(info["required_gates"])  # no fast-track past a test nothing runs
@@ -2068,7 +2142,7 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
         **info,
         "cwd": str(root),
         "sha": _git_head(root),
-        "base": base,
+        "base": resolved_base,
         "host": chosen,
         "files": files[:60],
         "scenarios": (sc or {}).get("items") or [],
@@ -2508,12 +2582,27 @@ def run_tryout(
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
-    plan = make_plan(root, base=base, host=host, runnable=True)
+    try:
+        plan = make_plan(root, base=base, host=host, runnable=True)
+    except ValueError:
+        if gates_override is None or base != verify_grade.DEFAULT_BASE or _is_git_repo(root):
+            raise
+        sc = lifestage.scenarios_for({"path": str(root)})
+        plan = {
+            **verify_grade.classify_diff([]),
+            "cwd": str(root),
+            "sha": "",
+            "base": base,
+            "host": _resolve_host(host, cfg, any(g in MAC_ONLY_GATES for g in gates_override)),
+            "files": [],
+            "scenarios": (sc or {}).get("items") or [],
+        }
+    eff_base = str(plan.get("base") or base)
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
         gates.append("bughunt-fuzz")
-    local_checks = _named_local_checks(root, gates, host, record_target, base if gates_override is None else "")
+    local_checks = _named_local_checks(root, gates, host, record_target, eff_base if gates_override is None else "")
     built_in = [g for g in gates if g in GATE_CMDS]
     deadline = time.monotonic() + budget_secs if budget_secs is not None else None
     sha = plan["sha"] or "working"
@@ -2522,7 +2611,7 @@ def run_tryout(
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     eff_reuse_ci = bool(cfg.get("reuse_ci", True)) if reuse_ci is None else bool(reuse_ci)
     eff_fail_fast = bool(cfg.get("fail_fast", True)) if fail_fast is None else bool(fail_fast)
-    tree_hash, base_sha = _tree_and_base(root, base)
+    tree_hash, base_sha = _tree_and_base(root, eff_base)
     committed = lifestage.committed_tree(root, sha)
     if deadline is not None:
         cfg["ci_wait_secs"] = min(tryout_worker.safe_int(cfg.get("ci_wait_secs"), 120), int((deadline - time.monotonic()) / 3))
@@ -2555,7 +2644,7 @@ def run_tryout(
             if g.get("name") == "test-ios-push":
                 g.update(name="test-ios", reused_ci=True)
     _resolve_infrastructure(bundle, pending, root, sha, cfg, eff_reuse_ci and bool(committed and tree_hash == committed), shots)
-    after_tree, after_base = _tree_and_base(root, base)
+    after_tree, after_base = _tree_and_base(root, eff_base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
     sync_complete = (bundle.get("telemetry") or {}).get("sync_complete") is not False
     if use_cache and unchanged and tree_hash and sync_complete:
@@ -2567,8 +2656,8 @@ def run_tryout(
         bundle["unproven"] = [*(bundle.get("unproven") or ()), *no_desktop]
     if local_checks:
         remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
-        _append_local_checks(bundle, root, local_checks, sha, base, remaining)
-        unchanged = unchanged and _tree_and_base(root, base) == (tree_hash, base_sha) and _git_head(root) == sha
+        _append_local_checks(bundle, root, local_checks, sha, eff_base, remaining)
+        unchanged = unchanged and _tree_and_base(root, eff_base) == (tree_hash, base_sha) and _git_head(root) == sha
     if require:
         _require_gates(bundle, gates or [g["name"] for g in local_checks], want_screenshots=want_screenshots)
     bundle["required_gates"] = [*plan["required_gates"], *(g["name"] for g in local_checks)]
@@ -3204,7 +3293,6 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "profile":
         import workbench
         return workbench.main(["check", a.name, "--cwd", a.cwd, "--base", a.base])
-    cfg = load_config(getattr(a, "cwd", "."))
     try:
         if a.cmd == "_ci-ui":
             return _ci_ui()
@@ -3212,47 +3300,49 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_worker_cli(a)
         if a.cmd == "wake-schedule":
             res = tryout_worker.wake_schedule_info()
-        elif a.cmd == "doctor":
-            res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
-        elif a.cmd == "status":
-            res = remote_status(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], remote_root=cfg["remote_root"])
-        elif a.cmd == "gc":
-            res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
-        elif a.cmd == "plan":
-            res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
-        elif a.cmd == "_exec-local":
-            gates = [g.strip() for g in a.gates.split(",") if g.strip()]
-            env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
-            env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
-            env_wait = None
-            env_budget: float | None = None
-            with contextlib.suppress(ValueError):
-                if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):
-                    env_wait = max(1, int(os.environ["GREENLIGHT_TRYOUT_SLOT_WAIT"]))
-            with contextlib.suppress(ValueError):
-                if os.environ.get("GREENLIGHT_TRYOUT_BUDGET_SECS"):
-                    val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
-                    if math.isfinite(val):
-                        env_budget = max(1.0, val)
-            with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
-                _stop_when_client_goes()
-                res = exec_local(
-                    Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
-                    max_slots=a.max_slots, min_free_gb=a.min_free_gb,
-                    heavy_slots=max(0, int(os.environ.get("GREENLIGHT_TRYOUT_HEAVY_SLOTS") or 0)),
-                    want_fuzz=a.fuzz, want_screenshots=a.screenshots,
-                    gc_hours=a.gc_hours, runner_label=a.runner_label,
-                    fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
-                    slot_wait_secs=env_wait, budget_secs=env_budget,
-                )
         else:
-            gates_ov = _parse_gates_override(a.gates)
-            res = run_tryout(
-                cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
-                want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
-                do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
-                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
-            )
+            cfg = load_config(getattr(a, "cwd", "."))
+            if a.cmd == "doctor":
+                res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
+            elif a.cmd == "status":
+                res = remote_status(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], remote_root=cfg["remote_root"])
+            elif a.cmd == "gc":
+                res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
+            elif a.cmd == "plan":
+                res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
+            elif a.cmd == "_exec-local":
+                gates = [g.strip() for g in a.gates.split(",") if g.strip()]
+                env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
+                env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
+                env_wait = None
+                env_budget: float | None = None
+                with contextlib.suppress(ValueError):
+                    if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):
+                        env_wait = max(1, int(os.environ["GREENLIGHT_TRYOUT_SLOT_WAIT"]))
+                with contextlib.suppress(ValueError):
+                    if os.environ.get("GREENLIGHT_TRYOUT_BUDGET_SECS"):
+                        val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
+                        if math.isfinite(val):
+                            env_budget = max(1.0, val)
+                with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                    _stop_when_client_goes()
+                    res = exec_local(
+                        Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
+                        max_slots=a.max_slots, min_free_gb=a.min_free_gb,
+                        heavy_slots=max(0, int(os.environ.get("GREENLIGHT_TRYOUT_HEAVY_SLOTS") or 0)),
+                        want_fuzz=a.fuzz, want_screenshots=a.screenshots,
+                        gc_hours=a.gc_hours, runner_label=a.runner_label,
+                        fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
+                        slot_wait_secs=env_wait, budget_secs=env_budget,
+                    )
+            else:
+                gates_ov = _parse_gates_override(a.gates)
+                res = run_tryout(
+                    cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
+                    want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
+                    do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
+                    use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
+                )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         if isinstance(e, SlotTimeout) and isinstance(e.partial, dict):
             res = {
