@@ -1167,7 +1167,9 @@ def test_worker_eligibility_caps_by_worker_max_slots_and_prefers_daytime_worker_
     # Worker advertises max_slots=2 and server allows 2: cpu pool is free alongside 1 ios job.
     st_cap2 = {**st_cap1, "max_slots": 2}
     el2 = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
-    assert el2["busy"] is False and el2["any_busy"] is True and el2["windowed_ok"] is False
+    assert el2["busy"] is False and el2["any_busy"] is True and el2["windowed_ok"] is False and el2["active"] == 0
+    el_ios = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="ios", needs_window_flag=False, max_slots=2, pending_jobs=2)
+    assert el_ios["busy"] is True and el_ios["active"] == 3
 
     # Daytime idle worker is preferred over idle desktop mini for windowless jobs.
     _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False, max_slots=2)

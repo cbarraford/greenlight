@@ -8,9 +8,15 @@ const fs = require("fs"), path = require("path"), os = require("os");
 function loadPlaywright() {
   try { return require("playwright-core"); } catch {}
   try { return require("playwright"); } catch {}
+  const cacheDir = path.join(os.homedir(), ".cache");
+  const glPw = fs.existsSync(cacheDir)
+    ? fs.readdirSync(cacheDir).filter(d => d.startsWith("gl-pw-")).sort().reverse()
+        .map(d => path.join(cacheDir, d, "node_modules/playwright-core"))
+    : [];
   const candidates = [
     "/tmp/pw/node_modules/playwright-core",
     path.join(os.homedir(), ".cache/ms-playwright/node_modules/playwright-core"),
+    ...glPw,
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return require(c);

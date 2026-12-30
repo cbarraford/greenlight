@@ -2402,3 +2402,43 @@ def test_a_remote_probe_reads_memory_once_for_its_rank_and_its_heavy_slot(isolat
         with tryout.acquire_slot(tmp_path / "locks/heavy", wait_secs=1, label="gui-job"):
             info = tryout._probe_host_slot("mini", str(tmp_path), "ios")
     assert (info["ram_gb"], info["busy"], info["any_busy"]) == (gib, busy, True)
+
+
+def test_select_remote_host_balances_by_active_and_queued_pool_load(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    cfg = {"host": "mini", "hosts": ["mgmt"], "windowless_hosts": ["mgmt"], "allow_workers": False, "max_slots": 2}
+    # 1. Both hosts non-full (busy=False) and running something (any_busy=True):
+    #    32 GiB host already has 1 ios job, 16 GiB host has 0 ios jobs (only cpu) -> pick 0-ios host!
+    probes = {
+        "worker:mbp": {"host": "worker:mbp", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 1, "ram_gb": 32.0},
+        "mgmt": {"host": "mgmt", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 0, "ram_gb": 16.0},
+    }
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a: probes[h]):
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "mgmt"
+
+    # 2. Both hosts busy: pick host with smaller active+queued depth instead of always piling onto highest-RAM host.
+    probes_busy = {
+        "worker:mbp": {"host": "worker:mbp", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "active": 3, "ram_gb": 32.0},
+        "mgmt": {"host": "mgmt", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "active": 1, "ram_gb": 16.0},
+    }
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a: probes_busy[h]):
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "mgmt"
+        # Tie on active depth: higher RAM wins for ios.
+        probes_busy["mgmt"]["active"] = 3
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "worker:mbp"
+
+    # 3. Local & remote SSH probes include live wait-*.json tickets in `active` and ignore dead PIDs.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ios_dir = tmp_path / "locks" / "ios"
+    ios_dir.mkdir(parents=True, exist_ok=True)
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    with here, tryout.acquire_slot(ios_dir, wait_secs=1):
+        (ios_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "queued"}))
+        (ios_dir / "wait-00000000000000000002.json").write_text(json.dumps({"number": 2, "pid": 99999999, "label": "dead"}))
+        rem_info = tryout._probe_host_slot("mgmt", str(tmp_path), "ios", max_slots=1)
+        loc_info = tryout._probe_host_slot("local", str(tmp_path), "ios", max_slots=1)
+    assert rem_info["active"] == 2 and rem_info["busy"] is True
+    assert loc_info["active"] == 2 and loc_info["busy"] is True

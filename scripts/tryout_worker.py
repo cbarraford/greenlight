@@ -371,7 +371,7 @@ def _pool_busy_flags(
     pool: str,
     max_slots: int,
     pending_jobs: int = 0,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, int]:
     cap = max(1, safe_int(max_slots, 1))
     raw_pools = status.get("pools")
     pools: dict[str, Any] = raw_pools if isinstance(raw_pools, dict) else {}
@@ -383,8 +383,8 @@ def _pool_busy_flags(
     total = max(flat + cpu + ios_n + gui, active_jobs) + max(0, pending_jobs)
     if pool in ("cpu", "ios", "gui"):
         pool_n = max(0, safe_int(pools.get(pool), 0)) + flat + max(0, pending_jobs)
-        return pool_n >= cap or active_jobs >= cap, total > 0
-    return total >= cap, total > 0
+        return pool_n >= cap or active_jobs >= cap, total > 0, pool_n
+    return total >= cap, total > 0, total
 
 
 def _server_ts_fresh(status: dict[str, Any], cur: float, stale_secs: float) -> tuple[bool, float]:
@@ -427,11 +427,12 @@ def evaluate_worker_eligibility(
         return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(age, 1)}
     worker_cap = safe_int(status.get("max_slots"), 0)
     eff_slots = min(max(1, safe_int(max_slots, 1)), worker_cap) if worker_cap > 0 else max(1, safe_int(max_slots, 1))
-    busy, any_busy = _pool_busy_flags(status, pool, eff_slots, pending_jobs=pending_jobs)
+    busy, any_busy, pool_load = _pool_busy_flags(status, pool, eff_slots, pending_jobs=pending_jobs)
     end_ts = safe_float(status.get("gui_end_ts"), None)
     rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
     windowed_ok = status.get("in_gui_window") is True and rem >= min_gui_headroom and status.get("screen_locked") is False
-    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "windowed_ok": windowed_ok, "age_secs": round(age, 1)}
+    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "active": pool_load,
+            "windowed_ok": windowed_ok, "age_secs": round(age, 1)}
     if status.get("enabled") is not True:
         return {**base, "eligible": False, "reason": "disabled"}
     if status.get("ac_power") is not True:
