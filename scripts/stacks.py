@@ -55,6 +55,17 @@ def key(forge, project, iid):
     return f"{forge}:{project}#{iid}"
 
 
+def parse_key(k):
+    """Parse `forge:project#iid` -> `(forge, project, iid)`, or None if malformed."""
+    if not isinstance(k, str) or ":" not in k or "#" not in k:
+        return None
+    forge, rest = k.split(":", 1)
+    project, iid_s = rest.rsplit("#", 1)
+    if not forge or not project or not (iid_s.isascii() and iid_s.isdigit()):
+        return None
+    return forge, project, int(iid_s)
+
+
 def load():
     try:
         data = json.loads(_file().read_text())
@@ -137,6 +148,62 @@ def cycle_of(graph, start):
         seen.append(k)
         k = graph.get(k)
     return seen[seen.index(k):] if k in seen else seen
+
+
+def _verify_cycle_members(forge, project, members, edges):
+    """Validate that `members` is a >=2-node directed cycle in `edges` for `(forge, project)`; return [(key, iid, edge)] or None."""
+    if not isinstance(members, list) or len(members) < 2 or len(set(members)) != len(members):
+        return None
+    out = []
+    n = len(members)
+    for i, m_key in enumerate(members):
+        parsed = parse_key(m_key)
+        if not parsed or parsed[:2] != (forge, project):
+            return None
+        m_edge = edges.get(m_key)
+        if not m_edge or not m_edge.get("parent_branch") or not m_edge.get("parent"):
+            return None
+        if key(forge, project, m_edge["parent"]) != members[(i + 1) % n]:
+            return None
+        out.append((m_key, parsed[2], m_edge))
+    return out
+
+
+def verify_cycle(k, target_branch, default, edges, members, lookup):
+    """Verify a scanned stack cycle (including MRs hanging off the cycle) against live forge state; fail closed."""
+    parsed_k = parse_key(k)
+    if not parsed_k or (default and target_branch == default):
+        return None
+    forge, project, _ = parsed_k
+    loop = _verify_cycle_members(forge, project, members, edges)
+    if not loop:
+        return None
+    edge = edges.get(k)
+    if not edge or not edge.get("parent_branch") or not edge.get("parent") or target_branch != edge["parent_branch"]:
+        return None
+    member_set = set(members)
+    if k not in member_set:
+        cur = key(forge, project, edge["parent"])
+        visited = {k}
+        while cur not in member_set:
+            if cur in visited or len(visited) > MAX_DEPTH:
+                return None
+            visited.add(cur)
+            cur_parsed = parse_key(cur)
+            cur_edge = edges.get(cur)
+            if not cur_parsed or not cur_edge or not cur_edge.get("parent_branch") or not cur_edge.get("parent"):
+                return None
+            hit = lookup(cur_parsed[2]) or {}
+            if hit.get("state") != "opened" or hit.get("target") != cur_edge["parent_branch"]:
+                return None
+            cur = key(forge, project, cur_edge["parent"])
+    for m_key, m_iid, m_edge in loop:
+        if m_key == k:
+            continue
+        hit = lookup(m_iid) or {}
+        if hit.get("state") != "opened" or hit.get("target") != m_edge["parent_branch"]:
+            return None
+    return {"phase": "cycle", "members": list(members)}
 
 
 def resolve_target(branch, default, is_open, lookup):

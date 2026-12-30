@@ -589,7 +589,8 @@ def test_guard_merge_allows_live_retarget_cascade_and_rejects_stale_states(home,
         assert got_cmd is None and err == "MR head or lifecycle step changed since scan"
         auto(monkeypatch, on=True)
 
-        # 8) 3-level stack (child -> parent -> gp): passes while gp branch exists, rejects if gp branch deleted
+        # 8) 3-level stack (child -> parent -> gp): passes while gp has an open PR,
+        # rejects if gp merged/closed (even if gp branch still exists), has no PR, or lookup fails
         k = stacks.key("github", "octo/app", 5)
         stacks.update(lambda d: d["edges"].__setitem__(
             k, edge(parent_target="gp", cascade={"parent": 4, "parent_sha": "p4", "target": "gp", "sha": None, "ts": 1}),
@@ -598,12 +599,20 @@ def test_guard_merge_allows_live_retarget_cascade_and_rejects_stale_states(home,
         gp_next = greenlight.evaluate(ws(), gp_mr, None)
         gp_row = scanned | {"next": gp_next, "_base_next": dict(gp_next), "mr": greenlight.mr_summary(ws(), gp_mr)}
         parent_state = {"state": "merged", "target": "gp", "sha": "p4"}
-        with mock.patch.object(greenlight, "branch_exists", side_effect=lambda f, p, b: b == "gp"):
+        with mock.patch.object(greenlight, "branch_exists", side_effect=lambda f, p, b: b == "gp"), \
+                mock.patch.object(greenlight, "branch_mr_state", return_value={"state": "opened", "target": "main", "sha": "gp3"}):
             got_cmd, err = orchestrate.guard_merge(gp_row, gp_next["cmd"])
             assert err is None and got_cmd == gp_next["cmd"]
-        with mock.patch.object(greenlight, "branch_exists", return_value=False):
-            got_cmd, err = orchestrate.guard_merge(gp_row, gp_next["cmd"])
-            assert got_cmd is None and err == "MR head or lifecycle step changed since scan"
+        for bad_gp in (
+            {"state": "merged", "target": "main", "sha": "gp3"},
+            {"state": "closed", "target": "main", "sha": "gp3"},
+            {"state": "none"},
+            None,
+        ):
+            with mock.patch.object(greenlight, "branch_exists", side_effect=lambda f, p, b: b == "gp"), \
+                    mock.patch.object(greenlight, "branch_mr_state", return_value=bad_gp):
+                got_cmd, err = orchestrate.guard_merge(gp_row, gp_next["cmd"])
+                assert got_cmd is None and err == "MR head or lifecycle step changed since scan", bad_gp
 
 
 def test_preflight_dispatch_allows_live_rebase_cascade_and_rejects_stale_states(home, monkeypatch):
@@ -641,12 +650,33 @@ def test_preflight_dispatch_allows_live_rebase_cascade_and_rejects_stale_states(
         _, _, err = orchestrate._preflight_dispatch(r, "child", None, None, False)
         assert err and "MR head or lifecycle step changed since scan" in err[0]
 
+        # 5) Plain-merge method without conflicts: needs_rebase is False, so rebase cascade clears and rejects
+        live_mr = mr(iid=5, target_branch="main", sha="c0ffee", _forge="github")
+        auto(monkeypatch, method="merge")
+        _, _, err = orchestrate._preflight_dispatch(r, "child", None, None, False)
+        assert err and "MR head or lifecycle step changed since scan" in err[0]
+        auto(monkeypatch)
+
+        # 6) Non-persisted rebase cascade (empty stacks.json): verifies parent merged, fails closed on non-merged/missing parent
+        stacks.update(lambda d: d["edges"].clear())
+        with mock.patch.object(greenlight, "mr_state", return_value={"state": "merged", "target": "main", "sha": "p4"}):
+            live, current, err = orchestrate._preflight_dispatch(r, "child", None, None, False)
+            assert err is None and live == wt and current == orchestrate.scanned_mr_state(r)
+        for bad_parent in ({"state": "opened", "target": "main"}, {"state": "closed", "target": "main"}, None):
+            with mock.patch.object(greenlight, "mr_state", return_value=bad_parent):
+                _, _, err = orchestrate._preflight_dispatch(r, "child", None, None, False)
+                assert err and "MR head or lifecycle step changed since scan" in err[0], bad_parent
+        no_parent_row = r | {"mr": r["mr"] | {"cascade": {**r["mr"]["cascade"], "parent": None}}}
+        with mock.patch.object(greenlight, "mr_state", return_value={"state": "merged", "target": "main", "sha": "p4"}):
+            _, _, err = orchestrate._preflight_dispatch(no_parent_row, "child", None, None, False)
+            assert err and "MR head or lifecycle step changed since scan" in err[0]
+
 
 def test_me_live_ok_verifies_orphan_and_cycle_cascades_and_non_persisted_retarget(home, monkeypatch):
     auto(monkeypatch)
     wt = _live_wt()
 
-    # Orphan (no stacks.json edge, detected via deleted branch): valid while parent closed, rejected if reopened
+    # Orphan (no stacks.json edge, detected via deleted branch): valid only while branch stays deleted and parent closed
     orphan_mr = mr(iid=5, target_branch="parent", _cascade={"phase": "orphan", "parent": 4, "target": "main"})
     orphan_next = greenlight.evaluate(ws(), orphan_mr, None)
     orphan_row = {"id": "c", "name": "child", "path": "/nonexistent/child", "branch": "child", "project": "octo/app", "forge": "github",
@@ -658,13 +688,19 @@ def test_me_live_ok_verifies_orphan_and_cycle_cascades_and_non_persisted_retarge
             mock.patch.object(greenlight, "branch_exists", return_value=False), \
             mock.patch.object(greenlight, "mr_state", return_value={"state": "closed", "target": "main"}):
         assert orchestrate._me_live_ok(orphan_row, None) is True
+    for bad_alive in (True, None):
+        with mock.patch.object(orchestrate, "live_worktree", return_value=wt), \
+                mock.patch.object(greenlight, "mr_details", side_effect=lambda *a: dict(live_mr)), \
+                mock.patch.object(greenlight, "branch_exists", return_value=bad_alive), \
+                mock.patch.object(greenlight, "mr_state", return_value={"state": "closed", "target": "main"}):
+            assert orchestrate._me_live_ok(orphan_row, None) is False, bad_alive
     with mock.patch.object(orchestrate, "live_worktree", return_value=wt), \
             mock.patch.object(greenlight, "mr_details", side_effect=lambda *a: dict(live_mr)), \
             mock.patch.object(greenlight, "branch_exists", return_value=False), \
             mock.patch.object(greenlight, "mr_state", return_value={"state": "opened", "target": "main"}):
         assert orchestrate._me_live_ok(orphan_row, None) is False
 
-    # Cycle: valid while both PRs remain open targeting each other, rejected when peer closes or retargets
+    # Cycle: valid while both PRs remain open targeting each other, rejected when peer closes, retargets, or edge is gone
     k5, k6 = stacks.key("github", "octo/app", 5), stacks.key("github", "octo/app", 6)
     stacks.update(lambda d: d["edges"].update({
         k5: edge(iid=5, parent=6, parent_branch="other"),
@@ -681,6 +717,36 @@ def test_me_live_ok_verifies_orphan_and_cycle_cascades_and_non_persisted_retarge
             mock.patch.object(greenlight, "mr_details", return_value=mr(iid=5, target_branch="other")), \
             mock.patch.object(greenlight, "mr_state", return_value={"state": "opened", "target": "main"}):
         assert orchestrate._me_live_ok(cycle_row, None) is False
+    # Missing peer edge (e.g. concurrent scan or save=False) must fail closed even if peer stays open
+    stacks.update(lambda d: d["edges"].pop(k6, None))
+    with mock.patch.object(orchestrate, "live_worktree", return_value=wt), \
+            mock.patch.object(greenlight, "mr_details", return_value=mr(iid=5, target_branch="other")), \
+            mock.patch.object(greenlight, "mr_state", return_value={"state": "opened", "target": "main"}):
+        assert orchestrate._me_live_ok(cycle_row, None) is False
+
+    # Cycle descendant (#7 -> #8 -> #5 <-> #6): members excludes #7 and #8; valid while chain & loop stay intact, rejected on break
+    k7, k8 = stacks.key("github", "octo/app", 7), stacks.key("github", "octo/app", 8)
+    stacks.update(lambda d: d["edges"].update({
+        k5: edge(iid=5, parent=6, parent_branch="other"),
+        k6: edge(iid=6, parent=5, parent_branch="child"),
+        k8: edge(iid=8, parent=5, parent_branch="child"),
+        k7: edge(iid=7, parent=8, parent_branch="mid"),
+    }))
+    desc_mr = mr(iid=7, target_branch="mid", _cascade={"phase": "cycle", "members": [k5, k6]})
+    desc_next = greenlight.evaluate(ws(), desc_mr, None)
+    desc_row = orphan_row | {"linked_mr": 7, "next": desc_next, "_base_next": dict(desc_next), "mr": greenlight.mr_summary(ws(), desc_mr)}
+    desc_wt = _live_wt(linked=7)
+    peer_states = {5: {"state": "opened", "target": "other"}, 6: {"state": "opened", "target": "child"},
+                   8: {"state": "opened", "target": "child"}}
+    with mock.patch.object(orchestrate, "live_worktree", return_value=desc_wt), \
+            mock.patch.object(greenlight, "mr_details", return_value=mr(iid=7, target_branch="mid")), \
+            mock.patch.object(greenlight, "mr_state", side_effect=lambda f, p, n: peer_states.get(n)):
+        assert orchestrate._me_live_ok(desc_row, None) is True
+    peer_states[8] = {"state": "opened", "target": "main"}  # intervening edge retargeted out of cycle
+    with mock.patch.object(orchestrate, "live_worktree", return_value=desc_wt), \
+            mock.patch.object(greenlight, "mr_details", return_value=mr(iid=7, target_branch="mid")), \
+            mock.patch.object(greenlight, "mr_state", side_effect=lambda f, p, n: peer_states.get(n)):
+        assert orchestrate._me_live_ok(desc_row, None) is False
 
     # Retarget without stacks.json (e.g. save=False / mr_summary row): still verifies live parent state
     stacks.update(lambda d: d["edges"].clear())
@@ -715,4 +781,58 @@ def test_current_mr_state_catches_parent_merge_during_non_cascade_stacked_step(h
             mock.patch.object(greenlight, "branch_exists", return_value=False), \
             mock.patch.object(greenlight, "mr_state", return_value={"state": "merged", "target": "main", "sha": "p4"}):
         assert orchestrate.current_mr_state(r) != orchestrate.scanned_mr_state(r)
+
+
+def test_current_mr_state_matches_scan_on_gitlab_without_default_branch(home, monkeypatch):
+    auto(monkeypatch)
+    k = stacks.key("gitlab", "grp/app", 5)
+    stacks.update(lambda d: d["edges"].__setitem__(k, edge(forge="gitlab", project="grp/app")))
+    gl_ws = ws(forge="gitlab", project="grp/app") | {"_base_branch": "main"}
+    # Realistic GitLab mr_details has no _default_branch, so scan's cascade_of skips stranded cascades
+    gl_mr = {k_: v_ for k_, v_ in mr(iid=5, target_branch="parent", head_pipeline={"status": "failed", "web_url": "u"}).items()
+             if k_ != "_default_branch"}
+    nxt = greenlight.evaluate(gl_ws, gl_mr, None)
+    assert nxt["step"] == "ci_green"
+    r = gl_ws | {"id": "c", "name": "child", "path": "/nonexistent/child", "branch": "child",
+                 "goal": "Merge !5: child", "comment": "", "linked_mr": 5, "agent": {"state": "none"},
+                 "next": nxt, "_base_next": dict(nxt), "mr": greenlight.mr_summary(gl_ws, gl_mr)}
+    for parent_st in ({"state": "opened", "target": "main"}, {"state": "merged", "target": "main", "sha": "p4"}):
+        with mock.patch.object(greenlight, "mr_details", return_value=dict(gl_mr)), \
+                mock.patch.object(greenlight, "branch_exists", return_value=False), \
+                mock.patch.object(greenlight, "mr_state", return_value=parent_st):
+            assert orchestrate.current_mr_state(r) == orchestrate.scanned_mr_state(r), parent_st
+
+
+def test_branch_mr_state_prefers_open_and_handles_gitlab_and_errors():
+    with mock.patch.object(greenlight, "gh", return_value=[
+        {"state": "MERGED", "baseRefName": "main", "headRefOid": "old"},
+        {"state": "OPEN", "baseRefName": "main", "headRefOid": "cur"},
+    ]):
+        assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "opened", "target": "main", "sha": "cur"}
+    with mock.patch.object(greenlight, "gh", return_value=[{"state": "MERGED", "baseRefName": "main", "headRefOid": "m1"}]):
+        assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "merged", "target": "main", "sha": "m1"}
+    with mock.patch.object(greenlight, "gh", return_value=[]):
+        assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "none"}
+    with mock.patch.object(greenlight, "gh", side_effect=RuntimeError("boom")):
+        assert greenlight.branch_mr_state("github", "octo/app", "gp") is None
+    with mock.patch.object(greenlight, "gl", return_value=[{"state": "merged", "target_branch": "develop", "sha": "g1"}]):
+        assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "merged", "target": "develop", "sha": "g1"}
+    with mock.patch.object(greenlight, "gl", return_value=[]):
+        assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "none"}
+
+
+def test_stacks_parse_key_and_verify_cycle_fail_closed():
+    assert stacks.parse_key("github:octo/app#5") == ("github", "octo/app", 5)
+    assert stacks.parse_key("github:octo/app#²") is None
+    assert stacks.parse_key("bad") is None
+    k5, k6 = stacks.key("github", "octo/app", 5), stacks.key("github", "octo/app", 6)
+    other = stacks.key("github", "other/app", 6)
+    edges = {k5: edge(iid=5, parent=6, parent_branch="other"), k6: edge(iid=6, parent=5, parent_branch="child")}
+    ok_lookup = lambda n: {"state": "opened", "target": "child" if n == 6 else "other"}  # noqa: E731
+    assert stacks.verify_cycle(k5, "other", "main", edges, [k5, k6], ok_lookup) == {"phase": "cycle", "members": [k5, k6]}
+    # Fail closed on 1-node list, cross-project member, broken loop edges, or target == default
+    assert stacks.verify_cycle(k5, "other", "main", edges, [k5], ok_lookup) is None
+    assert stacks.verify_cycle(k5, "other", "main", edges | {other: edge(iid=6, parent=5, parent_branch="child")}, [k5, other], ok_lookup) is None
+    assert stacks.verify_cycle(k5, "other", "main", edges | {k6: edge(iid=6, parent=9, parent_branch="child")}, [k5, k6], ok_lookup) is None
+    assert stacks.verify_cycle(k5, "main", "main", edges, [k5, k6], ok_lookup) is None
 

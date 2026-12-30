@@ -687,6 +687,35 @@ def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] |
         return None
 
 
+def _pick_branch_mr(hits: Any, norm: Any) -> dict[str, Any] | None:
+    """Prefer an open MR/PR on a branch, else the newest one; `{"state": "none"}` when empty, None on bad payload."""
+    if not isinstance(hits, list):
+        return None
+    if not hits:
+        return {"state": "none"}
+    for item in hits:
+        if isinstance(item, dict) and (got := norm(item)).get("state") == "opened":
+            return got
+    return norm(hits[0]) if isinstance(hits[0], dict) else None
+
+
+def branch_mr_state(forge: Any, project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
+    """`{state, target, sha}` of an open (else newest) MR/PR from `branch`, `{state: 'none'}` when none, or None on error."""
+    try:
+        if forge == "github":
+            hits = gl.gh("pr", "list", "-R", gl.forge_repo(project), "--head", branch,
+                         "--state", "all", "--limit", "20", "--json", "state,baseRefName,headRefOid")
+            return _pick_branch_mr(hits, lambda p: {
+                "state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()),
+                "target": p.get("baseRefName"), "sha": p.get("headRefOid"),
+            })
+        q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at", "per_page": "20"})
+        hits = gl.gl(f"projects/{gl.pid(project)}/merge_requests?{q}")
+        return _pick_branch_mr(hits, lambda m: {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")})
+    except (RuntimeError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def branch_exists(forge: Any, project: str, branch: str, *, gl: Any) -> bool | None:
     """Whether `branch` still exists on the forge; None when lookup errors."""
     try:
