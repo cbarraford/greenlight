@@ -5,8 +5,9 @@
     dash.py stream [secs] [--trees]  a snapshot every `secs` (default 10); records state changes as history. --trees: each
                               also carries the Basement's `dash.py trees` payload as `basement` (the app's one feed)
     dash.py page <ws> [--fresh] [--quick] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that
-                              workspace's page. --quick: never waits on the model; a layout due for a redesign comes as
-                              cached with stale: true (ask again without --quick for the new one)
+                              workspace's page. --quick: fast open from cached/local facts (no fleet scan, live forge call,
+                              or model wait); a layout due for a redesign comes as cached with stale: true (ask again without
+                              --quick for live forge facts and the new layout)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> [--path P] < prompt            launch an agent in that workspace with the prompt on stdin
