@@ -7340,3 +7340,26 @@ def test_hex_sha_boundaries_whitespace_normalization_and_binding_module():
     assert chat.head_bound("I  can merge #42. Watch #42?")
     assert chat.head_bound("I\t\tcan approve #42. Hold #42?")
     assert not chat.head_bound("Your  push  landed.  Watch  #42?")
+
+
+def test_visual_context_preamble_stripped_for_decisions_and_turn_source():
+    """Issue #1308: attached visual context preamble (even with multiple chips / blank lines) is stripped by reply_of and turn_source."""
+    import decisions
+
+    vc_block = (
+        decisions.VISUAL_CONTEXT_HEAD
+        + "[Selected row (host: mini, workspace: api)]\nSelected row: Workspace: api\n\n"
+        + "[Selected excerpt]\nQuoted excerpt:\nPara 1\n\nPara 2"
+        + decisions.VISUAL_CONTEXT_TAIL
+        + "\n\n"
+    )
+    assert decisions.reply_of(vc_block + "Merge") == "Merge"
+    assert decisions.reply_of(vc_block + "(Voice mode: keep it short)\nMerge") == "Merge"
+    assert chat.turn_source(vc_block + "(Voice mode: keep it short)\nMerge") == "voice"
+    assert chat.turn_source(vc_block + '(Replying to your chat question #1: "Ship it?")\nYes') == "reply"
+    assert decisions.button_prompt(
+        decisions.BUTTON + ": Diagnose)\n" + vc_block + "Diagnose api"
+    )
+    open_q = [{"id": "q1", "via": "chat", "chat": "c1", "answer": None, "closed": None, "options": ["Merge", "Hold"], "ts": 1}]
+    picked = decisions.chat_pick(vc_block + "merge", recs=open_q, chat="c1")
+    assert picked is not None and picked[1] == "Merge"

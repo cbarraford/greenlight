@@ -452,36 +452,51 @@ const str = v => v == null ? "" : String(v), int = v => Math.max(0, Math.round(+
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
 // not prose. Text only: every value goes in as textContent.
 const TEMPLATES = {
-  // {columns: [..], rows: [[..]], tones: ["bad"|"now"|"ok"|""]}: up to 5 columns and 10 rows
+  // {columns: [..], rows: [[..]], tones: ["bad"|"now"|"ok"|"needs"|""]}: up to 12 columns and 50 rows
   table(o){
-    const cols = arr(o.columns).slice(0, 5).map(str), rows = arr(o.rows).filter(Array.isArray).slice(0, 10);
+    const rawCols = arr(o.columns), rawRows = arr(o.rows).filter(Array.isArray);
+    const cols = rawCols.slice(0, 12).map(str), rows = rawRows.slice(0, 50);
     if (!rows.length) return null;
     const t = $("table", "grid"), hr = $("tr"); cols.forEach(c => hr.append($("th", null, c)));
     if (cols.length) { const th = $("thead"); th.append(hr); t.append(th) }
     const tb = $("tbody");
-    rows.forEach((r, i) => { const tr = $("tr", ["bad", "now", "ok"].includes(arr(o.tones)[i]) ? o.tones[i] : null);
-      const cells = r.slice(0, cols.length || 5).map(str), k = cells.findIndex(c => wsIdx(c) != null);  // the row's workspace, by a cell that names it
+    rows.forEach((r, i) => { const tone = arr(o.tones)[i]; const tr = $("tr", Object.hasOwn(TONE, tone) ? tone : null);
+      const cells = r.slice(0, cols.length || 12).map(str), k = cells.findIndex(c => wsIdx(c) != null);  // the row's workspace, by a cell that names it
       cells.forEach((c, j) => { const td = $("td", null, j === k ? null : c); if (j === k) td.append(wsLink(wsIdx(c), [c], "Open " + c.trim())); tr.append(td) });
       if (tr.className && tr.firstChild) tr.firstChild.prepend(toneGlyph(tr.className)); tb.append(tr) });
-    t.append(tb); return t;
+    t.append(tb);
+    const notes = [rawRows.length > rows.length && `Showing ${rows.length} of ${rawRows.length} rows`,
+      rawCols.length > cols.length && `showing ${cols.length} of ${rawCols.length} columns`,
+      o.source && str(o.source), o.observed_at && `Observed ${str(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
+    return notes.length ? [t, $("div", "foot", notes.join(" · "))] : t;
   },
-  // {items: [{at, label, detail, duration?, minutes?, tone?}]}: newest first, or proportional phases when durations are given
+  // {items: [{at, label, detail, duration_min?, minutes?, duration?, tone?}]}: newest first, or proportional phases when durations are given
   timeline(o){
-    const items = arr(o.items).slice(0, 12).map(Object), ol = $("ol", "timeline");
+    const rawItems = arr(o.items), items = rawItems.slice(0, 32).map(Object), ol = $("ol", "timeline");
+    const fmtDur = m => m < 1 ? `${Math.round(m * 60)}s` : (m >= 60 ? `${Math.floor(m / 60)}h ${Math.round(m % 60)}m` : `${Math.round(m)}m`);
     const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d > 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;
     let bar = null;
     if (knownDurs.length >= 2 && totDur > 0) {
-      bar = $("div", "phases"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", "Phase durations");
+      bar = $("div", "phases"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", `Phase durations, total ${fmtDur(totDur)}`);
       items.forEach((it, idx) => { const d = durs[idx]; if (d == null) return;
         const cls = Object.hasOwn(TONE, it.tone) ? it.tone : (d === peakDur ? "peak" : null);
-        const seg = $("i", cls); seg.style.flex = `${d} 0 0`; seg.title = `${str(it.label)} (${d})`; bar.append(seg); });
+        const seg = $("i", cls); seg.style.flex = `${d} 0 0`; seg.title = `${str(it.label)} (${fmtDur(d)})`; bar.append(seg); });
     }
-    for (const it of items) { const li = $("li"), b = $("b", null, str(it.label)); li.append($("time", null, str(it.at)), $("i"), b);
+    for (const [idx, it] of items.entries()) { const li = $("li"), b = $("b", null, str(it.label));
+      const d = durs[idx], timeText = str(it.at) || (d != null ? fmtDur(d) : "");
+      li.append($("time", null, timeText), $("i"), b);
       if (Object.hasOwn(TONE, it.tone)) { li.classList.add(it.tone); b.prepend(toneGlyph(it.tone)); }  // tone: needs | bad | now | ok
-      if (it.detail) li.append($("span", null, str(it.detail))); ol.append(li) }
-    return ol.children.length ? (bar ? [bar, ol] : ol) : null;
+      const detailBits = [it.detail && str(it.detail), d != null && str(it.at) && fmtDur(d)].filter(Boolean).join(" · ");
+      if (detailBits) li.append($("span", null, detailBits)); ol.append(li) }
+    const out = [];
+    if (bar) out.push(bar);
+    if (ol.children.length) out.push(ol);
+    const notes = [rawItems.length > items.length && `Showing ${items.length} of ${rawItems.length} items`,
+      o.source && str(o.source), o.observed_at && `Observed ${str(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
+    if (notes.length && out.length) out.push($("div", "foot", notes.join(" · ")));
+    return out.length ? (out.length === 1 ? out[0] : out) : null;
   },
   // {files: [{path, add, del}], add, del, lines?: [{t: "+"|"-"|" "|"@", s}]}
   diff(o){
@@ -1329,7 +1344,7 @@ window.stage = {
     // A named colour keeps its one meaning: red is failed, amber needs you, blue working; green (success, done) and gray are neutral.
     const PAL = {green: "var(--c2)", red: "var(--c-red)", amber: "var(--c-amber)", blue: "var(--c-blue)", gray: "var(--c2)"},
       ORDER = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)"], col = (c, i) => (Object.hasOwn(PAL, c) ? PAL[c] : ORDER[i] || "var(--c-rest)"),
-      num = v => (v === null || v === undefined || v === "" || typeof v === "boolean" || !isFinite(+v)) ? null : +v,
+      num = v => { if (typeof v === "number") return isFinite(v) ? v : null; if (typeof v === "string") { const t = v.trim(); if (!t) return null; const n = Number(t); return isFinite(n) ? n : null; } return null; },
       fmt = v => new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 1, signDisplay: "negative"}).format(v),  // never "-0"
       unit = str(o.unit).trim().slice(0, 16),
       fmtU = v => unit ? (unit === "%" ? `${fmt(v)}%` : `${fmt(v)} ${unit}`) : fmt(v),
@@ -1405,15 +1420,20 @@ window.stage = {
             const x1 = x(Math.max(0, r[0] - 1)), x2 = x(Math.min(n - 1, r[r.length - 1] + 1));
             g.append(S("line", {class: "gap", x1, x2, y1: y(lo) - 1, y2: y(lo) - 1}));
           }
+          const isolated = new Set();
           for (const r of runs(s.v, v => v !== null)) {
             if (r.length > 1) g.append(S("polyline", {points: r.map(j => `${x(j)},${y(s.v[j])}`).join(" "), fill: "none", stroke: s.c, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
+            else if (r.length === 1) isolated.add(r[0]);
           }
           if (lim != null) for (const r of runs(s.v, v => v !== null && v >= lim)) {
             if (r.length > 1) g.append(S("polyline", {points: r.map(j => `${x(j)},${y(s.v[j])}`).join(" "), fill: "none", stroke: limCol, "stroke-width": 2.5, "stroke-linejoin": "round", "stroke-linecap": "round"}));
           }
           const lastKnown = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
           if (n <= 48) s.v.forEach((v, j) => { if (v !== null) g.append(S("circle", {cx: x(j), cy: y(v), r: 4, fill: lim != null && v >= lim ? limCol : s.c, stroke: "var(--bg)", "stroke-width": 2})); });
-          else if (lastKnown >= 0) g.append(S("circle", {cx: x(lastKnown), cy: y(s.v[lastKnown]), r: 4, fill: lim != null && s.v[lastKnown] >= lim ? limCol : s.c, stroke: "var(--bg)", "stroke-width": 2}));
+          else {
+            const dots = new Set(isolated); if (lastKnown >= 0) dots.add(lastKnown);
+            [...dots].sort((a, b) => a - b).forEach(j => { const v = s.v[j]; g.append(S("circle", {cx: x(j), cy: y(v), r: 4, fill: lim != null && v >= lim ? limCol : s.c, stroke: "var(--bg)", "stroke-width": 2})); });
+          }
           if (lastKnown >= 0) g.append(S("text", {class: "v", x: x(lastKnown) + 6, y: y(s.v[lastKnown]) + 4}, fmtU(s.v[lastKnown])));
         });
         const pins = arr(o.pins).filter(p => p && typeof p === "object").slice(0, 8), baseS = ser[0]?.v || [];
@@ -1425,8 +1445,9 @@ window.stage = {
         g.setAttribute("aria-label", [str(o.title) || "Line chart", latest != null && `latest ${fmtU(latest)}`, peak != null && `peak ${fmtU(peak)}`,
           `${every.length} measured`].filter(Boolean).join(", "));
       } else if (kind === "bar" && ser.length) {
+        const baseVal = Math.max(lo, Math.min(max, 0)), at0 = y(baseVal);
         labels.forEach((_, j) => {
-          const w = stack ? bw * .62 : bw * .8 / ser.length, at0 = y(0); let top = y0;
+          const w = stack ? bw * .62 : bw * .8 / ser.length; let top = y0;
           ser.forEach((s, i) => { const val = s.v[j], bx = stack ? x(j) - w / 2 : x(j) - bw * .4 + i * w;
             if (val === null) {
               if (stack) { g.append(S("rect", {x: bx, y: top, width: Math.max(1, w), height: 0, fill: s.c, "data-missing": "1"})); }
@@ -1434,7 +1455,9 @@ window.stage = {
                 if (vals) g.append(S("text", {class: "v", x: bx + w / 2, y: at0 - 6, "text-anchor": "middle"}, "—")); }
               return;
             }
-            const hh = Math.abs(val) / (max - lo || 1) * h, up = at0 - Math.max(0, val) / (max - lo || 1) * h;
+            const clampedVal = lo > 0 ? Math.max(lo, val) : val;
+            const hh = Math.abs(clampedVal - baseVal) / (max - lo || 1) * h;
+            const up = clampedVal >= baseVal ? at0 - hh : at0;
             g.append(S("rect", {x: bx, y: stack ? top - hh : up, width: Math.max(1, w - (stack ? 0 : 2)), height: hh, fill: s.c}));
             if (!stack && vals) g.append(S("text", {class: "v", x: bx + w / 2, y: up - 6, "text-anchor": "middle"}, fmt(val)));
             if (stack) top -= hh; });
@@ -1443,7 +1466,8 @@ window.stage = {
         g.setAttribute("aria-label", `${str(o.title) || "Bar chart"}, ${every.length} measured values`);
       }
       ser.forEach(s => { const ks = s.v.filter(v => v !== null);
-        legend.push([s.c, (kind === "bar" ? fmt(ks.reduce((a, b) => a + b, 0)) + " " : "") + s.name]); });
+        const prefix = kind === "bar" ? (ks.length ? fmt(ks.reduce((a, b) => a + b, 0)) + " " : "Unknown ") : "";
+        legend.push([s.c, prefix + s.name]); });
     }
     const lg = $("div", "legend"); if (ser.length > 1 || kind === "pie") legend.forEach(([c, t]) => { const d = $("span", null, t), i = $("i"); i.style.background = c; d.prepend(i); lg.append(d) });
     const footNote = withNote(o.note ? str(o.note) : "");

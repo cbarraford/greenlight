@@ -317,7 +317,7 @@ final class Core: ObservableObject {
     @Published var queue: [Queued] = []
     /// spoken: a voice-mode turn. It takes the tray's files (and refusals) when said; waits: files were still being read then, so it takes
     /// the tray's files when it goes, and holds until they're read.
-    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var call: String? = nil; var answering: Answering? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost; call: Run.handOff
+    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var visualContexts: [VisualContext] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var call: String? = nil; var answering: Answering? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost; call: Run.handOff
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
@@ -819,8 +819,12 @@ final class Core: ObservableObject {
     var dockWorkspace: (String) -> Void = { _ in }  // a workspace's name: into this window's context dock, as a ⌘⌥-click on its hex
     /// A workspace link on the stage or the canvas (#14), by the name the app's own list has at the index you clicked: its page
     /// in Center, the Basement on it, or into Chief's context. A name the snapshot no longer has does nothing.
-    func stageAct(_ a: StageWsAction, _ name: String?) {
-        guard let name, let p = pucks.first(where: { $0["name"] as? String == name }) else { return }
+    func stageAct(_ a: StageWsAction, _ name: String?, host: String? = nil) {
+        guard let name, let p = pucks.first(where: { p in
+            guard p["name"] as? String == name else { return false }
+            if let host, !host.isEmpty { return puckMatchesHost(p, pingHost: host) }
+            return true
+        }) else { return }
         switch a {
         case .open: openPage(name)
         case .basement:
@@ -1747,18 +1751,19 @@ final class Core: ObservableObject {
         newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
+        let vcs = visualContexts; visualContexts = []
         if vim { vimKeys.mode = vimStart }
         let q = t.isEmpty ? nil : openChatQuestion
         let option = q.flatMap { pickedOption($0.options, t) }
         let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
         let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
-        if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        if !justAsked && option == nil && fs.isEmpty && vcs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
         // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
         // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
         let newest = replies.last { $0.asksPlainly || $0.questionExpired || question(for: $0).map { $0.answer == nil } ?? false }
-        if let q, let option, fs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs) }
+        if let q, let option, fs.isEmpty, vcs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs, visualContexts: vcs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -1844,17 +1849,17 @@ final class Core: ObservableObject {
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, visualContexts: q.visualContexts, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
-    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
+    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], visualContexts vcs: [VisualContext] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
               answering: Answering? = nil) {
         active()
         if answering == nil { retractChatBanners() }
         newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
-        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
+        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, visualContexts: vcs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
@@ -1870,13 +1875,13 @@ final class Core: ObservableObject {
                 + new.map(\.text).joined(separator: "\n") + "\n\n" + payload
             for i in attached.indices { attached[i].sent = true }
         }
-        let sentVisuals = visualContexts
+        let sentVisuals = vcs
         if !sentVisuals.isEmpty {
             let block = "The user attached these selected items from earlier visual replies as follow-up context. "
                 + "Revalidate the live host/workspace state before taking any mutating action:\n"
                 + sentVisuals.map { $0.promptBlock() }.joined(separator: "\n\n")
+                + "\n[End attached visual context]"
             payload = block + "\n\n" + payload
-            visualContexts = []
         }
         if !focus.isEmpty && focus != focusSent {  // only when it changed: the chat session remembers the last one
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
@@ -2407,7 +2412,7 @@ final class Core: ObservableObject {
         }
         let onChat = sameHost(r.runHost, chatHost)
         let m = r.reply(body, ok: ok)
-        m.blocks = parseReplyBlocks(text, streaming: false, host: r.runHost, observedAt: Date())
+        m.blocks = parseReplyBlocks(text, streaming: false, host: nil, observedAt: nil)
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
@@ -2422,7 +2427,10 @@ final class Core: ObservableObject {
         if r.pendingApproval == nil {
             expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })
         }
-        if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
+        if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st),
+           !m.blocks.contains(where: \.isVisual) || call.f == "stage.html" {
+            canvas.draw(call.f, call.arg); m.canvas = true  // only draw Canvas automatically for HTML or non-inline visuals (#1308)
+        }
         msgs.append(m)
         var chatQ: Question?
         var suppressedRepeat = st.questionAlreadyAnswered

@@ -1226,5 +1226,33 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
       await sb.close();
     }
   }
+  // Review-fix regressions (#1308): strict numeric coercion, all-null legend, positive-min bars, >48 sparse line dots, expanded table/timeline
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Strict num", labels: ["A", "B", "C"],
+    series: [{ name: "BadInputs", values: ["  ", [], [5]] }] }));
+  assert.ok((await p.textContent("#s .foot")).includes("No measured observations (0 of 3)"), "whitespace/arrays stay Unknown");
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "All null series", labels: ["A", "B"],
+    series: [{ name: "Known", values: [10, 20] }, { name: "Missing", values: [null, null] }] }));
+  assert.ok((await p.textContent("#s .legend")).includes("Unknown Missing"), "all-null bar legend says Unknown, not 0");
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Positive min", min: 50, max: 100, labels: ["A", "B"],
+    series: [{ name: "S1", values: [60, 90] }, { name: "S2", values: [70, 80] }] }));
+  const barBounds = await p.evaluate(() => {
+    const svg = document.querySelector("#s svg.chart");
+    const axisY = Number(svg.querySelector("line.axis:last-of-type").getAttribute("y1"));
+    const rects = [...svg.querySelectorAll("rect")].map(r => ({ y: Number(r.getAttribute("y")), h: Number(r.getAttribute("height")) }));
+    return { axisY, maxBottom: Math.max(...rects.map(r => r.y + r.h)), minH: Math.min(...rects.map(r => r.h)) };
+  });
+  assert.ok(barBounds.maxBottom <= barBounds.axisY + 1 && barBounds.minH > 0, "positive-min bars stay above axis: " + JSON.stringify(barBounds));
+  await p.evaluate(() => stage.chart({ chart: "line", title: "Sparse 60",
+    labels: Array.from({ length: 60 }, (_, i) => `t${i}`),
+    series: [{ name: "M", values: Array.from({ length: 60 }, (_, i) => i % 2 === 0 ? 50 + (i % 10) : null) }] }));
+  assert.equal(await p.locator("#s svg.chart circle").count(), 30, "all 30 isolated points in 60-point sparse line draw circles");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Wide table",
+    columns: ["C1", "C2", "C3", "C4", "C5", "C6", "C7"],
+    rows: Array.from({ length: 15 }, (_, i) => [`r${i}`, "a", "b", "c", "d", "e", "f"]),
+    tones: ["needs"] }));
+  assert.equal(await p.locator("#s table.grid thead th").count(), 7, "expanded table keeps >5 columns");
+  assert.equal(await p.locator("#s table.grid tbody tr").count(), 15, "expanded table keeps >10 rows");
+  assert.equal(await p.locator("#s table.grid tbody tr.needs").count(), 1, "expanded table renders needs tone");
+
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

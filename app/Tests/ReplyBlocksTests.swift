@@ -248,7 +248,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               okFlow && okLine)
     }
 
-    // 6. Duration parser edge cases
+    // 6. Duration parser edge cases & linear-time performance
     check("reply-blocks: parseDurationSeconds handles s/m/h/d/w, compound durations, just now, and unknowns",
           parseDurationSeconds("45s") == 45
           && parseDurationSeconds("47 min") == 2820
@@ -257,4 +257,167 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
           && parseDurationSeconds("just now") == 0
           && parseDurationSeconds("Unknown") == nil
           && parseDurationSeconds("not a duration") == nil)
+    do {
+        let t0 = Date()
+        let hugeDigits = String(repeating: "9", count: 8000)
+        let res = parseDurationSeconds(hugeDigits)
+        let elapsed = Date().timeIntervalSince(t0)
+        check("reply-blocks: parseDurationSeconds is linear-time on 8000-digit non-duration string",
+              res == nil && elapsed < 0.1)
+    }
+
+    // 7. Review-fix regressions: duration bounds, relative timestamps, row tones, fences, nested IDs, empty rows, CSV, raw exports, unique IDs
+    do {
+        check("reply-blocks: formatDurationMinutes preserves 0s and clamps extreme/negative values without trapping",
+              formatDurationMinutes(0) == "0s"
+              && formatDurationMinutes(-5) == "0s"
+              && formatDurationMinutes(1e30) == ">100M m"
+              && formatDurationMinutes(.nan) == "—")
+
+        let relTimeline = """
+        ```stage
+        {"kind":"timeline","title":"History","items":[{"at":"2h ago","label":"Opened PR"},{"at":"3d","label":"Created branch"}]}
+        ```
+        """
+        let relBlocks = parseReplyBlocks(relTimeline, streaming: false)
+        if case .timeline(_, let tl) = relBlocks.first {
+            check("reply-blocks: relative timestamps in `at` are never fabricated into phase durations",
+                  !tl.hasProportionalPhases && tl.items.allSatisfy { $0.durationMinutes == nil })
+        } else {
+            check("reply-blocks: relative timeline parsed", false)
+        }
+
+        let toneTable = """
+        | Workspace | Status |
+        |---|---|
+        | clean-pr | CI passed, no conflicts, 0 failed |
+        | unblocked-pr | Unblocked and ready |
+        | abandoned-pr | Abandoned draft |
+        | not-approved | Not approved yet |
+        | broken-pr | CI failed |
+        """
+        if case .table(_, let tbl) = parseReplyBlocks(toneTable, streaming: false).first {
+            check("reply-blocks: row status classification respects negations and word boundaries",
+                  tbl.tone(at: 0) == "ok" && !tbl.rowNeedsUser(0)
+                  && tbl.tone(at: 1) == "ok" && !tbl.rowNeedsUser(1)
+                  && tbl.tone(at: 2) == "" && !tbl.rowNeedsUser(2)
+                  && tbl.tone(at: 3) == "" && !tbl.rowNeedsUser(3)
+                  && tbl.tone(at: 4) == "bad" && tbl.rowNeedsUser(4))
+        } else {
+            check("reply-blocks: negation tone table parsed", false)
+        }
+
+        let explicitNeutralJSON = """
+        ```stage
+        {"kind":"table","title":"T","columns":["Workspace","Note"],"rows":[[],["api","failed check"]],"tones":["",""],"hosts":["mini","mgmt"]}
+        ```
+        """
+        if case .table(_, let tbl) = parseReplyBlocks(explicitNeutralJSON, streaming: false).first {
+            check("reply-blocks: empty rows preserve host/tone alignment and explicit neutral tone is respected",
+                  tbl.rows.count == 1 && tbl.host(at: 0) == "mgmt" && tbl.tone(at: 0) == "")
+        } else {
+            check("reply-blocks: explicit neutral table parsed", false)
+        }
+
+        let inlineCloseReply = """
+        Before.
+        ```stage
+        {"kind":"list","title":"One","items":[{"label":"Item"}]}```
+        After prose stays visible.
+        """
+        let inlineBlocks = parseReplyBlocks(inlineCloseReply, streaming: false)
+        check("reply-blocks: closing fence on JSON line does not swallow trailing prose",
+              inlineBlocks.count == 3
+              && { if case .card = inlineBlocks[1], case .prose(_, let p) = inlineBlocks[2] { return p.contains("After prose") }; return false }())
+
+        let nestedMdReply = """
+        Intro prose.
+
+        ```stage
+        Nested prose.
+
+        | A | B |
+        |---|---|
+        | 1 | 2 |
+        ```
+        """
+        let nestedBlocks = parseReplyBlocks(nestedMdReply, streaming: false)
+        let uniqueIds = Set(nestedBlocks.map(\.id))
+        check("reply-blocks: nested Markdown inside stage produces unique SwiftUI block IDs",
+              nestedBlocks.count == 3 && uniqueIds.count == nestedBlocks.count)
+
+        let headerOnly = """
+        | Col1 | Col2 |
+        |---|---|
+        Trailing note.
+        """
+        let headerOnlyBlocks = parseReplyBlocks(headerOnly, streaming: false)
+        check("reply-blocks: header-only Markdown table is preserved as prose instead of discarded",
+              headerOnlyBlocks.count == 1 && { if case .prose(_, let t) = headerOnlyBlocks[0] { return t.contains("Col1") && t.contains("Trailing note") }; return false }())
+
+        // Precision in chart display, raw CSV export, followUpContext, and RFC 4180 + formula-safe csvEscape
+        let precChart = ChartBlock(
+            kind: "bar",
+            labels: ["Tiny", "Large"],
+            series: [ChartSeries(name: "Latency", values: [0.04, 15_432], color: nil)],
+            meta: ReplyVisualMeta(title: "Perf", unit: "ms")
+        )
+        let csv = precChart.csvExport()
+        let ctxTiny = precChart.followUpContext(labelIndex: 0, sourceId: "m1-c1")
+        let ctxTiny2 = precChart.followUpContext(labelIndex: 0, sourceId: "m2-c1")
+        check("reply-blocks: small values never round to 0, CSV & follow-up keep raw precision, and sourceId disambiguates replies",
+              formatChartNumber(0.04) == "0.04"
+              && csv.contains("0.04") && csv.contains("15432") && !csv.contains("15.4k")
+              && ctxTiny?.summary.contains("0.04 ms") == true
+              && ctxTiny?.id != ctxTiny2?.id)
+        check("reply-blocks: csvEscape preserves newlines/CR with quoting and neutralizes formulas while keeping negative numbers",
+              csvEscape("a\nb") == "\"a\nb\""
+              && csvEscape("a\rb") == "\"a\rb\""
+              && csvEscape("=SUM(A1)") == "'=SUM(A1)"
+              && csvEscape("-5.2") == "-5.2")
+
+        // Descending sort still keeps Unknown/empty last
+        let sortTbl = TableBlock(columns: ["Name", "Val"], rows: [["a", "Unknown"], ["b", "10"], ["c", "2"]])
+        check("reply-blocks: descending sort keeps Unknown rows last",
+              sortTbl.visibleRowIndices(filter: .all, sortColumn: 1, ascending: false) == [1, 2, 0])
+
+        // resolvedTurnBlocks strips question even when a visual follows it
+        let qBlocks: [ReplyBlock] = [
+            .prose(id: "p1", text: "Summary.\n\nMerge it?"),
+            .table(id: "t1", block: sortTbl),
+        ]
+        let stripped = MsgView.resolvedTurnBlocks(qBlocks, splitQuestion: "Merge it?")
+        check("reply-blocks: resolvedTurnBlocks strips split question even when a visual block follows it",
+              stripped.count == 2 && { if case .prose(_, let t) = stripped[0] { return t == "Summary." }; return false }())
+
+        // Excerpt IDs hash full text so long excerpts sharing prefix don't collide
+        let ex1 = VisualContext.forExcerpt(String(repeating: "a", count: 50) + "1", sourceId: "m1")
+        let ex2 = VisualContext.forExcerpt(String(repeating: "a", count: 50) + "2", sourceId: "m1")
+        check("reply-blocks: excerpt VisualContext IDs distinguish long excerpts sharing first 41 chars",
+              ex1.id != ex2.id)
+
+        // Core.send queued visualContexts isolation + Canvas popout preserving docked `last`
+        let core = Core(session: -1309)
+        defer {
+            try? FileManager.default.removeItem(at: core.transcriptFile)
+            try? FileManager.default.removeItem(at: core.questionsURL)
+        }
+        let activeRun = Run("active", on: core.chatHost)
+        activeRun.visualContexts = [ex1]
+        core.run = activeRun
+        core.send("first", visualContexts: [ex1])
+        core.attachVisualContext(ex2)
+        check("reply-blocks: queued send captures its own visualContexts without stealing later composer chips",
+              core.queue.count == 1 && core.queue[0].visualContexts == [ex1] && core.visualContexts == [ex2])
+        core.finish(activeRun, ok: false, text: "network error")
+        check("reply-blocks: failed turn restores its visualContexts beside newer composer chips",
+              core.visualContexts.contains(where: { $0.id == ex1.id }) && core.visualContexts.contains(where: { $0.id == ex2.id }))
+
+        // Canvas popout does not overwrite docked `last`
+        core.canvas.draw("stage.text", ["lead": "Docked", "md": "A"], scrollToBottom: false)
+        let dockedMd = core.canvas.markdown
+        core.canvas.inspect(.table(id: "t1", block: sortTbl), popout: true)
+        check("reply-blocks: Canvas popout does not corrupt docked canvas last/markdown",
+              core.canvas.markdown == dockedMd)
+    }
 }

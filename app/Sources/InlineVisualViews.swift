@@ -18,6 +18,56 @@ private func toneIconName(_ tone: String) -> String? {
     }
 }
 
+private final class VisualHoverState: ObservableObject {
+    @Published var hovering = false
+}
+
+private struct VisualHoverChrome<Content: View>: View {
+    let active: Bool
+    let pressed: Bool
+    let radius: CGFloat
+    let restFill: Color
+    let hoverFill: Color
+    let activeFill: Color
+    let border: Color?
+    @StateObject private var hoverState = VisualHoverState()
+    let content: Content
+
+    var body: some View {
+        let fill: Color = (pressed || active) ? activeFill : (hoverState.hovering ? hoverFill : restFill)
+        let shape = RoundedRectangle(cornerRadius: radius)
+        content
+            .background(shape.fill(fill))
+            .overlay {
+                if let border { shape.strokeBorder(border, lineWidth: 1) }
+            }
+            .contentShape(shape)
+            .onHover { hoverState.hovering = $0 }
+    }
+}
+
+private struct VisualHoverButtonStyle: ButtonStyle {
+    let active: Bool
+    let radius: CGFloat
+    let restFill: Color
+    let hoverFill: Color
+    let activeFill: Color
+    let border: Color?
+
+    func makeBody(configuration: Configuration) -> some View {
+        VisualHoverChrome(
+            active: active,
+            pressed: configuration.isPressed,
+            radius: radius,
+            restFill: restFill,
+            hoverFill: hoverFill,
+            activeFill: activeFill,
+            border: border,
+            content: configuration.label
+        )
+    }
+}
+
 private extension Looked {
     var visualSurface: Color { mono ? card : Color(DS.Palette.bgSurface, dark: lk.dark) }
     var visualWell: Color { mono ? page : Color(DS.Palette.bgSunken, dark: lk.dark) }
@@ -44,8 +94,9 @@ private extension Looked {
         default:
             switch index {
             case 0: return accent
-            case 1: return dim
-            case 2: return sub
+            case 1: return fg.opacity(0.65)
+            case 2: return state(DS.Palette.statusWorkingSolid)
+            case 3: return dim
             default: return faint
             }
         }
@@ -68,17 +119,21 @@ private extension Looked {
             Image(ds: icon, size: iconSize(DS.TypeRole.caption.size))
                 .foregroundColor(active ? accent : dim)
                 .frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm)
-                .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(active ? visualSelected : .clear))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(VisualHoverButtonStyle(
+            active: active,
+            radius: mono ? 0 : DS.Radius.xs,
+            restFill: .clear,
+            hoverFill: visualHover,
+            activeFill: visualSelected,
+            border: nil
+        ))
         .help(help)
         .accessibilityLabel(label)
     }
 
     func visualPillButton(_ title: String, active: Bool = false, icon: String? = nil, action: @escaping () -> Void) -> some View {
-        let r = RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
-        return Button(action: action) {
+        Button(action: action) {
             HStack(spacing: DS.Space.s4) {
                 if let icon { Image(ds: icon, size: iconSize(DS.TypeRole.caption.size)) }
                 Text(title).font(ui(DS.TypeRole.labelSm))
@@ -86,11 +141,15 @@ private extension Looked {
             .foregroundColor(active ? fg : dim)
             .padding(.horizontal, DS.Space.s8)
             .frame(height: DS.Layout.controlHeightSm)
-            .background(r.fill(active ? visualSelected : card))
-            .overlay(r.strokeBorder(active ? edge : line, lineWidth: 1))
-            .contentShape(r)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(VisualHoverButtonStyle(
+            active: active,
+            radius: mono ? 0 : DS.Radius.xs,
+            restFill: card,
+            hoverFill: visualHover,
+            activeFill: visualSelected,
+            border: active ? edge : line
+        ))
     }
 
     @ViewBuilder
@@ -139,6 +198,7 @@ struct ReplyBlocksView: View, Looked {
     let observedAt: Date?
     let failed: Bool
     var streaming: Bool = false
+    var messageId: String = ""
 
     var prose: Font { chatFace(size: DS.TypeRole.bodyCopy.size) }
     var leading: CGFloat { DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3 }
@@ -147,6 +207,7 @@ struct ReplyBlocksView: View, Looked {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
                 let isLast = idx == blocks.count - 1
+                let srcId = messageId.isEmpty ? block.id : "\(messageId)-\(block.id)"
                 switch block {
                 case .prose(_, let text):
                     if streaming && isLast {
@@ -160,7 +221,7 @@ struct ReplyBlocksView: View, Looked {
                             .foregroundColor(failed ? crashedInk : fg)
                             .contextMenu {
                                 Button("Ask about this excerpt") {
-                                    c.attachVisualContext(VisualContext.forExcerpt(text, host: host, observedAt: observedAt))
+                                    c.attachVisualContext(VisualContext.forExcerpt(text, host: host, observedAt: observedAt, sourceId: srcId))
                                 }
                                 Button("Copy text") { copyToPasteboard(text) }
                             }
@@ -168,13 +229,13 @@ struct ReplyBlocksView: View, Looked {
                 case .code(_, let code):
                     InlineCodeBlockView(block: code, parentBlock: block, c: c)
                 case .table(_, let table):
-                    InlineTableView(block: table, parentBlock: block, c: c, fallbackHost: host)
+                    InlineTableView(block: table, parentBlock: block, c: c, fallbackHost: host, sourceId: srcId)
                 case .chart(_, let chart):
-                    InlineChartView(block: chart, parentBlock: block, c: c, fallbackHost: host)
+                    InlineChartView(block: chart, parentBlock: block, c: c, fallbackHost: host, sourceId: srcId)
                 case .timeline(_, let timeline):
-                    InlineTimelineView(block: timeline, parentBlock: block, c: c, fallbackHost: host)
+                    InlineTimelineView(block: timeline, parentBlock: block, c: c, fallbackHost: host, sourceId: srcId)
                 case .card(_, let card):
-                    InlineCardView(block: card, parentBlock: block, c: c, fallbackHost: host)
+                    InlineCardView(block: card, parentBlock: block, c: c, fallbackHost: host, sourceId: srcId)
                 case .fallback(_, let fb):
                     InlineFallbackView(block: fb, parentBlock: block, c: c)
                 case .streamingPlaceholder(_, let label):
@@ -273,10 +334,27 @@ struct InlineTableView: View, Looked {
     let parentBlock: ReplyBlock
     let c: Core
     let fallbackHost: String?
+    var sourceId: String = ""
     @StateObject private var uiState = InlineTableUI()
 
     private var visibleRows: [Int] {
         block.visibleRowIndices(filter: uiState.filter, search: uiState.search, sortColumn: uiState.sortColumn, ascending: uiState.ascending)
+    }
+
+    private func sharedColumnWidths(for rowIndices: [Int]) -> [CGFloat] {
+        let colCount = max(block.columns.count, block.rows.map(\.count).max() ?? 0)
+        return (0..<colCount).map { colIdx in
+            let headLen = colIdx < block.columns.count ? unmark(block.columns[colIdx]).count : 0
+            var maxLen = headLen + 3
+            for rIdx in rowIndices where rIdx < block.rows.count {
+                if colIdx < block.rows[rIdx].count {
+                    maxLen = max(maxLen, unmark(block.rows[rIdx][colIdx]).count)
+                }
+            }
+            let minW: CGFloat = colIdx == 0 ? 112 : 76
+            let maxW: CGFloat = colIdx == 0 ? 220 : 180
+            return min(maxW, max(minW, CGFloat(maxLen) * 7.2 + 20))
+        }
     }
 
     var body: some View {
@@ -342,18 +420,20 @@ struct InlineTableView: View, Looked {
             Rectangle().fill(line).frame(height: 1)
 
             ScrollView(.horizontal, showsIndicators: true) {
+                let colWidths = sharedColumnWidths(for: rows)
                 VStack(alignment: .leading, spacing: 0) {
                     // Header row
                     HStack(spacing: DS.Space.s8) {
                         ForEach(Array(block.columns.enumerated()), id: \.offset) { colIdx, col in
                             let isSorted = uiState.sortColumn == colIdx
+                            let w = colIdx < colWidths.count ? colWidths[colIdx] : columnMinWidth(colIdx)
                             Button { toggleSort(colIdx) } label: {
                                 HStack(spacing: DS.Space.s4) {
                                     Text(unmark(col)).font(ui(DS.TypeRole.labelSm)).foregroundColor(isSorted ? fg : dim).lineLimit(1)
                                     Image(ds: isSorted ? (uiState.ascending ? "chevron-up" : "chevron-down") : "chevron-up-down", size: iconSize(9))
                                         .foregroundColor(isSorted ? accent : faint)
                                 }
-                                .frame(minWidth: columnMinWidth(colIdx), alignment: .leading)
+                                .frame(width: w, alignment: .leading)
                                 .frame(minHeight: DS.Layout.hitTargetMin)
                                 .contentShape(Rectangle())
                             }
@@ -370,7 +450,7 @@ struct InlineTableView: View, Looked {
                             .padding(DS.Space.s12)
                     } else {
                         ForEach(rows, id: \.self) { rowIdx in
-                            tableRow(rowIdx)
+                            tableRow(rowIdx, colWidths: colWidths)
                         }
                     }
                 }
@@ -411,7 +491,7 @@ struct InlineTableView: View, Looked {
         }
     }
 
-    private func tableRow(_ rowIdx: Int) -> some View {
+    private func tableRow(_ rowIdx: Int, colWidths: [CGFloat]) -> some View {
         let cells = block.rows[rowIdx]
         let tone = block.tone(at: rowIdx)
         let selected = uiState.selectedRow == rowIdx
@@ -423,6 +503,7 @@ struct InlineTableView: View, Looked {
                 HStack(alignment: .top, spacing: DS.Space.s8) {
                     ForEach(0..<max(block.columns.count, cells.count), id: \.self) { colIdx in
                         let val = colIdx < cells.count ? cells[colIdx] : ""
+                        let w = colIdx < colWidths.count ? colWidths[colIdx] : columnMinWidth(colIdx)
                         HStack(spacing: DS.Space.s4) {
                             if colIdx == 0, let icon = toneIconName(tone) {
                                 Image(ds: icon, size: iconSize(DS.TypeRole.caption.size))
@@ -433,16 +514,13 @@ struct InlineTableView: View, Looked {
                                 .foregroundColor(colIdx == 0 ? fg : sub)
                                 .lineLimit(2)
                         }
-                        .frame(minWidth: columnMinWidth(colIdx), alignment: .leading)
+                        .frame(width: w, alignment: .leading)
                     }
                 }
                 .padding(.horizontal, DS.Space.s12)
                 .padding(.vertical, DS.Space.s8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(selected ? visualSelected : .clear)
-                .overlay(alignment: .leading) {
-                    if selected { Rectangle().fill(accent).frame(width: 2) }
-                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -455,12 +533,16 @@ struct InlineTableView: View, Looked {
         let detail = block.detail(at: rowIdx)
         let ws = block.workspace(at: rowIdx)
         let rowHost = block.host(at: rowIdx, fallback: fallbackHost)
-        let liveMatch = ws.flatMap { name in
-            c.pucks.first { p in
+        let liveMatch: [String: Any]? = ws.flatMap { name in
+            let matches = c.pucks.filter { p in
                 guard let n = p["name"] as? String else { return false }
                 let short = String(n.split(separator: "/").last ?? Substring(n))
-                return n == name || short == name
+                guard n == name || short == name else { return false }
+                if let rowHost, !rowHost.isEmpty { return puckMatchesHost(p, pingHost: rowHost) }
+                return true
             }
+            if let rowHost, !rowHost.isEmpty { return matches.first }
+            return matches.count == 1 ? matches.first : nil  // avoid opening an ambiguous workspace across hosts
         }
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             HStack(spacing: DS.Space.s8) {
@@ -475,11 +557,11 @@ struct InlineTableView: View, Looked {
                 Spacer(minLength: 0)
                 if let liveName = liveMatch?["name"] as? String {
                     visualPillButton("Open workspace", icon: "external") {
-                        c.stageAct(.open, liveName)
+                        c.stageAct(.open, liveName, host: rowHost)
                     }
                 }
-                if let ctx = block.followUpContext(rowIndex: rowIdx, fallbackHost: fallbackHost) {
-                    visualPillButton("Ask about this", active: true, icon: "chat") {
+                if let ctx = block.followUpContext(rowIndex: rowIdx, fallbackHost: fallbackHost, sourceId: sourceId) {
+                    visualPillButton("Ask about this", icon: "chat") {
                         c.attachVisualContext(ctx)
                     }
                     .help("Attach this row to your next message without sending")
@@ -509,6 +591,7 @@ struct InlineChartView: View, Looked {
     let parentBlock: ReplyBlock
     let c: Core
     let fallbackHost: String?
+    var sourceId: String = ""
     @StateObject private var uiState = InlineChartUI()
 
     var body: some View {
@@ -552,7 +635,17 @@ struct InlineChartView: View, Looked {
             }
 
             Rectangle().fill(line).frame(height: 1)
-            let foot = (block.meta.note?.isEmpty == false ? block.meta.note! : stats.summaryText(labels: block.labels, unit: block.meta.unit))
+            let foot: String = {
+                if let note = block.meta.note, !note.isEmpty { return note }
+                if block.series.count > 1 {
+                    return block.series.enumerated().map { si, s in
+                        let st = block.stats(seriesIndex: si)
+                        let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
+                        return "\(name): \(st.summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: block.kind == "bar"))"
+                    }.joined(separator: "  |  ")
+                }
+                return stats.summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: block.kind == "bar")
+            }()
             Text(foot)
                 .font(ui(DS.TypeRole.caption).monospacedDigit())
                 .foregroundColor(dim)
@@ -570,55 +663,162 @@ struct InlineChartView: View, Looked {
         }
     }
 
-    private func barChartBody(stats: ChartStats) -> some View {
-        let vals = block.series.first?.values ?? []
-        let maxAbs = max(1e-9, block.series.flatMap(\.values).compactMap { $0 }.map(abs).max() ?? 1)
-        return VStack(alignment: .leading, spacing: DS.Space.s4) {
-            ForEach(Array(block.labels.enumerated()), id: \.offset) { idx, lbl in
-                let selected = uiState.selectedIndex == idx
-                let primaryVal = idx < vals.count ? vals[idx] : nil
-                let isPeak = stats.peakIndex == idx && primaryVal != nil
-                Button {
-                    uiState.selectedIndex = selected ? nil : idx
-                } label: {
-                    HStack(spacing: DS.Space.s8) {
-                        Text(lbl)
-                            .font(ui(DS.TypeRole.body))
-                            .foregroundColor(selected ? fg : sub)
-                            .frame(width: 96, alignment: .leading)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        GeometryReader { geo in
-                            if let v = primaryVal {
-                                let frac = CGFloat(min(1, abs(v) / maxAbs))
-                                ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card)
-                                    RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
-                                        .fill(isPeak ? accent : seriesColor(block.series.first?.color, index: 1))
-                                        .frame(width: max(v == 0 ? 0 : 2, geo.size.width * frac))
-                                }
-                            } else {
-                                RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
-                                    .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                            }
+    @ViewBuilder
+    private var seriesLegend: some View {
+        if block.series.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DS.Space.s12) {
+                    ForEach(Array(block.series.enumerated()), id: \.offset) { si, s in
+                        HStack(spacing: DS.Space.s4) {
+                            RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                .fill(seriesColor(s.color, index: si))
+                                .frame(width: DS.Space.s8, height: DS.Space.s8)
+                            Text(s.name.isEmpty ? "Series \(si + 1)" : s.name)
+                                .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
                         }
-                        .frame(height: DS.Space.s8)
-                        Text(primaryVal.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")
-                            .font(ui(primaryVal == nil ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
-                            .foregroundColor(primaryVal == nil ? dim : fg)
-                            .frame(minWidth: 56, alignment: .trailing)
                     }
-                    .padding(.horizontal, DS.Space.s8)
-                    .padding(.vertical, DS.Space.s4)
-                    .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
-                    .overlay(alignment: .leading) {
-                        if selected { Rectangle().fill(accent).frame(width: 2) }
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(lbl): \(primaryVal.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")")
-                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+    }
+
+    private func barChartBody(stats: ChartStats) -> some View {
+        let multi = block.series.count > 1
+        let maxAbs: Double = {
+            if multi && block.stacked {
+                let rowSums = block.labels.indices.map { j in
+                    block.series.compactMap { j < $0.values.count ? $0.values[j] : nil }.map { max(0, $0) }.reduce(0, +)
+                }
+                return max(1e-9, rowSums.max() ?? 1)
+            }
+            return max(1e-9, block.series.flatMap(\.values).compactMap { $0 }.map(abs).max() ?? 1)
+        }()
+        return VStack(alignment: .leading, spacing: DS.Space.s8) {
+            seriesLegend
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                ForEach(Array(block.labels.enumerated()), id: \.offset) { idx, lbl in
+                    let selected = uiState.selectedIndex == idx
+                    Button {
+                        uiState.selectedIndex = selected ? nil : idx
+                    } label: {
+                        if !multi {
+                            let vals = block.series.first?.values ?? []
+                            let primaryVal = idx < vals.count ? vals[idx] : nil
+                            let isPeak = stats.peakIndex == idx && primaryVal != nil
+                            HStack(spacing: DS.Space.s8) {
+                                Text(lbl)
+                                    .font(ui(DS.TypeRole.body))
+                                    .foregroundColor(selected ? fg : sub)
+                                    .frame(width: 96, alignment: .leading)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                GeometryReader { geo in
+                                    if let v = primaryVal {
+                                        let frac = CGFloat(min(1, abs(v) / maxAbs))
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card)
+                                            RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                                .fill(isPeak ? accent : seriesColor(block.series.first?.color, index: 1))
+                                                .frame(width: max(v == 0 ? 0 : 2, geo.size.width * frac))
+                                        }
+                                    } else {
+                                        RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                            .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                    }
+                                }
+                                .frame(height: DS.Space.s8)
+                                Text(primaryVal.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")
+                                    .font(ui(primaryVal == nil ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
+                                    .foregroundColor(primaryVal == nil ? dim : fg)
+                                    .frame(minWidth: 56, alignment: .trailing)
+                            }
+                            .padding(.horizontal, DS.Space.s8)
+                            .padding(.vertical, DS.Space.s4)
+                            .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
+                            .contentShape(Rectangle())
+                        } else if block.stacked {
+                            let rowVals = block.series.map { idx < $0.values.count ? $0.values[idx] : nil }
+                            let known = rowVals.compactMap { $0 }
+                            let rowSum = known.map { max(0, $0) }.reduce(0, +)
+                            HStack(spacing: DS.Space.s8) {
+                                Text(lbl)
+                                    .font(ui(DS.TypeRole.body))
+                                    .foregroundColor(selected ? fg : sub)
+                                    .frame(width: 96, alignment: .leading)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                GeometryReader { geo in
+                                    if known.isEmpty {
+                                        RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                            .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                    } else {
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card)
+                                            HStack(spacing: 1) {
+                                                ForEach(Array(block.series.enumerated()), id: \.offset) { si, s in
+                                                    if let v = rowVals[si], v > 0 {
+                                                        Rectangle()
+                                                            .fill(seriesColor(s.color, index: si))
+                                                            .frame(width: max(2, geo.size.width * CGFloat(min(1, v / maxAbs))))
+                                                    }
+                                                }
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs))
+                                        }
+                                    }
+                                }
+                                .frame(height: DS.Space.s8)
+                                Text(known.isEmpty ? "Unknown" : formatChartNumber(rowSum, unit: block.meta.unit))
+                                    .font(ui(known.isEmpty ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
+                                    .foregroundColor(known.isEmpty ? dim : fg)
+                                    .frame(minWidth: 56, alignment: .trailing)
+                            }
+                            .padding(.horizontal, DS.Space.s8)
+                            .padding(.vertical, DS.Space.s4)
+                            .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
+                            .contentShape(Rectangle())
+                        } else {
+                            // Grouped multi-series bars
+                            VStack(alignment: .leading, spacing: DS.Space.s2) {
+                                Text(lbl).font(ui(DS.TypeRole.labelSm)).foregroundColor(selected ? fg : sub).lineLimit(1)
+                                ForEach(Array(block.series.enumerated()), id: \.offset) { si, s in
+                                    let v = idx < s.values.count ? s.values[idx] : nil
+                                    HStack(spacing: DS.Space.s8) {
+                                        Text(s.name.isEmpty ? "Series \(si + 1)" : s.name)
+                                            .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                                            .frame(width: 84, alignment: .leading).lineLimit(1)
+                                        GeometryReader { geo in
+                                            if let v {
+                                                let frac = CGFloat(min(1, abs(v) / maxAbs))
+                                                ZStack(alignment: .leading) {
+                                                    RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card)
+                                                    RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                                        .fill(seriesColor(s.color, index: si))
+                                                        .frame(width: max(v == 0 ? 0 : 2, geo.size.width * frac))
+                                                }
+                                            } else {
+                                                RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                                    .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                            }
+                                        }
+                                        .frame(height: 6)
+                                        Text(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")
+                                            .font(ui(DS.TypeRole.caption).monospacedDigit())
+                                            .foregroundColor(v == nil ? dim : fg)
+                                            .frame(minWidth: 56, alignment: .trailing)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, DS.Space.s8)
+                            .padding(.vertical, DS.Space.s4)
+                            .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(lbl)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
             }
         }
         .padding(DS.Space.s12)
@@ -633,70 +833,92 @@ struct InlineChartView: View, Looked {
         let lineStroke = seriesColor(block.series.first?.color, index: 0)
         let gapStroke = line
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
-            SwiftUI.Canvas { ctx, size in
-                let padL: CGFloat = 6, padR: CGFloat = 6, padT: CGFloat = 10, padB: CGFloat = 10
-                let w = max(1, size.width - padL - padR), h = max(1, size.height - padT - padB)
-                let n = max(1, block.labels.count)
-                let xOf = { (i: Int) -> CGFloat in n == 1 ? padL + w / 2 : padL + CGFloat(i) / CGFloat(n - 1) * w }
-                let yOf = { (v: Double) -> CGFloat in padT + h - CGFloat((v - lo) / max(1e-9, hi - lo)) * h }
-
-                if let lim = block.limit {
-                    var lp = Path()
-                    let ly = yOf(lim)
-                    lp.move(to: CGPoint(x: padL, y: ly))
-                    lp.addLine(to: CGPoint(x: padL + w, y: ly))
-                    ctx.stroke(lp, with: .color(dim), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            seriesLegend
+            if let ll = block.limitLabel, !ll.isEmpty, block.limit != nil {
+                HStack(spacing: DS.Space.s4) {
+                    Rectangle().fill(limTone).frame(width: 10, height: 1.5)
+                    Text(ll).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
                 }
-
-                for (si, s) in block.series.enumerated() {
-                    let stroke = si == 0 ? lineStroke : seriesColor(s.color, index: si)
-                    // Dotted baseline across nil gaps (never connect across nil, never plot nil as 0)
-                    var gapStart: Int? = nil
-                    for j in 0...block.labels.count {
-                        let isNil = j < block.labels.count && (j >= s.values.count || s.values[j] == nil)
-                        if isNil && gapStart == nil { gapStart = j }
-                        else if !isNil, let gs = gapStart {
-                            var gp = Path()
-                            let x1 = xOf(max(0, gs - 1)), x2 = xOf(min(block.labels.count - 1, j))
-                            gp.move(to: CGPoint(x: x1, y: padT + h - 1))
-                            gp.addLine(to: CGPoint(x: x2, y: padT + h - 1))
-                            ctx.stroke(gp, with: .color(gapStroke), style: StrokeStyle(lineWidth: 1.5, dash: [2, 4]))
-                            gapStart = nil
-                        }
-                    }
-                    // Contiguous known segments
-                    var seg = Path(), started = false
-                    for j in block.labels.indices {
-                        guard j < s.values.count, let v = s.values[j] else { started = false; continue }
-                        let pt = CGPoint(x: xOf(j), y: yOf(v))
-                        if !started { seg.move(to: pt); started = true } else { seg.addLine(to: pt) }
-                    }
-                    ctx.stroke(seg, with: .color(stroke), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            }
+            GeometryReader { geo in
+                SwiftUI.Canvas { ctx, size in
+                    let padL: CGFloat = 6, padR: CGFloat = 6, padT: CGFloat = 10, padB: CGFloat = 10
+                    let w = max(1, size.width - padL - padR), h = max(1, size.height - padT - padB)
+                    let n = max(1, block.labels.count)
+                    let xOf = { (i: Int) -> CGFloat in n == 1 ? padL + w / 2 : padL + CGFloat(i) / CGFloat(n - 1) * w }
+                    let yOf = { (v: Double) -> CGFloat in padT + h - CGFloat((v - lo) / max(1e-9, hi - lo)) * h }
 
                     if let lim = block.limit {
-                        var over = Path(), overStarted = false
-                        for j in block.labels.indices {
-                            guard j < s.values.count, let v = s.values[j], v >= lim else { overStarted = false; continue }
-                            let pt = CGPoint(x: xOf(j), y: yOf(v))
-                            if !overStarted { over.move(to: pt); overStarted = true } else { over.addLine(to: pt) }
-                        }
-                        ctx.stroke(over, with: .color(limTone), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                        var lp = Path()
+                        let ly = yOf(lim)
+                        lp.move(to: CGPoint(x: padL, y: ly))
+                        lp.addLine(to: CGPoint(x: padL + w, y: ly))
+                        ctx.stroke(lp, with: .color(dim), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     }
 
-                    if block.labels.count <= 48 {
+                    for (si, s) in block.series.enumerated() {
+                        let stroke = si == 0 ? lineStroke : seriesColor(s.color, index: si)
+                        // Dotted baseline across nil gaps (never connect across nil, never plot nil as 0)
+                        var gapStart: Int? = nil
+                        for j in 0...block.labels.count {
+                            let isNil = j < block.labels.count && (j >= s.values.count || s.values[j] == nil)
+                            if isNil && gapStart == nil { gapStart = j }
+                            else if !isNil, let gs = gapStart {
+                                var gp = Path()
+                                let x1 = xOf(max(0, gs - 1)), x2 = xOf(min(block.labels.count - 1, j))
+                                gp.move(to: CGPoint(x: x1, y: padT + h - 1))
+                                gp.addLine(to: CGPoint(x: x2, y: padT + h - 1))
+                                ctx.stroke(gp, with: .color(gapStroke), style: StrokeStyle(lineWidth: 1.5, dash: [2, 4]))
+                                gapStart = nil
+                            }
+                        }
+                        // Contiguous known segments
+                        var seg = Path(), started = false
+                        for j in block.labels.indices {
+                            guard j < s.values.count, let v = s.values[j] else { started = false; continue }
+                            let pt = CGPoint(x: xOf(j), y: yOf(v))
+                            if !started { seg.move(to: pt); started = true } else { seg.addLine(to: pt) }
+                        }
+                        ctx.stroke(seg, with: .color(stroke), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+
+                        if let lim = block.limit {
+                            var over = Path(), overStarted = false
+                            for j in block.labels.indices {
+                                guard j < s.values.count, let v = s.values[j], v >= lim else { overStarted = false; continue }
+                                let pt = CGPoint(x: xOf(j), y: yOf(v))
+                                if !overStarted { over.move(to: pt); overStarted = true } else { over.addLine(to: pt) }
+                            }
+                            ctx.stroke(over, with: .color(limTone), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                        }
+
+                        // Always draw dots for <= 48 points, isolated singletons (both neighbors nil), and the selected point.
                         for j in block.labels.indices {
                             guard j < s.values.count, let v = s.values[j] else { continue }
-                            let pt = CGPoint(x: xOf(j), y: yOf(v))
+                            let prevNil = j == 0 || (j - 1 >= s.values.count || s.values[j - 1] == nil)
+                            let nextNil = j == block.labels.count - 1 || (j + 1 >= s.values.count || s.values[j + 1] == nil)
+                            let isIsolated = prevNil && nextNil
                             let sel = uiState.selectedIndex == j
+                            guard block.labels.count <= 48 || isIsolated || sel else { continue }
+                            let pt = CGPoint(x: xOf(j), y: yOf(v))
                             let r: CGFloat = sel ? 4.5 : 3
                             let col = (block.limit.map { v >= $0 } == true) ? limTone : stroke
                             ctx.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(col))
                         }
                     }
                 }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onEnded { val in
+                    let padL: CGFloat = 6, padR: CGFloat = 6
+                    let w = max(1, geo.size.width - padL - padR)
+                    let n = block.labels.count
+                    guard n > 0 else { return }
+                    let frac = max(0, min(1, (val.location.x - padL) / w))
+                    let idx = n == 1 ? 0 : Int((frac * CGFloat(n - 1)).rounded())
+                    uiState.selectedIndex = uiState.selectedIndex == idx ? nil : idx
+                })
             }
             .frame(height: 112)
-            .accessibilityLabel("\(block.meta.title ?? "Line chart"), \(block.stats().summaryText(labels: block.labels, unit: block.meta.unit))")
+            .accessibilityLabel("\(block.meta.title ?? "Line chart"), \(block.stats().summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: false))")
 
             if !block.pins.isEmpty {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -721,11 +943,12 @@ struct InlineChartView: View, Looked {
                 }
             }
 
-            // Selectable point strip so keyboard and mouse users can inspect any point without a WebView
+            // Lazy horizontal strip so keyboard and mouse users can inspect every point (up to 288)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DS.Space.s4) {
+                LazyHStack(spacing: DS.Space.s4) {
                     let s0 = block.series.first?.values ?? []
-                    ForEach(Array(block.labels.prefix(24).enumerated()), id: \.offset) { idx, lbl in
+                    ForEach(Array(block.labels.indices), id: \.self) { idx in
+                        let lbl = block.labels[idx]
                         let v = idx < s0.count ? s0[idx] : nil
                         let valStr = v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown"
                         visualPillButton("\(lbl): \(valStr)", active: uiState.selectedIndex == idx) {
@@ -785,12 +1008,18 @@ struct InlineChartView: View, Looked {
 
     private var chartTableView: some View {
         let tbl = block.asTableBlock()
+        let colWidths: [CGFloat] = tbl.columns.indices.map { ci in
+            var maxLen = tbl.columns[ci].count + 2
+            for r in tbl.rows where ci < r.count { maxLen = max(maxLen, r[ci].count) }
+            let minW: CGFloat = ci == 0 ? 96 : 80
+            return min(200, max(minW, CGFloat(maxLen) * 7.2 + 16))
+        }
         return ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: DS.Space.s8) {
                     ForEach(Array(tbl.columns.enumerated()), id: \.offset) { ci, col in
                         Text(col).font(ui(DS.TypeRole.labelSm)).foregroundColor(dim)
-                            .frame(minWidth: ci == 0 ? 96 : 80, alignment: .leading)
+                            .frame(width: colWidths[ci], alignment: .leading)
                     }
                 }
                 .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
@@ -801,16 +1030,16 @@ struct InlineChartView: View, Looked {
                     Button { uiState.selectedIndex = selected ? nil : ri } label: {
                         HStack(spacing: DS.Space.s8) {
                             ForEach(Array(row.enumerated()), id: \.offset) { ci, cell in
+                                let w = ci < colWidths.count ? colWidths[ci] : 80
                                 Text(cell)
                                     .font(ui(ci == 0 ? DS.TypeRole.strong : DS.TypeRole.body).monospacedDigit())
                                     .foregroundColor(cell == "Unknown" ? dim : (ci == 0 ? fg : sub))
-                                    .frame(minWidth: ci == 0 ? 96 : 80, alignment: .leading)
+                                    .frame(width: w, alignment: .leading)
                             }
                         }
                         .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(selected ? visualSelected : .clear)
-                        .overlay(alignment: .leading) { if selected { Rectangle().fill(accent).frame(width: 2) } }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -835,8 +1064,8 @@ struct InlineChartView: View, Looked {
                         .foregroundColor(v == nil ? dim : fg)
                 }
                 Spacer(minLength: 0)
-                if let ctx = block.followUpContext(labelIndex: idx, fallbackHost: fallbackHost) {
-                    visualPillButton("Ask about this", active: true, icon: "chat") {
+                if let ctx = block.followUpContext(labelIndex: idx, fallbackHost: fallbackHost, sourceId: sourceId) {
+                    visualPillButton("Ask about this", icon: "chat") {
                         c.attachVisualContext(ctx)
                     }
                     .help("Attach this data point to your next message without sending")
@@ -880,6 +1109,7 @@ struct InlineTimelineView: View, Looked {
     let parentBlock: ReplyBlock
     let c: Core
     let fallbackHost: String?
+    var sourceId: String = ""
     @StateObject private var uiState = InlineTimelineUI()
 
     var body: some View {
@@ -920,7 +1150,9 @@ struct InlineTimelineView: View, Looked {
                                                 RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
                                                     .strokeBorder(sel ? fg : .clear, lineWidth: 1.5)
                                             )
-                                            .frame(width: max(8, geo.size.width * CGFloat(d / tot) - DS.Space.s2))
+                                            .frame(width: max(8, geo.size.width * CGFloat(d / tot) - DS.Space.s2), height: DS.Space.s12)
+                                            .frame(height: DS.Layout.hitTargetMin)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .help("\(it.label): \(it.durationLabel ?? formatDurationMinutes(d))")
@@ -929,7 +1161,7 @@ struct InlineTimelineView: View, Looked {
                             }
                         }
                     }
-                    .frame(height: DS.Space.s12)
+                    .frame(height: DS.Layout.hitTargetMin)
                 }
 
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -958,7 +1190,6 @@ struct InlineTimelineView: View, Looked {
                             }
                             .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
                             .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(sel ? visualSelected : .clear))
-                            .overlay(alignment: .leading) { if sel { Rectangle().fill(accent).frame(width: 2) } }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -978,8 +1209,8 @@ struct InlineTimelineView: View, Looked {
                             Text(dur).font(ui(DS.TypeRole.label).monospacedDigit()).foregroundColor(dim)
                         }
                         Spacer(minLength: 0)
-                        if let ctx = block.followUpContext(itemIndex: sel, fallbackHost: fallbackHost) {
-                            visualPillButton("Ask about this", active: true, icon: "chat") {
+                        if let ctx = block.followUpContext(itemIndex: sel, fallbackHost: fallbackHost, sourceId: sourceId) {
+                            visualPillButton("Ask about this", icon: "chat") {
                                 c.attachVisualContext(ctx)
                             }
                         }
@@ -1017,6 +1248,7 @@ struct InlineCardView: View, Looked {
     let parentBlock: ReplyBlock
     let c: Core
     let fallbackHost: String?
+    var sourceId: String = ""
     @StateObject private var uiState = InlineCardUI()
 
     var body: some View {
@@ -1064,8 +1296,8 @@ struct InlineCardView: View, Looked {
                         Text(block.items[sel].detail).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(2)
                     }
                     Spacer(minLength: 0)
-                    visualPillButton("Ask about this", active: true, icon: "chat") {
-                        c.attachVisualContext(block.followUpContext(itemIndex: sel, fallbackHost: fallbackHost))
+                    visualPillButton("Ask about this", icon: "chat") {
+                        c.attachVisualContext(block.followUpContext(itemIndex: sel, fallbackHost: fallbackHost, sourceId: sourceId))
                     }
                 }
                 .padding(DS.Space.s12)

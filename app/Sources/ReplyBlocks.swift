@@ -108,14 +108,10 @@ struct TableBlock: Codable, Equatable, Sendable {
 
     func rowNeedsUser(_ row: Int) -> Bool {
         let t = tone(at: row)
-        if t == "needs" || t == "bad" { return true }
+        if !t.isEmpty { return t == "needs" || t == "bad" }
         guard row >= 0, row < rows.count else { return false }
-        return rows[row].contains { cell in
-            let low = unmark(cell).lowercased()
-            return low.contains("needs you") || low.contains("needs me") || low.contains("your move")
-                || low.contains("blocked") || low.contains("failed") || low.contains("conflict")
-                || low.contains("crashed") || low.contains("waiting on you") || low.contains("decision")
-        }
+        let inferred = inferRowTone(cells: rows[row])
+        return inferred == "needs" || inferred == "bad"
     }
 
     var supportsNeedsFilter: Bool {
@@ -134,10 +130,14 @@ struct TableBlock: Codable, Equatable, Sendable {
             return true
         }
         if let col = sortColumn, col >= 0, col < columns.count {
+            let keys: [Int: TableSortKey] = Dictionary(uniqueKeysWithValues: idxs.map { i in
+                let raw = col < rows[i].count ? unmark(rows[i][col]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                return (i, TableSortKey(raw))
+            })
             idxs.sort { a, b in
-                let va = col < rows[a].count ? unmark(rows[a][col]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                let vb = col < rows[b].count ? unmark(rows[b][col]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                let cmp = compareTableValues(va, vb)
+                guard let ka = keys[a], let kb = keys[b] else { return a < b }
+                if ka.isEmpty != kb.isEmpty { return !ka.isEmpty }  // empty / Unknown always last, even when descending
+                let cmp = ka.compare(to: kb)
                 if cmp == .orderedSame { return a < b }
                 return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
             }
@@ -190,10 +190,13 @@ struct TableBlock: Codable, Equatable, Sendable {
         if let sub = meta.subtitle, !sub.isEmpty { o["eyebrow"] = sub }
         if !tones.isEmpty { o["tones"] = tones }
         if let note = meta.note, !note.isEmpty { o["note"] = note }
+        if let src = meta.source, !src.isEmpty { o["source"] = src }
+        if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
+        if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
         return o
     }
 
-    func followUpContext(rowIndex: Int, fallbackHost: String? = nil) -> VisualContext? {
+    func followUpContext(rowIndex: Int, fallbackHost: String? = nil, sourceId: String? = nil) -> VisualContext? {
         guard rows.indices.contains(rowIndex) else { return nil }
         let row = rows[rowIndex]
         let pairs = (0..<max(columns.count, row.count)).compactMap { i -> String? in
@@ -210,8 +213,9 @@ struct TableBlock: Codable, Equatable, Sendable {
         if let title = meta.title, !title.isEmpty { lines.append("From table: \(title)") }
         lines.append("Selected row: " + pairs.joined(separator: " | "))
         if !det.isEmpty && !pairs.contains(where: { $0.contains(det) }) { lines.append("Blocker/detail: \(det)") }
+        let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
-            id: "table-\(meta.title ?? "")-\(rowIndex)-\(firstVal)-\(resolvedHost ?? "")",
+            id: "\(srcPrefix)table-\(meta.title ?? "")-\(rowIndex)-\(firstVal)-\(resolvedHost ?? "")",
             label: resolvedHost.map { "\(firstVal) (\($0))" } ?? firstVal,
             kind: "row",
             summary: lines.joined(separator: "\n"),
@@ -249,13 +253,13 @@ struct ChartStats: Equatable, Sendable {
 
     var unknownCount: Int { max(0, totalCount - knownCount) }
 
-    func summaryText(labels: [String], unit: String?) -> String {
+    func summaryText(labels: [String], unit: String?, includeTotal: Bool = true) -> String {
         guard knownCount > 0 else { return "No measured observations (0 of \(totalCount))" }
         let tot = formatChartNumber(sum, unit: unit)
         let avg = mean.map { formatChartNumber($0, unit: unit) } ?? "—"
         let avgPart = unknownCount > 0 ? "Mean \(avg) across \(knownCount) of \(totalCount) observations" : "Mean \(avg)"
         let peakLabel = peakIndex.flatMap { labels.indices.contains($0) ? labels[$0] : nil }
-        return ["Total \(tot)", avgPart, peakLabel.map { "Peak \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        return [includeTotal ? "Total \(tot)" : nil, avgPart, peakLabel.map { "Peak \($0)" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -307,13 +311,19 @@ struct ChartBlock: Codable, Equatable, Sendable {
     }
 
     /// Converts the chart into an equivalent `TableBlock` with identical row indices so Chart ↔ Table switching preserves selection.
-    func asTableBlock() -> TableBlock {
+    func asTableBlock(rawNumbers: Bool = false) -> TableBlock {
         var cols = ["Label"]
         if series.count <= 1 {
             let vCol = series.first.flatMap { $0.name.isEmpty ? nil : $0.name } ?? "Value"
             cols.append(meta.unit.map { $0.isEmpty ? vCol : "\(vCol) (\($0))" } ?? vCol)
         } else {
-            cols.append(contentsOf: series.enumerated().map { i, s in s.name.isEmpty ? "Series \(i + 1)" : s.name })
+            cols.append(contentsOf: series.enumerated().map { i, s in
+                let base = s.name.isEmpty ? "Series \(i + 1)" : s.name
+                if rawNumbers, let u = meta.unit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                    return "\(base) (\(u))"
+                }
+                return base
+            })
         }
         let hasEv = evidence.contains { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let hasInf = inferredCauses.contains { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -326,7 +336,11 @@ struct ChartBlock: Codable, Equatable, Sendable {
             } else {
                 for s in series {
                     let v = j < s.values.count ? s.values[j] : nil
-                    r.append(v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown")
+                    if rawNumbers {
+                        r.append(v.map(formatRawChartNumber) ?? "Unknown")
+                    } else {
+                        r.append(v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown")
+                    }
                 }
             }
             if hasEv { r.append(observedEvidence(at: j) ?? "—") }
@@ -337,15 +351,15 @@ struct ChartBlock: Codable, Equatable, Sendable {
     }
 
     func markdownExport() -> String {
-        var lines = [asTableBlock().markdownExport()]
+        var lines = [asTableBlock(rawNumbers: true).markdownExport()]
         if series.count == 1 {
             lines.append("")
-            lines.append("_" + stats().summaryText(labels: labels, unit: meta.unit) + "_")
+            lines.append("_" + stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar") + "_")
         }
         return lines.joined(separator: "\n")
     }
 
-    func csvExport() -> String { asTableBlock().csvExport() }
+    func csvExport() -> String { asTableBlock(rawNumbers: true).csvExport() }
 
     func stageChartDict() -> [String: Any] {
         var o: [String: Any] = [
@@ -381,23 +395,34 @@ struct ChartBlock: Codable, Equatable, Sendable {
         return o
     }
 
-    func followUpContext(labelIndex: Int, fallbackHost: String? = nil) -> VisualContext? {
+    func followUpContext(labelIndex: Int, fallbackHost: String? = nil, sourceId: String? = nil) -> VisualContext? {
         guard labels.indices.contains(labelIndex) else { return nil }
         let lbl = labels[labelIndex]
-        let vals = series.map { s -> String in
+        let unitSuffix = meta.unit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawVals = series.map { s -> String in
+            let v = labelIndex < s.values.count ? s.values[labelIndex] : nil
+            let formatted = v.map { raw in
+                let num = formatRawChartNumber(raw)
+                if unitSuffix.isEmpty { return num }
+                return unitSuffix == "%" ? "\(num)%" : "\(num) \(unitSuffix)"
+            } ?? "Unknown"
+            return s.name.isEmpty ? formatted : "\(s.name): \(formatted)"
+        }.joined(separator: ", ")
+        let displayVals = series.map { s -> String in
             let v = labelIndex < s.values.count ? s.values[labelIndex] : nil
             let formatted = v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown"
             return s.name.isEmpty ? formatted : "\(s.name): \(formatted)"
         }.joined(separator: ", ")
         var lines = [String]()
         if let title = meta.title, !title.isEmpty { lines.append("From chart: \(title)") }
-        lines.append("Selected point: \(lbl) — \(vals)")
+        lines.append("Selected point: \(lbl) — \(rawVals)")
         if let ev = observedEvidence(at: labelIndex) { lines.append("Observed: \(ev)") }
         if let inf = inferredCause(at: labelIndex) { lines.append("Inferred cause: \(inf)") }
         let resolvedHost = meta.host ?? fallbackHost
+        let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
-            id: "chart-\(meta.title ?? "")-\(labelIndex)-\(lbl)",
-            label: "\(lbl) · \(vals)",
+            id: "\(srcPrefix)chart-\(meta.title ?? "")-\(labelIndex)-\(lbl)-\(resolvedHost ?? "")",
+            label: "\(lbl) · \(displayVals)",
             kind: "point",
             summary: lines.joined(separator: "\n"),
             host: resolvedHost,
@@ -465,10 +490,13 @@ struct TimelineBlock: Codable, Equatable, Sendable {
         ]
         if let sub = meta.subtitle, !sub.isEmpty { o["eyebrow"] = sub }
         if let note = meta.note, !note.isEmpty { o["note"] = note }
+        if let src = meta.source, !src.isEmpty { o["source"] = src }
+        if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
+        if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
         return o
     }
 
-    func followUpContext(itemIndex: Int, fallbackHost: String? = nil) -> VisualContext? {
+    func followUpContext(itemIndex: Int, fallbackHost: String? = nil, sourceId: String? = nil) -> VisualContext? {
         guard items.indices.contains(itemIndex) else { return nil }
         let it = items[itemIndex]
         let dur = it.durationLabel ?? it.durationMinutes.map(formatDurationMinutes)
@@ -478,12 +506,14 @@ struct TimelineBlock: Codable, Equatable, Sendable {
         if !it.detail.isEmpty { lines.append("Detail: \(it.detail)") }
         if !it.events.isEmpty { lines.append("Bounding events: " + it.events.joined(separator: " → ")) }
         let chip = [it.label, dur].compactMap { $0 }.joined(separator: " · ")
+        let resolvedHost = meta.host ?? fallbackHost
+        let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
-            id: "timeline-\(meta.title ?? "")-\(itemIndex)-\(it.label)",
+            id: "\(srcPrefix)timeline-\(meta.title ?? "")-\(itemIndex)-\(it.label)-\(resolvedHost ?? "")",
             label: chip,
             kind: "phase",
             summary: lines.joined(separator: "\n"),
-            host: meta.host ?? fallbackHost,
+            host: resolvedHost,
             workspace: nil,
             observedAt: meta.observedAt
         )
@@ -547,7 +577,7 @@ struct CardBlock: Codable, Equatable, Sendable {
         return o
     }
 
-    func followUpContext(itemIndex: Int?, fallbackHost: String? = nil) -> VisualContext {
+    func followUpContext(itemIndex: Int?, fallbackHost: String? = nil, sourceId: String? = nil) -> VisualContext {
         let picked = itemIndex.flatMap { items.indices.contains($0) ? items[$0] : nil }
         let label = picked?.label ?? meta.title ?? kind
         var lines = [String]()
@@ -557,12 +587,14 @@ struct CardBlock: Codable, Equatable, Sendable {
         } else {
             lines.append(outlineText())
         }
+        let resolvedHost = meta.host ?? fallbackHost
+        let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
-            id: "card-\(kind)-\(meta.title ?? "")-\(itemIndex ?? -1)-\(label)",
+            id: "\(srcPrefix)card-\(kind)-\(meta.title ?? "")-\(itemIndex ?? -1)-\(label)-\(resolvedHost ?? "")",
             label: label,
             kind: "item",
             summary: lines.joined(separator: "\n"),
-            host: meta.host ?? fallbackHost,
+            host: resolvedHost,
             workspace: nil,
             observedAt: meta.observedAt
         )
@@ -653,11 +685,13 @@ struct VisualContext: Identifiable, Equatable, Codable, Sendable {
     var workspace: String? = nil
     var observedAt: Date? = nil
 
-    static func forExcerpt(_ text: String, host: String? = nil, observedAt: Date? = nil) -> VisualContext {
+    static func forExcerpt(_ text: String, host: String? = nil, observedAt: Date? = nil, sourceId: String? = nil) -> VisualContext {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let short = trimmed.count > 42 ? String(trimmed.prefix(41)) + "…" : trimmed
+        let hash = stableFNV64Hex(trimmed)
+        let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
-            id: "excerpt-\(short)-\(host ?? "")",
+            id: "\(srcPrefix)excerpt-\(hash)-\(host ?? "")",
             label: "“\(short)”",
             kind: "excerpt",
             summary: "Quoted excerpt from reply:\n\(trimmed)",
@@ -684,89 +718,158 @@ struct VisualContext: Identifiable, Equatable, Codable, Sendable {
 
 // MARK: - Formatting, Parsing & Comparison Helpers
 
+private func stableFNV64Hex(_ s: String) -> String {
+    var h: UInt64 = 14_695_981_039_346_656_037
+    for b in s.utf8 {
+        h ^= UInt64(b)
+        h &*= 1_099_511_628_211
+    }
+    return String(h, radix: 16)
+}
+
+func formatRawChartNumber(_ v: Double) -> String {
+    guard v.isFinite else { return "Unknown" }
+    let clean = v == 0 ? 0.0 : v  // normalize -0.0 without zeroing small non-zero values
+    if clean.rounded() == clean && abs(clean) < 1e15 {
+        return String(Int64(clean))
+    }
+    return String(clean)
+}
+
 func formatChartNumber(_ v: Double, unit: String? = nil) -> String {
-    let clean = abs(v) < 0.05 ? 0.0 : v  // never "-0"
+    guard v.isFinite else { return "Unknown" }
+    let clean = v == 0 ? 0.0 : v  // never "-0", preserve small non-zero measurements like 0.04
     let num: String
     if clean.rounded() == clean && abs(clean) < 10_000 {
-        num = String(Int(clean))
+        num = String(Int64(clean))
     } else if abs(clean) >= 1_000_000 {
         num = String(format: "%.1fM", clean / 1_000_000)
     } else if abs(clean) >= 10_000 {
         num = String(format: "%.1fk", clean / 1_000)
+    } else if abs(clean) > 0 && abs(clean) < 0.1 {
+        let s = String(format: "%.3f", clean)
+        var trimmed = s
+        while trimmed.hasSuffix("0") { trimmed.removeLast() }
+        if trimmed.hasSuffix(".") { trimmed.removeLast() }
+        num = trimmed
     } else {
-        num = String(format: "%.1f", clean).replacingOccurrences(of: ".0", with: "")
+        let s = String(format: "%.1f", clean)
+        num = s.hasSuffix(".0") ? String(s.dropLast(2)) : s
     }
     guard let u = unit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { return num }
     return u == "%" ? "\(num)%" : "\(num) \(u)"
 }
 
 func formatDurationMinutes(_ minutes: Double) -> String {
+    guard minutes.isFinite else { return "—" }
+    if minutes <= 0 { return "0s" }
     if minutes < 1 {
-        let secs = max(1, Int((minutes * 60).rounded()))
-        return "\(secs)s"
+        let secs = Int((minutes * 60).rounded())
+        return "\(max(0, secs))s"
     }
-    let rounded = Int(minutes.rounded())
+    if minutes > 1e8 { return ">100M m" }
+    let rounded = Int64(minutes.rounded())
     if rounded < 60 { return "\(rounded)m" }
     let h = rounded / 60, m = rounded % 60
     return m == 0 ? "\(h)h" : "\(h)h \(m)m"
 }
 
 func csvEscape(_ raw: String) -> String {
-    let s = raw.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ")
-    if s.contains(",") || s.contains("\"") {
+    var s = raw
+    // Neutralize spreadsheet formula prefixes while preserving plain negative/positive numbers.
+    if let first = s.first {
+        let isFormulaPrefix = (first == "=" || first == "@" || first == "\t" || first == "\r")
+            || ((first == "+" || first == "-") && Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+        if isFormulaPrefix { s = "'" + s }
+    }
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
         return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
     return s
 }
 
-/// Parses human age/duration strings ("45s", "12m", "2h 15m", "3d", "47 min", "just now") to seconds for sorting.
+/// Linear-time parser for human age/duration strings ("45s", "12m", "2h 15m", "3d", "47 min", "just now") to seconds.
 func parseDurationSeconds(_ raw: String) -> Double? {
     let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if t.isEmpty || t == "—" || t == "-" || t == "unknown" || t == "n/a" { return nil }
+    if t.isEmpty || t.count > 64 || t == "—" || t == "-" || t == "unknown" || t == "n/a" { return nil }
     if t == "now" || t == "just now" { return 0 }
-    let pattern = #"(\d+(?:\.\d+)?)\s*(w|wk|wks|week|weeks|d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)\b"#
-    guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
-    let ns = t as NSString
-    let matches = re.matches(in: t, range: NSRange(location: 0, length: ns.length))
-    guard !matches.isEmpty else { return nil }
-    // Ensure the whole token is composed of duration parts (+ optional "ago" / whitespace)
-    let stripped = re.stringByReplacingMatches(in: t, range: NSRange(location: 0, length: ns.length), withTemplate: "")
-        .replacingOccurrences(of: "ago", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
-    guard stripped.isEmpty else { return nil }
-    var total = 0.0
-    for m in matches {
-        guard let v = Double(ns.substring(with: m.range(at: 1))) else { continue }
-        let u = ns.substring(with: m.range(at: 2))
-        if u.hasPrefix("w") { total += v * 604_800 }
-        else if u.hasPrefix("d") { total += v * 86_400 }
-        else if u.hasPrefix("h") { total += v * 3_600 }
-        else if u.hasPrefix("m") { total += v * 60 }
-        else if u.hasPrefix("s") { total += v }
+    let chars = Array(t)
+    var i = 0, total = 0.0, matched = 0
+    while i < chars.count {
+        while i < chars.count && (chars[i].isWhitespace || chars[i] == ",") { i += 1 }
+        if i >= chars.count { break }
+        // Optional trailing "ago"
+        if matched > 0, i + 3 <= chars.count, String(chars[i..<(i + 3)]) == "ago" {
+            i += 3
+            while i < chars.count && chars[i].isWhitespace { i += 1 }
+            return i == chars.count ? total : nil
+        }
+        // Parse number: digits with optional single decimal point
+        let numStart = i
+        var seenDot = false
+        while i < chars.count {
+            let c = chars[i]
+            if c.isASCII && c.isNumber { i += 1 }
+            else if c == "." && !seenDot { seenDot = true; i += 1 }
+            else { break }
+        }
+        guard i > numStart, let val = Double(String(chars[numStart..<i])), val.isFinite else { return nil }
+        while i < chars.count && chars[i].isWhitespace { i += 1 }
+        // Parse unit word
+        let unitStart = i
+        while i < chars.count && chars[i].isASCII && chars[i].isLetter { i += 1 }
+        guard i > unitStart else { return nil }
+        let u = String(chars[unitStart..<i])
+        switch u {
+        case "w", "wk", "wks", "week", "weeks": total += val * 604_800
+        case "d", "day", "days": total += val * 86_400
+        case "h", "hr", "hrs", "hour", "hours": total += val * 3_600
+        case "m", "min", "mins", "minute", "minutes": total += val * 60
+        case "s", "sec", "secs", "second", "seconds": total += val
+        default: return nil
+        }
+        matched += 1
     }
-    return total
+    return matched > 0 ? total : nil
+}
+
+private struct TableSortKey {
+    let raw: String
+    let isEmpty: Bool
+    let dur: Double?
+    let num: Double?
+
+    init(_ raw: String) {
+        self.raw = raw
+        self.isEmpty = raw.isEmpty || raw == "—" || raw.lowercased() == "unknown"
+        if isEmpty {
+            self.dur = nil; self.num = nil
+        } else {
+            self.dur = parseDurationSeconds(raw)
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: ",", with: "")
+                .replacingOccurrences(of: "%", with: "")
+                .replacingOccurrences(of: "$", with: "")
+            self.num = Double(cleaned)
+        }
+    }
+
+    func compare(to other: TableSortKey) -> ComparisonResult {
+        if isEmpty && other.isEmpty { return .orderedSame }
+        if isEmpty { return .orderedDescending }
+        if other.isEmpty { return .orderedAscending }
+        if let da = dur, let db = other.dur {
+            return da == db ? .orderedSame : (da < db ? .orderedAscending : .orderedDescending)
+        }
+        if let na = num, let nb = other.num {
+            return na == nb ? .orderedSame : (na < nb ? .orderedAscending : .orderedDescending)
+        }
+        return raw.localizedStandardCompare(other.raw)
+    }
 }
 
 func compareTableValues(_ a: String, _ b: String) -> ComparisonResult {
-    let aEmpty = a.isEmpty || a == "—" || a.lowercased() == "unknown"
-    let bEmpty = b.isEmpty || b == "—" || b.lowercased() == "unknown"
-    if aEmpty && bEmpty { return .orderedSame }
-    if aEmpty { return .orderedDescending }
-    if bEmpty { return .orderedAscending }
-    if let da = parseDurationSeconds(a), let db = parseDurationSeconds(b) {
-        return da == db ? .orderedSame : (da < db ? .orderedAscending : .orderedDescending)
-    }
-    let cleanNum = { (s: String) -> Double? in
-        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: "")
-            .replacingOccurrences(of: "%", with: "")
-            .replacingOccurrences(of: "$", with: "")
-        return Double(t)
-    }
-    if let na = cleanNum(a), let nb = cleanNum(b) {
-        return na == nb ? .orderedSame : (na < nb ? .orderedAscending : .orderedDescending)
-    }
-    return a.localizedStandardCompare(b)
+    TableSortKey(a).compare(to: TableSortKey(b))
 }
 
 /// Splits a Markdown pipe table row into trimmed cells, preserving escaped `\|` and pipes inside backticks.
@@ -811,20 +914,21 @@ private func isPipeRow(_ line: String) -> Bool {
     return t.hasPrefix("|") && t.dropFirst().contains("|")
 }
 
+private let badStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\b0\s)(?<!\bzero\s)(?<!\bnot\s)\b(crashed|ci\s+failed|failed|conflicts?)\b"#, options: [.caseInsensitive])
+private let needsStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\bnot\s)\b(needs\s+you|needs\s+me|your\s+move|waiting\s+on\s+you|decision|blocked)\b"#, options: [.caseInsensitive])
+private let nowStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)\b(working|running|in\s+progress)\b"#, options: [.caseInsensitive])
+private let okStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<!\bun)\b(merged|passed|approved|done|ready)\b"#, options: [.caseInsensitive])
+
+private func matchesStatus(_ re: NSRegularExpression, in text: String) -> Bool {
+    re.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+}
+
 private func inferRowTone(cells: [String]) -> String {
     let joined = cells.map { unmark($0).lowercased() }.joined(separator: " ")
-    if joined.contains("crashed") || joined.contains("ci failed") || joined.contains("failed") || joined.contains("conflict") {
-        return "bad"
-    }
-    if joined.contains("needs you") || joined.contains("needs me") || joined.contains("your move") || joined.contains("decision") || joined.contains("blocked") {
-        return "needs"
-    }
-    if joined.contains("working") || joined.contains("running") || joined.contains("in progress") {
-        return "now"
-    }
-    if joined.contains("merged") || joined.contains("passed") || joined.contains("approved") || joined.contains("done") || joined.contains("ready") {
-        return "ok"
-    }
+    if matchesStatus(badStatusRe, in: joined) { return "bad" }
+    if matchesStatus(needsStatusRe, in: joined) { return "needs" }
+    if matchesStatus(nowStatusRe, in: joined) { return "now" }
+    if matchesStatus(okStatusRe, in: joined) { return "ok" }
     return ""
 }
 
@@ -877,12 +981,16 @@ func stripMarkersPreservingStage(_ raw: String) -> String {
 /// Parses a Chief reply (finished or streaming) into an ordered sequence of inline blocks:
 /// prose, fenced code, Markdown pipe tables, and `stage` visuals (tables, charts, timelines, cards, fallbacks).
 func parseReplyBlocks(_ raw: String, streaming: Bool = false, host: String? = nil, observedAt: Date? = nil) -> [ReplyBlock] {
+    var seq = 0
+    return parseReplyBlocksInto(raw, streaming: streaming, host: host, observedAt: observedAt, seq: &seq)
+}
+
+private func parseReplyBlocksInto(_ raw: String, streaming: Bool, host: String?, observedAt: Date?, seq: inout Int) -> [ReplyBlock] {
     let cleaned = stripMarkersPreservingStage(raw)
     guard !cleaned.isEmpty else { return [] }
     let lines = cleaned.components(separatedBy: "\n")
     var out = [ReplyBlock]()
     var proseLines = [String]()
-    var seq = 0
 
     func nextId(_ kind: String) -> String { seq += 1; return "\(kind)-\(seq)" }
     func flushProse() {
@@ -897,20 +1005,42 @@ func parseReplyBlocks(_ raw: String, streaming: Bool = false, host: String? = ni
         let ns = line as NSString
         let full = NSRange(location: 0, length: ns.length)
 
-        // 1. ```stage fenced block
+        // 1. ```stage fenced block (supports multi-line, closing fence on JSON line, and one-line ```stage {...}```)
         if let m = stageOpenFenceRe.firstMatch(in: line, range: full) {
-            flushProse()
             let fenceLen = m.range(at: 1).length
-            let tailLabel = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            let closeTok = String(repeating: "`", count: fenceLen)
+            let tailRaw = ns.substring(with: m.range(at: 2))
+            let tailTrim = tailRaw.trimmingCharacters(in: .whitespaces)
+            // Ignore inline prose mentions like "```stage```" with no body
+            if tailTrim == closeTok {
+                proseLines.append(line)
+                i += 1
+                continue
+            }
+            flushProse()
             var bodyLines = [String]()
-            if !tailLabel.isEmpty { bodyLines.append(tailLabel) }
-            var j = i + 1
+            var j = i
             var closed = false
-            while j < lines.count {
-                let jt = lines[j].trimmingCharacters(in: .whitespaces)
-                if jt.count >= fenceLen && jt.allSatisfy({ $0 == "`" }) { closed = true; break }
-                bodyLines.append(lines[j])
-                j += 1
+            // One-line ```stage {...}```
+            if !tailTrim.isEmpty, tailTrim.hasSuffix(closeTok) {
+                let inner = String(tailTrim.dropLast(closeTok.count)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty { bodyLines.append(inner) }
+                closed = true
+            } else {
+                if !tailTrim.isEmpty { bodyLines.append(tailTrim) }
+                j = i + 1
+                while j < lines.count {
+                    let jt = lines[j].trimmingCharacters(in: .whitespaces)
+                    if jt.count >= fenceLen && jt.allSatisfy({ $0 == "`" }) { closed = true; break }
+                    if jt.hasSuffix(closeTok) {
+                        let before = String(jt.dropLast(closeTok.count)).trimmingCharacters(in: .whitespaces)
+                        if !before.isEmpty { bodyLines.append(before) }
+                        closed = true
+                        break
+                    }
+                    bodyLines.append(lines[j])
+                    j += 1
+                }
             }
             let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !closed && streaming {
@@ -918,7 +1048,7 @@ func parseReplyBlocks(_ raw: String, streaming: Bool = false, host: String? = ni
                 break
             }
             if !body.isEmpty {
-                out.append(contentsOf: parseStageVisualBlock(body, closed: closed, host: host, observedAt: observedAt, nextId: nextId))
+                out.append(contentsOf: parseStageVisualBlock(body, closed: closed, host: host, observedAt: observedAt, seq: &seq))
             }
             i = closed ? j + 1 : lines.count
             continue
@@ -959,16 +1089,19 @@ func parseReplyBlocks(_ raw: String, streaming: Bool = false, host: String? = ni
                 out.append(.streamingPlaceholder(id: nextId("pending"), label: "Formatting table…"))
                 break
             }
-            flushProse()
             let headers = splitPipeRow(lines[i])
             let rawRows = lines[(i + 2)..<j].map(splitPipeRow)
             // Drop trailing incomplete row while streaming if it has fewer cells than header and is the last line.
             let rows = (streaming && j == lines.count && rawRows.last.map { $0.count < headers.count } == true)
                 ? Array(rawRows.dropLast()) : rawRows
             if !rows.isEmpty {
+                flushProse()
                 let tones = rows.map { inferRowTone(cells: $0) }
                 let meta = ReplyVisualMeta(observedAt: observedAt, host: host)
                 out.append(.table(id: nextId("table"), block: TableBlock(columns: headers, rows: rows, tones: tones, meta: meta)))
+            } else {
+                // Header-only table with no data rows: keep raw lines as prose rather than silently dropping them.
+                proseLines.append(contentsOf: lines[i..<j])
             }
             i = j
             continue
@@ -1029,7 +1162,8 @@ private func parseOptionalDouble(_ v: Any?) -> Double? {
     return nil
 }
 
-private func parseStageVisualBlock(_ body: String, closed: Bool, host: String?, observedAt: Date?, nextId: (String) -> String) -> [ReplyBlock] {
+private func parseStageVisualBlock(_ body: String, closed: Bool, host: String?, observedAt: Date?, seq: inout Int) -> [ReplyBlock] {
+    func nextId(_ kind: String) -> String { seq += 1; return "\(kind)-\(seq)" }
     if !closed {
         let fb = fallbackSpec(body)
         let title = fb["title"] as? String ?? "Interrupted visual"
@@ -1092,8 +1226,8 @@ private func parseStageVisualBlock(_ body: String, closed: Bool, host: String?, 
         ))]
     }
 
-    // Plain markdown inside ```stage: parse inline blocks directly so tables/lists/prose render naturally.
-    return parseReplyBlocks(body, streaming: false, host: host, observedAt: observedAt)
+    // Plain markdown inside ```stage: parse inline blocks directly with shared seq so SwiftUI IDs stay unique.
+    return parseReplyBlocksInto(body, streaming: false, host: host, observedAt: observedAt, seq: &seq)
 }
 
 private func parseChartBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta) -> ChartBlock? {
@@ -1102,19 +1236,28 @@ private func parseChartBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta)
     let rawLabels = (o["labels"] as? [Any] ?? []).map { cardText($0) }
     let cap = kind == "line" ? 288 : 40
     let labels = Array(rawLabels.prefix(cap))
-    let rawSeries = (o["series"] as? [[String: Any]] ?? []).prefix(8)
-    let series: [ChartSeries] = rawSeries.map { s in
+    let allSeries = o["series"] as? [[String: Any]] ?? []
+    let seriesCap = 16
+    let series: [ChartSeries] = allSeries.prefix(seriesCap).map { s in
         let rawVals = s["values"] as? [Any] ?? []
         let vals: [Double?] = labels.indices.map { j in j < rawVals.count ? parseOptionalDouble(rawVals[j]) : nil }
         return ChartSeries(name: cardText(s["name"]), values: vals, color: s["color"] as? String)
     }
     guard !labels.isEmpty && !series.isEmpty else { return nil }
     var meta = baseMeta
+    var truncNotes = [String]()
     if rawLabels.count > cap {
         meta.partial = true
-        meta.partialNote = meta.partialNote ?? "Showing \(labels.count) of \(rawLabels.count) points"
+        truncNotes.append("Showing \(labels.count) of \(rawLabels.count) points")
     }
-    let pins: [ChartPin] = (o["pins"] as? [[String: Any]] ?? []).prefix(8).compactMap { p in
+    if allSeries.count > seriesCap {
+        meta.partial = true
+        truncNotes.append("showing \(series.count) of \(allSeries.count) series")
+    }
+    if !truncNotes.isEmpty && meta.partialNote == nil {
+        meta.partialNote = truncNotes.joined(separator: " · ")
+    }
+    let pins: [ChartPin] = (o["pins"] as? [[String: Any]] ?? []).prefix(16).compactMap { p in
         guard let idx = (p["index"] as? NSNumber)?.intValue, labels.indices.contains(idx) else { return nil }
         return ChartPin(index: idx, label: cardText(p["label"]), at: (p["at"] as? String), detail: (p["detail"] as? String))
     }
@@ -1149,27 +1292,35 @@ private func parseChartBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta)
 
 private func parseTableBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta) -> TableBlock? {
     guard let rawRows = o["rows"] as? [[Any]], !rawRows.isEmpty else { return nil }
-    let cap = 50
+    let cap = 500
     let cols = (o["columns"] as? [Any] ?? []).map { cardText($0) }
-    let rows = rawRows.prefix(cap).map { r in r.map { cardText($0) } }.filter { !$0.isEmpty }
-    guard !rows.isEmpty else { return nil }
-    let rawTones = o["tones"] as? [Any] ?? []
-    let tones = rows.indices.map { i -> String in
-        let t = (i < rawTones.count ? rawTones[i] as? String : nil) ?? ""
-        return ["needs", "bad", "now", "ok"].contains(t) ? t : inferRowTone(cells: rows[i])
+    // Preserve original indices when filtering out empty rows so tones/details/workspaces/hosts stay aligned.
+    let kept: [(origIdx: Int, cells: [String])] = rawRows.prefix(cap).enumerated().compactMap { idx, r in
+        let mapped = r.map { cardText($0) }
+        return mapped.isEmpty ? nil : (idx, mapped)
+    }
+    guard !kept.isEmpty else { return nil }
+    let rows = kept.map(\.cells)
+    let rawTones = o["tones"] as? [Any]
+    let tones = kept.map { entry -> String in
+        if let rawTones, entry.origIdx < rawTones.count {
+            let t = rawTones[entry.origIdx] as? String ?? ""
+            return ["needs", "bad", "now", "ok"].contains(t) ? t : ""  // respect explicit neutral ""
+        }
+        return inferRowTone(cells: entry.cells)
     }
     let rawDetails = (o["details"] ?? o["blockers"]) as? [Any] ?? []
-    let details = rows.indices.map { i in i < rawDetails.count ? cardText(rawDetails[i]) : "" }
+    let details = kept.map { entry in entry.origIdx < rawDetails.count ? cardText(rawDetails[entry.origIdx]) : "" }
     let rawWs = o["workspaces"] as? [Any] ?? []
-    let workspaces: [String?] = rows.indices.map { i in
-        guard i < rawWs.count, !(rawWs[i] is NSNull) else { return nil }
-        let s = cardText(rawWs[i])
+    let workspaces: [String?] = kept.map { entry in
+        guard entry.origIdx < rawWs.count, !(rawWs[entry.origIdx] is NSNull) else { return nil }
+        let s = cardText(rawWs[entry.origIdx])
         return s.isEmpty ? nil : s
     }
     let rawHosts = o["hosts"] as? [Any] ?? []
-    let hosts: [String?] = rows.indices.map { i in
-        guard i < rawHosts.count, !(rawHosts[i] is NSNull) else { return nil }
-        let s = cardText(rawHosts[i])
+    let hosts: [String?] = kept.map { entry in
+        guard entry.origIdx < rawHosts.count, !(rawHosts[entry.origIdx] is NSNull) else { return nil }
+        let s = cardText(rawHosts[entry.origIdx])
         return s.isEmpty ? nil : s
     }
     var meta = baseMeta
@@ -1180,25 +1331,31 @@ private func parseTableBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta)
     return TableBlock(columns: cols, rows: rows, tones: tones, details: details, workspaces: workspaces, hosts: hosts, meta: meta)
 }
 
-private func parseTimelineBlock(_ o: [String: Any], meta: ReplyVisualMeta) -> TimelineBlock? {
+private func parseTimelineBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta) -> TimelineBlock? {
     guard let rawItems = o["items"] as? [[String: Any]], !rawItems.isEmpty else { return nil }
-    let items: [TimelineEntry] = rawItems.prefix(16).compactMap { it in
+    let cap = 64
+    let items: [TimelineEntry] = rawItems.prefix(cap).compactMap { it in
         let label = cardText(it["label"])
         guard !label.isEmpty else { return nil }
         let at = cardText(it["at"])
         let detail = cardText(it["detail"])
         let rawTone = it["tone"] as? String ?? ""
         let tone = ["needs", "bad", "now", "ok"].contains(rawTone) ? rawTone : ""
+        // Only parse explicit duration fields — never fabricate durations from relative `at` timestamps like "2h ago".
         let durMin: Double? = parseOptionalDouble(it["duration_min"] ?? it["minutes"])
             ?? parseOptionalDouble(it["duration"])
             ?? (parseOptionalDouble(it["duration_sec"] ?? it["seconds"]).map { $0 / 60.0 })
             ?? (it["duration"] as? String).flatMap { parseDurationSeconds($0).map { $0 / 60.0 } }
-            ?? parseDurationSeconds(at).map { $0 / 60.0 }
         let durLabel = (it["duration"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? durMin.map(formatDurationMinutes)
         let events = (it["events"] as? [Any] ?? []).map { cardText($0) }.filter { !$0.isEmpty }
         return TimelineEntry(at: at, label: label, detail: detail, tone: tone, durationMinutes: durMin, durationLabel: durLabel, events: events)
     }
     guard !items.isEmpty else { return nil }
+    var meta = baseMeta
+    if rawItems.count > cap {
+        meta.partial = true
+        meta.partialNote = meta.partialNote ?? "Showing \(items.count) of \(rawItems.count) items"
+    }
     let totalLabel = (o["total_duration"] ?? o["total"]) as? String
     return TimelineBlock(items: items, totalDurationLabel: totalLabel, meta: meta)
 }

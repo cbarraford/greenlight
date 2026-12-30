@@ -288,10 +288,10 @@ struct RunCard: View, Looked {
     }
     /// The reply as it streams, with the look's cursor. Renders completed inline tables/charts/code cleanly without raw flicker (#1308).
     @ViewBuilder var liveText: some View {
-        let blocks = parseReplyBlocks(r.live, streaming: true, host: r.runHost, observedAt: r.start)
+        let blocks = parseReplyBlocks(r.live, streaming: true, host: nil, observedAt: nil)
         let hasStructured = blocks.contains(where: \.isStructured)
         if hasStructured {
-            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: r.start, failed: false, streaming: true)
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: nil, observedAt: nil, failed: false, streaming: true, messageId: "live")
             if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
         } else {
             let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
@@ -363,14 +363,18 @@ struct MsgView: View, Looked {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
             let answer = dotAnswer(said, count: mono ? nil : m.count)
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
-            let blocks = resolvedTurnBlocks(splitQuestion: splitQuestion)
-            if blocks.contains(where: \.isVisual) {
-                ReplyBlocksView(blocks: blocks, c: c, host: m.host ?? c.chatHost, observedAt: m.start, failed: m.failed)
+            let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
+            if blocks.contains(where: \.isVisual) || (!blocks.isEmpty && answer.prose.isEmpty) {
+                ReplyBlocksView(blocks: blocks, c: c, host: m.host, observedAt: nil, failed: m.failed, messageId: m.id.uuidString)
             } else if !answer.prose.isEmpty {
                 MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg)
                     .contextMenu {
                         Button("Ask about this excerpt") {
-                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: m.host ?? c.chatHost, observedAt: m.start))
+                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: m.host, observedAt: nil, sourceId: m.id.uuidString))
+                        }
+                        Button("Copy text") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(unmood(answer.prose), forType: .string)
                         }
                     }
             }
@@ -379,14 +383,22 @@ struct MsgView: View, Looked {
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
     }
 
-    private func resolvedTurnBlocks(splitQuestion: String?) -> [ReplyBlock] {
-        var blocks = m.resolvedBlocks
-        guard let q = splitQuestion, !q.isEmpty, let lastIdx = blocks.indices.last, case .prose(let id, let text) = blocks[lastIdx] else { return blocks }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines) == q.trimmingCharacters(in: .whitespacesAndNewlines) {
-            blocks.removeLast()
-        } else if text.hasSuffix(q) {
-            let trimmed = String(text.dropLast(q.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { blocks.removeLast() } else { blocks[lastIdx] = .prose(id: id, text: trimmed) }
+    static func resolvedTurnBlocks(_ initialBlocks: [ReplyBlock], splitQuestion: String?) -> [ReplyBlock] {
+        var blocks = initialBlocks
+        guard let q = splitQuestion, !q.isEmpty else { return blocks }
+        let qTrim = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !qTrim.isEmpty else { return blocks }
+        for idx in blocks.indices.reversed() {
+            guard case .prose(let id, let text) = blocks[idx] else { continue }
+            let tTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if tTrim == qTrim {
+                blocks.remove(at: idx)
+                break
+            } else if tTrim.hasSuffix(qTrim) {
+                let trimmed = String(tTrim.dropLast(qTrim.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { blocks.remove(at: idx) } else { blocks[idx] = .prose(id: id, text: trimmed) }
+                break
+            }
         }
         return blocks
     }

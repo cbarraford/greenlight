@@ -46,10 +46,12 @@ final class Canvas: ObservableObject {
                 fresh = false
                 restoreIfBlanked()
                 if webLoaded { web.setPagePaused(false) }
-                DispatchQueue.main.async { [weak self] in self?.fit() }  // your place in the transcript stays; refit once shown
+                let scroll = nextFitScrolls
+                DispatchQueue.main.async { [weak self] in self?.fit(scrollToBottom: scroll) }  // your place in the transcript stays; refit once shown
             }
         }
     }
+    private var nextFitScrolls = true
     @Published var fresh = false  // drawn while collapsed: its header says so
     @Published var height: CGFloat = Canvas.preferredHeight ?? Canvas.tallest  // the panel's body: the height you dragged it to, else its content's, up to `tallest`
     static let tallest: CGFloat = 280, shortest: CGFloat = 96, tallestDragged: CGFloat = 720
@@ -82,7 +84,7 @@ final class Canvas: ObservableObject {
         return StageWebViewFactory.make(url: u, nav: n)
     }()
     func draw(_ f: String, _ arg: Any, scrollToBottom: Bool = true) {
-        has = true; last = (f, arg); pending.append((f, [arg])); if collapsed { fresh = true }
+        has = true; last = (f, arg); nextFitScrolls = scrollToBottom; pending.append((f, [arg])); if collapsed { fresh = true }
         if blanked {
             blanked = false
             if webLoaded, let u = page("stage") {
@@ -101,13 +103,13 @@ final class Canvas: ObservableObject {
         guard let payload = block.stageCallPayload() else { return }
         if popout {
             guard let c = core else { return }
-            last = payload
             let p = pop ?? CanvasPopout(onClose: { [weak self] in self?.pop = nil })
             pop = p
             p.show(payload.f, payload.arg, core: c, targets: targets)
             Diag.event("action", ["cmd": "canvas_popout"])
             return
         }
+        nextFitScrolls = false
         if collapsed { collapsed = false }
         draw(payload.f, payload.arg, scrollToBottom: false)
         Diag.event("action", ["cmd": "canvas_expand"])
@@ -151,13 +153,14 @@ final class Canvas: ObservableObject {
             blanked = true
         }
     }
-    private func fit() {
+    private func fit(scrollToBottom: Bool = true) {
         guard !blanked, nav?.ready == true, has, !collapsed else { return }
         if let h = Canvas.preferredHeight { height = h; return }  // you sized it: it stays that size
         let js = "(() => { const s = document.getElementById('s'); if (!s) return 0; if (s.classList.contains('frame')) return 280; const t = s.getBoundingClientRect().top, p = parseFloat(getComputedStyle(s).paddingBottom) || 24; return [...s.children].reduce((a, e) => Math.max(a, e.getBoundingClientRect().bottom - t), 0) + p; })()"
         web.evaluateJavaScript(js) { [weak self] h, _ in  // safety-ok: a constant expression, no data in it
             guard let self, let h = h as? Double, h > 0 else { return }
-            self.height = min(Canvas.tallest, max(Canvas.shortest, CGFloat(h.rounded(.up)))); self.core?.canvasTick += 1
+            self.height = min(Canvas.tallest, max(Canvas.shortest, CGFloat(h.rounded(.up))))
+            if scrollToBottom { self.core?.canvasTick += 1 }
         }
     }
     private func flush() {
@@ -168,7 +171,9 @@ final class Canvas: ObservableObject {
         web.callJS("stage.targets", [targets.update(c.pucks)])  // the workspaces its rows and chips link to (#14)
         web.callJS("stage.refs", [refStatus(c.pucks)])  // the snapshot's MRs as chips: a table's refs say their status
         pending.forEach { web.callJS($0.0, $0.1) }; pending = []
-        fit()
+        let scroll = nextFitScrolls
+        nextFitScrolls = true
+        fit(scrollToBottom: scroll)
     }
     /// Copy Markdown (#14): the latest card as Markdown on the clipboard. False when there's nothing to copy.
     @discardableResult func copyMarkdown() -> Bool {
