@@ -1410,8 +1410,11 @@ def _parse_cli_since(args: list[str]) -> float:
 
 
 if __name__ == "__main__":
-    _diag().install("usage")
     _args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in _args):
+        print((__doc__ or "").strip())
+        sys.exit(0)
+    _diag().install("usage")
     _res = current(
         since=_parse_cli_since(_args),
         force="--force" in _args or "--refresh" in _args,
