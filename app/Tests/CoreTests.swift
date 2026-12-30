@@ -2823,6 +2823,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             emitExit?(255)  // failed launch within minAge must not stay trapped in 15s backoff on screen wake
             wakeApp.handleScreenWake()
             let restartedAfterEarlyExit = spawnCount == countBeforeScreenWake + 3
+            fakeNow = fakeNow.addingTimeInterval(1)
+            let deadProc = spawnedProcs.last
+            deadProc?.terminate()
+            let deadStopped = spin(until: { deadProc?.isRunning == false })
+            wakeApp.handleScreenWake()  // process died before onFinish: liveness check must bypass minAge
+            let restartedAfterDeadProc = deadStopped && spawnCount == countBeforeScreenWake + 4
 
             // Network roam & offline recovery: cancels 15s backoff after exit and restarts immediately; initial/unchanged path is a no-op
             let countBeforeBaseline = spawnCount
@@ -2872,6 +2878,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   && waitsAfterNewStart && flushedAfterReplay == 1 && onlyOpenShown)
             check("core: screen wake coalesces back-to-back wakes and NWPathMonitor restarts remote outbox on recovery and interface roam",
                   restartedAfterGap && coalescedBackToBack && restartedOnClockBackstep && restartedAfterEarlyExit
+                  && restartedAfterDeadProc
                   && ignoredBaseline && ignoredUnchanged && ignoredDown && restartedOnRecovery && restartedOnRoam
                   && expiredBeforeRecovery && heldAfterExpiredRecovery && heldAfterBriefStartRoam
                   && waitsAfterRoamStart && flushedAfterRoamReplay == 1 && onlyOpenNetShown)

@@ -386,6 +386,7 @@ func sshTest() -> Never {
         let restartedLive = ob.restartRemoteOutbox()
         let oldKilled = spin(5, until: { liveProc?.isRunning == false })
         let reconnectedNew = spin(8, until: { ob.outboxReplayed(host) && ob.outboxProc?.isRunning == true && ob.outboxProc?.processIdentifier != livePid })
+        let coalescedLive = !ob.restartRemoteOutbox(minAge: 60)
         if let fh = FileHandle(forWritingAtPath: boxPath) {
             fh.seekToEndOfFile()
             fh.write(Data((#"{"resolve":"ws-roam","why":"merged"}"# + "\n").utf8))
@@ -394,8 +395,8 @@ func sshTest() -> Never {
         let resolvedAfterWake = spin(8, until: { ob.questions.first { $0.key == "ws-roam" }?.answer == "(resolved: merged)" })
         check("ssh outbox: wake/roam restart terminates old SSH tail, bypasses 15s backoff, and replays pings/resolves promptly",
               initialUp && firstPid > 0 && sawDrop && restartedAfterDrop && gotRoamPing && dropElapsed < 10
-              && restartedLive && oldKilled && reconnectedNew && resolvedAfterWake,
-              "up \(initialUp) drop \(sawDrop) afterDrop \(restartedAfterDrop) roam \(gotRoamPing) (\(String(format: "%.2fs", dropElapsed))) live \(restartedLive) killed \(oldKilled) new \(reconnectedNew) resolved \(resolvedAfterWake)")
+              && restartedLive && oldKilled && reconnectedNew && coalescedLive && resolvedAfterWake,
+              "up \(initialUp) drop \(sawDrop) afterDrop \(restartedAfterDrop) roam \(gotRoamPing) (\(String(format: "%.2fs", dropElapsed))) live \(restartedLive) killed \(oldKilled) new \(reconnectedNew) coal \(coalescedLive) resolved \(resolvedAfterWake)")
     }
 
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
