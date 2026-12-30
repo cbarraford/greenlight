@@ -24,7 +24,7 @@ import WidgetKit
         let later = Glance.look([(a, []), (b, nil)], was: first.known, at: t0 + 600)
         #expect(later.glance.words == "1 answer needed")
         #expect(later.glance.asOf == t0)
-        #expect(later.glance.detail?.hasPrefix("Export is waiting, as of ") == true)
+        #expect(later.glance.detail?.hasPrefix("As of ") == true && later.glance.detail?.hasSuffix(". Export is waiting") == true)
         #expect(later.known["b"]?.at == t0)
 
         // and an unpaired host's count goes with it
@@ -49,6 +49,12 @@ import WidgetKit
         #expect(Glance.look([(hosts[0], nil), (hosts[1], nil)], was: quiet.known, at: t0).glance.detail == "No answer from 2 hosts")
         #expect(Glance.unread(was: quiet.known).words == "Can't promise quiet", "locked: what it knew can't be checked")
         #expect(Glance.look([(hosts[0], []), (hosts[1], [])], was: quiet.known, at: t0 + 900).glance.words == "Nothing needs you")
+        #expect(Glance.look([], was: [:], at: t0).glance == Glance(paired: false), "nothing was checked")
+
+        // a question newer than the silent host's last word isn't dated by it
+        let mixed = Glance.look([(hosts[0], [try question("Export", asked: 1_003_600)]), (hosts[1], nil)], was: quiet.known, at: t0 + 7200).glance
+        #expect(mixed.words == "1 answer needed" && mixed.icon == "needs-fill" && mixed.asOf == t0)
+        #expect(mixed.detail?.hasPrefix("As of ") == true && mixed.detail?.hasSuffix(". Export is waiting") == true)
     }
 
     @Test func pairingsThatCannotBeReadAreNotNone() throws {
@@ -67,6 +73,7 @@ import WidgetKit
     @Test func pictures() throws {
         let states = ["asks": Glance(count: 2, about: "Faster sign-in"), "clear": Glance(count: 0, checked: Date(timeIntervalSince1970: 1_800_000_000)),
                       "lost": Glance(count: 0, asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"]), "old": Glance(count: 2, about: "Faster sign-in", asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"]),
+                      "long": Glance(count: 2, about: "Move every customer's saved reports to the new export service without losing their schedules", asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"]),
                       "down": Glance(), "unpaired": Glance(paired: false)]
         let sizes: [(String, WidgetFamily, CGSize)] = [("small", .systemSmall, .init(width: 170, height: 170)), ("lock", .accessoryRectangular, .init(width: 172, height: 76)),
                                                        ("circle", .accessoryCircular, .init(width: 76, height: 76))]

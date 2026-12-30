@@ -27,7 +27,7 @@ struct Glance: Hashable {
                 glance.asOf = min(glance.asOf ?? from, from)
             }
         }
-        if glance.silent.isEmpty { glance.checked = at }
+        if glance.paired, glance.silent.isEmpty { glance.checked = at }
         glance.add(known)
         return (glance, known)
     }
@@ -66,8 +66,10 @@ struct Glance: Hashable {
         if !paired { return "Open Greenlight to start" }
         if count == nil { return "Check that Tailscale is on" }
         if unsure, let first = silent.first { return silent.count == 1 ? "No answer from \(first)" : "No answer from \(silent.count) hosts" }
-        if let asOf, let about, !silent.isEmpty { return "\(about) is waiting, as of \(Self.time(asOf))" }
-        if let asOf { return "As of \(Self.time(asOf))" }
+        if let asOf {  // the time first, so a long goal can't cut it off, and apart: it's the oldest host's, not when this question came
+            let old = "As of \(Self.time(asOf))"
+            return about.flatMap { silent.isEmpty ? nil : "\(old). \($0) is waiting" } ?? old
+        }
         return about.map { "\($0) is waiting" } ?? checked.map { "Checked at \(Self.time($0))" }
     }
     private static func time(_ d: Date) -> String {
