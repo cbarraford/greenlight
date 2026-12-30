@@ -178,6 +178,10 @@ _TEXT_VALUE_FLAGS: frozenset[str] = frozenset({
 })
 
 
+def _valid_port(port_s: str) -> bool:
+    return 1 <= len(port_s) <= 5 and port_s.isascii() and port_s.isdigit() and 1 <= int(port_s) <= 65535
+
+
 def clean_host(raw: Any) -> str:
     """Normalize a forge hostname (`strip`, lowercase, drop scheme/slash); '' if empty or invalid."""
     if not isinstance(raw, str):
@@ -190,18 +194,19 @@ def clean_host(raw: Any) -> str:
         if end <= 1:
             return ""
         addr, rest = h[1:end], h[end + 1 :]
+        if "%" in addr:
+            return ""
         try:
             ipaddress.IPv6Address(addr)
         except ValueError:
             return ""
         if not rest:
             return h
-        port_s = rest[1:]
-        return h if rest.startswith(":") and port_s.isascii() and port_s.isdigit() and 1 <= int(port_s) <= 65535 else ""
+        return h if rest.startswith(":") and _valid_port(rest[1:]) else ""
     name = h
     if ":" in h:
         name, _, port_s = h.partition(":")
-        if not name or not (port_s.isascii() and port_s.isdigit()) or not (1 <= int(port_s) <= 65535):
+        if not name or not _valid_port(port_s):
             return ""
     return h if all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in name.split(".")) else ""
 
@@ -317,12 +322,9 @@ def auth_fix(tool: str, host: Any = None, *, hosts: Sequence[Any] = ()) -> str:
     return f"run {auth_login_cmd(tool, target)}, then ↻"
 
 
-def sso_fix(host: Any = None, *, hosts: Sequence[Any] = ()) -> str:
-    """Human-facing SSO fix for GitHub, naming the failing server(s) when self-hosted."""
-    uniq = sorted({h for raw in hosts if (h := clean_host(raw))})
-    if len(uniq) > 1:
-        return f"complete SSO and run gh auth login --hostname <host> ({', '.join(uniq)}), then ↻"
-    h = clean_host(uniq[0] if len(uniq) == 1 else host) or "github.com"
+def sso_fix(host: Any = None) -> str:
+    """Human-facing SSO fix for GitHub, naming `host` when self-hosted."""
+    h = clean_host(host) or "github.com"
     return f"open {h}/orgs/<your organization>/sso, run {auth_login_cmd('gh', h)}, then ↻"
 
 

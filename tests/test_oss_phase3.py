@@ -444,6 +444,9 @@ def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
     """Auth/SSO failure hints name the configured server host rather than hardcoded gitlab.com / github.com."""
     import greenlight
 
+    for var in ("GH_HOST", "GITLAB_HOST", "GITLAB_URI", "GL_HOST"):
+        monkeypatch.delenv(var, raising=False)
+
     # Direct host on _cmd_error
     gl_err = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth", host="git.example.com")
     assert greenlight.scan_failure(gl_err)["fix"] == "run glab auth login --hostname git.example.com, then ↻"

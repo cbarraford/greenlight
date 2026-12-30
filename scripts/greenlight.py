@@ -2904,12 +2904,7 @@ def _sync_forge_outage_pings(pairs, failed):
                     for _, proj in fpairs if failed.get((forge, proj)) == cls
                 })
                 host = hosts[0] if len(hosts) == 1 else None
-                if cls == "auth":
-                    fix = _forge.auth_fix(tool, hosts=hosts)
-                elif cls == "sso":
-                    fix = _forge.sso_fix(hosts=hosts)
-                else:
-                    fix = _class_fix(cls, tool, host) or "check your connection, then ↻"
+                fix = _forge.auth_fix(tool, hosts=hosts) if cls == "auth" else _class_fix(cls, tool, host) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls}, quiet=how == "quiet")

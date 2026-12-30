@@ -901,7 +901,11 @@ def test_self_hosted_whoami_cmds_and_auth_fixes(monkeypatch):
     assert forge.clean_host("[::1]") == "[::1]"
     assert forge.clean_host("https://[::1]:8443/") == "[::1]:8443"
     assert forge.clean_host("localhost") == "localhost"
-    for bad in ("-evil", "git.example.com; id", "https:", "http:", "host:notaport", "host:0", "host:99999", "host:²", "[::1]:²", "[::1", "a[b]c", "u@" + "git.example.com", "git..example.com"):
+    for bad in (
+        "-evil", "git.example.com; id", "https:", "http:", "host:notaport", "host:0", "host:99999",
+        "host:²", "[::1]:²", "[::1", "a[b]c", "u@" + "git.example.com", "git..example.com",
+        "[fe80::1%zone; id]", "[::1%eth0]", "git.example.com:" + "9" * 5000, "[::1]:" + "9" * 5000,
+    ):
         assert forge.clean_host(bad) == "", bad
 
     assert forge.whoami_cmds({}) == [(["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")]
@@ -943,9 +947,6 @@ def test_self_hosted_whoami_cmds_and_auth_fixes(monkeypatch):
         "open ghe.example.com/orgs/<your organization>/sso, run gh auth login --hostname ghe.example.com, then ↻"
     )
     assert forge.sso_fix("github.com") == "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻"
-    assert forge.sso_fix(hosts=["ghe-b.example.com", "ghe-a.example.com"]) == (
-        "complete SSO and run gh auth login --hostname <host> (ghe-a.example.com, ghe-b.example.com), then ↻"
-    )
 
     cfg = {"forges": {"git.example.com": "gitlab", "corp": "gitlab", "ghcorp": "github"}}
     assert forge.cmd_host(["glab", "api", "--hostname=git.example.com", "user"], "glab") == "git.example.com"
