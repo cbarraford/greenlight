@@ -754,9 +754,17 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
     "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
     "automations_json": "fix automations.json in ~/.greenlight (or $GREENLIGHT_HOME), or move it aside and add your automations again: none run until then",
-    "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
+    "tick_driver": "run python3 scripts/auto.py watch (or python3 scripts/microtick.py watch); or turn on (or add) an automation and run python3 scripts/auto.py install",
     "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
     "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
+    "stale_pids": "run python3 scripts/auto.py tick (or remove dead *.pid files in ~/.greenlight/auto and ~/.greenlight/orchestrator-phase-*.pid)",
+    "ade": "unset GREENLIGHT_ADE (or set GREENLIGHT_ADE=native); live ADE backends are retired — use python3 scripts/greenlight.py import for legacy sources",
+    "ade_config": 'set "ade": "native" or remove "ade" from ~/.greenlight/config.json',
+    "playbook_files": "run python3 scripts/trust.py status <repo> to see which committed .greenlight/ files were rejected (too big, invalid JSON, bad name, or symlink outside the repo) and fix them",
+    "tmux_server": "the greenlight tmux server is running outside launchd (a Force Quit of the app would end its agents): when agents are idle, run tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_fds": "the greenlight tmux server is near its open-file limit: close idle panes/sessions, or when safe restart it under launchd with tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_servers": "multiple or unresponsive tmux servers hold the greenlight socket: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, stop the unresponsive/duplicate server, then run python3 scripts/tmux_server.py ensure",
+    "ios_mac_bridge": "check SSH access to ios.mac_host in ~/.greenlight/config.json with python3 scripts/ios_bridge.py status <mac_host> (or remove ios.mac_host if you don't use the remote Mac bridge)",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
@@ -1024,6 +1032,14 @@ def _doctor_self_update(add):
         add("self_update", None, err=type(e).__name__)
 
 
+def _existing_ancestor(p):
+    """Nearest existing path at or above `p` (resolving relative paths without following a broken leaf symlink)."""
+    cur = Path(os.path.abspath(os.path.expanduser(str(p))))
+    while not os.path.lexists(cur) and cur.parent != cur:
+        cur = cur.parent
+    return cur if os.path.lexists(cur) else None
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -1068,10 +1084,11 @@ def doctor(quick=False):
     aud = aud_raw if isinstance(aud_raw, dict) else {}
     if s1_prov == "local" and aud.get("require_model", True):
         add("system_one", None, state="local")
+    anc = _existing_ancestor(home())
     with contextlib.suppress(OSError):
-        free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
+        free = shutil.disk_usage(anc if anc and anc.exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
-    add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
+    add("home_writable", bool(anc and anc.is_dir() and os.access(anc, os.W_OK | os.X_OK)))
     autos = _doctor_timer(add, cfg_raw.get("self_update"))
     if not quick:
         _doctor_self_update(add)
@@ -1095,14 +1112,14 @@ def _etime_secs(t):
 
 def _doctor_driver(add, autos, now=None, quick=False):
     """What moves work along with nobody at the keyboard, and what can stop it: a tick driver (an automation's timer
-    or `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
+    or `auto.py watch` / `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
     Force Quit of that app ends every agent: tmux_server.py) and --uitest apps left running (each a Dock icon to quit)."""
     now = time.time() if now is None else now
     ps = ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
-    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
+    watch = bool(re.search(r"python[\w.]*\s+(?:-\S+\s+)*\S*(?:microtick|auto)\.py\s+watch(?:\s|$)", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
     timed = any(automation_on(a) for a in autos.values())  # ponytail: any automation
     late, pending = 0, 0
     for f in (home() / "microticks").glob("*.json"):
@@ -1112,7 +1129,7 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 pending += 1
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
-        need_driver = bool(autos) or pending > 0
+        need_driver = timed or pending > 0
         ok_driver: bool | None = True if watch else (False if need_driver else None)
         if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
             beat = home() / "auto" / "last_tick"
