@@ -135,19 +135,20 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // A ping at 04:00 makes no banner, logs why: away, and waits in the queue; an always-interrupt kind still banners
     c.questions = []; c.unread = 0; c.lastBanner = nil
     var mark = diagCount()
-    c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
+    c.asks(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
     check("away: a ping at 04:00 makes no banner, logs why: away, and waits in the queue marked held",
-          c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1 && c.waiting[0].awayHeldAt == at(4) && c.unread == 1)
+          c.lastBanner == nil && diagNotify(since: mark) == ["silent", "away"] && c.waiting.count == 1 && c.waiting[0].awayHeldAt == at(4) && c.unread == 1)
     mark = diagCount()
     c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
     check("away: its repeat logs away (not replaced) and stays one question", c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1)
-    c.ping(#"{"text": "nightly crashed?\nOptions: retry | wait", "key": "@automation-failed", "ping_kind": "automation-failed"}"#)
+    check("away: and it's still held", c.waiting.first?.awayHeldAt == at(4))
+    c.asks(#"{"text": "nightly crashed?\nOptions: retry | wait", "key": "@automation-failed", "ping_kind": "automation-failed"}"#)
     check("away: an always-interrupt kind (crashed automation) still banners at 04:00",
           c.lastBanner?["text"] as? String == "nightly crashed?" && c.lastBanner?["pingKind"] as? String == "automation-failed")
     c.ping(#"{"resolve": "@automation-failed"}"#)
     c.lastBanner = nil; mark = diagCount()
-    c.ping(#"{"text": "CI is down on fix-auth?\nOptions: retry | wait", "key": "@ci-outage", "ws": ["fix-auth"], "ping_kind": "ci-outage"}"#)
-    check("away: a CI outage is held by default at 04:00 (why: away)", c.lastBanner == nil && diagNotify(since: mark) == ["away"])
+    c.asks(#"{"text": "CI is down on fix-auth?\nOptions: retry | wait", "key": "@ci-outage", "ws": ["fix-auth"], "ping_kind": "ci-outage"}"#)
+    check("away: a CI outage is held by default at 04:00 (why: away)", c.lastBanner == nil && diagNotify(since: mark) == ["silent", "away"])
     c.ping(#"{"resolve": "@ci-outage"}"#)
     c.lastBanner = nil
     check("away: nothing is presented while still away", c.flushAwayHeld() == 0 && c.lastBanner == nil)
@@ -165,9 +166,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // Several held: one round-up that opens the main window's Decision Queue; a resolved one isn't counted
     clock = at(5)
-    c.ping(#"{"text": "ws-b: review?\nOptions: ok | no", "key": "ws-b", "ping_kind": "review-verdict"}"#)
-    c.ping(#"{"text": "ws-c: goal?\nOptions: ok | no", "key": "ws-c", "ping_kind": "goal"}"#)
-    c.ping(#"{"text": "ws-d: cleanup?\nOptions: ok | no", "key": "ws-d", "ping_kind": "cleanup"}"#)
+    c.asks(#"{"text": "ws-b: review?\nOptions: ok | no", "key": "ws-b", "ping_kind": "review-verdict"}"#)
+    c.asks(#"{"text": "ws-c: goal?\nOptions: ok | no", "key": "ws-c", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-d: cleanup?\nOptions: ok | no", "key": "ws-d", "ping_kind": "cleanup"}"#)
     c.ping(#"{"resolve": "ws-d", "why": "done"}"#)
     clock = at(8)
     let n = c.flushAwayHeld()
@@ -178,15 +179,15 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // Two round-ups in one morning (two hosts caught up at different times) don't share an id, so neither replaces the other
     let firstID = c.lastBanner?["bannerID"] as? String
     clock = at(5)
-    c.ping(#"{"text": "ws-b2: second?\nOptions: ok | no", "key": "ws-b2", "ping_kind": "goal"}"#)
-    c.ping(#"{"text": "ws-c2: second?\nOptions: ok | no", "key": "ws-c2", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-b2: second?\nOptions: ok | no", "key": "ws-b2", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-c2: second?\nOptions: ok | no", "key": "ws-c2", "ping_kind": "goal"}"#)
     clock = at(8, 5)
     check("away: a second round-up the same morning has its own id",
           c.flushAwayHeld() == 2 && (c.lastBanner?["bannerID"] as? String).map { $0 != firstID && $0.hasPrefix("away-summary:0:") } == true)
 
     // A terminal alert held overnight keeps its own banner and its pane, beside a question in the same flush
     clock = at(5); c.lastBanner = nil
-    c.ping(#"{"text": "ws-t: beside?\nOptions: ok | no", "key": "ws-t", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-t: beside?\nOptions: ok | no", "key": "ws-t", "ping_kind": "goal"}"#)
     let pane: [String: Any] = ["wid": 1, "windowNumber": 7, "pane": 2, "ws": "ws-t"]
     c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pane: pane, pingKind: "agent-finished")
     check("away: a terminal banner at 05:00 is held too", c.lastBanner == nil)
@@ -195,8 +196,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           c.flushAwayHeld() == 2 && diagNotify(since: mark) == ["shown", "shown"] && c.lastBanner?["text"] as? String == "pane done"
           && (c.lastBanner?["pane"] as? [String: Any])?["windowNumber"] as? Int == 7 && !c.questions.contains { $0.awayHeldAt != nil })
     clock = at(5)
-    side.ping(#"{"text": "ws-s1: one?\nOptions: ok | no", "key": "ws-s1", "ping_kind": "goal"}"#)
-    side.ping(#"{"text": "ws-s2: two?\nOptions: ok | no", "key": "ws-s2", "ping_kind": "goal"}"#)
+    side.asks(#"{"text": "ws-s1: one?\nOptions: ok | no", "key": "ws-s1", "ping_kind": "goal"}"#)
+    side.asks(#"{"text": "ws-s2: two?\nOptions: ok | no", "key": "ws-s2", "ping_kind": "goal"}"#)
     clock = at(8)
     check("away: a second window's round-up has its own id (each round-up does: two hosts' don't replace each other) and doesn't open the main window's queue",
           side.flushAwayHeld() == 2 && (side.lastBanner?["bannerID"] as? String)?.hasPrefix("away-summary:-9021:") == true && side.lastBanner?["openQueue"] == nil)
@@ -213,7 +214,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // Adding a kind to Always interrupt lets its held ones go at once
     clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-f: stuck?\nOptions: retry | stop", "key": "ws-f", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-f: stuck?\nOptions: retry | stop", "key": "ws-f", "ping_kind": "agent-stuck"}"#)
     check("away: an agent-stuck ping at 04:00 is held", c.lastBanner == nil)
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds + ["agent-stuck"]
     check("away: adding agent-stuck to Always interrupt shows the held one at once (still 04:00)", c.lastBanner?["text"] as? String == "ws-f: stuck?")
@@ -222,8 +223,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // An answer that didn't send (decisions.answer exit 255 → answerBack) keeps its hold: both held questions come back at 08:00;
     // a retry that lands is never presented; one resolved while its answer was sending stays closed
     clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-fail: keep them?\nOptions: Keep them | Drop", "key": "ws-fail", "ping_kind": "agent-stuck"}"#)
-    c.ping(#"{"text": "ws-ctl: control?\nOptions: ok | no", "key": "ws-ctl", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-fail: keep them?\nOptions: Keep them | Drop", "key": "ws-fail", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-ctl: control?\nOptions: ok | no", "key": "ws-ctl", "ping_kind": "agent-stuck"}"#)
     let fq = c.waiting.first { $0.key == "ws-fail" }
     check("away: the held question to answer was asked", fq?.awayHeldAt == at(4))
     if let fq {
@@ -244,8 +245,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           && (c.lastBanner?["text"] as? String)?.contains("ws-ctl: control?") == true)
     for k in ["ws-fail", "ws-ctl"] { c.ping("{\"resolve\": \"\(k)\"}") }
     clock = at(4).addingTimeInterval(24 * 3600); c.lastBanner = nil
-    c.ping(#"{"text": "ws-retry: retry lands?\nOptions: ok | no", "key": "ws-retry", "ping_kind": "agent-stuck"}"#)
-    c.ping(#"{"text": "ws-gone: resolved meanwhile?\nOptions: ok | no", "key": "ws-gone", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-retry: retry lands?\nOptions: ok | no", "key": "ws-retry", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-gone: resolved meanwhile?\nOptions: ok | no", "key": "ws-gone", "ping_kind": "agent-stuck"}"#)
     var retried = false, closedStays = false
     if let rq = c.waiting.first(where: { $0.key == "ws-retry" }) {
         c.answer(rq, "ok", send: false); c.answerBack(rq, "ok", "failed", "exit 255")
@@ -276,8 +277,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     }
     c.clear(keepQueue: true)
     sshOverride = priorSSHCap
-    c.ping(#"{"text": "ws-cap: still tracked?\nOptions: ok | no", "key": "ws-cap", "ping_kind": "agent-stuck"}"#)
-    c.ping(#"{"text": "ws-cap2: newer?\nOptions: ok | no", "key": "ws-cap2", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-cap: still tracked?\nOptions: ok | no", "key": "ws-cap", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-cap2: newer?\nOptions: ok | no", "key": "ws-cap2", "ping_kind": "agent-stuck"}"#)
     var capStays = false, overlapped = false
     if let cq = c.waiting.first(where: { $0.key == "ws-cap" }) {
         c.answer(cq, "ok", send: false)
@@ -289,11 +290,11 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: with 20 cleared answers recorded, an answer is still tracked with a newer one overlapping (resolved mid-send stays closed)", capStays)
     c.questions.removeAll { $0.text.hasPrefix("cap chat ") || $0.key == "ws-cap2" }
     // Not only held ones: a Desk ping superseded while its answer is sending, then resolved in its successor's name, stays superseded
-    c.ping(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
+    c.asks(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
     var deskStays = false
     if let dq = c.waiting.first(where: { $0.key == "ws-desk" }) {
         c.answer(dq, "ok", send: false)
-        c.ping(#"{"text": "ws-desk: new ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
+        c.asks(#"{"text": "ws-desk: new ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
         c.ping(#"{"resolve": "ws-desk", "why": "done"}"#)
         c.answerBack(dq, "ok", "failed", "exit 255")
         deskStays = c.questions.first { $0.id == dq.id }?.answer == "(superseded)" && !c.waiting.contains { $0.key == "ws-desk" }
@@ -353,15 +354,26 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // A Mac asleep from before 08:00 into the next window still presents what the last window held
     c.lastBanner = nil
-    c.ping(#"{"text": "ws-g: overnight?\nOptions: ok | no", "key": "ws-g", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-g: overnight?\nOptions: ok | no", "key": "ws-g", "ping_kind": "goal"}"#)
     clock = at(4).addingTimeInterval(24 * 3600 + 30 * 60)  // 04:30 the next day: away again
     check("away: held at 04:00, woken at 04:30 the next day: presented, not held another day",
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-g: overnight?")
 
-    // A held auto-answer notice doesn't come back over a newer banner with its id
+    // A held notice doesn't come back over a newer banner with its id. An auto-answer posts none any more, so this one is held directly
     clock = at(4); c.lastBanner = nil
+    func notice(_ id: String) {
+        c.notify(title: "Greenlight", body: "\(id): answered for you", subtitle: nil, reply: false, id: id, pingKind: "keep-draft")
+    }
+    mark = diagCount(); notice("ws-h0")
+    let noticeHeld = c.lastBanner == nil && diagNotify(since: mark) == ["away"]
+    clock = at(8)
+    check("away: (control: a held notice nothing replaced shows at 08:00)",
+          noticeHeld && c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-h0: answered for you")
+    clock = at(4); c.lastBanner = nil; mark = diagCount()
     c.ping(#"{"text": "ws-h: keep draft?\nOptions: keep | ready", "key": "ws-h", "ping_kind": "keep-draft", "auto": {"id": "a1", "choice": "keep"}}"#)
-    c.ping(#"{"text": "ws-h: nightly crashed?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "automation-failed"}"#)
+    notice("ws-h")
+    check("away: an auto-answer at 04:00 is silent, a notice under its id is held", c.lastBanner == nil && diagNotify(since: mark) == ["silent", "away"])
+    c.asks(#"{"text": "ws-h: nightly crashed?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "automation-failed"}"#)
     check("away: an interrupting banner under the same id drops the held notice", c.lastBanner?["text"] as? String == "ws-h: nightly crashed?")
     clock = at(8); c.lastBanner = nil
     check("away: so nothing replaces it at 08:00", c.flushAwayHeld() == 0 && c.lastBanner == nil)
@@ -383,7 +395,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // A wake restarts the wait; a tail that exits waits for its next #start; each host's outbox is its own
     clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-w: woke?\nOptions: ok | no", "key": "ws-w", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-w: woke?\nOptions: ok | no", "key": "ws-w", "ping_kind": "goal"}"#)
     clock = at(9); Core.outboxGrace = 60; tnow += 120  // its outbox started long ago: only the wake makes it wait
     c.outboxWoke()
     check("away: right after a wake held pings wait", c.flushAwayHeld() == 0 && c.lastBanner == nil)
@@ -391,13 +403,13 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: then show", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-w: woke?")
     Core.outboxGrace = 0
     clock = at(4)
-    c.ping(#"{"text": "ws-x2: dropped?\nOptions: ok | no", "key": "ws-x2", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x2: dropped?\nOptions: ok | no", "key": "ws-x2", "ping_kind": "goal"}"#)
     clock = at(9); tnow += 400; c.outboxExited(host)  // launch and the last wake are long past: only the exit holds them
     check("away: a tail that exited holds its pings back until it starts again", c.flushAwayHeld() == 0)
     c.ping("#start 0")
     check("away: and its #start lets them go", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x2: dropped?")
     clock = at(4)
-    c.ping(#"{"text": "ws-x3: unreachable?\nOptions: ok | no", "key": "ws-x3", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x3: unreachable?\nOptions: ok | no", "key": "ws-x3", "ping_kind": "goal"}"#)
     clock = at(9); c.outboxExited(host); tnow += Core.outboxGiveUp - 100
     c.outboxExited(host)  // a failed retry later: the wait still counts from the first exit
     check("away: a host still down after retries holds its pings back until outboxGiveUp", c.flushAwayHeld() == 0)
@@ -406,7 +418,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x3: unreachable?")
     c.ping("#start 0"); tnow += 400  // a real session
     clock = at(4)
-    c.ping(#"{"text": "ws-x5: flapping?\nOptions: ok | no", "key": "ws-x5", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x5: flapping?\nOptions: ok | no", "key": "ws-x5", "ping_kind": "goal"}"#)
     clock = at(9); c.outboxExited(host)  // after a real session: down from now
     check("away: a tail that drops after a real session holds its pings back afresh", c.flushAwayHeld() == 0)
     tnow += Core.outboxGiveUp - 100; Core.outboxGrace = 60
@@ -416,7 +428,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x5: flapping?")
     c.ping("#start 0"); tnow += 400
     clock = at(4)
-    c.ping(#"{"text": "ws-x4: slept?\nOptions: ok | no", "key": "ws-x4", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x4: slept?\nOptions: ok | no", "key": "ws-x4", "ping_kind": "goal"}"#)
     clock = at(9); c.outboxExited(host); tnow += 3600; Core.outboxGrace = 30  // the tail died, then the Mac slept an hour
     c.outboxWoke()
     check("away: a tail that died before a sleep still holds its pings right after the wake", c.flushAwayHeld() == 0)
@@ -424,7 +436,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: until it caught up again", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x4: slept?")
     tnow += 400
     clock = at(4)
-    c.ping(#"{"text": "ws-x6: lid?\nOptions: ok | no", "key": "ws-x6", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x6: lid?\nOptions: ok | no", "key": "ws-x6", "ping_kind": "goal"}"#)
     clock = at(9); c.outboxExited(host); tnow += 3600; Core.outboxGrace = 30
     c.outboxWoke(); tnow += 20; c.outboxWoke()  // the lid opened, closed, opened again
     check("away: frequent wakes hold a down host's pings only one grace past the last wake", c.flushAwayHeld() == 0)
@@ -453,7 +465,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // reconnect's #start still waits its grace
     c.outboxExited(host); tnow += 60; c.ping("#start 0"); tnow += 3600  // the old outage, then a long session
     clock = at(4)
-    c.ping(#"{"text": "ws-x7: morning?\nOptions: ok | no", "key": "ws-x7", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-x7: morning?\nOptions: ok | no", "key": "ws-x7", "ping_kind": "goal"}"#)
     clock = at(9); tnow += 3600; Core.outboxGrace = 30  // asleep all night
     c.outboxWoke(); tnow += 3; c.outboxExited(host)  // the tail notices the dead connection
     tnow += 15; c.outboxExited(host)  // a retry before the Wi-Fi is back
@@ -479,7 +491,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // Quiet: held items wait while it's on, and show when it's off
     clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-q2: quiet?\nOptions: ok | no", "key": "ws-q2", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-q2: quiet?\nOptions: ok | no", "key": "ws-q2", "ping_kind": "goal"}"#)
     clock = at(9); ud.set(true, forKey: "quiet")
     check("away: with Quiet on at 09:00 the held one keeps waiting", c.flushAwayHeld() == 0 && c.questions.contains { $0.key == "ws-q2" && $0.awayHeldAt != nil })
     ud.set(false, forKey: "quiet")
@@ -487,9 +499,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // A repeat the backend re-classified updates the held question's kind in place (no second banner); its new kind can release it
     clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "agent-stuck"}"#)
     let kq = c.waiting.first { $0.key == "ws-k" }?.id
-    c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "trust-prompt"}"#)
+    c.asks(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "trust-prompt"}"#)
     check("away: a re-classified repeat keeps the one held question and takes the new kind, no banner",
           c.lastBanner == nil && c.waiting.filter { $0.key == "ws-k" }.map { "\($0.id == kq),\($0.kind ?? ""),\($0.awayHeldAt != nil)" } == ["true,trust-prompt,true"])
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds + ["trust-prompt"]
@@ -547,7 +559,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // Turned off: a ping at 04:00 banners as before
     c.awayHoursEnabled = false; clock = at(4); c.lastBanner = nil
-    c.ping(#"{"text": "ws-e: off?\nOptions: ok | no", "key": "ws-e", "ping_kind": "goal"}"#)
+    c.asks(#"{"text": "ws-e: off?\nOptions: ok | no", "key": "ws-e", "ping_kind": "goal"}"#)
     check("away: with away hours off a 04:00 ping banners", c.lastBanner?["text"] as? String == "ws-e: off?")
     check("away: Settings search for away hours finds Autonomy",
           SettingsView.matches(SettingsView.gl, query: "away hours").contains { $0.0 == "Autonomy" })
@@ -591,10 +603,10 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     }
     first.questions = []
     first.ping("#start 0")
-    first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t"}"#)
-    first.ping(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt", "record": "r-c"}"#)
+    first.asks(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t"}"#)
+    first.asks(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt", "record": "r-c"}"#)
     first.ping(#"{"text": "ws-d: next milestone?\nOptions: a | b", "key": "ws-d", "ping_kind": "goal", "delivery": "desk", "record": "r-d"}"#)
-    first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t2"}"#)  // same ask, new record
+    first.asks(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t2"}"#)  // same ask, new record
     guard let tried = first.waiting.first(where: { $0.key == "ws-t" }) else { return check("away sending: the held ping was asked", false) }
     check("away sending: a repeat of an open ping under a new record keeps one question with the newest record",
           first.waiting.filter { $0.key == "ws-t" }.count == 1 && tried.record == "r-t2")
@@ -634,17 +646,18 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     // Next night: four held pings answered, then quit. Delivered (not open), asked again meanwhile, resolved during the lookup,
     // and one saved before records (matched by key and wording) on another host, asked only of that host
     clock = at(4).addingTimeInterval(24 * 3600)
-    b.ping(#"{"text": "ws-l: landed?\nOptions: ok | no", "key": "ws-l", "ping_kind": "goal", "record": "r-l"}"#)
-    b.ping(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a"}"#)
-    b.ping(#"{"text": "ws-r: resolved?\nOptions: ok | no", "key": "ws-r", "ping_kind": "goal", "record": "r-r"}"#)
+    b.asks(#"{"text": "ws-l: landed?\nOptions: ok | no", "key": "ws-l", "ping_kind": "goal", "record": "r-l"}"#)
+    b.asks(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a"}"#)
+    b.asks(#"{"text": "ws-r: resolved?\nOptions: ok | no", "key": "ws-r", "ping_kind": "goal", "record": "r-r"}"#)
     b.ping("#start 0", from: "other-host")
     b.ping(#"{"text": "ws-o: other host?\nOptions: ok | no", "key": "ws-o", "ping_kind": "goal"}"#, from: "other-host")
+    for i in b.questions.indices where b.questions[i].key == "ws-o" { b.questions[i].awayHeldAt = clock }  // no record, so no interrupt: held by the app before this one
     let night = b.waiting.filter { ["ws-l", "ws-a", "ws-r", "ws-o"].contains($0.key ?? "") }
     for q in night { b.answer(q, "ok", send: false) }
     let marked = b.questions.filter { q in night.contains { $0.id == q.id } && q.sending?.heldAt != nil }.count
     b = launch(); states = []
     b.onAnswer = { _, _, state, _ in states.append(state) }
-    b.ping(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a2"}"#)  // asked again meanwhile
+    b.asks(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a2"}"#)  // asked again meanwhile
     openRecs([rec("r-a", "ws-a: asked again?", "ws-a"), rec("r-a2", "ws-a: asked again?", "ws-a"), rec("r-r", "ws-r: resolved?", "ws-r"),
               rec("r-l-older", "ws-l: landed?", "ws-l"), rec(nil, "ws-o: other host?", "ws-o")])  // ws-l: same wording and key, another record
     hosts = []; deferred = true
@@ -690,7 +703,7 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
 
     // The settle wait and the retry: a mark younger than reconcileAfter waits; failed lookups retry once per host, with backoff
     Core.reconcileAfter = 30
-    b.ping(#"{"text": "ws-s: settle?\nOptions: ok | no", "key": "ws-s", "ping_kind": "goal", "record": "r-s"}"#)
+    b.asks(#"{"text": "ws-s: settle?\nOptions: ok | no", "key": "ws-s", "ping_kind": "goal", "record": "r-s"}"#)
     if let sq = b.waiting.first(where: { $0.key == "ws-s" }) { b.answer(sq, "ok", send: false) }
     b = launch()
     var scheduled: [(secs: TimeInterval, run: () -> Void)] = []
@@ -781,7 +794,7 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
     c.questions = []; c.alwaysInterrupt = Core.defaultAlwaysInterrupt
     c.ping("#start 0")
     func held(_ key: String, _ kind: String) {
-        c.ping(#"{"text": "\#(key): stuck?\nOptions: ok | no", "key": "\#(key)", "ping_kind": "\#(kind)"}"#)
+        c.budgeted(#"{"text": "\#(key): stuck?\nOptions: ok | no", "key": "\#(key)", "ping_kind": "\#(kind)"}"#)
     }
 
     // Rounds only (budget 0): the one question held at 04:00 doesn't banner at 08:00; it waits in the queue for the round
@@ -831,7 +844,7 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
     // A custom kind in Always interrupt (its ping_kind is "custom") keeps its exemption across a restart
     c.alwaysInterrupt = Core.defaultAlwaysInterrupt + ["release-window"]; fresh.alwaysInterrupt = c.alwaysInterrupt
     clock = at(4)
-    c.ping(#"{"text": "ws-rw: ship the window?\nOptions: ok | no", "key": "ws-rw", "ping_kind": "custom", "kind": "release-window"}"#)
+    c.asks(#"{"text": "ws-rw: ship the window?\nOptions: ok | no", "key": "ws-rw", "ping_kind": "custom", "kind": "release-window"}"#)
     guard var rw = c.waiting.first(where: { $0.key == "ws-rw" }) else { return check("away budget: the custom-kind ping was asked", false) }
     c.ping(#"{"resolve": "ws-rw", "why": "done"}"#)  // c's copy: only the relaunched one's matters here
     guard let data = try? JSONEncoder().encode(rw), let back = try? JSONDecoder().decode(Question.self, from: data) else {
@@ -852,7 +865,7 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
                                  (3, #""ping_kind": "custom", "kind": "night-job""#, #""ping_kind": "custom", "kind": "release-window""#, true),
                                  (4, #""ping_kind": "custom", "kind": "release-window""#, #""ping_kind": "custom", "kind": "night-job""#, false)] {
         clock = at(4); c.lastBanner = nil
-        c.ping(#"{"text": "ws-k\#(n): again?\nOptions: ok | no", "key": "ws-k\#(n)", \#(from)}"#)
+        c.budgeted(#"{"text": "ws-k\#(n): again?\nOptions: ok | no", "key": "ws-k\#(n)", \#(from)}"#)
         c.ping(#"{"text": "ws-k\#(n): again?\nOptions: ok | no", "key": "ws-k\#(n)", \#(to)}"#)
         clock = at(8, 20 + n); m = mark()
         check("away budget: a held ping re-asked as \(to) at budget 0 is \(shows ? "shown" : "kept by the budget") at 08:00",
@@ -867,7 +880,7 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
     let shown = c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-h3: stuck?"
     for i in 0..<3 { held("ws-f\(i)", "agent-stuck") }
     check("away budget: at budget 3 the held decision spends one, so only two of three fresh ones banner",
-          shown && whys(since: m) == ["shown", "shown", "shown", "budget"] && c.bannerBudgetUsed() == 3)
+          shown && whys(since: m) == ["shown", "silent", "shown", "silent", "shown", "silent", "budget"] && c.bannerBudgetUsed() == 3)
 
     // Rebuilt after a restart at budget 3: it spends one too
     fresh.bannerBudget = 3; c.resetBannerBudget(); var q3 = q; q3.id = UUID(); q3.awayHeldAt = at(4); fresh.questions = [q3]; m = mark()

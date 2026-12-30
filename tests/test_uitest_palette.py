@@ -88,12 +88,18 @@ def window_number(ui, wid):
 
 def banner(ui, target):
     """An agent's question in that window's focused pane while you're in another app (the page has no focus), through the page's
-    own ping() (its news posts nothing): the banner the app would post, as Core.notify builds its userInfo."""
+    own ping(): it marks the tab and posts nothing. Returns the banner an earlier version posted for that pane, which can still
+    sit in Notification Center."""
     js = """(() => { const had = document.hasFocus; document.hasFocus = () => false;
       try { pinged.clear(); ping(cur.focus, "is asking", "uitest ping", "Asking") } finally { document.hasFocus = had } return true })()"""
-    before = ui.action("lastBanner")["info"]
+    ui.action("lastBanner", clear=True)
     assert ui.eval(target, js)["result"] is True
-    return wait(lambda: (b := ui.action("lastBanner")["info"]) != before and b, "the ping's banner")
+    ui.wait_for(target, "cur.focus.bell === true")
+    time.sleep(0.5)
+    assert ui.action("lastBanner")["info"] is None, "an agent's question in the Basement posted a banner"
+    pane = json.loads(ui.eval(target, "JSON.stringify({pane: cur.focus.id, session: cur.focus.session, ws: cur.focus.tab.ws || ''})")["result"])
+    wid = int(target.split(":")[1])
+    return {"text": "uitest ping", "pingKind": "agent-waiting", "pane": {**pane, "wid": wid, "windowNumber": window_number(ui, wid)}}
 
 
 def notification_route(ui, wid, stale):
@@ -114,7 +120,7 @@ def notification_route(ui, wid, stale):
     assert ui.action("bannerClick", info=fresh)["ok"]
     ui.wait_for(target, f"cur.focus.id === {pane}")
     assert not ui.state()["windows"]["dashboard"]["visible"]
-    print("ok  a ping's banner, clicked: a reused window id opens Center; the current window's selects its pane")
+    print("ok  an agent's question posts no banner; an older one, clicked: a reused window id opens Center; the current window's selects its pane")
 
 
 def settings_look(ui, target, ghostty_home):

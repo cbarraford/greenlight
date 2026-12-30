@@ -274,12 +274,9 @@ extension App {
         case .localName(let name):  // the sidebar's Rename on this Mac
             greenlight.localName = name == localDefault ? "" : name
 
-        case .notify(let title, let body, let wsRaw, let paneId, let session, let rawKind):  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
-            let pane: [String: Any]? = paneId.map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": session, "ws": wsRaw] }
-            let pingKind = TelemetryGen.terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
-            let wsHost = wsRaw.isEmpty ? nil : (paneTarget(wsRaw)?.host ?? workspaceHost(path: wsRaw, fallback: greenlight.chatHost))
-            greenlight.notify(title: title, body: body, subtitle: nil, reply: false, pane: pane, pingKind: pingKind,
-                              workspaces: wsRaw.isEmpty ? nil : [wsRaw], pingHost: wsHost)
+        case .notify(_, _, _, let paneId, _, let rawKind):  // an agent that wants you, or a stuck auto-run: its tab and card say so, nothing pops up
+            let pingKind = TelemetryGen.terminalNotifyKinds.contains(rawKind) ? rawKind : (paneId != nil ? "terminal" : "auto-run")
+            greenlight.logNotify(pingKind: pingKind, shown: false, why: "silent", reply: false)
 
         case .copy(let text):
             NSPasteboard.general.clearContents()
