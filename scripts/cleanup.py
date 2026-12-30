@@ -311,6 +311,7 @@ class Repo:
                     elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
                         state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
                 out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
+                                 "source_branch": m.get("source_branch"),
                                  "title": m.get("title"), "web_url": m.get("web_url"),
                                  "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
                                  "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
@@ -321,6 +322,7 @@ class Repo:
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
+                             "source_branch": p.get("headRefName"),
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
@@ -752,10 +754,12 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        bkey = greenlight.branch_cache_key(lookup, getattr(repo, "head_repo", ""))
-        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{bkey}")
-        if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
+        branches_cache = cache.get("branches") or {}
+        head_repo = getattr(repo, "head_repo", "")
+        if (all(isinstance(bent := branches_cache.get(f"{repo.forge}:{repo.project}:{greenlight.branch_cache_key(b, head_repo)}"), dict)
+                and bent.get("iid") is None and bent.get("sha") == tip
                 and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
+                for b in dict.fromkeys((branch, lookup)))
                 and not is_ancestor(path, tip, repo.base)):
             return []
     return None
@@ -859,20 +863,26 @@ def _target_base(repo, path, m):
     return repo.base
 
 
-def _mr_contains_tip(repo, path, tip, m):
-    """True when `tip` is accounted for by finished MR `m` itself (never by an unrelated remote ref)."""
-    sha = m.get("sha")
-    if sha and (tip == sha or is_ancestor(path, tip, sha)):
+def _tip_in_finished_mrs(repo, path, tip, finished, *, allow_any_remote=True):
+    """True when `tip` is accounted for by `finished` MRs (or any remote when `allow_any_remote` is True)."""
+    contains = lambda sha: bool(sha) and (tip == sha or is_ancestor(path, tip, sha))
+    if any(contains(m.get("sha")) for m in finished):
         return True
-    if sha and is_ancestor(path, sha, tip):
-        return False  # tip is strictly ahead of m's head: commits added after m
-    if m["state"] == "merged" and squash_landed(path, tip, _target_base(repo, path, m)):
+    if not allow_any_remote and any(m.get("sha") and is_ancestor(path, m["sha"], tip) for m in finished):
+        return False  # tip is strictly ahead of this MR's head: commits added after the MR
+    if allow_any_remote and not git(path, "rev-list", "-1", tip, "--not", "--remotes"):
         return True
-    contains = lambda s: bool(s) and (tip == s or is_ancestor(path, tip, s))
-    return _pushed_head_safe(repo, tip, [m], contains)
+    newest = finished[0] if finished else None
+    if newest and newest["state"] == "merged":
+        base = _target_base(repo, path, newest)
+        # When matching via a different upstream name, a tip already in base proves nothing about this MR
+        # (e.g. a stacked child rebased onto main after its parent squash-merged).
+        if (allow_any_remote or not is_ancestor(path, tip, base)) and squash_landed(path, tip, base):
+            return True
+    return _pushed_head_safe(repo, tip, finished, contains)
 
 
-def _evaluate_with_mrs(mrs, repo, path, tip, *, already_safe=False):
+def _evaluate_with_mrs(mrs, repo, path, tip):
     newest = mrs[0]  # an open MR older than a merged one for the same work is stale; a closed duplicate never supersedes an open MR
     open_mrs = [m for m in mrs if m["state"] == "open"]
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
@@ -883,18 +893,11 @@ def _evaluate_with_mrs(mrs, repo, path, tip, *, already_safe=False):
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
         reason += f" (older {', '.join(m['label'] for m in open_mrs)} open, stale)"
-    if not already_safe:
-        # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
-        # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
-        finished = [m for m in mrs if m["state"] != "open"]
-        contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
-        base = _target_base(repo, path, newest)
-        safe = (any(contains(m["sha"]) for m in finished)
-                or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
-                or (newest["state"] == "merged" and squash_landed(path, tip, base))
-                or _pushed_head_safe(repo, tip, finished, contains))
-        if not safe:
-            return ("skip", f"{reason}, but local commits aren't in the MR head or any remote"), None
+    # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
+    # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
+    finished = [m for m in mrs if m["state"] != "open"]
+    if not _tip_in_finished_mrs(repo, path, tip, finished, allow_any_remote=True):
+        return ("skip", f"{reason}, but local commits aren't in the MR head or any remote"), None
     return None, reason
 
 
@@ -941,23 +944,6 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
-def _upstream_reflog_allows(path, branch, upstream):
-    """When an MR was found only via a different upstream branch name (`branch.<local>.merge`), reject a freshly
-    created branch whose reflog shows neither a rename from `upstream` nor any commits of its own (e.g. a fresh
-    stacked worktree cut from `origin/<parent>`). Missing/empty reflogs fall through to commit containment."""
-    out = greenlight.ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}")
-    if not out:
-        return True
-    want_rename = f"Branch: renamed refs/heads/{upstream} to refs/heads/{branch}"
-    for ln in out.splitlines():
-        h, _, gs = ln.partition("\t")
-        if gs == want_rename or (h and greenlight._made_commit(gs)):
-            return True
-        if gs.startswith(("branch: Created", "branch: Reset", "reset:")):
-            break
-    return False
-
-
 def _is_ours(repo, path, branch, m, *, tip=None, via_upstream=None):
     """An MR/PR found only by the branch's name is this workspace's (greenlight.RowScanner.is_ours): an older one whose name
     was reused, a stranger's from a fork, or a stacked parent's PR never deletes it."""
@@ -966,36 +952,46 @@ def _is_ours(repo, path, branch, m, *, tip=None, via_upstream=None):
         return False
     if m["state"] == "open":
         return True
-    if greenlight.born_after(path, branch, m.get("ended_at"), repo.default):
+    if greenlight.born_after(path, branch, m.get("ended_at")):
         return False
     if via_upstream and via_upstream != branch:
-        if not _upstream_reflog_allows(path, branch, via_upstream):
+        allowed, _ = greenlight.upstream_reflog_info(path, branch, via_upstream)
+        if not allowed:
             return False
-        if tip and not _mr_contains_tip(repo, path, tip, m):
+        if tip and not _tip_in_finished_mrs(repo, path, tip, [m], allow_any_remote=False):
             return False
     return True
 
 
 def _lookup_branch(path, branch, repo):
     """(the branch name to look this workspace's MRs/PRs up by, whether it was pushed under its own name)."""
-    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
-    if not remote_name or remote_name == branch or remote_name in (repo.default, *greenlight.BASE_NAMES):
-        return branch, bool(branch) and remote_name == branch
-    if os.path.isdir(path) and greenlight.ade_common.git(path, "config", f"branch.{branch}.remote") == ".":
+    if not branch:
         return branch, False
-    if greenlight._has_own_remote_ref({"path": path, "branch": branch, "_base_remote": getattr(repo, "remote", "origin")}):
-        return branch, True
-    return remote_name, False
+    remote_name = git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
+    remote = None
+    if remote_name and remote_name != branch and remote_name not in (repo.default, *greenlight.BASE_NAMES):
+        remote = git(path, "config", f"branch.{branch}.remote", check=False)
+    lookup, kind = greenlight.resolve_upstream(
+        path, branch, repo.default,
+        base_remote=getattr(repo, "remote", "origin"), head_repo=getattr(repo, "head_repo", ""),
+        upstream=remote_name, remote=remote,
+    )
+    return lookup, kind == "self"
 
 
 def _lookup_mrs(repo, path, branch, lookup, iids, tip):
-    """Find this workspace's MRs/PRs and whether they came only from a different upstream branch name."""
+    """Find this workspace's MRs/PRs, preferring its own branch name before falling back to a different upstream."""
     if not lookup or lookup == branch:
-        return [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)], False
+        return [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
     own = [m for m in repo.mrs(branch, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
-    if own:
-        return own, False
-    return [m for m in repo.mrs(lookup, ()) if _is_ours(repo, path, branch, m, tip=tip, via_upstream=lookup)], True
+    # Only skip the upstream lookup when `branch` itself has an own-branch MR (not merely an explicit iid).
+    if any((m.get("source_branch") == branch) if "source_branch" in m else (m["iid"] not in iids) for m in own):
+        return own
+    up = [m for m in repo.mrs(lookup, ()) if _is_ours(repo, path, branch, m, tip=tip, via_upstream=lookup)]
+    if not own:
+        return up
+    by_iid = {m["iid"]: m for m in up} | {m["iid"]: m for m in own}
+    return sorted(by_iid.values(), key=lambda m: -m["iid"])
 
 
 def _prefetch(wts, repos):
@@ -1032,18 +1028,17 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
 
     iids = mr_numbers(wt, branch, repo)
     seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
-    via_upstream = False
     if seeded is not None:
         if not seeded:
             return "keep", "no MR/PR, branch not merged"
         mrs = seeded
     else:
         try:
-            mrs, via_upstream = _lookup_mrs(repo, path, branch, lookup, iids, tip)
+            mrs = _lookup_mrs(repo, path, branch, lookup, iids, tip)
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 
-    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip, already_safe=via_upstream and bool(tip)) if mrs
+    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip) if mrs
                     else _evaluate_without_mrs(wt, repo, path, branch, tip, pushed_as_self))
     if done is not None:
         return done
