@@ -2585,18 +2585,24 @@ def test_load_config_blocks_sensitive_repo_overrides_and_untrusted_worktrees(iso
          mock.patch.object(tryout, "_poll_worker_job", return_value={"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}):
         tryout._run_worker_tryout("worker:macbook", pr_wt, tmp_path / "wk-out", ["test-ios"], "ios", pr_cfg, False, False)
     assert enqueued_specs[0]["gate_secs"] == {"test-ios": 12900}
-    seen_timeouts.clear()
-    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
-         mock.patch.object(tryout, "sys") as fake_sys:
-        fake_sys.platform = "darwin"
-        tryout_worker.execute_worker_job(
-            mirror, tmp_path / "wk-exec", {"gates": ["test-ios", "typecheck"], "tier": "ios", "min_free_gb": 0.01, "gate_secs": enqueued_specs[0]["gate_secs"]},
-            slot_dir=tmp_path / "wk-locks",
-            sensors_fn=lambda: {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True},
-            poll_secs=0.05,
-        )
-    assert seen_timeouts["test-ios"] == 12900
-    assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
+    for job_gs, want_ios in (
+        (enqueued_specs[0]["gate_secs"], 12900),
+        ({}, tryout.GATE_SECS["test-ios"]),
+        (None, tryout.GATE_SECS["test-ios"]),
+        ([12900], tryout.GATE_SECS["test-ios"]),
+        ("bad", tryout.GATE_SECS["test-ios"]),
+    ):
+        seen_timeouts.clear()
+        with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
+             mock.patch.object(tryout.sys, "platform", "darwin"):
+            tryout_worker.execute_worker_job(
+                mirror, tmp_path / "wk-exec", {"gates": ["test-ios", "typecheck"], "tier": "ios", "min_free_gb": 0.01, "gate_secs": job_gs},
+                slot_dir=tmp_path / "wk-locks",
+                sensors_fn=lambda: {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True},
+                poll_secs=0.05,
+            )
+        assert seen_timeouts["test-ios"] == want_ios
+        assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
     monkeypatch.delenv("GREENLIGHT_TRYOUT_GATE_SECS", raising=False)
 
     # Untrusted standalone checkout (and linked worktree whose main is also untrusted) loads no repo config at all.
