@@ -119,6 +119,10 @@ extension Core {
         }
     }
 
+    static func isMissingProjectsScript(_ r: RPCResult) -> Bool {
+        r.exitCode == 127 || (r.exitCode == 2 && r.stderrTail.contains("projects.py") && r.stderrTail.contains("No such file"))
+    }
+
     /// Serializes per-host sends and coalesces overlapping saves so only the newest edit lands last.
     func sendProjects(_ data: Data, at: Double = Date().timeIntervalSince1970, to h: String) {
         guard let body = String(data: data, encoding: .utf8) else { return }
@@ -132,8 +136,7 @@ extension Core {
         let stamp = String(format: "%.3f", at)
         _ = executor.run("\(pyCmd(on: h))/projects.py set --at \(stamp)", on: h, stdin: body) { [weak self] r in
             guard let self else { return }
-            let missingScript = r.exitCode == 127 || (r.exitCode == 2 && r.stderrTail.contains("projects.py") && r.stderrTail.contains("No such file"))
-            if !r.succeeded && !missingScript {
+            if !r.succeeded && !Self.isMissingProjectsScript(r) {
                 Diag.event("action", ["cmd": "projects_sync_err"])
             }
             self.projectsSync.inFlight.remove(key)

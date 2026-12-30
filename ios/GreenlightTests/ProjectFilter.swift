@@ -723,12 +723,14 @@ import Testing
 
         store.toggleProject("Retail")
         #expect(store.filteredDecided.count == 1, "duplicate decision reported by box-b matches Retail")
+        #expect(store.filteredDecided.first?.host == hB.id, "filtered decision routes Change… to the matching host")
         #expect(store.filteredShipped.count == 1)
         #expect(store.filteredRunwayMerged.count == 1)
 
         store.clearProjectFilter()
         store.toggleProject("Commerce")
         #expect(store.filteredDecided.count == 1, "duplicate decision reported by box-a matches Commerce")
+        #expect(store.filteredDecided.first?.host == hA.id, "filtered decision routes Change… to box-a for Commerce")
         #expect(store.filteredShipped.count == 1, "older copy on box-a retains its own project for Commerce")
         #expect(store.filteredRunwayMerged.count == 1, "older merge copy on box-a retains its own project for Commerce")
 
@@ -821,13 +823,18 @@ import Testing
         store.toggleProject("Commerce")
         #expect(store.filteredAsked.map(\.q.id).sorted() == ["q-docs", "q-shop"])
 
-        // Stage 1: remove docs from Commerce -> acme/docs must not be resurrected from stale board
+        // Stage 1: remove docs from Commerce -> acme/docs must not be resurrected from stale board (live or after cold relaunch)
         mode.stage = 1
         await store.refreshQuestions()
         #expect(store.filteredAsked.map(\.q.id) == ["q-shop"])
         #expect(store.availableProjects.contains("acme/docs"))
 
-        // Stage 2: move docs to Retail + rename Commerce -> Storefront -> Retail owns acme/docs, Storefront owns acme/shop
+        let reloadedAfterRemove = makeStore([h], known: known)
+        #expect(reloadedAfterRemove.selectedProjects == ["Commerce"])
+        #expect(reloadedAfterRemove.filteredAsked.map(\.q.id) == ["q-shop"])
+        #expect(reloadedAfterRemove.availableProjects.contains("acme/docs"))
+
+        // Stage 2: move docs to Retail + rename Commerce -> Storefront -> Retail owns acme/docs, Storefront owns acme/shop (live + cold relaunch)
         mode.stage = 2
         await store.refreshQuestions()
         store.clearProjectFilter()
@@ -836,6 +843,67 @@ import Testing
         store.clearProjectFilter()
         store.toggleProject("Storefront")
         #expect(store.filteredAsked.map(\.q.id) == ["q-shop"])
+
+        let reloadedAfterReassign = makeStore([h], known: known)
+        reloadedAfterReassign.clearProjectFilter()
+        reloadedAfterReassign.toggleProject("Retail")
+        #expect(reloadedAfterReassign.filteredAsked.map(\.q.id) == ["q-docs"])
+        reloadedAfterReassign.clearProjectFilter()
+        reloadedAfterReassign.toggleProject("Storefront")
+        #expect(reloadedAfterReassign.filteredAsked.map(\.q.id) == ["q-shop"])
+    }
+
+    @Test @MainActor func unrelatedProjectEditPreservesDirectoryOnlyAndBareEnrichedProjects() async throws {
+        final class Mode: @unchecked Sendable { var stage = 0 }
+        let mode = Mode()
+        let srv = try LocalHTTP(loft: { _ in
+            .json(200, #"""
+            {"goals":[],"shipped":[],"decided":[],"confidence":"auto",
+             "projects":[
+               {"id":"p-dir","name":"DirOnly","repos":["acme/web","web"]},
+               {"id":"p-mix","name":"Commerce","repos":["shop","acme/shop","shop-ade"]},
+               {"id":"p-other","name":"Other","repos":["misc"]}
+             ]}
+            """#)
+        }) { req in
+            if req.path == "/v1/questions" {
+                let otherName = mode.stage == 0 ? "Other" : "OtherRenamed"
+                return .json(200, #"""
+                {"questions":[
+                  {"id":"q-web","seen":"s1","question":"Web?","asked":10,"options":[],"project":"acme/web"},
+                  {"id":"q-ade","seen":"s2","question":"ADE?","asked":11,"options":[],"project":"shop-ade"}
+                ],"projects":[
+                  {"id":"p-dir","name":"DirOnly","repos":[]},
+                  {"id":"p-mix","name":"Commerce","repos":["shop"]},
+                  {"id":"p-other","name":"\#(otherName)","repos":["misc"]}
+                ]}
+                """#)
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "box", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let store = makeStore([h], known: known)
+        await store.refresh()
+        mode.stage = 1
+        await store.refreshQuestions()
+
+        store.toggleProject("DirOnly")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-web"])
+        store.clearProjectFilter()
+        store.toggleProject("Commerce")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-ade"])
+
+        let reloaded = makeStore([h], known: known)
+        reloaded.clearProjectFilter()
+        reloaded.toggleProject("DirOnly")
+        #expect(reloaded.filteredAsked.map(\.q.id) == ["q-web"])
+        reloaded.clearProjectFilter()
+        reloaded.toggleProject("Commerce")
+        #expect(reloaded.filteredAsked.map(\.q.id) == ["q-ade"])
     }
 }
 

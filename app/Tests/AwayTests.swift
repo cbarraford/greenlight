@@ -142,6 +142,11 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
               && syncMock.calls.last?.host == "devbox"
               && syncMock.calls.last?.remote.contains("/projects.py set --at 0.000") == true
               && syncMock.calls.last?.stdin == String(decoding: p3, as: UTF8.self))
+        check("projects sharing: missing-script classification suppresses absent projects.py only",
+              Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "command not found", exitCode: 127))
+              && Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "python3: can't open file '/x/projects.py': [Errno 2] No such file or directory", exitCode: 2))
+              && !Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "projects: [Errno 2] No such file or directory: '/bad/path'", exitCode: 2))
+              && !Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "projects.py: No such file", exitCode: 1)))
         try? FileManager.default.removeItem(at: projCore.transcriptFile)
         try? FileManager.default.removeItem(at: projCore.questionsURL)
         try? FileManager.default.removeItem(at: syncCore.transcriptFile)
