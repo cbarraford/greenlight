@@ -525,9 +525,9 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
     inactive_cp = auto.subprocess.CompletedProcess([], 3)
 
     def run_for(state_dir, *argv):
-        monkeypatch.setitem(auto.__dict__, "STATE", state_dir)
-        monkeypatch.setitem(auto.__dict__, "FILE", state_dir / "automations.json")
-        monkeypatch.setitem(auto.__dict__, "DIR", state_dir / "auto")
+        monkeypatch.setattr(auto, "STATE", state_dir)
+        monkeypatch.setattr(auto, "FILE", state_dir / "automations.json")
+        monkeypatch.setattr(auto, "DIR", state_dir / "auto")
         with mock.patch.object(auto.sys, "argv", ["auto.py", *argv]):
             auto.main()
         return capsys.readouterr().out
