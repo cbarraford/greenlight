@@ -6510,6 +6510,7 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   }));
   await p.hover('#tree .hc > .ws[data-host="idlebox"]');
   await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Stale"));
+  await p.hover("#card");
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to refresh metrics") && document.querySelector("#card .hm-why button")?.textContent === "Open shell");
   await p.click('#card .hm-why button');
@@ -6519,6 +6520,7 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.evaluate(() => { delete hostMetrics.idlebox; });
   await p.hover('#tree .hc > .ws[data-host="idlebox"]');
   await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  await p.hover("#card");
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
 

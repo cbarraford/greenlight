@@ -5778,7 +5778,7 @@ addEventListener("keydown", e => {
     && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
   if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
   if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && (cardWs || cardHost) && ($("card").contains(document.activeElement)  // a used card's actions that
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && (cardWs || cardHost && [...$("card").querySelectorAll("button:not(:disabled), textarea")].some(seen)) && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden) && !fsOwnsEsc()) {  // a count's list open with the keys: Esc closes the list first (its own listener)
