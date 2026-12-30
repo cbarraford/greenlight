@@ -11,12 +11,15 @@ from __future__ import annotations
 import atexit
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import http.client
 import json
 import os
 import re
+import selectors
 import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -28,6 +31,8 @@ from typing import Any
 
 _MAX_IDLE_PER_HOST = 8
 _IDLE_TTL_S = 60.0
+_CONNECT_TIMEOUT_S = 5.0
+_HAPPY_EYEBALLS_DELAY_S = 0.25
 _MAX_BODY_BYTES = 50 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_GZIP_MEMBERS = 64
@@ -446,7 +451,8 @@ def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
     ep = _split_host_port(str(hcfg.get("api_host") or host))
     if ep is None or _proxy_applies(ep[0]):
         return None
-    env_tok = _env_token() if (not explicit_host or host == default_host) else None
+    any_env_tok = _env_token()
+    env_tok = any_env_tok if (not explicit_host or host == default_host) else None
     if env_tok is not None:
         token, is_oauth2 = env_tok
     else:
@@ -459,6 +465,8 @@ def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
             str(hcfg.get("is_oauth2") or "").strip().lower() in _TRUTHY
             or bool(hcfg.get("oauth2_refresh_token"))
         )
+        if any_env_tok is not None and any_env_tok != (token, is_oauth2):
+            return None
     with _LOCK:
         if _UNAUTH_CACHE.get(host) == (cfg_stat, _token_digest(token)):
             return None
@@ -647,6 +655,176 @@ def _decompress_gzip_bounded(raw: bytes, deadline: float) -> bytes:
     return out_bytes
 
 
+class _ConnectTimeoutError(TimeoutError):
+    """TCP connect exceeded its bounded connect budget before sending any bytes."""
+
+
+def _interleave_addrs(addrs: Sequence[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """Interleave getaddrinfo results by address family (RFC 8305) preserving per-family order."""
+    buckets: dict[int, list[tuple[Any, ...]]] = {}
+    for res in addrs:
+        buckets.setdefault(res[0], []).append(res)
+    ordered: list[tuple[Any, ...]] = []
+    groups = list(buckets.values())
+    while groups:
+        nxt: list[list[tuple[Any, ...]]] = []
+        for grp in groups:
+            ordered.append(grp.pop(0))
+            if grp:
+                nxt.append(grp)
+        groups = nxt
+    return ordered
+
+
+def _start_nonblocking_connect(res: tuple[Any, ...]) -> tuple[socket.socket | None, bool, OSError | None]:
+    af, socktype, proto, _canon, sa = res
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(af, socktype, proto)
+        sock.setblocking(False)
+        err = sock.connect_ex(sa)
+        if err == 0:
+            return sock, True, None
+        if err in (errno.EINPROGRESS, errno.EWOULDBLOCK):
+            return sock, False, None
+        sock.close()
+        return None, False, OSError(err, os.strerror(err))
+    except OSError as exc:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        return None, False, exc
+
+
+def _poll_connect_events(
+    sel: selectors.BaseSelector,
+    pending: set[socket.socket],
+    wait: float,
+) -> tuple[socket.socket | None, OSError | None]:
+    last_err: OSError | None = None
+    for key, _mask in sel.select(timeout=wait):
+        sock: socket.socket = key.data
+        sel.unregister(sock)
+        pending.discard(sock)
+        try:
+            so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        except OSError as exc:
+            last_err = exc
+            with contextlib.suppress(OSError):
+                sock.close()
+            continue
+        if so_err == 0:
+            return sock, None
+        last_err = OSError(so_err, os.strerror(so_err))
+        with contextlib.suppress(OSError):
+            sock.close()
+    return None, last_err
+
+
+def _advance_connect_queue(
+    ordered: Sequence[tuple[Any, ...]],
+    idx: int,
+    deadline: float,
+    pending: set[socket.socket],
+    sel: selectors.BaseSelector,
+    next_start: float,
+    stagger: float,
+) -> tuple[socket.socket | None, int, float, OSError | None]:
+    last_err: OSError | None = None
+    now = time.monotonic()
+    while idx < len(ordered) and (not pending or now >= next_start):
+        if now >= deadline:
+            break
+        sock, done, err = _start_nonblocking_connect(ordered[idx])
+        idx += 1
+        if done and sock is not None:
+            return sock, idx, next_start, last_err
+        if sock is not None:
+            pending.add(sock)
+            sel.register(sock, selectors.EVENT_WRITE, sock)
+            return None, idx, time.monotonic() + stagger, last_err
+        last_err = err or last_err
+        now = time.monotonic()
+    return None, idx, next_start, last_err
+
+
+def _connect_happy_eyeballs(host: str, port: int, timeout: float) -> socket.socket:
+    """Connect to (host, port) racing address families (RFC 8305) within `timeout` seconds."""
+    budget = max(0.001, timeout)
+    deadline = time.monotonic() + budget
+    stagger = min(_HAPPY_EYEBALLS_DELAY_S, max(0.001, budget * 0.25))
+    addrs = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not addrs:
+        raise OSError(f"getaddrinfo returns an empty list for {host}:{port}")
+    if time.monotonic() >= deadline:
+        raise _ConnectTimeoutError(f"connect timed out to {host}:{port}")
+    ordered = _interleave_addrs(addrs)
+    idx, next_start = 0, time.monotonic()
+    last_err: OSError | None = None
+    pending: set[socket.socket] = set()
+    with selectors.DefaultSelector() as sel:
+        try:
+            while True:
+                winner, idx, next_start, start_err = _advance_connect_queue(
+                    ordered, idx, deadline, pending, sel, next_start, stagger,
+                )
+                last_err = start_err or last_err
+                if winner is not None:
+                    return winner
+                if not pending:
+                    if idx >= len(ordered) and not isinstance(last_err, TimeoutError):
+                        raise last_err or OSError(f"could not connect to {host}:{port}")
+                    raise _ConnectTimeoutError(f"connect timed out to {host}:{port}")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise _ConnectTimeoutError(f"connect timed out to {host}:{port}")
+                wait = min(rem, max(0.0, next_start - time.monotonic())) if idx < len(ordered) else rem
+                winner, poll_err = _poll_connect_events(sel, pending, wait)
+                if winner is not None:
+                    return winner
+                if poll_err is not None:
+                    last_err = poll_err
+                    next_start = time.monotonic()
+        finally:
+            for sock in pending:
+                with contextlib.suppress(KeyError, ValueError):
+                    sel.unregister(sock)
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+
+class _PooledHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that races address families (Happy Eyeballs) with a bounded connect budget."""
+
+    def __init__(self, host: str, port: int, *, timeout: float, context: ssl.SSLContext) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._tls_ctx = context
+
+    def connect(self) -> None:
+        raw_timeout = float(self.timeout) if self.timeout is not None else 45.0
+        connect_budget = min(raw_timeout * 0.5, _CONNECT_TIMEOUT_S)
+        t0 = time.monotonic()
+        sock = _connect_happy_eyeballs(self.host, self.port, connect_budget)
+        rem = raw_timeout - (time.monotonic() - t0)
+        if rem <= 0:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise TimeoutError("request deadline exceeded")
+        sock.settimeout(rem)
+        try:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as exc:
+                if exc.errno != errno.ENOPROTOOPT:
+                    raise
+            self.sock = self._tls_ctx.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            self.sock = None
+            raise
+
+
 class GlabHttpPool:
     """Thread-safe keep-alive `HTTPSConnection` pool keyed by `(api_host, port)`."""
 
@@ -673,7 +851,7 @@ class GlabHttpPool:
     def _new_conn(self, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
         if self._conn_factory is not None:
             return self._conn_factory(host, port, timeout)
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._context())
+        return _PooledHTTPSConnection(host, port, timeout=timeout, context=self._context())
 
     def _borrow(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
         now = time.monotonic()
@@ -871,6 +1049,8 @@ def try_request(
         status, reason, resp_headers, raw = active_pool.request(
             auth.api_host, auth.port, req.method, full_path, headers, req.body, eff_timeout,
         )
+    except _ConnectTimeoutError:
+        return None
     except TimeoutError:
         raise subprocess.TimeoutExpired(list(cmd), eff_timeout) from None
     except ssl.SSLCertVerificationError:

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import http.client
 import http.server
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -204,11 +206,11 @@ hosts:
     ):
         assert glab_http.resolve_host_auth(bad) is None, bad
 
-    # Env token applies to the default host only, never leaking across explicit --hostname to another host
+    # Env token applies to the default host; for a non-default --hostname whose config token differs, fall back to glab
     monkeypatch.setenv("OAUTH_TOKEN", "env-oauth-tok")
     oa = glab_http.resolve_host_auth("")
     assert oa is not None and oa.token == "env-oauth-tok" and oa.is_oauth2 is True
-    assert glab_http.resolve_host_auth("corp.example.com").token == "oauth-tok-1"  # type: ignore[union-attr]
+    assert glab_http.resolve_host_auth("corp.example.com") is None
     assert glab_http.resolve_host_auth("keyring.example.com") is None
     monkeypatch.setenv("GITLAB_HOST", "keyring.example.com")
     ka = glab_http.resolve_host_auth("keyring.example.com")
@@ -217,6 +219,16 @@ hosts:
     monkeypatch.setenv("GITLAB_TOKEN", "env-pat-tok")
     pa = glab_http.resolve_host_auth("gitlab.com")
     assert pa is not None and pa.token == "env-pat-tok" and pa.is_oauth2 is False
+    # GITLAB_TOKEN + non-default --hostname with its own config token -> fall back when they differ, allow when identical
+    assert glab_http.resolve_host_auth("corp.example.com") is None
+    monkeypatch.setenv("GITLAB_TOKEN", "oauth-tok-1")
+    # Same token string, but config is OAuth2 (Bearer) while GITLAB_TOKEN is PAT (PRIVATE-TOKEN) -> fall back
+    assert glab_http.resolve_host_auth("corp.example.com") is None
+    monkeypatch.setenv("GITLAB_HOST", "corp.example.com")
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-main-tok")
+    same_pat = glab_http.resolve_host_auth("gitlab.com")
+    assert same_pat is not None and same_pat.token == "glpat-main-tok" and same_pat.is_oauth2 is False
+    monkeypatch.delenv("GITLAB_HOST")
 
     # Proxy env vars fall back unless NO_PROXY matches
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
@@ -966,6 +978,168 @@ hosts:
             assert glab_http.try_request(["glab", "api", "--hostname", "oauth.local", "big"], pool=pool, require_native_binary=False) is None
         finally:
             pool.close_all()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+class _StalledConnectSocket(socket.socket):
+    """Real socket subclass backed by a full pipe fd so selectors.select() genuinely blocks on EVENT_WRITE."""
+
+    def __init__(self, af: int, socktype: int, proto: int) -> None:
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM, 0)
+        self._r_fd, self._w_fd = os.pipe()
+        os.set_blocking(self._w_fd, False)
+        chunk = b"x" * 65536
+        while True:
+            try:
+                os.write(self._w_fd, chunk)
+            except BlockingIOError:
+                break
+        self.closed_pipe = False
+
+    def fileno(self) -> int:
+        return self._w_fd
+
+    def setblocking(self, flag: bool) -> None:
+        return
+
+    def connect_ex(self, address) -> int:
+        return errno.EINPROGRESS
+
+    def close(self) -> None:
+        if not self.closed_pipe:
+            self.closed_pipe = True
+            for fd in (self._r_fd, self._w_fd):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        super().close()
+
+
+def test_happy_eyeballs_dead_first_addr_and_connect_timeout_fallback(tmp_path, monkeypatch):
+    """Dead/dropped IPv6 first address fails over to IPv4 via Happy Eyeballs; total connect timeout falls back to glab."""
+    # 1. Family interleaving preserves per-family order while alternating AF_INET6 / AF_INET
+    raw_addrs = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", 443, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::2", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443)),
+    ]
+    interleaved = glab_http._interleave_addrs(raw_addrs)
+    assert [a[0] for a in interleaved] == [socket.AF_INET6, socket.AF_INET, socket.AF_INET6]
+
+    class OkHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            body = b'{"dual_stack":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, port = _start_loopback(OkHandler)
+    stalled_socks: list[_StalledConnectSocket] = []
+    real_socket = socket.socket
+
+    def _socket_factory(af, socktype, proto=0, fileno=None):
+        if af == socket.AF_INET6 and fileno is None:
+            s = _StalledConnectSocket(af, socktype, proto)
+            stalled_socks.append(s)
+            return s
+        return real_socket(af, socktype, proto, fileno=fileno)
+
+    try:
+        # 2. Dead IPv6 first + live IPv4 second through REAL _PooledHTTPSConnection (even on tight 0.4s budget!)
+        wrapped_info: list[tuple[str, int]] = []
+
+        class _PassthroughSSLContext:
+            def wrap_socket(self, sock, server_hostname=""):
+                nodelay = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                wrapped_info.append((server_hostname, nodelay))
+                return sock
+
+        monkeypatch.setattr(socket, "socket", _socket_factory)
+        monkeypatch.setattr(
+            socket, "getaddrinfo",
+            lambda h, p, *_a: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+            ],
+        )
+
+        _write_cfg(tmp_path, f"hosts:\n    gl.local:\n        api_host: gl.local:{port}\n        token: tok\n")
+        pool = glab_http.GlabHttpPool()
+        pool._ssl_ctx = _PassthroughSSLContext()  # type: ignore[assignment]
+        try:
+            t0 = time.monotonic()
+            res = glab_http.try_request(
+                ["glab", "api", "--hostname", "gl.local", "user"],
+                timeout=1.0, pool=pool, require_native_binary=False,
+            )
+            elapsed = time.monotonic() - t0
+            assert res is not None and res.returncode == 0 and json.loads(res.stdout) == {"dual_stack": "ok"}
+            assert elapsed < 0.9
+            assert wrapped_info == [("gl.local", 1)]
+            assert stalled_socks and all(s.closed_pipe for s in stalled_socks)
+        finally:
+            pool.close_all()
+
+        # 3. All addresses silently drop -> bounded by _CONNECT_TIMEOUT_S even when caller timeout is large (10s)
+        stalled_socks.clear()
+        monkeypatch.setattr(glab_http, "_CONNECT_TIMEOUT_S", 0.15)
+        monkeypatch.setattr(
+            socket, "getaddrinfo",
+            lambda h, p, *_a: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0))],
+        )
+        pool2 = glab_http.GlabHttpPool()
+        pool2._ssl_ctx = _PassthroughSSLContext()  # type: ignore[assignment]
+        try:
+            t0 = time.monotonic()
+            fallback = glab_http.try_request(
+                ["glab", "api", "--hostname", "gl.local", "user"],
+                timeout=10.0, pool=pool2, require_native_binary=False,
+            )
+            elapsed = time.monotonic() - t0
+            assert fallback is None
+            assert 0.1 <= elapsed < 1.0
+            assert stalled_socks and all(s.closed_pipe for s in stalled_socks)
+
+            # 4. Through proc.run_with_retries, connect-timeout fallback hands remaining timeout budget to glab CLI
+            seen_cli_timeouts: list[float | None] = []
+            orig_try = glab_http.try_request
+            monkeypatch.setattr(
+                glab_http, "try_request",
+                lambda cmd, *, timeout=45.0, resolve_argv=None: orig_try(
+                    cmd, timeout=timeout, resolve_argv=resolve_argv, pool=pool2, require_native_binary=False,
+                ),
+            )
+            with mock.patch.object(
+                proc.subprocess, "run",
+                side_effect=lambda argv, **kw: (
+                    seen_cli_timeouts.append(kw.get("timeout")) or subprocess.CompletedProcess(argv, 0, '{"from":"glab"}', "")
+                ),
+            ), mock.patch.object(proc, "_ORIG_SUBPROCESS_RUN", proc.subprocess.run):
+                out = proc.run_with_retries(
+                    ["glab", "api", "--hostname", "gl.local", "user"],
+                    timeout=10.0, tries=1, slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
+                )
+            assert json.loads(out) == {"from": "glab"}
+            assert len(seen_cli_timeouts) == 1 and seen_cli_timeouts[0] is not None and seen_cli_timeouts[0] > 8.0
+
+            # 5. Kernel-reported ETIMEDOUT on connect falls back to glab (returns None, never TimeoutExpired)
+            monkeypatch.setattr(
+                glab_http, "_start_nonblocking_connect",
+                lambda _res: (None, False, OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))),
+            )
+            assert orig_try(
+                ["glab", "api", "--hostname", "gl.local", "user"],
+                timeout=10.0, pool=pool2, require_native_binary=False,
+            ) is None
+        finally:
+            pool2.close_all()
     finally:
         srv.shutdown()
         srv.server_close()

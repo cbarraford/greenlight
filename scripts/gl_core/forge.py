@@ -1214,7 +1214,7 @@ def _gl_renew_one(
     dms = GL_DETAILED_MERGE_STATUS.get(dms_raw) if isinstance(dms_raw, str) else None
     if approvals is None or not dms:
         return
-    if dms == "merge_request_blocked" and mr.get("detailed_merge_status") != "merge_request_blocked":
+    if dms == "merge_request_blocked":
         return
     pl_ok, new_pl = _gl_live_pipeline(p, mr)
     if not pl_ok or _gl_pipeline_needs_full(new_pl, mr, need_checks):
@@ -1232,9 +1232,8 @@ def _gl_renew_one(
     }
     if not new_pl or new_pl["status"] != "failed":
         updated.pop("_failed_jobs", None)
-    if dms != "merge_request_blocked":
-        updated.pop("_blocked_by", None)
-        updated.pop("_blocked_by_refs", None)
+    updated.pop("_blocked_by", None)
+    updated.pop("_blocked_by_refs", None)
     cache.put("gitlab", project, n, fp, updated, live=True)
 
 

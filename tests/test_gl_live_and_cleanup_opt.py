@@ -222,14 +222,14 @@ def test_gl_renew_fails_closed_for_check_stage_and_graphql_errors(tmp_path: Path
         assert cache3.get("gitlab", "acme/app", 10, fp) is None
 
 
-def test_gl_renew_strict_validation_and_blocked_status_preservation(tmp_path: Path):
-    """BLOCKED_STATUS preserves blockers on already-blocked MRs; unknown enums, missing fields, and truncated approvals fail closed."""
+def test_gl_renew_strict_validation_and_blocked_status_forces_full_read(tmp_path: Path):
+    """BLOCKED_STATUS always forces a full read so blocker changes are never stale; unblocked clears blockers; bad fields fail closed."""
     state = tmp_path / "state"
     state.mkdir()
     listed = {("acme/app", 1): _gl_listed(1, status="merge_request_blocked")}
     fp = forge.mr_fingerprint(listed[("acme/app", 1)])
     base_mr = _gl_full_mr(1, pl_status="running", dms="merge_request_blocked") | {
-        "_blocked_by": [99], "_blocked_by_refs": [["acme/app", 99]],
+        "_blocked_by": [2, 3], "_blocked_by_refs": [["acme/app", 2], ["acme/app", 3]],
     }
     cache = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
     cache.put("gitlab", "acme/app", 1, fp, base_mr)
@@ -248,9 +248,13 @@ def test_gl_renew_strict_validation_and_blocked_status_preservation(tmp_path: Pa
         forge.gl_renew(c, listed, gl=stub)
         return c.get("gitlab", "acme/app", 1, fp)
 
-    # Already-blocked MR renewed with GraphQL BLOCKED_STATUS preserves REST detailed_merge_status and _blocked_by!
-    ok = run_renew(_gl_live_node(1, pl_status="SUCCESS", dms="BLOCKED_STATUS"))
-    assert ok is not None and ok["detailed_merge_status"] == "merge_request_blocked" and ok["_blocked_by"] == [99]
+    # Already-blocked MR staying BLOCKED_STATUS must fail closed so mr_details re-fetches /blocks (e.g. !1 merged while !2 still blocks)
+    assert run_renew(_gl_live_node(1, pl_status="SUCCESS", dms="BLOCKED_STATUS")) is None
+
+    # Once no longer blocked, gl_renew succeeds in place and drops stale _blocked_by/_blocked_by_refs
+    unblocked = run_renew(_gl_live_node(1, pl_status="SUCCESS", dms="MERGEABLE"))
+    assert unblocked is not None and unblocked["detailed_merge_status"] == "mergeable"
+    assert "_blocked_by" not in unblocked and "_blocked_by_refs" not in unblocked
 
     # Unknown enum, missing headPipeline, truncated approvedBy, empty username, non-bool draft, invalid timestamps -> fail closed
     for bad_node in (
