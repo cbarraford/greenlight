@@ -344,20 +344,24 @@ def _asked_lines(tmp_path):
             for e in map(json.loads, (tmp_path / "outbox.jsonl").read_text().splitlines())]
 
 
-def test_the_same_open_question_under_a_new_kind_is_weighed_afresh(host, tmp_path):
+@pytest.mark.parametrize("dedupe", [True, False])
+def test_the_same_open_question_under_a_new_kind_is_weighed_afresh(host, tmp_path, dedupe):
     """The host keeps the record, and the app drops its interrupt with the old kind: it has to hear the new kind, then the interrupt."""
     host.scan(row(1), row(2, "me", on=1))
 
     def ask(kind):
-        return greenlight.ping("Agent stuck?\nOptions: Retry | Park", key="w1", kind=kind, dedupe=False)["asked"]
-    rid = ask("agent-stalled")
+        return greenlight.ping("Agent stuck?\nOptions: Retry | Park", key="w1", kind=kind, dedupe=dedupe)
+    rid = ask("agent-stalled")["asked"]
     assert attention.check(NOW) == ["blocking"]
-    assert ask("agent-stalled") == rid and attention.check(NOW + 30) == []  # only asked again: told once
-    assert ask("ci-outage") == rid and attention.check(NOW + 60) == ["blocking"]
-    assert len(decisions.load()) == 1
+    ask("agent-stalled")
+    assert attention.check(NOW + 30) == []  # only asked again: told once
+    ask("ci-outage")
+    assert attention.check(NOW + 60) == ["blocking"]
+    assert [r["id"] for r in decisions.load()] == [rid]
     assert decisions.load()[0]["attention"]["origin"] == f"{rid}#1"  # a new one for the phone too
     assert attention.check(NOW + 90) == []
-    assert ask("agent-stalled") == rid and attention.check(NOW + 120) == ["blocking"]  # and back again
+    ask("agent-stalled")
+    assert attention.check(NOW + 120) == ["blocking"]  # and back again
     assert _asked_lines(tmp_path) == [("agent-stalled", False), "interrupt", ("ci-outage", False), "interrupt", ("agent-stalled", False), "interrupt"]
 
 
