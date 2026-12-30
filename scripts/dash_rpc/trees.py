@@ -446,7 +446,7 @@ def _git_refs_stamp(ws_path: str, symref: str = "", dirs: tuple[Path, Path] | No
         return ()
     targets = [gp / "HEAD", common / "config", gp / "config.worktree", common / "packed-refs"]
     if symref:
-        targets.append(common / symref)
+        targets.append(common / symref)  # must stay last: _cache_upstream_sha compares stamp[:len(pre_stamp)]
     parts: list[Any] = []
     for p in targets:
         try:
@@ -481,7 +481,7 @@ def _cache_upstream_sha(
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
         return
     stamp = _git_refs_stamp(ws_path, symref, dirs=dirs)
-    if stamp and (pre_stamp is None or stamp[:len(pre_stamp)] == pre_stamp):
+    if stamp and (pre_stamp is None or (bool(pre_stamp) and stamp[:len(pre_stamp)] == pre_stamp)):
         if len(_UPSTREAM_SHA_CACHE) >= 256:
             _UPSTREAM_SHA_CACHE.clear()
         _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha or "")

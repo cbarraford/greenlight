@@ -289,15 +289,21 @@ def test_ade_basement_batches_show_environment_and_capture_pane(
             )
             if i == 4:
                 subprocess.run(["tmux", "-u", "-L", sock, "set-environment", "-t", sess, "-r", "CLAUDE_CONFIG_DIR"], check=True)
+        expected_text = ["Do you want to proceed?", *(f"pane-output-{i}" for i in range(1, 5))]
         deadline = time.monotonic() + 5.0
+        ready = False
         while time.monotonic() < deadline:
-            cap = subprocess.run(
-                ["tmux", "-u", "-L", sock, "capture-pane", "-p", "-t", f"={sessions[0]}"],
-                capture_output=True, text=True,
-            ).stdout
-            if "Do you want to proceed?" in cap:
+            if all(
+                want in subprocess.run(
+                    ["tmux", "-u", "-L", sock, "capture-pane", "-p", "-t", f"={sess}:"],
+                    capture_output=True, text=True,
+                ).stdout
+                for sess, want in zip(sessions, expected_text, strict=True)
+            ):
+                ready = True
                 break
             time.sleep(0.05)
+        assert ready, "timed out waiting for fake_claude panes to render expected output"
 
         recs = {str(wt): {"harness": "claude", "session": sess, "used": int(time.time() * 1000) - 3600_000}
                 for wt, sess in zip(wts, sessions, strict=True)}
