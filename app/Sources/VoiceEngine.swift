@@ -73,7 +73,8 @@ final class Voice: NSObject, ObservableObject {
     var bargeIn: Bool { ud.object(forKey: "voiceBargeIn") as? Bool ?? true }
     var pause: Double { ud.object(forKey: "voicePause") as? Double ?? 0.75 }  // seconds of quiet that end your turn; hardware and rooms differ
     var engine = AVAudioEngine()  // replaced by freshEngine() after a start that failed
-    let player = AVAudioPlayerNode(), synth = AVSpeechSynthesizer()
+    let player = AVAudioPlayerNode()
+    lazy var appleSpeech = AppleSpeech(format: speechFormat, voice: Voice.best) { [weak self] buf, end, g in self?.play(buf, end: end, g) }
     let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     let audioTap = VoiceAudioTapState()
@@ -99,7 +100,7 @@ final class Voice: NSObject, ObservableObject {
     var echoCancel: Bool { ud.object(forKey: "voiceEcho") as? Bool ?? true }
     var echoOn = true  // echoCancel as this voice mode started: a restart (a headset in or out) mustn't change it under a running unit
     var mutes = 0  // each mute bumps it: a hand-off scheduled before one is dropped
-    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0, synthConv: AVAudioConverter?
+    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0
     var drawSeq = 0, chiefDrew = false, shown = false
     /// The instant card (or one you picked) is up this turn: a gist alone doesn't replace it, only Chief's own detail (#208).
     var instantUp = false

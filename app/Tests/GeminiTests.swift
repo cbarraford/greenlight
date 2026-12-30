@@ -159,14 +159,12 @@ func runGeminiLiveTests(_ key: String, check: (String, Bool) -> Void) {
     check("gemini live: a preview says the line in the picked voice (“\(lp.said.trimmingCharacters(in: .whitespaces))”, \(lp.played) of \(lp.scheduled) pieces played from \(String(format: "%.1f", firstPlay ?? -1)) s, over at \(String(format: "%.1f", Date().timeIntervalSince(p0))) s; \(lp.hint ?? "-"))",
           lp.phase == .played("Kore") && lp.said.lowercased().contains("this is how i sound") && lp.scheduled > 3 && lp.played == lp.scheduled && Date().timeIntervalSince(p0) < 15)
     let l = LiveVoice(); l.api = .gemini
-    let syn = AVSpeechSynthesizer()
-    var q = [AVAudioPCMBuffer](), qc: AVAudioConverter?, qdone = false
-    syn.write(AVSpeechUtterance(string: "What's the status of merge request forty two?")) { b in
-        guard let b = b as? AVAudioPCMBuffer else { return }
-        if b.frameLength == 0 { qdone = true; return }
-        if qc?.inputFormat != b.format { qc = AVAudioConverter(from: b.format, to: l.fmt) }
-        if let o = qc.flatMap({ convert(b, $0, l.fmt) }) { q.append(o) }
+    var q = [AVAudioPCMBuffer](), qdone = false
+    let syn = AppleSpeech(format: l.fmt, voice: nil) { b, end, _ in
+        if let b { q.append(b) }
+        if end { qdone = true }
     }
+    syn.speak("What's the status of merge request forty two?")
     let qu = Date() + 15
     while !qdone && Date() < qu { RunLoop.main.run(until: Date() + 0.05) }
     let lines = ["Merge request 42 is green and waiting on one review.", "The pipeline took 14 minutes."]
