@@ -980,35 +980,121 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
     return ags, live_mine
 
 
+def _can_scope_repo(root, paths):
+    """Whether a repo's worktrees share one effective remote/projectId (safe to scan only [root, target])."""
+    if not root or root not in paths or "GIT_CONFIG" in os.environ:
+        return False
+    # Keep the full project map when effective remotes can vary between worktrees.
+    keys = git(root, "config", "--includes", "--name-only", "--list").splitlines()
+    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
+        return False
+    return not (
+        "extensions.worktreeconfig" in keys
+        and git(root, "config", "--local", "--no-includes", "--bool", "extensions.worktreeConfig") != "false"
+    )
+
+
 def _scan_paths(paths, cwd_infos, target):
     if target is None:
         return paths
-    matches = [p for p in paths if os.path.realpath(p) == target]
+    real_target = os.path.realpath(target)
+    matches = [p for p in paths if os.path.realpath(p) == real_target]
     if len(matches) != 1:
         return paths  # names, subdirectories and ambiguous paths still use the full resolver
     path = matches[0]
     info = cwd_infos.get(path) or git_info(path)
     cwd_infos[path] = info
     root = info.get("repoId")
-    if not root or root not in paths or "GIT_CONFIG" in os.environ:
-        return paths
-    # Keep the full project map when effective remotes can vary between worktrees.
-    keys = git(root, "config", "--includes", "--name-only", "--list").splitlines()
-    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
-        return paths
-    if "extensions.worktreeconfig" in keys and git(root, "config", "--local", "--no-includes", "--bool",
-                                                   "extensions.worktreeConfig") != "false":
+    if not _can_scope_repo(root, paths):
         return paths
     return [p for p in paths if p in (root, path)]
 
 
-def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle):
-    """Attach live session IDs/cwds to worktree agent rows from _note_live."""
+def _nested_pane_paths(repo_paths, scope, ps, root):
+    """Discover unrelated nested git repos for panes strictly inside `scope` so target never hijacks them."""
+    pm = _path_map(repo_paths)
+    real_root = os.path.realpath(root)
+    checked: set[str] = set()
+    extra: list[str] = []
+    for p in ps:
+        cwd = (p.get("cwd") or "").removesuffix(" (deleted)")
+        owner = _owner_of(cwd, pm)
+        if owner not in scope or not cwd or cwd in checked:
+            continue
+        if os.path.normpath(cwd) == os.path.normpath(owner) or os.path.realpath(cwd) == os.path.realpath(owner):
+            continue
+        checked.add(cwd)
+        _, pane_repo = ade_common.git_roots(cwd)
+        if pane_repo and os.path.realpath(pane_repo) != real_root:
+            extra.extend(_repo_worktree_paths(pane_repo))
+    return list(dict.fromkeys([*repo_paths, *extra])) if extra else repo_paths
+
+
+def _scoped_repo_paths(target, ps):
+    """Resolve a single target worktree without scanning the fleet; None falls back to `_collect_repo_paths`."""
+    if not target or not os.path.isdir(target):
+        return None
+    real_target = os.path.realpath(target)
+    info = git_info(real_target)
+    root = info.get("repoId")
+    if not root:
+        return None
+    repo_paths = _repo_worktree_paths(root)
+    matches = [p for p in repo_paths if os.path.realpath(p) == real_target]
+    if len(matches) != 1:
+        return None
+    path = matches[0]
+    cwd_infos = {path: {**info, "path": path}}
+    scan_paths = [p for p in repo_paths if p in (root, path)] if _can_scope_repo(root, repo_paths) else repo_paths
+    paths = _nested_pane_paths(repo_paths, set(scan_paths), ps, root)
+    return paths, cwd_infos, scan_paths, path
+
+
+def _cwd_in_other_worktree(cwd, cache):
+    """Whether an unowned pane's cwd sits inside another repo's non-agent worktree (preserves its clock)."""
+    clean = (cwd or "").removesuffix(" (deleted)")
+    if not clean or tmux_screen.is_trashed_cwd(clean):
+        return False
+    if clean in cache:
+        return cache[clean]
+    ok = False
+    if os.path.isdir(clean):
+        common, _ = ade_common.git_roots(clean)
+        if common:
+            top = git(clean, "rev-parse", "--show-toplevel")
+            ok = bool(top) and not agent_worktree(top)
+    cache[clean] = ok
+    return ok
+
+
+def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False):
+    owned: dict[str, list] = {}
+    owned_panes: list[tuple[dict, str]] = []
+    skipped_keys: set[str] = set()
+    other_cache: dict[str, bool] = {}
+    for p in ps:
+        owner = _owner_of(p["cwd"], pm)
+        if owner is None:
+            if scoped:
+                key = f"{p.get('session')}:{p['handle']}"
+                if key in clock_keys and _cwd_in_other_worktree(p["cwd"], other_cache):
+                    skipped_keys.add(key)
+            continue
+        if owner in scope:
+            owned.setdefault(owner, []).append(p)
+            owned_panes.append((p, owner))
+        else:
+            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    return owned, owned_panes, skipped_keys
+
+
+def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle, *, scoped=False):
+    """Attach live session IDs/cwds to worktree agent rows from _note_live (or read-only _scoped_live when scoped)."""
     with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
         for p, _ in owned_panes:
             if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
                 p["updating"] = True
-        live = _note_live(start, remaining, pm, recs) or {}
+        live = (_scoped_live if scoped else _note_live)(start, remaining, pm, recs) or {}
         for row in out:
             for ag in row["agents"]:
                 rec = live.get(ag.get("session"), {})
@@ -1027,21 +1113,18 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
         start = None
     before, run_before = _load_starts(), _load_run_starts()
     ps, g = panes(), goals()
-    paths, cwd_infos = _collect_repo_paths(ps, display=display)
+    scoped_res = _scoped_repo_paths(target, ps) if target is not None and not display else None
+    if scoped_res is not None:
+        paths, cwd_infos, scan_paths, scoped_target = scoped_res
+    else:
+        paths, cwd_infos = _collect_repo_paths(ps, display=display)
+        scan_paths = _scan_paths(paths, cwd_infos, target)
+        scoped_target = None
+    scoped = scoped_target is not None
     pm = _path_map(paths)
-    scan_paths = _scan_paths(paths, cwd_infos, target)
-    scope = set(scan_paths)
-    owned: dict[str, list] = {}
-    owned_panes: list[tuple[dict, str]] = []
-    skipped_keys = set()
-    for p in ps:
-        if (owner := _owner_of(p["cwd"], pm)) is None:
-            continue
-        if owner in scope:
-            owned.setdefault(owner, []).append(p)
-            owned_panes.append((p, owner))
-        else:
-            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    owned, owned_panes, skipped_keys = _partition_panes(
+        ps, pm, set(scan_paths), set(before) | set(run_before), scoped=scoped,
+    )
     if skipped_keys:
         # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
         before = {k: v for k, v in before.items() if k not in skipped_keys}
@@ -1080,14 +1163,15 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     remaining = [p for p in ps if p["handle"] not in gone_handles]
-    _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
+    live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
+    _attach_live_sessions(out, start, live_panes, pm, recs, owned_panes, status_by_handle, scoped=scoped)
     for row in out:
         _attach_agy_said(row)
         _attach_own_said(row)
     if with_pane_states:
         pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
         return out, paths, remaining, pstates
-    return out, paths, remaining
+    return out, paths, remaining, scoped_target
 
 
 def _attach_agy_said(row):
@@ -1155,9 +1239,9 @@ def display_listing():
 
 
 def scan_worktrees(target):
-    """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
-    wts, paths, _ = _worktrees(target)
-    return wts, terminals(paths=paths)
+    """Scan one worktree and its main checkout, scoping repo discovery and terminals to target when matched."""
+    wts, paths, remaining, scoped_target = _worktrees(target)
+    return wts, terminals(paths=paths, worktree=scoped_target, ps=remaining)
 
 
 def show(worktree_id):
@@ -2003,6 +2087,28 @@ def _live(ps, pm, recs):
     return out
 
 
+def _merge_previous_live(agents, previous):
+    for session, info in list(agents.items()):
+        if info.get("unreadable"):
+            old = previous.get(session)
+            if isinstance(old, dict) and old.get("path") == info["path"] and old.get("harness") == info["harness"]:
+                agents[session] = old
+            else:
+                del agents[session]
+    _retain_sids(agents, previous)
+
+
+def _scoped_live(start, ps, pm, recs):
+    """Read live session IDs for scoped panes without overwriting the fleet's revive record."""
+    if start is None or not ps:
+        return {}
+    agents = _live(ps, pm, recs)
+    cur = _load_json_dict(_revive_file())
+    previous = cur.get("agents") if cur.get("server") == start else {}
+    _merge_previous_live(agents, previous if isinstance(previous, dict) else {})
+    return agents
+
+
 def _note_live(start, ps, pm, recs):
     """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
     listed the old server's panes and finished after the new one started), or once this server is gone."""
@@ -2013,14 +2119,7 @@ def _note_live(start, ps, pm, recs):
         cur = _load_json_dict(_revive_file())
         previous = cur.get("agents") if cur.get("server") == start else {}
         previous = previous if isinstance(previous, dict) else {}
-        for session, info in list(agents.items()):
-            if info.get("unreadable"):
-                old = previous.get(session)
-                if isinstance(old, dict) and old.get("path") == info["path"] and old.get("harness") == info["harness"]:
-                    agents[session] = old
-                else:
-                    del agents[session]
-        _retain_sids(agents, previous)
+        _merge_previous_live(agents, previous)
         new = {"server": start, "agents": agents}
         if cur == new:
             return agents
@@ -2145,17 +2244,18 @@ def revive():
     return start
 
 
-def terminals(paths=None, *, worktree=None):
-    ps = panes()
+def terminals(paths=None, *, worktree=None, ps=None):
+    ps = panes() if ps is None else ps
     target_keys: set[str] | None = None
     if worktree is not None:
-        repo_id = git_info(worktree).get("repoId")
-        if repo_id:
-            paths = _repo_worktree_paths(repo_id)
-            if worktree not in paths:
-                paths = [*paths, worktree]
-        elif paths is None:
-            paths, _ = _collect_repo_paths(ps)
+        if paths is None:
+            repo_id = git_info(worktree).get("repoId")
+            if repo_id:
+                paths = _repo_worktree_paths(repo_id)
+                if worktree not in paths:
+                    paths = [*paths, worktree]
+            else:
+                paths, _ = _collect_repo_paths(ps)
         norm_w = os.path.normpath(worktree)
         target_keys = {worktree, norm_w, os.path.realpath(norm_w)}
     elif paths is None:

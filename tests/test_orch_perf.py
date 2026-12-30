@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 
 def _git(repo: Path, *args: str) -> str:
     env = os.environ | {
@@ -352,6 +354,230 @@ def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, t
 
     monkeypatch.setattr(ab, "_repo_worktree_paths", break_config_after_discovery)
     assert greenlight._scan_inputs(str(target))[1] == full
+
+
+def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wts = [repo]
+    for i in range(1, 15):
+        wt = (tmp_path / f"wt-{i}").resolve()
+        _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
+        wts.append(wt)
+    target = wts[1]
+    sibling = wts[2]
+
+    # Nested unrelated git repo inside target (must NOT be hijacked by target)
+    nested_other = _init_repo(target / "vendor" / "nested-other").resolve()
+    nested_sub = nested_other / "src"
+    nested_sub.mkdir()
+
+    # Second registered repo in the fleet with an active pane clock
+    other_repo = _init_repo(tmp_path / "other-repo").resolve()
+    _git(other_repo, "remote", "add", "origin", "https://github.com/acme/other.git")
+    other_wt = (tmp_path / "other-wt").resolve()
+    _git(other_repo, "worktree", "add", "-qb", "other-feat", str(other_wt))
+
+    alias = tmp_path / "wt1-alias"
+    alias.symlink_to(target, target_is_directory=True)
+
+    now = int(time.time())
+    pane_list = [
+        {"handle": f"%{i + 1}", "session": f"mc-100000{i:02x}", "cwd": str(p), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": str(500 + i)}
+        for i, p in enumerate(wts)
+    ]
+    pane_list.append(
+        {"handle": "%90", "session": "mc-10000090", "cwd": str(nested_sub), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "590"}
+    )
+    pane_list.append(
+        {"handle": "%91", "session": "mc-10000091", "cwd": str(other_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "591"}
+    )
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo)])
+    monkeypatch.setattr(ab, "revive", lambda: 100)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
+
+    # Seed clocks for sibling (same repo), other_wt (different repo), and a vanished pane
+    sib_key = "mc-10000002:%3"
+    other_key = "mc-10000091:%91"
+    gone_key = "mc-10000099:%99"
+    run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
+    ab._save_starts({sib_key: run["start"], other_key: run["start"], gone_key: run["start"]})
+    ab._save_json_0600(ab.RUN_STARTS, {sib_key: run, other_key: run, gone_key: run})
+
+    # Seed revive file with full fleet so scoped scan must preserve sibling entries
+    revive_seed = {
+        "server": 100,
+        "agents": {
+            "mc-10000001": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-target"},
+            "mc-10000002": {"path": str(sibling), "cwd": str(sibling), "harness": "claude", "sid": "sid-sib"},
+            "mc-10000091": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other"},
+        },
+    }
+    ab._write_json_0600(ab._revive_file(), revive_seed)
+
+    # First capture full-fleet baseline output for comparison
+    def fake_live(ps, pm, recs):
+        return {
+            p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude",
+                           "sid": f"sid-{p['session']}"}
+            for p in ps
+            if ab._owner_of(p["cwd"], pm)
+        }
+
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in pane_list])
+    monkeypatch.setattr(ab, "session_subscription", lambda sess, name=None, *, strict=False: "work")
+    monkeypatch.setattr(ab, "_live", fake_live)
+    monkeypatch.setattr(ab, "_server_start", lambda: 100)
+
+    full_wts = ab.worktrees()
+    full_terms = ab.terminals()
+    expected_wts = [w for w in full_wts if w["path"] in (str(repo), str(target))]
+    expected_terms = [t for t in full_terms if t["worktreeId"] == str(target)]
+
+    # Reset clocks & revive file, then instrument scoped scan_worktrees(target)
+    ab._save_starts({sib_key: run["start"], other_key: run["start"], gone_key: run["start"]})
+    ab._save_json_0600(ab.RUN_STARTS, {sib_key: run, other_key: run, gone_key: run})
+    ab._write_json_0600(ab._revive_file(), revive_seed)
+
+    git_info_calls: list[str] = []
+    sub_calls: list[str] = []
+    live_pane_sessions: list[list[str]] = []
+    panes_calls = 0
+
+    real_git_info = ab.git_info
+
+    def track_git_info(p):
+        git_info_calls.append(p)
+        return real_git_info(p)
+
+    def track_panes():
+        nonlocal panes_calls
+        panes_calls += 1
+        return [dict(p) for p in pane_list]
+
+    def track_sub(sess, name=None, *, strict=False):
+        sub_calls.append(sess)
+        return "work"
+
+    def track_live(ps, pm, recs):
+        live_pane_sessions.append([p["session"] for p in ps])
+        return fake_live(ps, pm, recs)
+
+    monkeypatch.setattr(ab, "git_info", track_git_info)
+    monkeypatch.setattr(ab, "panes", track_panes)
+    monkeypatch.setattr(ab, "session_subscription", track_sub)
+    monkeypatch.setattr(ab, "_live", track_live)
+
+    got_wts, got_terms = ab.scan_worktrees(str(target))
+
+    # 1. Output parity with full fleet scan (same rows, live sessionId/sessionCwd, terminals; nested repo not hijacked)
+    assert got_wts == expected_wts
+    assert got_terms == expected_terms
+    target_row = next(w for w in got_wts if w["path"] == str(target))
+    assert [a["handle"] for a in target_row["agents"]] == ["%2"]
+    assert target_row["agents"][0]["sessionId"] == "sid-mc-10000001"
+    assert target_row["agents"][0]["sessionCwd"] == str(target)
+
+    # 2. Strictly O(1) work independent of 15+ fleet worktrees
+    assert len(git_info_calls) <= 2, f"expected <= 2 git_info calls, got {len(git_info_calls)}: {git_info_calls}"
+    assert panes_calls == 1, f"expected 1 panes() call, got {panes_calls}"
+    assert set(sub_calls) == {"mc-10000001"}, f"expected only target subscription query, got {sub_calls}"
+    assert len(live_pane_sessions) == 1
+    assert set(live_pane_sessions[0]) <= {"mc-10000000", "mc-10000001"}, live_pane_sessions
+
+    # 3. Revive file untouched (sibling & other-repo revive records preserved!)
+    assert json.loads(ab._revive_file().read_text()) == revive_seed
+
+    # 4. Clocks for live sibling AND live other-repo pane preserved; vanished pane pruned
+    starts, runs = ab._load_starts(), ab._load_run_starts()
+    assert starts[sib_key] == run["start"] and runs[sib_key] == run
+    assert starts[other_key] == run["start"] and runs[other_key] == run
+    assert gone_key not in starts and gone_key not in runs
+
+    # 5. Symlink alias resolves identically without fleet scan
+    git_info_calls.clear()
+    sub_calls.clear()
+    alias_wts, alias_terms = ab.scan_worktrees(str(alias))
+    assert alias_wts == expected_wts
+    assert alias_terms == expected_terms
+    assert len(git_info_calls) <= 2
+
+    # 6. Missing / non-git target and None fall back cleanly to full fleet scan
+    plain_dir = tmp_path / "plain-dir"
+    plain_dir.mkdir()
+    for fallback_target in (None, str(plain_dir), str(tmp_path / "does-not-exist")):
+        fb_wts, fb_terms = ab.scan_worktrees(fallback_target)
+        assert len(fb_wts) == len(full_wts)
+        assert len(fb_terms) == len(full_terms)
+
+
+def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypatch):
+    import secrets
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wts = [repo]
+    for i in range(1, 15):
+        wt = (tmp_path / f"wt-{i}").resolve()
+        _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
+        wts.append(wt)
+
+    sock = f"gl-test-speed6-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    ab.remember(str(repo))
+
+    real_run = subprocess.run
+    try:
+        for i, wt in enumerate(wts):
+            sess = f"mc-200000{i:02x}"
+            real_run(
+                [tmux_exe, "-L", sock, "new-session", "-d", "-s", sess, "-c", str(wt),
+                 "-e", "GREENLIGHT_SUBSCRIPTION=work", "/bin/sleep", "120"],
+                check=True, capture_output=True,
+            )
+            real_run(
+                [tmux_exe, "-L", sock, "select-pane", "-t", f"={sess}:", "-T", "✳ Claude Code"],
+                check=True, capture_output=True,
+            )
+
+        target = os.path.realpath(str(wts[1]))
+        ab.scan_worktrees(target)  # warmup (first_run + external cache)
+
+        calls: list[list[str]] = []
+
+        def count_run(cmd, *args, **kwargs):
+            calls.append(list(cmd) if isinstance(cmd, list | tuple) else [str(cmd)])
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", count_run)
+        got_wts, got_terms = ab.scan_worktrees(target)
+        assert {w["path"] for w in got_wts} == {str(repo), target}
+        assert [t["worktreeId"] for t in got_terms] == [target]
+        assert len(calls) <= 20, f"expected <= 20 subprocesses on 15 worktrees, got {len(calls)}"
+    finally:
+        real_run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
 
 
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):
