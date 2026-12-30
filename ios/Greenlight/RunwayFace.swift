@@ -1,6 +1,15 @@
 import SwiftUI
 import WidgetKit
 
+extension RunwayPage.Kind {
+    /// Counts as yours on the widget: a parked change waits for you too, though it sorts after the ones that move.
+    var pressing: Bool { urgent || self == .parked }
+}
+
+extension RunwayPage.Merged {
+    var fullyChecked: Bool { of > 0 && checked == of && part == 0 }
+}
+
 /// What the Runway widget knows across all paired hosts: questions, tracks over five stages, and recent merges.
 struct RunwayGlance: Codable, Hashable, Sendable {
     static let defaultStages = ["Build", "Review", "Check", "Try it out", "Merge"]
@@ -29,8 +38,8 @@ struct RunwayGlance: Codable, Hashable, Sendable {
         let was: Double
         let back: Bool
         let status: String
-        let at: Int
-        let since: Int
+        let at: Double
+        let since: Double
 
         var moved: Bool { pos - was > 0.001 }
         var link: URL {
@@ -72,7 +81,7 @@ struct RunwayGlance: Codable, Hashable, Sendable {
         guard !moves.isEmpty else { return (nowPos, fallbackBack) }
         var was: Double?
         for mv in moves {
-            if Double(mv.at) <= since {
+            if mv.at <= since {
                 was = mv.to
             } else if was == nil {
                 was = mv.from
@@ -84,9 +93,9 @@ struct RunwayGlance: Codable, Hashable, Sendable {
     }
 
     /// Short relative duration matching dashboard.html (`6m`, `2h`, `3d`).
-    static func heldDuration(from ts: Int, now: Date) -> String {
+    static func heldDuration(from ts: Double, now: Date) -> String {
         guard ts > 0 else { return "" }
-        let delta = now.timeIntervalSince1970 - Double(ts)
+        let delta = now.timeIntervalSince1970 - ts
         guard delta.isFinite, delta >= 60 else { return "" }
         if delta < 3600 { return "\(Int(delta / 60))m" }
         if delta < 86_400 { return "\(Int(delta / 3600))h" }
@@ -271,7 +280,7 @@ struct RunwayGlance: Codable, Hashable, Sendable {
         }
         .sorted(by: Self.runwayOrder)
 
-        let recent = bestMerged.values.filter { Double($0.at) > sinceSecs }
+        let recent = bestMerged.values.filter { $0.at > sinceSecs }
         mergedSince = recent.count
         fullyCheckedSince = recent.count { $0.fullyChecked }
     }
@@ -291,8 +300,8 @@ struct RunwayGlance: Codable, Hashable, Sendable {
     func pickedRows(limit: Int) -> [Row] {
         guard rows.count > limit else { return rows.sorted(by: Self.runwayOrder) }
         let selected = rows.sorted { a, b in
-            let ua = a.kind.urgent ? a.kind.rank : 10
-            let ub = b.kind.urgent ? b.kind.rank : 10
+            let ua = a.kind.pressing ? a.kind.rank : 10
+            let ub = b.kind.pressing ? b.kind.rank : 10
             if ua != ub { return ua < ub }
             if a.pos != b.pos { return a.pos > b.pos }  // closest to merging first
             let pa = a.pr ?? 0, pb = b.pr ?? 0
@@ -344,7 +353,7 @@ struct RunwayGlance: Codable, Hashable, Sendable {
         if questionCount == nil, rows.isEmpty { return "Check that Tailscale is on" }
         if let asOfText { return asOfText }
         if rows.isEmpty { return "Chief isn't driving anything yet." }
-        let free = rows.count { !$0.kind.urgent }
+        let free = rows.count { !$0.kind.pressing }
         if free == 0 { return nil }
         if free < rows.count { return "Chief has the other \(free == 1 ? "change" : "\(free) changes")." }
         return "Chief has \(rows.count == 1 ? "the one change" : rows.count == 2 ? "both changes" : "all \(rows.count) changes")."

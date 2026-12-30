@@ -1096,8 +1096,8 @@ private extension Glance.Box {
         say: String = "Waiting on checks",
         workspace: String = "ws1",
         pr: Int? = nil,
-        at: Int = 1_799_999_640,
-        askedAt: Int = 0,
+        at: Double = 1_799_999_640,
+        askedAt: Double = 0,
         moves: [RunwayPage.Move] = [],
         back: Bool = false
     ) -> RunwayPage.Track {
@@ -1221,26 +1221,22 @@ private extension Glance.Box {
         let decoded = try JSONDecoder().decode(RunwayPage.self, from: Data(payload.utf8))
         #expect(decoded.stages == RunwayGlance.defaultStages)
         #expect(decoded.tracks.count == 2)
-        #expect(decoded.tracks[0].kind == .quiet)
+        #expect(decoded.tracks[0].kind == .track)
         #expect(decoded.tracks[0].moves.first?.from == nil && decoded.tracks[0].moves.first?.to == 0.5)
         #expect(decoded.tracks[1].pr == nil && decoded.tracks[1].kind == .parked)
         #expect(decoded.merged.first?.fullyChecked == true)
 
-        let srv = try LocalHTTP { req in
-            if req.path == "/v1/runway" { return .json(200, payload) }
+        let srv = try LocalHTTP(runway: { _ in .json(200, payload) }) { req in
             if req.path == "/v1/questions" { return .json(200, #"{"questions":[]}"#) }
             return .json(404, "{}")
         }
         defer { srv.stop() }
-        let partialSrv = try LocalHTTP { req in
-            if req.path == "/v1/runway" { return .json(200, payload) }
-            return .json(500, "{}")
-        }
+        let partialSrv = try LocalHTTP(runway: { _ in .json(200, payload) }) { _ in .json(500, "{}") }
         defer { partialSrv.stop() }
 
         let h1 = Host(url: srv.url, name: "mac", token: "tok", device: "dev1")
         let h2 = Host(url: partialSrv.url, name: "mini", token: "tok", device: "dev2")
-        let direct = try await API.runway(h1)
+        let direct = try await API.runway(h1, etag: nil)
         #expect(direct?.0.tracks.count == 2)
 
         let batch = await API.runways([h1, h2])
@@ -1302,11 +1298,11 @@ private extension Glance.Box {
         let (a, b) = (try host("a"), try host("b"))
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let since = now.addingTimeInterval(-3600)
-        let sinceSecs = Int(since.timeIntervalSince1970)
+        let sinceSecs = since.timeIntervalSince1970
 
         let calmTrack = track("r #1", title: "Calm", kind: .track, stage: "Check", pos: 0.5, pr: 1, at: sinceSecs + 60)
         let calmPage = RunwayPage(stages: RunwayGlance.defaultStages, tracks: [calmTrack], merged: [])
-        let q = try question("Needs answer", asked: sinceSecs + 60)
+        let q = try question("Needs answer", asked: Int(sinceSecs) + 60)
 
         // 1. First fetch: runway succeeds, questions fails -> never falsely calm ("Nothing needs you").
         let partialNoCache = RunwayGlance.look([(a, calmPage, nil)], was: [:], since: since, at: now)
@@ -1413,16 +1409,16 @@ private extension Glance.Box {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let since = now.addingTimeInterval(-3600)
         let tracks = [
-            track("r #1", title: "Build needs", kind: .needs, stage: "Build", pos: 0.1, say: "Waiting on your answer", workspace: "w1", pr: 1, askedAt: Int(now.timeIntervalSince1970) - 360),
+            track("r #1", title: "Build needs", kind: .needs, stage: "Build", pos: 0.1, say: "Waiting on your answer", workspace: "w1", pr: 1, askedAt: now.timeIntervalSince1970 - 360),
             track("r #2", title: "Review calm", kind: .track, stage: "Review", pos: 0.3, say: "Waiting on review", workspace: "w2", pr: 2),
             track("r #3", title: "Check calm", kind: .track, stage: "Check", pos: 0.5, say: "Waiting on checks", workspace: "w3", pr: 3),
             track("r #4", title: "Try off", kind: .off, stage: "Try it out", pos: 0.7, say: "Agent stopped", workspace: "w4", pr: 4),
             track("r #5", title: "Merge soon", kind: .track, stage: "Merge", pos: 0.9, say: "Ready to merge", workspace: "w5", pr: 5),
         ]
         let merged = [
-            RunwayPage.Merged(id: "r #10", pr: 10, ref: "#10", title: "Old merge", at: Int(since.timeIntervalSince1970) - 60, checked: 7, part: 0, of: 7, summary: "All checked"),
-            RunwayPage.Merged(id: "r #11", pr: 11, ref: "#11", title: "Checked merge", at: Int(since.timeIntervalSince1970) + 60, checked: 7, part: 0, of: 7, summary: "All checked"),
-            RunwayPage.Merged(id: "r #12", pr: 12, ref: "#12", title: "Part merge", at: Int(since.timeIntervalSince1970) + 120, checked: 5, part: 2, of: 7, summary: "2 partly checked"),
+            RunwayPage.Merged(id: "r #10", pr: 10, ref: "#10", title: "Old merge", at: since.timeIntervalSince1970 - 60, checked: 7, part: 0, of: 7, summary: "All checked"),
+            RunwayPage.Merged(id: "r #11", pr: 11, ref: "#11", title: "Checked merge", at: since.timeIntervalSince1970 + 60, checked: 7, part: 0, of: 7, summary: "All checked"),
+            RunwayPage.Merged(id: "r #12", pr: 12, ref: "#12", title: "Part merge", at: since.timeIntervalSince1970 + 120, checked: 5, part: 2, of: 7, summary: "2 partly checked"),
         ]
         let page = RunwayPage(stages: RunwayGlance.defaultStages, tracks: tracks, merged: merged)
         let q = try question("Build needs", asked: Int(now.timeIntervalSince1970) - 360)
@@ -1477,7 +1473,7 @@ private extension Glance.Box {
         let (a, b) = (try host("a"), try host("b"))
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let since = now.addingTimeInterval(-3600)
-        let sinceSecs = Int(since.timeIntervalSince1970)
+        let sinceSecs = since.timeIntervalSince1970
 
         // Same PR on two hosts: urgent copy on host b wins and opens host b's workspace.
         let tA = track("acme/shop #7", title: "Shared PR", kind: .track, stage: "Check", pos: 0.5, workspace: "wsA", pr: 7,
@@ -1526,7 +1522,7 @@ private extension Glance.Box {
             .init(id: "r #4", device: "a", workspace: "w4", pr: 4, title: "Billing webhook", kind: .off, stage: "Try it out", pos: 0.72, was: 0.50, back: false, status: "Agent stopped", at: 0, since: 0),
             .init(id: "r #5", device: "a", workspace: "w5", pr: 5, title: "Faster boot", kind: .track, stage: "Merge", pos: 0.90, was: 0.70, back: false, status: "Ready to merge, 2m", at: 0, since: 0),
         ]
-        let calmRows = rows.filter { !$0.kind.urgent }
+        let calmRows = rows.filter { !$0.kind.pressing }
         let states: [String: RunwayGlance] = [
             "needs": RunwayGlance(questionCount: 1, rows: rows, mergedSince: 4, fullyCheckedSince: 3, since: since, at: now),
             "off": RunwayGlance(questionCount: 0, rows: [rows[3], rows[4]], mergedSince: 1, fullyCheckedSince: 1, since: since, at: now),

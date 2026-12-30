@@ -199,57 +199,6 @@ struct RunwayPage: Codable, Hashable, Sendable {
     let merged: [Merged]
 }
 
-/// One host's Runway: Chief's tracks over five stages and recent merges (scripts/phone_runway.py).
-struct RunwayPage: Codable, Hashable, Sendable {
-    struct Move: Codable, Hashable, Sendable {
-        let at: Int
-        let from: Double?
-        let to: Double?
-    }
-
-    enum Kind: String, Codable, CaseIterable, Sendable {
-        case needs, off, move, track, quiet, parked
-        init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
-        var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
-        var urgent: Bool { self == .needs || self == .off || self == .move || self == .parked }
-    }
-
-    struct Track: Codable, Identifiable, Hashable, Sendable {
-        let id: String
-        let workspace: String
-        let pr: Int?
-        let ref: String
-        let title: String
-        let kind: Kind
-        let say: String
-        let waiting: Bool
-        let stage: String
-        let pos: Double
-        let back: Bool
-        let at: Int
-        let since: Int
-        let asked_at: Int
-        let moves: [Move]
-    }
-
-    struct Merged: Codable, Identifiable, Hashable, Sendable {
-        let id: String
-        let pr: Int?
-        let ref: String
-        let title: String
-        let at: Int
-        let checked: Int
-        let part: Int
-        let of: Int
-        let summary: String
-        var fullyChecked: Bool { of > 0 && checked == of && part == 0 }
-    }
-
-    let stages: [String]
-    let tracks: [Track]
-    let merged: [Merged]
-}
-
 /// One host's workspaces (scripts/phone_center.py).
 struct BoardPage: Codable, Hashable, Sendable { let workspaces: [Space] }
 
@@ -536,9 +485,6 @@ enum API {
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
-    static func runway(_ h: Host, etag: String? = nil, secs: TimeInterval = usual) async throws(Trouble) -> (RunwayPage, etag: String?)? {
-        try await page(RunwayPage.self, h, "v1/runway", etag, secs)
-    }
 
     /// Each host's Runway and open questions, asked all at once; nil for one that didn't answer.
     static func runways(_ hosts: [Host]) async -> [(host: Host, runway: RunwayPage?, questions: [Question]?)] {
