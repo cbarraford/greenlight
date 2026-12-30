@@ -56,7 +56,7 @@ import uuid
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
@@ -74,7 +74,10 @@ from gl_core import (  # noqa: E402
     verify_store as _verify_store,
 )
 
-_SELF = sys.modules[__name__]
+if TYPE_CHECKING:
+    import greenlight as _SELF  # mypy checks this module against each capability Protocol it's passed as
+else:
+    _SELF = sys.modules[__name__]
 
 _LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
@@ -4448,9 +4451,10 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
     rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta)
-    # a crash after this exact decision was already delivered: only its key is missing
-    sent = not ask and key and not key.startswith("@") and any(
-        e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
+    # a crash after this exact decision was already delivered: only its key is missing. Under another kind or deadline the app has to hear it
+    last: dict = {} if ask or not key or key.startswith("@") else next(
+        (e for e in reversed(outbox_events()) if e.get("record") == rid and e.get("key") == key and ("text" in e or "reopen" in e)), {})
+    sent = (last.get("ts", 0) > time.time() - FLAP and all(last.get(f) == ev.get(f) for f in ("text", "kind", "ping_kind", "deadline")))
     if not sent:
         outbox({"record": rid} | ev)
     if key:

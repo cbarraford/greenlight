@@ -1090,6 +1090,33 @@ test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and u
   assert.ok(res.roundsUpdated.flowAfter.includes("2 verification rounds"), res.roundsUpdated.flowAfter);
 });
 
+test("Runway's dot tips are worked out as one opens, not on every refresh: no redraw, and no dates written out per track, for facts only a tip tells", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+  const snap = (n, rev, status) => ({ts: now + rev, scanned: now + rev, rev: `tips:${n}:${rev}`, pucks: Array.from({length: n}, (_, i) => mkPuck("t-" + i, "working", {full_send: true, full_send_since: now - 7200, full_send_status: status,
+    steps, step: "ci_green", step_index: 2, activity: [{ts: now - 600, kind: "stage", summary: "2.2 threads/agent → 3.2 ci_green/agent", ok: true}],
+    mr: {iid: 100 + i, ref: "#" + (100 + i), forge: "github", title: "Change " + i, state: "opened", pipeline: "running", source_branch: "b-" + i, target_branch: "main", role: "author"}}))});
+  const tick = s => page.evaluate(s => {
+    const rwy = document.querySelector("#main > .rwy"), saved = ["toLocaleTimeString", "toLocaleDateString", "toLocaleString"].map(k => [k, Date.prototype[k]]);
+    let dates = 0;
+    for (const [k, f] of saved) Date.prototype[k] = function(...a){ dates++; return f.apply(this, a) };
+    try { mc.update(s) } finally { for (const [k, f] of saved) Date.prototype[k] = f }
+    return {dates, same: document.querySelector("#main > .rwy") === rwy, dots: document.querySelectorAll(".rwydot").length};
+  }, s);
+  await page.evaluate(() => { ui.view = "runway" });
+  const cost = {};
+  for (const n of [5, 100]) {
+    await page.evaluate(s => mc.update(s), snap(n, 1, "Writing tests"));
+    cost[n] = {unchanged: await tick(snap(n, 2, "Writing tests")), status: await tick(snap(n, 3, "Writing docs"))};
+    for (const [what, c] of Object.entries(cost[n])) assert.deepEqual([c.same, c.dots], [true, n], `${what}, ${n} tracks: the page was redrawn`);
+  }
+  assert.deepEqual(cost[100], {unchanged: {...cost[5].unchanged, dots: 100}, status: {...cost[5].status, dots: 100}}, "dates written out per refresh grow with the number of tracks");
+  await page.hover("li.rwytrack:nth-child(3) .rwydot");  // and the page it kept still tells the new facts, about its own row
+  await page.waitForSelector("#fstip");
+  assert.match(await page.textContent("#fstip"), /Writing docs/);
+  assert.equal(await page.textContent("#fstip .fsth b"), await page.textContent("li.rwytrack:nth-child(3) .rwyname"));
+});
+
 (async () => {
   const browser = await launchBrowser();
   let passed = 0;
