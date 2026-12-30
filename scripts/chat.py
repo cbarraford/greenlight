@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from chat_core import fast_entry as _cc_fast  # noqa: E402
 
 if __name__ == "__main__":
+    if _cc_fast.wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     _fast_rc = _cc_fast.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])
     if _fast_rc is not None:
         sys.exit(_fast_rc)
@@ -1230,10 +1233,11 @@ def session(engine, val=None, subscription=None):
             if scope_current_unlocked():
                 _write_private(f, val)
     try:
-        with open(f) as fh:
-            return fh.read().strip()
-    except FileNotFoundError:
+        with open(f, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
+    return sid if sid and "\x00" not in sid else None
 
 
 def cleanup_run(pid, birth=None):
@@ -2546,9 +2550,12 @@ def _session_stamp(engine, path=None):
     """Native session files are rewritten on success. A failed cache update must never enable a stale Compact."""
     path = path or session_path(engine)
     try:
-        with open(path) as fh:
-            return _session_digest(fh.read().strip(), os.stat(path).st_mtime_ns)
-    except FileNotFoundError:
+        with open(path, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+        if not sid or "\x00" in sid:
+            return None
+        return _session_digest(sid, os.stat(path).st_mtime_ns)
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
 
 
@@ -3448,8 +3455,11 @@ def run_turn(tid, args):
 
 
 def main():
-    _ensure_chat_dir()
     args = sys.argv[1:]
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
+    _ensure_chat_dir()
     cmd = args[0] if args else "send"
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
@@ -3562,6 +3572,9 @@ def allow_cmd(args):
 
 
 def dispatch(args):
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
     _ensure_chat_dir()
     cmd = args[0] if args else "send"
     opt = lambda k: args[i + 1] if k in args and (i := args.index(k)) + 1 < len(args) else None
