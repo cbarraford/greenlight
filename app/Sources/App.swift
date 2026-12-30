@@ -319,6 +319,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.web(showing: "hex").dashboardJS.openPage(name)
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
+        greenlight.openPageTarget = { [weak self] name, target in
+            guard let self, isValidWorkspaceName(name) else { return }
+            self.greenlight.inboxOpen = false
+            self.web(showing: "hex").dashboardJS.openPage(name, target: target)
+            if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
+        }
         greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
             guard let self, isValidWorkspaceName(name) else { return }

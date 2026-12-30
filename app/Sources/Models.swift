@@ -102,6 +102,7 @@ final class Msg: ObservableObject, Identifiable {
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
     var approvalsAt: Date? = nil  // when those approvals arrived: matched against Core.approvalTTL (chat.py APPROVAL_TTL)
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
+    var originHost: String? = nil  // originating host for inline visual routing (persisted independently of rerouted badge)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
     var start: Date? = nil  // when its run began: dots that come together only as the reply lands
@@ -112,23 +113,23 @@ final class Msg: ObservableObject, Identifiable {
     /// Persisted inline blocks when available, else parsed from `text` so older transcripts stay readable and render tables/code.
     var resolvedBlocks: [ReplyBlock] {
         if !blocks.isEmpty { return blocks }
-        return parseReplyBlocks(text, streaming: false, host: host, observedAt: start)
+        return parseReplyBlocks(text, streaming: false, host: nil, observedAt: nil)
     }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, originHost: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
         var blocks: [ReplyBlock]? = nil
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count,
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, originHost: originHost, questionExpired: questionExpired ? true : nil, start: start, count: count,
                              asksPlainly: asksPlainly ? true : nil, blocks: blocks.isEmpty ? nil : blocks) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false; blocks = s.blocks ?? []
+        host = s.host; originHost = s.originHost; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false; blocks = s.blocks ?? []
     }
 }
 

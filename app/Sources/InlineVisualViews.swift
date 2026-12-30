@@ -92,11 +92,12 @@ private extension Looked {
         case "blue": return state(DS.Palette.statusWorkingSolid)
         case "green", "gray": return dim
         default:
-            switch index {
+            // Matches stage.html (§10.10 / §10.18): accent, then neutral/accent steps — never status colours as decoration.
+            switch index % 5 {
             case 0: return accent
-            case 1: return fg.opacity(0.65)
-            case 2: return state(DS.Palette.statusWorkingSolid)
-            case 3: return dim
+            case 1: return mono ? dim : Color(DS.Palette.borderHover, dark: lk.dark)
+            case 2: return dim
+            case 3: return mono ? faint : Color(DS.Palette.accentRing, dark: lk.dark)
             default: return faint
             }
         }
@@ -343,6 +344,7 @@ struct InlineTableView: View, Looked {
 
     private func sharedColumnWidths(for rowIndices: [Int]) -> [CGFloat] {
         let colCount = max(block.columns.count, block.rows.map(\.count).max() ?? 0)
+        let scale = max(0.85, fontSize / 13.0)
         return (0..<colCount).map { colIdx in
             let headLen = colIdx < block.columns.count ? unmark(block.columns[colIdx]).count : 0
             var maxLen = headLen + 3
@@ -351,9 +353,9 @@ struct InlineTableView: View, Looked {
                     maxLen = max(maxLen, unmark(block.rows[rIdx][colIdx]).count)
                 }
             }
-            let minW: CGFloat = colIdx == 0 ? 112 : 76
-            let maxW: CGFloat = colIdx == 0 ? 220 : 180
-            return min(maxW, max(minW, CGFloat(maxLen) * 7.2 + 20))
+            let minW: CGFloat = (colIdx == 0 ? 112 : 76) * scale
+            let maxW: CGFloat = (colIdx == 0 ? 220 : 180) * scale
+            return min(maxW, max(minW, CGFloat(maxLen) * 7.2 * scale + 20))
         }
     }
 
@@ -515,6 +517,7 @@ struct InlineTableView: View, Looked {
                                 .lineLimit(2)
                         }
                         .frame(width: w, alignment: .leading)
+                        .help(unmark(val))
                     }
                 }
                 .padding(.horizontal, DS.Space.s12)
@@ -571,6 +574,25 @@ struct InlineTableView: View, Looked {
                 Text(unmark(detail)).font(ui(DS.TypeRole.bodyCopy)).foregroundColor(sub)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
+            let cells = block.rows[rowIdx]
+            let cellPairs: [(String, String)] = cells.enumerated().compactMap { idx, raw in
+                let val = unmark(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty else { return nil }
+                let col = idx < block.columns.count ? unmark(block.columns[idx]) : "Column \(idx + 1)"
+                return (col, val)
+            }
+            if !cellPairs.isEmpty {
+                VStack(alignment: .leading, spacing: DS.Space.s2) {
+                    ForEach(Array(cellPairs.enumerated()), id: \.offset) { _, pair in
+                        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s4) {
+                            Text("\(pair.0):").font(ui(DS.TypeRole.labelSm)).foregroundColor(dim)
+                            Text(pair.1).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
             }
         }
         .padding(DS.Space.s12)
@@ -684,10 +706,12 @@ struct InlineChartView: View, Looked {
 
     private func barChartBody(stats: ChartStats) -> some View {
         let multi = block.series.count > 1
+        let hasNegative = block.series.contains { $0.values.contains { ($0 ?? 0) < 0 } }
+        let isStacked = multi && block.stacked && !hasNegative  // below zero there's nothing to stack on: fall back to grouped bars
         let maxAbs: Double = {
-            if multi && block.stacked {
+            if isStacked {
                 let rowSums = block.labels.indices.map { j in
-                    block.series.compactMap { j < $0.values.count ? $0.values[j] : nil }.map { max(0, $0) }.reduce(0, +)
+                    block.series.compactMap { j < $0.values.count ? $0.values[j] : nil }.reduce(0, +)
                 }
                 return max(1e-9, rowSums.max() ?? 1)
             }
@@ -698,6 +722,26 @@ struct InlineChartView: View, Looked {
             VStack(alignment: .leading, spacing: DS.Space.s4) {
                 ForEach(Array(block.labels.enumerated()), id: \.offset) { idx, lbl in
                     let selected = uiState.selectedIndex == idx
+                    let rowA11y: String = {
+                        if !multi {
+                            let vals = block.series.first?.values ?? []
+                            let v = idx < vals.count ? vals[idx] : nil
+                            return "\(lbl): \(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")"
+                        }
+                        if isStacked {
+                            let rowVals = block.series.map { idx < $0.values.count ? $0.values[idx] : nil }
+                            let known = rowVals.compactMap { $0 }
+                            if known.isEmpty { return "\(lbl): Unknown" }
+                            let sumStr = formatChartNumber(known.reduce(0, +), unit: block.meta.unit)
+                            return known.count < rowVals.count ? "\(lbl): \(sumStr) plus Unknown" : "\(lbl): \(sumStr)"
+                        }
+                        let parts = block.series.enumerated().map { si, s in
+                            let v = idx < s.values.count ? s.values[idx] : nil
+                            let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
+                            return "\(name) \(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")"
+                        }
+                        return "\(lbl): \(parts.joined(separator: ", "))"
+                    }()
                     Button {
                         uiState.selectedIndex = selected ? nil : idx
                     } label: {
@@ -736,10 +780,11 @@ struct InlineChartView: View, Looked {
                             .padding(.vertical, DS.Space.s4)
                             .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
                             .contentShape(Rectangle())
-                        } else if block.stacked {
+                        } else if isStacked {
                             let rowVals = block.series.map { idx < $0.values.count ? $0.values[idx] : nil }
                             let known = rowVals.compactMap { $0 }
-                            let rowSum = known.map { max(0, $0) }.reduce(0, +)
+                            let hasMissing = known.count < rowVals.count
+                            let rowSum = known.reduce(0, +)
                             HStack(spacing: DS.Space.s8) {
                                 Text(lbl)
                                     .font(ui(DS.TypeRole.body))
@@ -762,13 +807,18 @@ struct InlineChartView: View, Looked {
                                                             .frame(width: max(2, geo.size.width * CGFloat(min(1, v / maxAbs))))
                                                     }
                                                 }
+                                                if hasMissing {
+                                                    RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
+                                                        .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                                        .frame(width: 16)
+                                                }
                                             }
                                             .clipShape(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs))
                                         }
                                     }
                                 }
                                 .frame(height: DS.Space.s8)
-                                Text(known.isEmpty ? "Unknown" : formatChartNumber(rowSum, unit: block.meta.unit))
+                                Text(known.isEmpty ? "Unknown" : (hasMissing ? "\(formatChartNumber(rowSum, unit: block.meta.unit)) + ?" : formatChartNumber(rowSum, unit: block.meta.unit)))
                                     .font(ui(known.isEmpty ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
                                     .foregroundColor(known.isEmpty ? dim : fg)
                                     .frame(minWidth: 56, alignment: .trailing)
@@ -816,7 +866,7 @@ struct InlineChartView: View, Looked {
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(lbl)
+                    .accessibilityLabel(rowA11y)
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }

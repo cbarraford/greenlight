@@ -3154,14 +3154,10 @@ def turn_source(text):
                 break
             body = rest.lstrip("\n")
         elif body.startswith(decisions.VISUAL_CONTEXT_HEAD):
-            if decisions.VISUAL_CONTEXT_TAIL in body:
-                _, _, rest = body.partition(decisions.VISUAL_CONTEXT_TAIL)
-                body = rest.lstrip("\n")
-            else:
-                _, sep, rest = body.partition("\n\n")
-                if not sep:
-                    break
-                body = rest.lstrip("\n")
+            rest, stripped = decisions.strip_visual_context_preamble(body)
+            if not stripped:
+                break
+            body = rest
         elif body.startswith("(Voice mode: "):
             is_voice = True
             _, _, body = body.partition("\n")

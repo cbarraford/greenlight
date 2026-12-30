@@ -1349,6 +1349,9 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
             onExit(0); return Process()
         }
         cc.send("table please")
+        let tableInline = cc.msgs.last?.canvas == false && !cc.canvas.has && cc.msgs.last?.blocks.contains(where: \.isVisual) == true
+        replyText = "Here.\n```stage\n{\"html\": \"<p>hi</p>\"}\n```"
+        cc.send("html please")
         let marked = cc.msgs.last?.canvas == true && cc.canvas.has
         replyText = "Prose only."; cc.send("prose please"); let prose = cc.msgs.last?.canvas == false
         sshOverride = savedSSH
@@ -1365,7 +1368,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: a new conversation clears the canvas: hidden, not marked updated, nothing waiting to draw, height reset (issue 208)", !cc.canvas.has && !cc.canvas.fresh && cc.canvas.queued == 0 && cc.canvas.height == Canvas.tallest)
         cc.canvas.collapsed = false
         cc.canvas.collapsed = false; if let before { ud.set(before, forKey: "canvasCollapsed") } else { ud.removeObject(forKey: "canvasCollapsed") }
-        check("voice: a typed reply with a table draws the canvas and is marked for it; prose isn't; collapsing is kept (issue 208)", marked && prose && saved && kept)
+        check("voice: typed tables stay inline while HTML stage replies draw the canvas and are marked; prose isn't; collapsing is kept (issue 208, #1308)", tableInline && marked && prose && saved && kept)
         try? FileManager.default.removeItem(at: Diag.url)  // the folder is the test run's support folder too
         // the status line (issue 176): after a quiet stretch of a running turn, a line on the strip (the fallback when no helper answers);
         // the same work again shows nothing new; a clear (speech, the turn's end) takes it down and drops a line on its way

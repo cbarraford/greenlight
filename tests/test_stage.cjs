@@ -1254,5 +1254,20 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.equal(await p.locator("#s table.grid tbody tr").count(), 15, "expanded table keeps >10 rows");
   assert.equal(await p.locator("#s table.grid tbody tr.needs").count(), 1, "expanded table renders needs tone");
 
+  // Round 2 review regressions (#1308): >8 series & pins preserved, timeline fmtDur rounds cleanly
+  await p.evaluate(() => stage.chart({ chart: "line", title: "12 Series + 10 Pins",
+    labels: Array.from({ length: 12 }, (_, i) => `t${i}`),
+    series: Array.from({ length: 12 }, (_, si) => ({ name: `S${si + 1}`, values: Array.from({ length: 12 }, (_, j) => (si + 1) * 2 + j) })),
+    pins: Array.from({ length: 10 }, (_, pi) => ({ index: pi, label: `P${pi + 1}` })) }));
+  assert.equal(await p.locator("#s svg.chart polyline").count(), 12, "expanded chart keeps 12 series (up to 16)");
+  assert.equal(await p.locator("#s svg.chart circle.pin-dot").count(), 10, "expanded chart keeps 10 pins (up to 16)");
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Durations", items: [
+    { label: "Almost2h", duration_min: 119.7 },
+    { label: "Almost1h", duration_min: 59.7 },
+    { label: "Almost1m", duration_min: 0.995 },
+    { label: "Exact2h", duration_min: 120 },
+  ] }));
+  assert.deepEqual(await p.locator("#s ol.timeline li time").allTextContents(), ["2h", "1h", "1m", "2h"], "fmtDur rounds before splitting h/m/s");
+
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

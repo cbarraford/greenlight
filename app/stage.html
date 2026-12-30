@@ -465,15 +465,24 @@ const TEMPLATES = {
       cells.forEach((c, j) => { const td = $("td", null, j === k ? null : c); if (j === k) td.append(wsLink(wsIdx(c), [c], "Open " + c.trim())); tr.append(td) });
       if (tr.className && tr.firstChild) tr.firstChild.prepend(toneGlyph(tr.className)); tb.append(tr) });
     t.append(tb);
+    const fmtObs = v => { const s = str(v); const d = new Date(s); return !isNaN(d.getTime()) && /T\d\d:\d\d/.test(s) ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false}) : s; };
     const notes = [rawRows.length > rows.length && `Showing ${rows.length} of ${rawRows.length} rows`,
       rawCols.length > cols.length && `showing ${cols.length} of ${rawCols.length} columns`,
-      o.source && str(o.source), o.observed_at && `Observed ${str(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
+      o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
     return notes.length ? [t, $("div", "foot", notes.join(" · "))] : t;
   },
   // {items: [{at, label, detail, duration_min?, minutes?, duration?, tone?}]}: newest first, or proportional phases when durations are given
   timeline(o){
     const rawItems = arr(o.items), items = rawItems.slice(0, 32).map(Object), ol = $("ol", "timeline");
-    const fmtDur = m => m < 1 ? `${Math.round(m * 60)}s` : (m >= 60 ? `${Math.floor(m / 60)}h ${Math.round(m % 60)}m` : `${Math.round(m)}m`);
+    const fmtDur = m => {
+      if (m <= 0) return "0s";
+      if (m < 1) { const s = Math.round(m * 60); return s >= 60 ? "1m" : `${s}s`; }
+      const tot = Math.round(m);
+      if (tot < 60) return `${tot}m`;
+      const h = Math.floor(tot / 60), rem = tot % 60;
+      return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
+    };
+    const fmtObs = v => { const s = str(v); const d = new Date(s); return !isNaN(d.getTime()) && /T\d\d:\d\d/.test(s) ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false}) : s; };
     const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d > 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;
@@ -494,7 +503,7 @@ const TEMPLATES = {
     if (bar) out.push(bar);
     if (ol.children.length) out.push(ol);
     const notes = [rawItems.length > items.length && `Showing ${items.length} of ${rawItems.length} items`,
-      o.source && str(o.source), o.observed_at && `Observed ${str(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
+      o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
     if (notes.length && out.length) out.push($("div", "foot", notes.join(" · ")));
     return out.length ? (out.length === 1 ? out[0] : out) : null;
   },
@@ -1351,8 +1360,10 @@ window.stage = {
       S = (tag, a, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; return e; };
     const kind = ["bar", "line", "pie"].includes(o.chart) ? o.chart : "bar", cap = kind === "line" ? 288 : 40, rawLabels = arr(o.labels),
       labels = rawLabels.slice(0, cap).map(str), truncated = rawLabels.length > cap || o.truncated === true, partial = o.partial === true,
-      ser = arr(o.series).filter(s => s && typeof s === "object").slice(0, 8).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
-    const suffix = [partial && "partial data", truncated && `showing ${labels.length} of ${rawLabels.length}`].filter(Boolean).join(" · ");
+      rawSeries = arr(o.series).filter(s => s && typeof s === "object"),
+      ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
+    const suffix = [partial && "partial data", truncated && `showing ${labels.length} of ${rawLabels.length}`,
+      rawSeries.length > ser.length && `showing ${ser.length} of ${rawSeries.length} series`].filter(Boolean).join(" · ");
     const withNote = base => [base, suffix].filter(Boolean).join(" · ");
     // drawn at the size it shows, so its type is the caption role, not scaled down
     const W = Math.round(Math.max(280, Math.min(900, innerWidth - 48))), H = Math.round(W / 2), T = 26, B = 28, g = S("svg", {viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img"}), y0 = H - B, h = y0 - T, legend = [];
@@ -1436,7 +1447,7 @@ window.stage = {
           }
           if (lastKnown >= 0) g.append(S("text", {class: "v", x: x(lastKnown) + 6, y: y(s.v[lastKnown]) + 4}, fmtU(s.v[lastKnown])));
         });
-        const pins = arr(o.pins).filter(p => p && typeof p === "object").slice(0, 8), baseS = ser[0]?.v || [];
+        const pins = arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16), baseS = ser[0]?.v || [];
         pins.forEach((pin, idx) => { const j = Number(pin.index); if (!Number.isInteger(j) || j < 0 || j >= n || baseS[j] == null) return;
           const px = x(j), py = y(baseS[j]), cy = Math.max(12, py - 10);
           g.append(S("line", {class: "pin-stem", x1: px, x2: px, y1: cy + 8, y2: y0}), S("circle", {class: "pin-dot", cx: px, cy, r: 8}),

@@ -291,7 +291,7 @@ struct RunCard: View, Looked {
         let blocks = parseReplyBlocks(r.live, streaming: true, host: nil, observedAt: nil)
         let hasStructured = blocks.contains(where: \.isStructured)
         if hasStructured {
-            let view = ReplyBlocksView(blocks: blocks, c: c, host: nil, observedAt: nil, failed: false, streaming: true, messageId: "live")
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: nil, failed: false, streaming: true, messageId: "live")
             if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
         } else {
             let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
@@ -364,13 +364,14 @@ struct MsgView: View, Looked {
             let answer = dotAnswer(said, count: mono ? nil : m.count)
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
             let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
+            let replyHost = m.host ?? m.originHost
             if blocks.contains(where: \.isVisual) || (!blocks.isEmpty && answer.prose.isEmpty) {
-                ReplyBlocksView(blocks: blocks, c: c, host: m.host, observedAt: nil, failed: m.failed, messageId: m.id.uuidString)
+                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString)
             } else if !answer.prose.isEmpty {
                 MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg)
                     .contextMenu {
                         Button("Ask about this excerpt") {
-                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: m.host, observedAt: nil, sourceId: m.id.uuidString))
+                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: replyHost, observedAt: nil, sourceId: m.id.uuidString))
                         }
                         Button("Copy text") {
                             NSPasteboard.general.clearContents()

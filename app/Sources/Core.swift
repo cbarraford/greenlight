@@ -815,6 +815,7 @@ final class Core: ObservableObject {
     static func chatOutKey(_ session: Int) -> String { session == 0 ? "chatOut" : "chatOut-\(session)" }
     var popChat: (Bool) -> Void = { _ in }  // true: its own window; false: back in the right pane
     var openPage: (String) -> Void = { _ in }  // show a workspace's page in the dashboard (the inbox's Open workspace)
+    var openPageTarget: ((String, [String: Any]) -> Void)? = nil  // host/path-targeted dashboard navigation (#1308)
     var openBasement: (String) -> Void = { _ in }  // a worktree's path: the Basement on it (the dashboard's Basement button)
     var dockWorkspace: (String) -> Void = { _ in }  // a workspace's name: into this window's context dock, as a ⌘⌥-click on its hex
     /// A workspace link on the stage or the canvas (#14), by the name the app's own list has at the index you clicked: its page
@@ -826,7 +827,12 @@ final class Core: ObservableObject {
             return true
         }) else { return }
         switch a {
-        case .open: openPage(name)
+        case .open:
+            var target = [String: Any]()
+            if let h = p["host"] as? String, !h.isEmpty { target["host"] = h }
+            if let path = p["path"] as? String, isValidPosixPath(path) { target["path"] = path }
+            if !target.isEmpty, let openPageTarget { openPageTarget(name, target) }
+            else { openPage(name) }
         case .basement:
             guard let path = p["path"] as? String, isValidPosixPath(path) else { return }
             openBasement(path)
@@ -1831,7 +1837,7 @@ final class Core: ObservableObject {
     /// "stop" and "bye" while it waits on a file (during an answer, "stop" stops the answer and what was said after still goes).
     func spoken(_ text: String, note: String = "", call: String? = nil) {
         if reading > 0 { queue.append(Queued(text: text, spoken: true, waits: true, note: note, call: call)) }
-        else { queue.append(Queued(text: text, files: files, spoken: true, refused: refused, note: note, call: call)); files = []; refused = [] }  // a later drop is for a later turn
+        else { queue.append(Queued(text: text, files: files, visualContexts: visualContexts, spoken: true, refused: refused, note: note, call: call)); files = []; refused = []; visualContexts = [] }  // a later drop is for a later turn
         if reading > 0 && run == nil && clearing == 0 { voice.wait("Reading your file", "It goes with what you said, once it's read.") }
         next()
     }
@@ -1847,9 +1853,10 @@ final class Core: ObservableObject {
         }) else { return carryOn() }  // nothing to send: one held back by the turn that just ended
         let q = queue.remove(at: i)
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
-        if q.waits { files = []; refused = [] }
+        let vcs = q.waits ? visualContexts : q.visualContexts
+        if q.waits { files = []; refused = []; visualContexts = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, visualContexts: q.visualContexts, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, visualContexts: vcs, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
@@ -2417,6 +2424,7 @@ final class Core: ObservableObject {
         m.count = count
         m.questionExpired = st.questionExpired
         m.asksPlainly = ok && !r.stopping && questionStatus == "saved" && options.isEmpty
+        m.originHost = r.runHost
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {

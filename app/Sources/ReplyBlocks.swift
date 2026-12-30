@@ -107,8 +107,10 @@ struct TableBlock: Codable, Equatable, Sendable {
     }
 
     func rowNeedsUser(_ row: Int) -> Bool {
-        let t = tone(at: row)
-        if !t.isEmpty { return t == "needs" || t == "bad" }
+        if row >= 0, row < tones.count {
+            let t = tones[row]
+            return t == "needs" || t == "bad"
+        }
         guard row >= 0, row < rows.count else { return false }
         let inferred = inferRowTone(cells: rows[row])
         return inferred == "needs" || inferred == "bad"
@@ -702,16 +704,19 @@ struct VisualContext: Identifiable, Equatable, Codable, Sendable {
     }
 
     func promptBlock() -> String {
+        func sanitize(_ s: String) -> String {
+            s.replacingOccurrences(of: "[End attached visual context]", with: "(End attached visual context)", options: [.caseInsensitive])
+        }
         var metaBits = [String]()
-        if let host, !host.isEmpty { metaBits.append("host: \(host)") }
-        if let workspace, !workspace.isEmpty { metaBits.append("workspace: \(workspace)") }
+        if let host, !host.isEmpty { metaBits.append("host: \(sanitize(host))") }
+        if let workspace, !workspace.isEmpty { metaBits.append("workspace: \(sanitize(workspace))") }
         if let observedAt {
             let iso = ISO8601DateFormatter().string(from: observedAt)
             metaBits.append("observed_at: \(iso)")
         }
         var out = "[Selected \(kind)"
         if !metaBits.isEmpty { out += " (\(metaBits.joined(separator: ", ")))" }
-        out += "]\n\(summary)"
+        out += "]\n\(sanitize(summary))"
         return out
     }
 }
@@ -746,15 +751,18 @@ func formatChartNumber(_ v: Double, unit: String? = nil) -> String {
         num = String(format: "%.1fM", clean / 1_000_000)
     } else if abs(clean) >= 10_000 {
         num = String(format: "%.1fk", clean / 1_000)
+    } else if abs(clean) > 0 && abs(clean) < 0.001 {
+        num = String(format: "%.2g", clean)
     } else if abs(clean) > 0 && abs(clean) < 0.1 {
         let s = String(format: "%.3f", clean)
         var trimmed = s
         while trimmed.hasSuffix("0") { trimmed.removeLast() }
         if trimmed.hasSuffix(".") { trimmed.removeLast() }
-        num = trimmed
+        num = trimmed == "-0" ? "0" : trimmed
     } else {
         let s = String(format: "%.1f", clean)
-        num = s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+        let trimmed = s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+        num = trimmed == "-0" ? "0" : trimmed
     }
     guard let u = unit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { return num }
     return u == "%" ? "\(num)%" : "\(num) \(u)"
@@ -782,7 +790,7 @@ func csvEscape(_ raw: String) -> String {
             || ((first == "+" || first == "-") && Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
         if isFormulaPrefix { s = "'" + s }
     }
-    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+    if s.contains(",") || s.contains("\"") || s.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" }) {
         return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
     return s
@@ -914,10 +922,10 @@ private func isPipeRow(_ line: String) -> Bool {
     return t.hasPrefix("|") && t.dropFirst().contains("|")
 }
 
-private let badStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\b0\s)(?<!\bzero\s)(?<!\bnot\s)\b(crashed|ci\s+failed|failed|conflicts?)\b"#, options: [.caseInsensitive])
-private let needsStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\bnot\s)\b(needs\s+you|needs\s+me|your\s+move|waiting\s+on\s+you|decision|blocked)\b"#, options: [.caseInsensitive])
-private let nowStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)\b(working|running|in\s+progress)\b"#, options: [.caseInsensitive])
-private let okStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<!\bun)\b(merged|passed|approved|done|ready)\b"#, options: [.caseInsensitive])
+private let badStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\b0\s)(?<!\bzero\s)(?<!\bnot\s)(?<![A-Za-z0-9_-])(crashed|ci\s+failed|failed|conflict(?:s|ed|ing)?)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
+private let needsStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\bnot\s)(?<![A-Za-z0-9_-])(needs\s+you|needs\s+me|your\s+move|waiting\s+on\s+you|decisions?|blocked)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
+private let nowStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<![A-Za-z0-9_-])(working|running|in\s+progress)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
+private let okStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<![A-Za-z0-9_-])(merged|passed|approved|done|ready)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
 
 private func matchesStatus(_ re: NSRegularExpression, in text: String) -> Bool {
     re.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
@@ -947,19 +955,31 @@ func stripMarkersPreservingStage(_ raw: String) -> String {
     if let r = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
     if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
     // Remove [question: …] and [count: …] outside code fences
-    var out = [String](), inFence: (ch: Character, len: Int)? = nil
+    var out = [String](), inFence: (ch: Character, len: Int, isStage: Bool)? = nil
     let lines = text.components(separatedBy: "\n")
     for (i, line) in lines.enumerated() {
         let t = line.trimmingCharacters(in: .whitespaces)
         if let f = inFence {
             out.append(line)
-            if t.count >= f.len && t.allSatisfy({ $0 == f.ch }) { inFence = nil }
+            let closeTok = String(repeating: f.ch, count: f.len)
+            if (t.count >= f.len && t.allSatisfy({ $0 == f.ch })) || (f.isStage && t.hasSuffix(closeTok)) { inFence = nil }
+            continue
+        }
+        let nsLine = line as NSString
+        if let m = stageOpenFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) {
+            let fenceLen = m.range(at: 1).length
+            let closeTok = String(repeating: "`", count: fenceLen)
+            let tailTrim = nsLine.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            out.append(line)
+            if !(tailTrim == closeTok || (!tailTrim.isEmpty && tailTrim.hasSuffix(closeTok))) {
+                inFence = ("`", fenceLen, true)
+            }
             continue
         }
         if let ch = t.first, ch == "`" || ch == "~" {
             let n = t.prefix(while: { $0 == ch }).count
             if n >= 3 && !t.dropFirst(n).contains(ch) {
-                inFence = (ch, n)
+                inFence = (ch, n, false)
                 out.append(line)
                 continue
             }
@@ -1099,6 +1119,11 @@ private func parseReplyBlocksInto(_ raw: String, streaming: Bool, host: String?,
                 let tones = rows.map { inferRowTone(cells: $0) }
                 let meta = ReplyVisualMeta(observedAt: observedAt, host: host)
                 out.append(.table(id: nextId("table"), block: TableBlock(columns: headers, rows: rows, tones: tones, meta: meta)))
+            } else if streaming && j == lines.count {
+                // Incomplete first row while streaming: keep stable placeholder instead of flashing raw pipes.
+                flushProse()
+                out.append(.streamingPlaceholder(id: nextId("pending"), label: "Formatting table…"))
+                break
             } else {
                 // Header-only table with no data rows: keep raw lines as prose rather than silently dropping them.
                 proseLines.append(contentsOf: lines[i..<j])
