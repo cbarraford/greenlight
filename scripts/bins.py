@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 
 # Where `npm i -g` (or mise, asdf, `pnpm add -g`) puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
@@ -79,28 +80,38 @@ def _clean_override(val):
     return s
 
 
-_CONF_CACHE: tuple[tuple[str, int, int, int, int], dict[str, object] | None] | None = None
+_CONF_LOCK = threading.Lock()
+_CONF_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, object] | None]] = {}
 
 
 def _bins_config() -> dict[str, object] | None:
-    global _CONF_CACHE
-    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag
+    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag; open+fstat avoids extra stat() calls
     cfg = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "config.json"
-    key: tuple[str, int, int, int, int] | None = None
+    cfg_key = str(cfg)
     try:
         with cfg.open("rb") as fh:
             st = os.fstat(fh.fileno())
-            key = (str(cfg), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-            cached = _CONF_CACHE
-            if cached is not None and cached[0] == key:
-                return cached[1]
-            raw = json.loads(fh.read()).get("bins")
-    except (OSError, ValueError, AttributeError):
-        raw = None
-        if key is None:
-            return None
+            sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            with _CONF_LOCK:
+                cached = _CONF_CACHE.get(cfg_key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+            data = fh.read()
+    except OSError:
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
+    try:
+        raw = json.loads(data).get("bins")
+    except (ValueError, AttributeError):
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
     conf = raw if isinstance(raw, dict) else None
-    _CONF_CACHE = (key, conf)
+    with _CONF_LOCK:
+        if len(_CONF_CACHE) >= 32:
+            _CONF_CACHE.clear()
+        _CONF_CACHE[cfg_key] = (sig, conf)
     return conf
 
 
