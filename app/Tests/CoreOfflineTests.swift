@@ -1395,27 +1395,69 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && twinItems[0].host == "box" && twinItems[0].path == "/srv/twin"
               && twinItems[1].host == "local" && twinItems[1].path == "/mac/twin")
 
-        // End-to-end App.kickBackgroundWork routes buildPage and suggest by host + --path and never falls back from a removed host
+        // End-to-end App.kickBackgroundWork routes buildPage and suggest by host + --path, rejects malformed fields, and skips removed hosts
         mock.reset()
+        app.indexSnapshotHosts(["pucks": [["name": "stale-inferred", "path": "/stale/ws", "_runHost": "stale-box"]]], fallbackHost: "stale-box")
         app.dashboardWork = DashboardWork()
         app.dashboardWork.replaceRows([
             ["name": "twin", "path": "/srv/twin", "_runHost": host, "sig": "ps1", "suggest_key": "sk1", "built": false, "suggestion": NSNull()],
             ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "ps1", "suggest_key": "sk2", "built": false, "suggestion": NSNull()],
             ["name": "twin", "path": "/old/twin", "_runHost": "removed-host", "sig": "ps1", "suggest_key": "sk3", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/bad\0path", "_runHost": "local", "sig": "ps2", "suggest_key": "sk4", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/" + String(repeating: "z", count: 5000), "_runHost": "local", "sig": "ps3", "suggest_key": "sk5", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/ok/twin", "_runHost": "bad\0host", "sig": "ps4", "suggest_key": "sk6", "built": false, "suggestion": NSNull()],
+            ["name": "stale-inferred", "path": "/stale/ws", "sig": "ps5", "suggest_key": "sk7", "built": false, "suggestion": NSNull()],
         ])
         app.kickBackgroundWork(force: true)
         let bgPageCalls = mock.calls.filter { $0.remote.contains("dash.py page ") }
         let bgSuggestCalls = mock.calls.filter { $0.remote.contains("dash.py suggest ") }
-        check("bridge: App.kickBackgroundWork executes buildPage and suggest for each valid twin with --path and skips removed hosts",
+        check("bridge: App.kickBackgroundWork executes buildPage and suggest for valid twins and rejects malformed or stale-host rows",
               bgPageCalls.count == 2
               && app.dashboardWork.building.isEmpty
               && bgPageCalls.contains { $0.host == host && $0.remote.contains("dash.py page 'twin' --path '/srv/twin'") }
               && bgPageCalls.contains { $0.host == "local" && $0.remote.contains("dash.py page 'twin' --path '/mac/twin'") }
-              && !bgPageCalls.contains { $0.remote.contains("/old/twin") }
+              && !bgPageCalls.contains { $0.remote.contains("/old/twin") || $0.remote.contains("/ok/twin") || $0.remote.contains("stale-inferred") }
               && bgSuggestCalls.count == 2
               && bgSuggestCalls.contains { $0.host == host && $0.remote.contains("dash.py suggest 'twin' --path '/srv/twin'") }
               && bgSuggestCalls.contains { $0.host == "local" && $0.remote.contains("dash.py suggest 'twin' --path '/mac/twin'") }
-              && !bgSuggestCalls.contains { $0.remote.contains("/old/twin") })
+              && !bgSuggestCalls.contains { $0.remote.contains("/old/twin") || $0.remote.contains("/ok/twin") || $0.remote.contains("stale-inferred") })
+
+        // Transcript "new" fetches cancel across workspaces while "older" cursors remain distinct per (host, path, name, before)
+        final class DeferredExecutor: RemoteExecutor {
+            var pending = [(remote: String, finish: (RPCResult) -> Void)]()
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                pending.append((remote, onFinish)); return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                pending.append((remote, onFinish)); return Process()
+            }
+        }
+        let deferred = DeferredExecutor()
+        var trDelivered = [[String: Any]]()
+        defaultExecutor = deferred
+        callJSObserver = { w, fn, json in
+            guard w === web, fn.contains("mc.transcript"), let obj = firstObj(json) else { return }
+            trDelivered.append(obj)
+        }
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/a"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/b"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "before": "s1:10", "host": "local", "path": "/mac/a"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "before": "s1:10", "host": "local", "path": "/mac/b"], from: web)
+        for item in deferred.pending {
+            let b = item.remote.contains("--before 's1:10'") ? "\"s1:10\"" : "null"
+            item.finish(RPCResult(stdout: "{\"entries\":[],\"before\":\(b)}", exitCode: 0))
+        }
+        defaultExecutor = mock
+        check("bridge: transcript new fetch cancels prior workspace while older cursors deliver independently per path",
+              trDelivered.count == 3
+              && trDelivered.contains { $0["path"] as? String == "/mac/b" && $0["before"] is NSNull }
+              && !trDelivered.contains { $0["path"] as? String == "/mac/a" && $0["before"] is NSNull }
+              && trDelivered.contains { $0["path"] as? String == "/mac/a" && $0["before"] as? String == "s1:10" }
+              && trDelivered.contains { $0["path"] as? String == "/mac/b" && $0["before"] as? String == "s1:10" })
     }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"

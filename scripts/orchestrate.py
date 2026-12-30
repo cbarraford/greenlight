@@ -1736,7 +1736,7 @@ def _act_confirm_drift(r, name):
     if not drift:
         return []
     moved = drift.get("kind") == "target_changed"
-    c, pk = ws_state.confirm_drift(r["card"])
+    c, pk = ws_state.confirm_drift(r["card"], expected=drift)
     if pk is None:
         return []
     chief = fullsend.is_member(r) and not _drift_confirmed_in_inbox({"ping_key": pk, "ts": 0}, ws_state.decision_records())

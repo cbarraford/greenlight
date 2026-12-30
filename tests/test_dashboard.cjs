@@ -13442,22 +13442,24 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   assert.equal(await page.locator(".toast").count(), 0, "no error toast on idempotent confirm");
   await page.evaluate(() => dqClose());
 
-  // 1b. Desk error recovery clears ui.dq.done when p.host differs from p._runHost (e.g. host="mac-mini", _runHost="local")
+  // 1b. Desk error recovery via real Desk clicks clears ui.dq.done when p.host !== p._runHost (host="mac-mini", _runHost="local")
   const localDrift = {...localTwin, host: "mac-mini", steward: true, steward_drift: {kind: "head_changed", sha: "cafe1234", ts: 101}};
   const boxDrift = {...repoB, host: "devbox-01", steward: true, steward_drift: {kind: "head_changed", sha: "deadbeef", ts: 100}};
   await page.evaluate(s => mc.update(s), {ts: 11, scanned: 11, pucks: [repoA, boxDrift, localDrift]});
-  await page.evaluate(() => {
-    const l = ui.snap.pucks.find(p => p.path === "/mac/repoB/fix-ci");
-    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
-    ui.dq.done[dqWsId("d", l)] = true;
-    ui.dq.done[dqWsId("d", b)] = true;
-    mc.steward({op: "confirm", name: "fix-ci", path: "/mac/repoB/fix-ci", host: "local", error: "transient error"});
-  });
-  const dqRemaining = await page.evaluate(() => Object.keys(ui.dq.done));
-  assert.ok(!dqRemaining.some(id => id.includes("/mac/repoB/fix-ci")), "local drift done flag cleared despite host !== _runHost");
-  assert.ok(dqRemaining.some(id => id.includes("/srv/repoB/fix-ci")), "box drift done flag preserved");
+  await page.evaluate(() => dqOpen());
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 2, "both drift twins appear in Desk");
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").nth(0).click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").first().click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 0, "both drift twins dismissed after real clicks");
+  // Clear ui.dqOut to exercise mc.steward's fallback error-recovery branch and assert visible Desk row restoration
+  await page.evaluate(() => { ui.dqOut = {}; mc.steward({op: "confirm", name: "fix-ci", path: "/mac/repoB/fix-ci", host: "local", error: "transient error"}) });
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 1, "only local drift row visibly reappears in Desk");
+  assert.ok((await page.locator("#dq .dqrow[data-key='d:fix-ci']").getAttribute("data-id") || "").includes("/mac/repoB/fix-ci"), "restored row is the local twin");
+  await page.evaluate(() => dqClose());
 
-  // 1c. Steward broadcast for repoB must NOT overwrite an open hover card for repoA
+  // 1c. Steward broadcast for repoB must NOT overwrite an open hover card for repoA, and hover card Next step runs the hovered twin
   await page.evaluate(() => {
     const a = ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci");
     hideCard();
@@ -13535,6 +13537,28 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   await page.evaluate(t => mc.suggest({name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", error: "target host changed"}, t, []), retryPost.retry);
   assert.equal(await page.evaluate(() => ui.autorun.size), 0, "autorun cleared on targetError reply with ticket");
   assert.equal(await page.locator("#wp-next").textContent(), "Retry Fix CI");
+
+  // 4c. Late targeted suggest reply for a vanished twin with identical suggest_key must NOT overwrite the surviving twin
+  await page.click("#pb-back");
+  await page.evaluate(() => {
+    mc.suggest({name: "fix-ci", path: "/srv/vanished/fix-ci", host: "box", key: "keyA", sig: "sigA", label: "Vanished", prompt: "Wrong vanished prompt"}, "", []);
+  });
+  const sugAfterVanished = await page.evaluate(() => sugGet(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"))?.prompt);
+  assert.equal(sugAfterVanished, "Fix repo A CI", "surviving twin keeps its own prompt");
+
+  // 4d. Clicking Next step on Repo B's hover card runs Repo B's own prompt and path (not Repo A's)
+  await page.evaluate(() => {
+    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
+    sugSet(b, {name: "fix-ci", sig: "keyB", label: "Fix B", prompt: "Fix repo B CI"});
+    hideCard();
+    document.body.append(hoverCard(b));
+    window.__posts = [];
+  });
+  await page.locator("#hcard button.nx").click();
+  const runPost = (await posts(page, "run")).at(-1);
+  assert.equal(runPost?.path, "/srv/repoB/fix-ci", "hover card Next step targets hovered twin B");
+  assert.equal(runPost?.prompt, "Fix repo B CI", "hover card Next step sends twin B's prompt");
+  await page.evaluate(() => hideCard());
 });
 
 (async () => {

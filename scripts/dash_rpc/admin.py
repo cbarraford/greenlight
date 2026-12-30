@@ -509,7 +509,7 @@ def _ping_ts(raw: Any) -> float | None:
     return None
 
 
-def _resolve_steward_pings(op: str, key: str, card: dict[str, Any], ping_key: str | None, started: float) -> None:
+def _resolve_steward_pings(op: str, key: str, card: dict[str, Any], ping_key: str | None, started: int) -> None:
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
@@ -518,17 +518,15 @@ def _resolve_steward_pings(op: str, key: str, card: dict[str, Any], ping_key: st
         to_close: list[str] = []
         if ping_key and ping_key in open_pings:
             to_close.append(ping_key)
-        elif op == "confirm" and ping_key is None:
+        elif op == "confirm" and ping_key is None and not ws_state.load(key).get("steward_drift"):
             last_pk = (card.get("steward_confirmed_prev") or {}).get("ping_key")
-            if last_pk and last_pk in open_pings:
-                to_close.append(last_pk)
-            elif not last_pk and not ws_state.load(key).get("steward_drift"):
-                for k in open_pings:
-                    if not _ping_for_card(k, "drift", key):
-                        continue
-                    ts = _ping_ts(open_pings.get(k)) if isinstance(open_pings, dict) else None
-                    if ts is None or ts < started:
-                        to_close.append(k)
+            candidates = [last_pk] if last_pk and last_pk in open_pings else (
+                [] if last_pk else [k for k in open_pings if _ping_for_card(k, "drift", key)]
+            )
+            for k in candidates:
+                ts = _ping_ts(open_pings.get(k)) if isinstance(open_pings, dict) else None
+                if ts is None or ts < started:
+                    to_close.append(k)
         if op == "off":
             to_close.extend(k for k in open_pings if _ping_for_card(k, "rereview", key))
         for pk in dict.fromkeys(to_close):
@@ -543,7 +541,7 @@ def steward_op(op: str, arg: str, *, path: str | None = None) -> dict[str, Any]:
     if op in ("on", "confirm") and phone_origin.here():
         return {"error": phone_origin.WHY}
     key, row = ws_state.resolve_card_key(arg, ws_path=path)
-    started = time.time()
+    started = int(time.time())
     ping_key: str | None = None
     if op in ("on", "off"):
         c, ping_key = ws_state.set_steward(key, op == "on", row=row)

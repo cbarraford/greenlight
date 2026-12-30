@@ -373,7 +373,7 @@ def _record_run_launch(
             role="build",
             subscription=sub,
         )
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=data_source)(name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=data_source)(name, w.get("path") or row.get("path"))
     trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)
@@ -521,7 +521,7 @@ def _record_fresh_launch(
         )
     except Exception as e:  # noqa: BLE001
         diag.event("guard", guard="loop", did="unrecorded", err=type(e).__name__)
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(name, w.get("path") or row.get("path"))
     trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
     hf = greenlight.history_file(name)
     with contextlib.suppress(OSError):
@@ -631,7 +631,7 @@ def tree_attempt(path: str, raw: str = "", *, source: DashDataSource | None = No
         sha=mr.get("sha") or "",
         mr_iid=mr.get("iid"),
     )
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name"))
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name"), row.get("path") or path)
     return {"ok": True, "attempts": ws_state.stage_attempts(c, row)}
 
 
@@ -642,5 +642,5 @@ def tree_reset_attempts(path: str, *, source: DashDataSource | None = None) -> d
     row = resolve("_scanned_row_for", _scanned_row_for, source=source)(path=path)
     card_key = row.get("card") or row.get("name") or Path(path).name
     ws_state.reset_attempts(card_key, step=(row.get("next") or {}).get("step") or None)
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name") or Path(path).name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name") or Path(path).name, row.get("path") or path)
     return {"ok": True}

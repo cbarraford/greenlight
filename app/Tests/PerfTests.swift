@@ -870,9 +870,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let off = queue.startPages(limit: 0)
         let first = queue.startPages(limit: 1)
         let busy = queue.startPages(limit: 1)
-        queue.building.remove("ws-a")
+        first.forEach { queue.finishPage($0) }
         let second = queue.startPages(limit: 2)
-        queue.building.remove("ws-b")
+        second.forEach { queue.finishPage($0) }
         check("perf: page capacity, eligibility and signatures survive a quiet heartbeat",
               off.isEmpty && first.first?.path == "/w/a" && first.count == 1 && busy.isEmpty
                 && second.map(\.name) == ["ws-b"] && queue.startPages(limit: 2).isEmpty)

@@ -370,6 +370,56 @@ def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
     card3, pk3 = ws_state.confirm_drift("ws-idle")
     assert pk3 is None and card3["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
 
+    # Expected drift guard refuses to confirm a replacement drift that arrived concurrently
+    stale = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 10}
+    replacement = {"kind": "target_changed", "sha": "new22222", "target": "release", "old_value": "main", "ping_key": "@drift:ws-idle:new", "ts": 20}
+    with ws_state.lock():
+        c = ws_state.load("ws-idle")
+        c["steward_drift"] = replacement
+        ws_state.save(c)
+    c_mis, pk_mis = ws_state.confirm_drift("ws-idle", expected=stale)
+    assert pk_mis is None and c_mis["steward_drift"] == replacement
+    c_ok, pk_ok = ws_state.confirm_drift("ws-idle", expected=replacement)
+    assert pk_ok == "@drift:ws-idle:new" and c_ok["steward_drift"] is None
+
+
+def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
+    import greenlight
+
+    ws_state.set_steward("repo", True)
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "aaaa1111", "old_value": "00000000", "ping_key": "@drift:repo:p1", "ts": 10}
+        ws_state.save(c)
+    open_pings = {
+        "@drift:repo:p1": 10,
+        "@drift:repo:sub:other": 10,
+        "@rereview:repo:rr1": 10,
+        "@rereview:repo:sub:rr2": 10,
+    }
+    resolved = []
+    monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why: (resolved.append(pk), open_pings.pop(pk, None)))
+
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == ["@drift:repo:p1"]
+    assert "@drift:repo:sub:other" in open_pings
+
+    # Idempotent CLI re-confirm resolves lingering older last_pk without touching sibling or same-second ping
+    open_pings["@drift:repo:p1"] = 10
+    resolved.clear()
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == ["@drift:repo:p1"]
+
+    # CLI off closes only exact card's @rereview ping, not repo:sub's
+    resolved.clear()
+    ws_state._cli_steward(["steward", "repo", "off", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == ["@rereview:repo:rr1"]
+    assert "@rereview:repo:sub:rr2" in open_pings
+
 
 def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_path):
     p_a = tmp_path / "repoA" / "fix-ci"

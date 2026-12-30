@@ -883,16 +883,21 @@ def set_steward(name, enabled, *, row=None):
         return c, resolve_key
 
 
-def confirm_drift(name):
+def confirm_drift(name, *, expected=None):
     """Confirm a pending head-SHA or target-branch drift on a workspace card. Returns (card, ping_key_to_resolve).
 
     Idempotent when no drift is pending: returns the current card and ``None`` without mutating state.
+    When ``expected`` is given, confirms only if the pending drift still matches its ``(kind, sha, target, ping_key)``.
     """
     with lock():
         c = load(name)
         drift = c.get("steward_drift")
         if not drift:
             return c, None
+        if expected is not None:
+            sig = lambda d: (d.get("kind"), d.get("sha") or "", d.get("target") or "", d.get("ping_key") or "")
+            if sig(drift) != sig(expected):
+                return c, None
         kind, ping_key, now = drift.get("kind"), drift.get("ping_key"), int(time.time())
         prev = dict(c.get("steward_confirmed_prev") or {})
         prev["ts"] = now
@@ -2418,6 +2423,7 @@ def _cli_steward(args, opt):
     op, as_json = args[2], "--json" in args
     if op in ("on", "confirm"):  # it merges by itself from here on
         phone_origin.refuse()
+    started = int(time.time())
     c, ping_key = (set_steward(key, op == "on", row=row) if op in ("on", "off")
                    else confirm_drift(key) if op == "confirm" else (load(key), None))
     if ping_key or op in ("off", "confirm"):
@@ -2426,9 +2432,15 @@ def _cli_steward(args, opt):
             open_pings = greenlight.pinged()
             if ping_key:
                 to_close = [ping_key] if ping_key in open_pings else []
-            elif op == "confirm":
+            elif op == "confirm" and ping_key is None:
                 last_pk = (c.get("steward_confirmed_prev") or {}).get("ping_key")
-                to_close = [last_pk] if last_pk and last_pk in open_pings else []
+                ts = open_pings.get(last_pk) if isinstance(open_pings, dict) and last_pk else None
+                ts_val = ts.get("ts") if isinstance(ts, dict) else ts
+                fresh = isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and ts_val < started
+                if last_pk and last_pk in open_pings and (ts_val is None or fresh) and not load(key).get("steward_drift"):
+                    to_close = [last_pk]
+                else:
+                    to_close = []
             else:
                 to_close = []
             if op == "off":

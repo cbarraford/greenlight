@@ -2640,6 +2640,14 @@ def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, 
     fast_b = page_design.suggest("fix-ci", path=str(p_b))
     assert str(p_a) in fast_a["prompt"] and str(p_b) in fast_b["prompt"] and len(asked) == 2
 
+    # Clearing Repo A's suggest cache via run_ops.tree_reset_attempts leaves Repo B's cache intact
+    from dash_rpc import run_ops
+
+    run_ops.tree_reset_attempts(str(p_a))
+    assert page_design._fast_cached_suggest("fix-ci", None, path=str(p_a)) is None
+    still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
+    assert still_b is not None and str(p_b) in still_b["prompt"]
+
 
 def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_path):
     import fullsend
@@ -2664,21 +2672,22 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
 
     ws_state.set_steward("repo", True)
+    now_int = int(__import__("time").time())
     open_pings = {
         "@drift:repo:old111": 100,
         "@drift:repo:fix-ci:other222": 100,
-        "@drift:repo:new333": 9_999_999_999,  # newer than confirm started (simulated concurrent _act_drift)
+        "@drift:repo:same_sec": now_int,  # same integer second as confirm started (concurrent _act_drift race)
     }
     resolved: list[str] = []
     monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
     monkeypatch.setattr(greenlight, "resolve", lambda pk, _why: (resolved.append(pk), open_pings.pop(pk, None)))
 
-    # Idempotent confirm on card `repo` closes ONLY its older orphan ping, NEVER `repo:fix-ci` or newer concurrent ping
+    # Idempotent confirm on card `repo` closes ONLY its older orphan ping, NEVER `repo:fix-ci` or same-second concurrent ping
     out = admin.steward_op("confirm", "repo", path=str(p_repo))
     assert out["ok"] is True
     assert resolved == ["@drift:repo:old111"]
     assert "@drift:repo:fix-ci:other222" in open_pings
-    assert "@drift:repo:new333" in open_pings
+    assert "@drift:repo:same_sec" in open_pings
 
     # Active drift confirm closes ONLY the exact ping_key returned by confirm_drift
     with ws_state.lock():
@@ -2689,13 +2698,40 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     resolved.clear()
     admin.steward_op("confirm", "repo", path=str(p_repo))
     assert resolved == ["@drift:repo:active444"]
-    assert "@drift:repo:new333" in open_pings
+    assert "@drift:repo:same_sec" in open_pings
+
+    # Re-published last_pk in the same second is NOT closed by an idempotent confirm
+    open_pings["@drift:repo:active444"] = int(__import__("time").time())
+    resolved.clear()
+    admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert resolved == []
+    assert "@drift:repo:active444" in open_pings
 
     # orchestrate._act_confirm_drift is a silent no-op if drift was already cleared concurrently
     monkeypatch.setattr(fullsend, "is_member", lambda _r: True)
     before_act = len(ws_state.load("repo")["activity"])
     assert orchestrate._act_confirm_drift(rows[0], "repo") == []
     assert len(ws_state.load("repo")["activity"]) == before_act
+
+    # orchestrate._act_confirm_drift does NOT consume a replacement drift that arrived after load()
+    orig_drift = {"kind": "head_changed", "sha": "aaa11111", "old_value": "00000000", "ping_key": "@drift:repo:orig", "ts": 10}
+    repl_drift = {"kind": "target_changed", "sha": "bbb22222", "target": "release", "old_value": "main", "ping_key": "@drift:repo:repl", "ts": 20}
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = orig_drift
+        ws_state.save(c)
+    real_confirm = ws_state.confirm_drift
+
+    def race_confirm(name, *, expected=None):
+        with ws_state.lock():
+            cc = ws_state.load(name)
+            cc["steward_drift"] = repl_drift
+            ws_state.save(cc)
+        return real_confirm(name, expected=expected)
+
+    monkeypatch.setattr(ws_state, "confirm_drift", race_confirm)
+    assert orchestrate._act_confirm_drift(rows[0], "repo") == []
+    assert ws_state.load("repo")["steward_drift"] == repl_drift
 
 
 def test_dash_cli_opt_path_validation_and_fullsend_gone_fallback(monkeypatch, tmp_path):
@@ -2717,11 +2753,15 @@ def test_dash_cli_opt_path_validation_and_fullsend_gone_fallback(monkeypatch, tm
         with pytest.raises(SystemExit, match="bad --path"):
             dash._opt_path(bad)
 
-    # _cli_named_ws handles --path with missing or invalid workspace name cleanly (no IndexError / bypass)
+    # _cli_named_ws handles --path with missing or invalid workspace name cleanly, while still accepting leading-hyphen names
     assert dash._cli_named_ws(["suggest", "--path", str(tmp_path)]) is False
     assert dash._cli_named_ws(["transcript", "--path", str(tmp_path)]) is False
     assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "bad\nname"]) is False
     assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "--model", "x"]) is False
+    seen_suggest: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(dash, "suggest", lambda name, path=None, **_kw: seen_suggest.append((name, path)) or {"name": name})
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "-fix-ci"]) is True
+    assert seen_suggest == [("-fix-ci", str(tmp_path))]
 
     # fullsend_op("off", ..., path=...) falls back to _leave_gone(path) when workspace disappeared from last.json
     gone_path = str(tmp_path / "repoB" / "gone-ws")

@@ -9547,16 +9547,16 @@ function nextBtn(p, page = false){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
   if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
-    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p.name)},
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p)},
     !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
   return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { nextStep(p.name) }},
+    onclick: () => { nextStep(p) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
 // The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
@@ -9597,15 +9597,16 @@ function targetFields(p){
     .map(value => JSON.stringify(value ?? null, orderedFields));
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
-function nextStep(name){
-  const p = actionPuck(name), target = nextTarget(p), sg = sugGet(p);
-  if (!target || isActing(p) || ui.autorun.has(name)) return;
+function nextStep(target){
+  const p = typeof target === "object" && target ? (ui.puckByKey?.get(wsKey(target)) || target) : actionPuck(target);
+  const name = p ? p.name : target, tgt = nextTarget(p), sg = sugGet(p);
+  if (!tgt || isActing(p) || ui.autorun.has(name)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
   if (sg?.error) sugDel(p);
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
   const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
-  ui.autorun.set(name, {target, retry, page});
+  ui.autorun.set(name, {target: tgt, retry, page});
   suggestCon(p, retry);
   relabelCard(name);
 }
@@ -10987,8 +10988,13 @@ window.mc = {
   builds(b){ ui.builds = b; footer() },
   suggest(r, ticket, displaced = []){
     const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
+    const targeted = !!(r.path || r.host);
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
-    const matched = (r.path || r.host) && arr(ui.snap?.pucks).find(x => x.name === name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+    const matched = targeted && arr(ui.snap?.pucks).find(x => x.name === name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+    if (targeted && !matched) {
+      if (pending && (pending.retry === ticket || displaced.includes(pending.retry))) ui.autorun.delete(name);
+      return;
+    }
     const pendingPuck = pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target);
     const forPending = !!(pending && (!matched || !pendingPuck || matched === pendingPuck));
     const p = (forPending && pendingPuck) || matched || actionPuck(name);
@@ -11112,21 +11118,19 @@ window.mc = {
     for (const op of r.op ? [r.op] : ["confirm", "off"]) dqHeard(`d:${op}:${r.name}`, r.error, r.host, r.path);  // the app names no op when it refuses the name itself
     if (r.error) {
       const same = `d:${JSON.stringify([r.name]).slice(0, -1)},`;  // as dqWsId starts them
-      const hit = (r.host || r.path) && arr(ui.snap?.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+      const samePucks = arr(ui.snap?.pucks).filter(x => x.name === r.name);
+      const hit = (r.host || r.path) && samePucks.find(x => (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
       const hitId = hit ? dqWsId("d", hit) : null;
+      const liveIds = !hitId && (r.host || r.path) ? new Set(samePucks.map(x => dqWsId("d", x))) : null;
       if (r.op !== "on") for (const id of Object.keys(ui.dq.done)) {
         if (!id.startsWith(same)) continue;
         if (hitId) { if (id !== hitId) continue }
         else if (r.host || r.path) {
-          const q = arr(ui.snap?.pucks).find(x => dqWsId("d", x) === id);
-          if (q) {
-            if ((r.path && q.path !== r.path) || (r.host && q._runHost && q._runHost !== r.host)) continue;
-          } else {
-            let parts; try { parts = JSON.parse(id.slice(2)) } catch { parts = null }
-            if (Array.isArray(parts)) {
-              if (r.path && parts[2]) { if (parts[2] !== r.path) continue }
-              else if (r.host && parts[1] && parts[1] !== r.host) continue;
-            }
+          if (liveIds.has(id)) continue;
+          let parts; try { parts = JSON.parse(id.slice(2)) } catch { parts = null }
+          if (Array.isArray(parts)) {
+            if (r.path && parts[2]) { if (parts[2] !== r.path) continue }
+            else if (r.host && parts[1] && parts[1] !== r.host) continue;
           }
         }
         delete ui.dq.done[id];

@@ -4,8 +4,13 @@ import WebKit
 /// Keep just the work eligible on the latest board. Capacity, host, model, and retry time are
 /// checked at launch, including on heartbeats when a slot has opened or a retry has come due.
 struct DashboardWork {
-    private static func cleanField(_ raw: Any?) -> String? {
-        (raw as? String).flatMap { $0.isEmpty || $0.contains("\0") ? nil : $0 }
+    private static func validatedField(_ raw: Any?, maxUTF8: Int? = nil) -> (ok: Bool, value: String?) {
+        if raw == nil || raw is NSNull { return (true, nil) }
+        guard let s = raw as? String else { return (false, nil) }
+        if s.isEmpty { return (true, nil) }
+        if s.contains("\0") { return (false, nil) }
+        if let maxUTF8, s.utf8.count > maxUTF8 { return (false, nil) }
+        return (true, s)
     }
 
     struct Page: Equatable {
@@ -25,10 +30,13 @@ struct DashboardWork {
             guard row["built"] as? Bool == false, row["state"] as? String != "done",
                   let name = row["name"] as? String, let signature = row["sig"] as? String,
                   isValidWorkspaceName(name) else { return nil }
+            let p = DashboardWork.validatedField(row["path"], maxUTF8: 4096)
+            let h = DashboardWork.validatedField(row["_runHost"], maxUTF8: 120)
+            guard p.ok, h.ok else { return nil }
             self.name = name
             self.signature = signature
-            path = DashboardWork.cleanField(row["path"])
-            host = DashboardWork.cleanField(row["_runHost"])
+            path = p.value
+            host = h.value
         }
     }
 
@@ -52,46 +60,26 @@ struct DashboardWork {
         key.split(separator: "\0", omittingEmptySubsequences: false).last.map(String.init) ?? key
     }
 
-    struct BuildingSet: Equatable {
-        private var keys = Set<String>()
-        var count: Int { keys.count }
-        var isEmpty: Bool { keys.isEmpty }
-        var names: [String] { keys.map(DashboardWork.displayName(forFlightKey:)).sorted() }
-
-        @discardableResult
-        mutating func insert(_ key: String) -> (inserted: Bool, memberAfterInsert: String) {
-            keys.insert(key)
-        }
-
-        @discardableResult
-        mutating func remove(_ keyOrName: String) -> String? {
-            if let exact = keys.remove(keyOrName) { return exact }
-            let matching = keys.filter { DashboardWork.displayName(forFlightKey: $0) == keyOrName }
-            guard !matching.isEmpty else { return nil }
-            for k in matching { keys.remove(k) }
-            return keyOrName
-        }
-    }
-
     private var pages = [Page]()
     private var suggestions = [SuggestItem]()
     private var tried = [String: String]()
     private var suggestTried = [String: SuggestTry]()
-    var building = BuildingSet()
+    var building = Set<String>()
     var suggesting = SuggestFlights()
     private var sent: (building: [String], parallel: Int)?
 
     var buildingNames: [String] {
-        building.names
+        building.map(Self.displayName(forFlightKey:)).sorted()
     }
 
     mutating func replaceRows(_ rows: [[String: Any]]) {
         pages = rows.compactMap(Page.init)
         suggestions = rows.compactMap { row in
             guard let pick = backgroundSuggest(row) else { return nil }
-            let path = Self.cleanField(row["path"])
-            let runHost = Self.cleanField(row["_runHost"])
-            return SuggestItem(name: pick.name, key: pick.key, host: runHost, path: path)
+            let p = Self.validatedField(row["path"], maxUTF8: 4096)
+            let h = Self.validatedField(row["_runHost"], maxUTF8: 120)
+            guard p.ok, h.ok else { return nil }
+            return SuggestItem(name: pick.name, key: pick.key, host: h.value, path: p.value)
         }
     }
 
@@ -178,10 +166,13 @@ extension App {
     }
 
     private func resolveBackgroundHost(_ explicitHost: String?, name: String, path: String?) -> String? {
+        let candidate: String
         if let explicitHost, !explicitHost.isEmpty {
-            return explicitHost == host || explicitHost == "local" ? explicitHost : nil
+            candidate = explicitHost
+        } else {
+            candidate = workspaceHost(name: name, path: path, fallback: host)
         }
-        return workspaceHost(name: name, path: path, fallback: host)
+        return candidate == host || candidate == "local" ? candidate : nil
     }
 
     /// Launches eligible background page builds and next-step suggestions when the user is active/visible.
