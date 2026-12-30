@@ -6264,11 +6264,20 @@ def test_github_integration_policy_respects_ruleset_allowed_merge_methods(monkey
     assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
     assert fullsend._integration_method(base_row) == "rebase"
 
-    # Empty or malformed allowed_merge_methods fails closed to rebase
+    # Empty or malformed rules/parameters/allowed_merge_methods fail closed to rebase
     for bad_rules in (
         [{"type": "pull_request", "parameters": {"allowed_merge_methods": []}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["fast_forward"]}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": None}}],
         [{"type": "pull_request", "parameters": {"allowed_merge_methods": "rebase"}}],
+        [{"type": "pull_request", "parameters": None}],
+        [{"type": "pull_request"}],
         [{"type": "pull_request", "parameters": "bad"}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": "2"}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": -1}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": True}}],
+        [{"type": 123}],
+        [{"type": "   "}],
     ):
         set_env(allow_all, bad_rules)
         assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)

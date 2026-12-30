@@ -619,6 +619,8 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext
 
     github = ws.get("forge") == "github"
     how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
+    if not how:
+        return "me", "no merge method is allowed by the repository and branch rules: check branch rulesets", None
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]

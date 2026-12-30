@@ -789,6 +789,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
     gl_fake.forge_host = lambda p: forge.forge_host(p, gl=gl_fake)
     gl_fake.forge_repo = lambda p: forge.forge_repo(p, gl=gl_fake)
     gl_fake.gh = lambda *a: forge.gh_api(*a, gl=gl_fake)
+    gl_fake.gh_branch_policy = lambda p, b: forge.gh_branch_policy(p, b, gl=gl_fake)
     gl_fake.gh_required_approvals = lambda p, b: forge.gh_required_approvals(p, b, gl=gl_fake)
     gl_fake.gh_pr = lambda p, n: forge.gh_pr(p, n, gl=gl_fake)
 
@@ -895,118 +896,199 @@ def test_parse_quality():
             verify_store.parse_quality([bad])
 
 
-def test_gh_merge_methods_respects_rulesets_and_linear_history(tmp_path: Path) -> None:
+def _gh_pr_fixture(
+    tmp_path: Path,
+    project: str,
+    rules: list[Any],
+    *,
+    classic_linear: bool = False,
+    default_method: str = "MERGE",
+    repo_flags: dict[str, bool] | None = None,
+) -> tuple[Any, list[int]]:
+    calls = [0]
+
+    def fake_branch_rules(_p: str, _b: str) -> list[Any]:
+        calls[0] += 1
+        return rules
+
+    flags = {"mergeCommitAllowed": True, "squashMergeAllowed": True, "rebaseMergeAllowed": True} | (repo_flags or {})
+    graphql_resp = {
+        "data": {
+            "viewer": {"login": "alice"},
+            "repository": {
+                "defaultBranchRef": {"name": "main"},
+                "viewerDefaultMergeMethod": default_method,
+                **flags,
+                "pullRequest": {
+                    "number": 42, "url": f"https://github.com/{project}/pull/42", "title": "PR 42", "body": "",
+                    "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
+                    "author": {"login": "alice", "avatarUrl": None},
+                    "headRefName": "feat", "headRefOid": "sha42", "isCrossRepository": False,
+                    "baseRefName": "main",
+                    "baseRef": {
+                        "target": {"oid": "base42"},
+                        "branchProtectionRule": {"requiredApprovingReviewCount": 0, "requiresLinearHistory": classic_linear},
+                    },
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+                    "labels": {"nodes": []}, "milestone": None, "assignees": {"nodes": []},
+                    "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
+                    "myReviews": {"totalCount": 0, "nodes": []}, "reviewThreads": {"nodes": []},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+                },
+            },
+        }
+    }
+    state = tmp_path / "state"
+    gl_fake = SimpleNamespace(
+        STATE=state, CONFIG={}, PROJECT_HOST={}, repo_main=lambda _p: None, forge_host=lambda _p: "",
+        _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True), _me=lambda: "alice",
+        gh_branch_rules=fake_branch_rules, run=lambda *_a, **_kw: json.dumps(graphql_resp),
+    )
+    gl_fake.gh_branch_policy = lambda p, b: forge.gh_branch_policy(p, b, gl=gl_fake)
+    gl_fake.gh_required_approvals = lambda p, b: forge.gh_required_approvals(p, b, gl=gl_fake)
+    return gl_fake, calls
+
+
+def test_gh_rules_policy_and_merge_methods() -> None:
     every = dict.fromkeys(("mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"), True)
-    # 1. Pure gh_merge_methods narrowing: single ruleset, intersecting rulesets, linear history, classic linear history
-    assert forge.gh_merge_methods(
-        every, rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
-    ) == ["squash"]
-    assert forge.gh_merge_methods(
-        every, rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
-    ) == ["rebase"]
-    assert forge.gh_merge_methods(
-        every,
-        rules=[
-            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}},
-            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
-        ],
-    ) == ["squash"]
-    assert forge.gh_merge_methods(
-        {**every, "viewerDefaultMergeMethod": "REBASE"},
-        rules=[{"type": "required_linear_history"}],
-    ) == ["rebase", "squash"]
+    assert lifecycle.gh_rules_policy([{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]) == {
+        "approvals": 0, "linear": False, "methods": ["squash"], "valid": True,
+    }
+    inter = lifecycle.gh_rules_policy([
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}},
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
+    ])
+    assert inter == {"approvals": 0, "linear": False, "methods": ["squash"], "valid": True}
+    assert lifecycle.gh_rules_policy([{"type": "pull_request", "parameters": {"required_approving_review_count": 2}}]) == {
+        "approvals": 2, "linear": False, "methods": None, "valid": True,
+    }
+    assert lifecycle.gh_rules_policy([{"type": "required_linear_history"}]) == {
+        "approvals": 0, "linear": True, "methods": None, "valid": True,
+    }
+    assert lifecycle.gh_rules_policy([{"type": "pull_request", "parameters": {"allowed_merge_methods": ["fast_forward"]}}]) == {
+        "approvals": 0, "linear": False, "methods": [], "valid": True,
+    }
+    for bad in (
+        [{"type": "pull_request", "parameters": None}],
+        [{"type": "pull_request"}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": None}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": "squash"}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": "2"}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": -1}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": True}}],
+        [{"type": 123}],
+        [{"type": "   "}],
+    ):
+        assert lifecycle.gh_rules_policy(bad)["valid"] is False
+
+    assert forge.gh_merge_methods(every, allowed_methods=[" SQUASH "]) == ["squash"]
+    assert forge.gh_merge_methods(every, allowed_methods=["rebase"]) == ["rebase"]
+    assert forge.gh_merge_methods({**every, "viewerDefaultMergeMethod": "REBASE"}, linear_history=True) == ["rebase", "squash"]
     assert forge.gh_merge_methods(every, linear_history=True) == ["squash", "rebase"]
     assert forge.gh_merge_methods(
         {"mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": True},
-        rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}}],
+        allowed_methods=["merge", "squash"],
     ) == ["merge"]
     assert "requiresLinearHistory" in forge.GH_LIVE_FIELDS
 
-    # 2. End-to-end gh_pr() -> evaluator.check_merge() for ruleset allowed_merge_methods, required_linear_history, classic requiresLinearHistory
-    def run_pr(
+
+def test_gh_pr_merge_methods_and_blocked_policies(tmp_path: Path) -> None:
+    import stacks
+
+    eval_gl = _fake_eval_gl(
+        lifecycle_opts=lambda _p: {},
+        repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"),
+    )
+
+    def eval_pr(
         project: str,
         rules: list[Any],
         *,
         classic_linear: bool = False,
         default_method: str = "MERGE",
-    ) -> tuple[dict[str, Any], list[str], int]:
-        calls = 0
-
-        def fake_branch_rules(_p: str, _b: str) -> list[Any]:
-            nonlocal calls
-            calls += 1
-            return rules
-
-        graphql_resp = {
-            "data": {
-                "viewer": {"login": "alice"},
-                "repository": {
-                    "defaultBranchRef": {"name": "main"},
-                    "viewerDefaultMergeMethod": default_method,
-                    "mergeCommitAllowed": True,
-                    "squashMergeAllowed": True,
-                    "rebaseMergeAllowed": True,
-                    "pullRequest": {
-                        "number": 42, "url": f"https://github.com/{project}/pull/42", "title": "PR 42", "body": "",
-                        "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
-                        "author": {"login": "alice", "avatarUrl": None},
-                        "headRefName": "feat", "headRefOid": "sha42", "isCrossRepository": False,
-                        "baseRefName": "main",
-                        "baseRef": {
-                            "target": {"oid": "base42"},
-                            "branchProtectionRule": {"requiredApprovingReviewCount": 0, "requiresLinearHistory": classic_linear},
-                        },
-                        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
-                        "labels": {"nodes": []}, "milestone": None, "assignees": {"nodes": []},
-                        "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
-                        "myReviews": {"totalCount": 0, "nodes": []}, "reviewThreads": {"nodes": []},
-                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
-                    },
-                },
-            }
-        }
-        state = tmp_path / "state"
-        gl_fake = SimpleNamespace(
-            STATE=state, CONFIG={}, PROJECT_HOST={}, repo_main=lambda _p: None, forge_host=lambda _p: "",
-            _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True), _me=lambda: "alice",
-            gh_branch_rules=fake_branch_rules, run=lambda *_a, **_kw: json.dumps(graphql_resp),
+        repo_flags: dict[str, bool] | None = None,
+    ) -> tuple[dict[str, Any], tuple[str, str, Any], int]:
+        gl_fake, calls = _gh_pr_fixture(
+            tmp_path, project, rules, classic_linear=classic_linear, default_method=default_method, repo_flags=repo_flags,
         )
-        gl_fake.gh_required_approvals = lambda p, b: forge.gh_required_approvals(p, b, gl=gl_fake)
-        gl_fake.gh_branch_policy = lambda p, b: forge.gh_branch_policy(p, b, gl=gl_fake)
         pr = forge.gh_pr(project, 42, gl=gl_fake)
-        eval_gl = _fake_eval_gl(
-            lifecycle_opts=lambda _p: {},
-            repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"),
-        )
-        owner, _, cmd = evaluator.check_merge(pr, {"project": project, "forge": "github", "goal": "Ship it"}, gl=eval_gl)
-        assert owner == "me"
-        return pr, cmd, calls
+        verdict = evaluator.check_merge(pr, {"project": project, "forge": "github", "goal": "Ship it"}, gl=eval_gl)
+        return pr, verdict, calls[0]
 
-    pr_sq, cmd_sq, calls_sq = run_pr("acme/squash-rule", [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}])
-    assert pr_sq["_merge_methods"] == ["squash"]
+    pr_sq, (owner_sq, _, cmd_sq), calls_sq = eval_pr(
+        "acme/squash-rule", [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}],
+    )
+    assert (owner_sq, calls_sq, pr_sq["_merge_methods"], pr_sq["_merge_methods_blocked"]) == ("me", 1, ["squash"], False)
     assert cmd_sq == ["gh", "pr", "merge", "42", "-R", "acme/squash-rule", "--squash"]
-    assert calls_sq == 1
 
-    pr_rb, cmd_rb, _ = run_pr(
+    pr_rb, (_, _, cmd_rb), _ = eval_pr(
         "acme/intersect-rule",
         [
             {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "rebase"]}},
             {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
         ],
     )
-    assert pr_rb["_merge_methods"] == ["rebase"]
-    assert cmd_rb == ["gh", "pr", "merge", "42", "-R", "acme/intersect-rule", "--rebase"]
+    assert pr_rb["_merge_methods"] == ["rebase"] and cmd_rb == ["gh", "pr", "merge", "42", "-R", "acme/intersect-rule", "--rebase"]
 
-    pr_lin, cmd_lin, _ = run_pr("acme/linear-rule", [{"type": "required_linear_history"}])
-    assert pr_lin["_merge_methods"] == ["squash", "rebase"]
-    assert cmd_lin == ["gh", "pr", "merge", "42", "-R", "acme/linear-rule", "--squash"]
+    pr_lin, (_, _, cmd_lin), _ = eval_pr("acme/linear-rule", [{"type": "required_linear_history"}])
+    assert pr_lin["_merge_methods"] == ["squash", "rebase"] and cmd_lin[-1] == "--squash"
 
-    pr_cls, cmd_cls, _ = run_pr("acme/classic-linear", [], classic_linear=True, default_method="REBASE")
-    assert pr_cls["_merge_methods"] == ["rebase", "squash"]
-    assert cmd_cls == ["gh", "pr", "merge", "42", "-R", "acme/classic-linear", "--rebase"]
+    pr_cls, (_, _, cmd_cls), _ = eval_pr("acme/classic-linear", [], classic_linear=True, default_method="REBASE")
+    assert pr_cls["_merge_methods"] == ["rebase", "squash"] and cmd_cls[-1] == "--rebase"
 
-    # Legacy approval_rules.json cache entry without linear/methods refreshes once instead of keeping stale merge methods
+    # Empty intersection, unknown-only methods, or merge-only repo + linear history must block rather than fall back to --merge
+    for proj, rules, flags in (
+        ("acme/empty-intersect", [
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}},
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}},
+        ], None),
+        ("acme/unknown-only", [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["fast_forward"]}}], None),
+        ("acme/linear-merge-only", [{"type": "required_linear_history"}],
+         {"mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": False}),
+    ):
+        pr_blk, (owner_blk, act_blk, cmd_blk), _ = eval_pr(proj, rules, repo_flags=flags)
+        assert pr_blk["_merge_methods"] == [] and pr_blk["_merge_methods_blocked"] is True
+        assert lifecycle.mr_merge_method("merge", pr_blk) == ""
+        assert stacks.needs_rebase(pr_blk, lifecycle.mr_merge_method("merge", pr_blk)) is True
+        assert (owner_blk, cmd_blk) == ("me", None) and "no merge method" in act_blk
+
+    # Malformed ruleset list fails closed, caches as a 5-min miss (never 1h valid), and keeps gh_required_approvals None
+    gl_bad, bad_calls = _gh_pr_fixture(
+        tmp_path, "acme/malformed", [{"type": "pull_request", "parameters": {"allowed_merge_methods": "rebase"}}],
+    )
+    pr_bad = forge.gh_pr("acme/malformed", 42, gl=gl_bad)
+    assert pr_bad["_merge_methods"] == [] and pr_bad["_merge_methods_blocked"] is True and bad_calls[0] == 1
+    assert forge.gh_required_approvals("acme/malformed", "main", gl=gl_bad) is None and bad_calls[0] == 1
+    owner_bad, _, cmd_bad = evaluator.check_merge(pr_bad, {"project": "acme/malformed", "forge": "github", "goal": "Ship it"}, gl=eval_gl)
+    assert (owner_bad, cmd_bad) == ("me", None)
+    cache_path = tmp_path / "state" / "approval_rules.json"
+    cached = json.loads(cache_path.read_text())
+    assert cached["acme/malformed@main"]["n"] is None and cached["acme/malformed@main"]["valid"] is False
+    cached["acme/malformed@main"]["at"] -= forge.APPROVAL_RULES_MISS_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    gl_ok, ok_calls = _gh_pr_fixture(
+        tmp_path, "acme/malformed", [{"type": "pull_request", "parameters": {"required_approving_review_count": 1, "allowed_merge_methods": ["squash"]}}],
+    )
+    pr_fixed = forge.gh_pr("acme/malformed", 42, gl=gl_ok)
+    assert ok_calls[0] == 1 and pr_fixed["_merge_methods"] == ["squash"] and pr_fixed["_merge_methods_blocked"] is False
+
+
+def test_gh_branch_policy_cache_migration_and_partial_entries(tmp_path: Path) -> None:
     state = tmp_path / "state"
-    (state / "approval_rules.json").write_text(json.dumps({"acme/legacy@main": {"n": 1, "at": int(time.time())}}))
-    pr_leg, cmd_leg, calls_leg = run_pr("acme/legacy", [{"type": "pull_request", "parameters": {"required_approving_review_count": 1, "allowed_merge_methods": ["squash"]}}])
-    assert calls_leg == 1 and pr_leg["_merge_methods"] == ["squash"] and cmd_leg[-1] == "--squash"
+    state.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    # Both legacy entries (no linear/methods) and partial entries (missing methods key) must refresh instead of dropping restrictions
+    (state / "approval_rules.json").write_text(json.dumps({
+        "acme/legacy@main": {"n": 1, "at": now},
+        "acme/partial@main": {"n": 0, "linear": False, "at": now},
+    }))
+    for proj in ("acme/legacy", "acme/partial"):
+        gl_fake, calls = _gh_pr_fixture(
+            tmp_path, proj, [{"type": "pull_request", "parameters": {"required_approving_review_count": 1, "allowed_merge_methods": ["squash"]}}],
+        )
+        pr = forge.gh_pr(proj, 42, gl=gl_fake)
+        assert calls[0] == 1 and pr["_merge_methods"] == ["squash"] and pr["_approvals_required"] == 1
+
+    # gh_required_approvals delegates through gl.gh_branch_policy when present
+    gl_deleg = SimpleNamespace(gh_branch_policy=lambda _p, _b: {"n": 3, "linear": False, "methods": None})
+    assert forge.gh_required_approvals("acme/deleg", "main", gl=gl_deleg) == 3

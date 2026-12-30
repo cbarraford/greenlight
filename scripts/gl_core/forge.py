@@ -677,11 +677,12 @@ def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
 
 
 def _valid_policy_hit(hit: Any) -> bool:
-    if not isinstance(hit, dict):
+    if not isinstance(hit, dict) or "methods" not in hit:
         return False
     n, linear, methods = hit.get("n"), hit.get("linear"), hit.get("methods")
     return (
         type(n) is int
+        and n >= 0
         and isinstance(linear, bool)
         and (methods is None or (isinstance(methods, list) and all(isinstance(m, str) for m in methods)))
     )
@@ -695,12 +696,16 @@ def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | 
     if _valid_policy_hit(hit) and age < APPROVAL_RULES_TTL:
         return hit
     if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
-        return None
+        return hit if hit.get("valid") is False else None
     rules = gl.gh_branch_rules(project, branch)
     if not isinstance(rules, list):
         save_approval_rules(f, key, {"n": None, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
         return None
     pol = gh_rules_policy(rules)
+    if not pol["valid"]:
+        invalid_entry: dict[str, Any] = {"n": None, "valid": False, "at": int(time.time())}
+        save_approval_rules(f, key, invalid_entry, state_dir_fn=gl._ensure_state_dir)
+        return invalid_entry
     entry = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": int(time.time())}
     save_approval_rules(f, key, entry, state_dir_fn=gl._ensure_state_dir)
     return entry
@@ -708,7 +713,7 @@ def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | 
 
 def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
     """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
-    pol = gh_branch_policy(project, branch, gl=gl)
+    pol = gl.gh_branch_policy(project, branch) if hasattr(gl, "gh_branch_policy") else gh_branch_policy(project, branch, gl=gl)
     return pol["n"] if isinstance(pol, dict) and type(pol.get("n")) is int else None
 
 
@@ -756,7 +761,6 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
 def gh_merge_methods(
     repo: dict[str, Any],
     *,
-    rules: list[Any] | None = None,
     linear_history: bool = False,
     allowed_methods: list[str] | None = None,
 ) -> list[str]:
@@ -766,18 +770,27 @@ def gh_merge_methods(
         m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed"))
         if repo.get(k)
     ]
-    rule_methods = allowed_methods
-    if isinstance(rules, list):
-        pol = gh_rules_policy(rules)
-        linear_history = linear_history or pol["linear"]
-        if pol["methods"] is not None:
-            rule_methods = pol["methods"] if rule_methods is None else [m for m in rule_methods if m in pol["methods"]]
-    if rule_methods is not None:
-        rule_set = {m.strip().lower() for m in rule_methods if isinstance(m, str)}
+    if allowed_methods is not None:
+        rule_set = {m.strip().lower() for m in allowed_methods if isinstance(m, str)}
         allowed = [m for m in allowed if m in rule_set]
     if linear_history:
         allowed = [m for m in allowed if m != "merge"]
     return sorted(allowed, key=lambda m: m != default)
+
+
+def _gh_policy_methods(
+    repo: dict[str, Any],
+    protection: dict[str, Any],
+    rule_policy: dict[str, Any] | None,
+) -> tuple[list[str], bool]:
+    """Resolve allowed merge methods and whether repo+branch rules leave none (or an invalid ruleset)."""
+    if isinstance(rule_policy, dict) and rule_policy.get("valid") is False:
+        return [], True
+    rule_methods = rule_policy.get("methods") if isinstance(rule_policy, dict) else None
+    linear = bool(protection.get("requiresLinearHistory")) or bool(isinstance(rule_policy, dict) and rule_policy.get("linear"))
+    methods = gh_merge_methods(repo, linear_history=linear, allowed_methods=rule_methods)
+    blocked = not methods and (bool(gh_merge_methods(repo)) or rule_methods is not None)
+    return methods, blocked
 
 
 def _gh_user(me: str, gl_me: str) -> Any:
@@ -804,12 +817,9 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
     statuses = {c.get("status") for c in contexts}
     decision, base = p["reviewDecision"], p.get("baseRef") or {}
     protection = base.get("branchProtectionRule") or {}
-    is_open = p["state"] == "OPEN"
-    rule_policy = (
-        (gl.gh_branch_policy(project, p["baseRefName"]) if hasattr(gl, "gh_branch_policy") else gh_branch_policy(project, p["baseRefName"], gl=gl))
-        if is_open else None
-    )
-    linear = bool(protection.get("requiresLinearHistory")) or bool(isinstance(rule_policy, dict) and rule_policy.get("linear"))
+    rule_policy = gl.gh_branch_policy(project, p["baseRefName"]) if p["state"] == "OPEN" else None
+    rule_approvals = rule_policy["n"] if isinstance(rule_policy, dict) and type(rule_policy.get("n")) is int else 0
+    methods, methods_blocked = _gh_policy_methods(repo, protection, rule_policy)
     return {
         "has_conflicts": conflicts, "detailed_merge_status": status,
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
@@ -817,16 +827,13 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
         "target_oid": (base.get("target") or {}).get("oid"), "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         "_approvals_required": max(
             (protection.get("requiredApprovingReviewCount") or 0),
-            (gl.gh_required_approvals(project, p["baseRefName"]) or 0) if is_open else 0,
+            rule_approvals,
             int(decision == "REVIEW_REQUIRED"),
         ),
         "_approvals_left": int(decision == "REVIEW_REQUIRED"),
         "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
-        "_merge_methods": gh_merge_methods(
-            repo,
-            linear_history=linear,
-            allowed_methods=rule_policy.get("methods") if isinstance(rule_policy, dict) else None,
-        ),
+        "_merge_methods": methods,
+        "_merge_methods_blocked": methods_blocked,
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
         "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
     }

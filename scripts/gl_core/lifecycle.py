@@ -592,22 +592,27 @@ def repo_merge_method(opts: Any, *, default_method: str) -> str:
 
 def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
     """`how`, or GitHub's default for you there when the repository doesn't allow `how`. A typo stays, so its merge fails
-    instead of using a method nobody chose."""
+    instead of using a method nobody chose. Empty string when repo and branch rules leave no allowed method."""
+    if mr.get("_merge_methods_blocked"):
+        return ""
     allowed = mr.get("_merge_methods") or [how]
     return how if how in allowed or how not in MERGE_METHODS else str(allowed[0])
 
 
 def _parse_pr_rule(params: Any) -> tuple[int, set[str] | None, bool]:
     """Parse a GitHub `pull_request` ruleset's parameters -> `(approvals, allowed_methods_or_None, valid)`."""
-    if params is None:
-        return 0, None, True
     if not isinstance(params, dict):
         return 0, None, False
-    cnt = params.get("required_approving_review_count")
-    approvals = cnt if type(cnt) is int and cnt > 0 else 0
-    raw = params.get("allowed_merge_methods")
-    if raw is None:
+    if "required_approving_review_count" in params:
+        cnt = params["required_approving_review_count"]
+        if type(cnt) is not int or cnt < 0:
+            return 0, None, False
+        approvals = cnt
+    else:
+        approvals = 0
+    if "allowed_merge_methods" not in params:
         return approvals, None, True
+    raw = params["allowed_merge_methods"]
     if not isinstance(raw, list) or not all(isinstance(m, str) for m in raw):
         return approvals, None, False
     return approvals, {m.strip().lower() for m in raw if m.strip().lower() in MERGE_METHODS}, True
@@ -618,11 +623,12 @@ def gh_rules_policy(rules: list[Any]) -> dict[str, Any]:
     approvals, linear, valid = 0, False, True
     restricted: set[str] | None = None
     for r in rules:
-        if not isinstance(r, dict) or not r.get("type"):
+        rtype = r.get("type") if isinstance(r, dict) else None
+        if not isinstance(rtype, str) or not rtype.strip():
             valid = False
-        elif r["type"] == "required_linear_history":
+        elif rtype == "required_linear_history":
             linear = True
-        elif r["type"] == "pull_request":
+        elif rtype == "pull_request":
             n, got, ok = _parse_pr_rule(r.get("parameters"))
             approvals, valid = max(approvals, n), valid and ok
             if got is not None:
