@@ -248,6 +248,7 @@ def _read_board_rows(
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import guardrails  # noqa: PLC0415
     import parking  # noqa: PLC0415
 
     scan_mtime = 0.0
@@ -294,6 +295,9 @@ def _read_board_rows(
         import ws_state  # noqa: PLC0415
 
         rows = ws_state.keyed(rows, migrate=False)
+    if stalls := guardrails.stalls():
+        for r in rows:
+            guardrails.mark_stalled(r, stalls, live[r["id"]][1] if live is not None else None)
     return rows, blk, scanned, observed, scan_floor, live
 
 
@@ -395,7 +399,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     if parked:
         with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
             wakes = parking.wakes(live)
-    stalled = attention.stalled(decisions.load())
+    stalled = attention.stalled(decisions.load()) | {r.get("id") for r in rows if r.get("_watchdog")}
     for r in rows:
         raw_mr = r.get("mr")
         bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)
@@ -426,7 +430,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "ref": ref,
             "url": mr.get("web_url"),
             "step": f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"],
-            "owner": nxt["owner"],
+            "owner": r.get("_scan_owner") or nxt["owner"],  # other hosts read a stall from `stalled`, below
             "state": st,
             "agent": (r.get("agent") or {}).get("state"),
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
@@ -689,6 +693,12 @@ class DisplayFrame:
         return parking.open_questions()
 
     @cached_property
+    def stalls(self) -> dict[str, Any]:
+        import guardrails  # noqa: PLC0415
+
+        return guardrails.stalls()
+
+    @cached_property
     def parks(self) -> dict[str, dict[str, Any]]:
         import parking  # noqa: PLC0415
 
@@ -728,6 +738,7 @@ def snapshot(
 ) -> dict[str, Any]:
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import guardrails  # noqa: PLC0415
 
     frame = frame or DisplayFrame(source=source)
     try:
@@ -752,6 +763,7 @@ def snapshot(
         w, ag = live[r["id"]]
         _normalize_row(r)
         update_agent(r, w, ag, now, full)
+        guardrails.mark_stalled(r, frame.stalls, ag)
         card = frame.card(r, r["name"])
         if only_name is not None and len(rows) == 1:
             failed = card.get("failed_approaches")
@@ -983,7 +995,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     note = card.get("full_send_wait") or {}
     if note.get("generation") and note["generation"] != fullsend.generation(row):
         return ""
-    if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and agent.get("state") != "working":
+    if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and (agent.get("state") != "working" or row.get("_watchdog")):
         return note.get("why", "")
     return ""
 

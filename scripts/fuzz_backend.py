@@ -1392,6 +1392,22 @@ def fuzz_state_locks(seed: int = 0) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Suite 7: Shrinking property-based & finite-state model invariants
+# ---------------------------------------------------------------------------
+
+def fuzz_invariants(seed: int = 0, *, scale: str = "deep") -> list[dict[str, Any]]:
+    """Suite 7: Deterministic shrinking property & FSM verification for evaluator, orchestrator/fullsend, and diag privacy."""
+    import prop_suites
+
+    reports = prop_suites.run_property_suites(seed=seed, scale=scale)
+    return [
+        prop_suites.report_to_finding(rep, seed=seed, make_finding_fn=make_finding)
+        for rep in reports
+        if not rep.passed
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Public entrypoint & CLI
 # ---------------------------------------------------------------------------
 
@@ -1402,8 +1418,9 @@ SUITES: dict[str, Callable[[int], list[dict[str, Any]]]] = {
     "cli_security": fuzz_cli_security,
     "workbench": fuzz_workbench,
     "state_locks": fuzz_state_locks,
+    "invariants": fuzz_invariants,
 }
-SMOKE_SUITES = ["state_locks", "parsers", "agent_state"]  # seconds, and no tmux timing: safe to block a PR on
+SMOKE_SUITES = ["state_locks", "parsers", "agent_state", "invariants"]  # seconds, and no tmux timing: safe to block a PR on
 SMOKE_SEEDS = 3
 
 
