@@ -1861,14 +1861,103 @@ def test_a_draft_typed_while_the_menu_is_checked_is_read():
         assert ade_basement.read("%1", 60, join=True)["terminal"]["tail"][0] == "49" and tm.call_count == 1
 
 
+# Antigravity (agy 1.6.5/1.6.6) with nobody signed in, captured live
+AGY_SIGN_IN = """\
+
+     ▄▀▀▄
+    ▀▀▀▀▀▀
+   ▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+ Select login method:
+ > 1. Continue with Google
+   2. Use enterprise SSO
+
+   ↑/↓ Navigate · enter Select
+""".splitlines()
+
+AGY_SIGN_IN_NARROW_30X12 = """\
+
+     ▄▀▀▄
+    ▀▀▀▀▀▀
+   ▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+
+ Welcome to the Antigravity
+ CLI. You are currently not
+ signed in.
+
+ Select login method:
+""".splitlines()
+
+
+def test_agy_sign_in_menu_waits_on_the_user():
+    """Signed-out agy 1.6.5+ sits on its login menu and must read as waiting, not finished/done."""
+    ansi = [
+        x.replace("Antigravity CLI", "\x1b[38;5;69mAntigravity CLI\x1b[39m")
+         .replace("↑/↓", "\x1b[1m\x1b[94m↑/↓\x1b[0m\x1b[90m")
+        for x in AGY_SIGN_IN
+    ]
+    read = [ade_common.screen_line(x) for x in ansi]
+    second = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in AGY_SIGN_IN]
+    unindented = [x.lstrip() if x.startswith(" ") and not x.startswith("  ") else x for x in AGY_SIGN_IN]
+    with_history = ["$ agy", "Checking credentials...", *AGY_SIGN_IN]
+    narrow_20 = [
+        " Welcome to the",
+        " Antigravity CLI.",
+        " You are currently",
+        " not signed in.",
+        "",
+        " Select login method:",
+    ]
+    narrow_20_google = [*narrow_20, " > 1. Continue with", "   Google", "   2. Use enterprise", "   SSO"]
+    narrow_20_sso = [*narrow_20, "   1. Continue with", "   Google", " > 2. Use enterprise", "   SSO"]
+    ask = {"agent": "agy", "kind": "trust", "text": ade_common.AGY_SETUP_TEXT, "cmd": ""}
+    for screen in (AGY_SIGN_IN, read, second, unindented, AGY_SIGN_IN_NARROW_30X12, narrow_20, narrow_20_google, narrow_20_sso, with_history):
+        assert ade_common.prompt_ask(screen) == ask
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "agy") == "waiting"
+
+
+def test_agy_sign_in_words_in_a_session_are_not_the_menu():
+    """Quoted agy sign-in output, a banner alone, or a screen followed by a composer/trust prompt is not the login menu."""
+    rule = "─" * 60
+    assert not ade_common.agy_setup(AGY_SIGN_IN[:8])  # banner alone without login method/options
+    assert not ade_common.agy_setup(["⏺ Bash(cat signin.txt)", *(f"     {x}" for x in AGY_SIGN_IN)])
+    assert not ade_common.agy_setup(["● Here is what agy prints:", *(f"  {x}" for x in AGY_SIGN_IN)])
+    for under in ([rule, "> fix the bug", rule], [rule, "❯ fix the bug", rule], ["› fix the bug", "", "  gpt-6-luna · ~/app"]):
+        typed = [*AGY_SIGN_IN, *under]
+        assert not ade_common.agy_setup(typed)
+        assert ade_common.prompt_ask(typed) is None
+        assert ade_common.draft(typed) == "fix the bug"
+    trust_after = [*AGY_SIGN_IN, "Do you trust the contents of this folder?", "> Yes, I trust this folder", "  No, exit"]
+    assert not ade_common.agy_setup(trust_after)
+    assert (ade_common.prompt_ask(trust_after) or {}).get("text") == "Do you trust the contents of this folder?"
+    numbered_trust_after = [*AGY_SIGN_IN, *AGY_TRUST]
+    assert not ade_common.agy_setup(numbered_trust_after)
+    assert (ade_common.prompt_ask(numbered_trust_after) or {}).get("text") == "Do you trust the contents of this project?"
+    # Claude's setup screen also contains "Select login method:" and must stay classified as claude
+    for screen in CLAUDE_SETUP_SCREENS:
+        assert not ade_common.agy_setup(screen)
+
+
 def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
-    for agent, screen in (("codex", CODEX_SIGN_IN), ("gemini", GEMINI_SIGN_IN)):
+    for agent, label, screen in (
+        ("codex", "Codex", CODEX_SIGN_IN),
+        ("gemini", "Gemini", GEMINI_SIGN_IN),
+        ("agy", "Antigravity", AGY_SIGN_IN),
+    ):
         ws = str(tmp_path / agent)
         with mock.patch.object(ade_basement, "tmux", return_value="\n".join(screen)):
             ask = ade_basement._wait_trust_prompt("%9", agent, ws)
         ade_basement.surface_trust_prompt(ws, agent, ask)
         texts = [e["text"] for e in greenlight.outbox_events() if e.get("key") == f"@trust:{ws}"]
-        assert texts == [f"{agent}: {ask['text']}."] and f"{agent.capitalize()} isn't signed in" in texts[0]
+        assert texts == [f"{agent}: {ask['text']}."] and f"{label} isn't signed in" in texts[0]
 
 
 def test_claude_setup_words_in_a_session_are_not_the_setup():
