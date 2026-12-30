@@ -313,9 +313,13 @@ def run(argv):
 
 
 def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    op = argv[0] if not argv[0].startswith("-") else "preview"
+    value_flags = ("--from", "--path") if op in ("preview", "apply") else ()
     it = iter(argv)
     for a in it:
-        if a in ("--from", "--path"):
+        if a in value_flags:
             next(it, None)
         elif a in ("-h", "--help"):
             return True

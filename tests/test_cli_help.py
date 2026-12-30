@@ -51,12 +51,26 @@ SUBCOMMAND_HELP_CASES = (
     ("chat.py", ["--verbose", "--help"], "chat.py"),
     ("chat.py", ["compact", "-h"], "chat.py"),
     ("chat.py", ["compact", "--model", "claude", "--help"], "chat.py"),
+    ("chat.py", ["compact", "--name", "--help"], "chat.py"),
+    ("chat.py", ["compact", "--name", "-h"], "chat.py"),
     ("chat.py", ["new", "--help", "-h"], "chat.py"),
+    ("chat.py", ["new", "--model", "--help"], "chat.py"),
+    ("chat.py", ["new", "--model", "-h"], "chat.py"),
+    ("chat.py", ["stop", "--model", "--help"], "chat.py"),
+    ("chat.py", ["stop", "--model", "-h"], "chat.py"),
+    ("chat.py", ["bg", "--model", "--help"], "chat.py"),
+    ("chat.py", ["bg", "--model", "-h"], "chat.py"),
+    ("chat.py", ["bgstop", "--model", "--help"], "chat.py"),
+    ("chat.py", ["bgstop", "--model", "-h"], "chat.py"),
+    ("chat.py", ["follow", "--model", "--help"], "chat.py"),
     ("chat.py", ["allow", "list", "--help"], "chat.py"),
     ("chat.py", ["allow", "rm", "--help"], "chat.py"),
+    ("chat.py", ["allow", "--model", "--help"], "chat.py"),
     ("importers.py", ["preview", "--help"], "importers.py"),
     ("importers.py", ["apply", "-h"], "importers.py"),
     ("importers.py", ["detect", "--help"], "importers.py"),
+    ("importers.py", ["detect", "--path", "--help"], "importers.py"),
+    ("importers.py", ["detect", "--from", "-h"], "importers.py"),
     ("lifestage.py", ["scenarios", "--help"], "scenarios"),
     ("lifestage.py", ["scenarios", "--min", "3", "--help"], "lifestage.py"),
     ("lifestage.py", ["selftest", "-h"], "lifestage.py"),
@@ -68,10 +82,22 @@ SUBCOMMAND_HELP_CASES = (
     ("usage.py", ["--force", "--help"], "usage.py"),
     ("decisions.py", ["list", "--help"], "decisions.py"),
     ("autonomy.py", ["settings", "--help"], "autonomy.py"),
+    ("autonomy.py", ["settings", "--kind", "--help"], "autonomy.py"),
     ("autonomy.py", ["propose", "--kind", "merge", "--help"], "autonomy.py"),
+    ("autonomy.py", ["propose", "--auto", "merge", "--help"], "autonomy.py"),
+    ("autonomy.py", ["propose", "--auto", "merge", "-h"], "autonomy.py"),
+    ("autonomy.py", ["propose", "--auto", "merge", "on", "-h"], "autonomy.py"),
     ("autonomy.py", ["gate", "--kind", "merge", "--help"], "autonomy.py"),
+    ("autonomy.py", ["gate", "--auto", "merge", "--help"], "autonomy.py"),
+    ("autonomy.py", ["gate", "--auto", "merge", "-h"], "autonomy.py"),
+    ("autonomy.py", ["gate", "--auto", "merge", "on", "-h"], "autonomy.py"),
+    ("autonomy.py", ["set", "--auto", "merge", "on", "--kind", "--help"], "autonomy.py"),
+    ("autonomy.py", ["set", "--auto", "merge", "on", "--kind", "-h"], "autonomy.py"),
+    ("autonomy.py", ["promotions", "--run", "--kind", "--help"], "autonomy.py"),
     ("autonomy.py", ["undo", "audit123", "--help"], "autonomy.py"),
     ("autonomy.py", ["undo", "audit123", "-h"], "autonomy.py"),
+    ("autonomy.py", ["undo", "audit123", "--kind", "--help"], "autonomy.py"),
+    ("autonomy.py", ["undo", "audit123", "--kind", "-h"], "autonomy.py"),
     ("autonomy.py", ["--kind", "merge", "propose", "-h"], "autonomy.py"),
     ("host_metrics.py", ["--fresh", "--help"], "host_metrics.py"),
 )
@@ -186,14 +212,50 @@ def test_chat_help_does_not_launch_agent_or_block_on_stdin(tmp_path: Path, args:
     assert not invoked.exists(), f"chat.py {args} invoked agent CLI: {invoked.read_text()}"
 
 
-def test_chat_new_multi_arg_help_does_not_clear_existing_chat(tmp_path: Path) -> None:
-    env, gl_home, _ = _make_isolated_env(tmp_path)
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["new", "--help", "-h"],
+        ["new", "--model", "--help"],
+        ["new", "--model", "-h"],
+        ["stop", "--model", "--help"],
+        ["stop", "--model", "-h"],
+        ["compact", "--name", "--help"],
+        ["compact", "--name", "-h"],
+    ],
+)
+def test_chat_help_with_unsupported_options_preserves_existing_state(tmp_path: Path, args: list[str]) -> None:
+    env, gl_home, invoked = _make_isolated_env(tmp_path)
     chat_dir = gl_home / "chat"
     chat_dir.mkdir()
     sentinel = chat_dir / "session"
     sentinel.write_text("keep-me")
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS / "chat.py"), "new", "--help", "-h"],
+        [sys.executable, str(SCRIPTS / "chat.py"), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, f"chat.py {args} exited {proc.returncode}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert proc.stderr == ""
+    assert "chat.py" in proc.stdout
+    assert sentinel.read_text() == "keep-me"
+    assert not (chat_dir / "conversation.gen").exists()
+    assert not (chat_dir / "last.stop").exists()
+    assert not invoked.exists()
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_autonomy_set_unsupported_flag_help_preserves_existing_settings(tmp_path: Path, flag: str) -> None:
+    env, gl_home, _ = _make_isolated_env(tmp_path)
+    settings_path = gl_home / "autonomy.json"
+    original = json.dumps({"auto": []})
+    settings_path.write_text(original)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "autonomy.py"), "set", "--auto", "merge", "on", "--kind", flag],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -203,8 +265,8 @@ def test_chat_new_multi_arg_help_does_not_clear_existing_chat(tmp_path: Path) ->
     )
     assert proc.returncode == 0
     assert proc.stderr == ""
-    assert "chat.py" in proc.stdout
-    assert sentinel.read_text() == "keep-me"
+    assert "autonomy.py" in proc.stdout
+    assert settings_path.read_text() == original
 
 
 def test_lifestage_selftest_passes_help_to_child_command(tmp_path: Path) -> None:
@@ -303,8 +365,14 @@ def test_chat_help_in_process_and_value_flag_preservation(
     assert fast_entry.wants_help(["-h"])
     assert fast_entry.wants_help(["send", "--help"])
     assert fast_entry.wants_help(["compact", "--model", "claude", "--help"])
+    assert fast_entry.wants_help(["compact", "--name", "--help"])
+    assert fast_entry.wants_help(["new", "--model", "--help"])
+    assert fast_entry.wants_help(["new", "--model", "-h"])
+    assert fast_entry.wants_help(["stop", "--model", "--help"])
     assert fast_entry.wants_help(["allow", "rm", "--help"])
+    assert fast_entry.wants_help(["allow", "--model", "--help"])
     assert not fast_entry.wants_help(["send", "--name", "--help"])
+    assert not fast_entry.wants_help(["compact", "--only", "--help"])
     assert not fast_entry.wants_help(["_run", "tid123", "send", "--help"])
     assert not fast_entry.wants_help(["_warm", "/tmp/-h"])
     assert not fast_entry.wants_help([])
@@ -337,10 +405,28 @@ def test_autonomy_help_in_process(monkeypatch: pytest.MonkeyPatch, capsys: pytes
     assert autonomy._wants_help(["--kind", "merge", "propose", "-h"])
     assert autonomy._wants_help(["undo", "audit123", "--help"])
     assert autonomy._wants_help(["undo", "audit123", "-h"])
+    assert autonomy._wants_help(["undo", "audit123", "--kind", "--help"])
+    assert autonomy._wants_help(["undo", "audit123", "--kind", "-h"])
+    assert autonomy._wants_help(["set", "--auto", "merge", "on", "--kind", "--help"])
+    assert autonomy._wants_help(["set", "--auto", "merge", "on", "--kind", "-h"])
+    assert autonomy._wants_help(["set", "--auto", "merge", "on", "--kind", "--help", "--kind", "foo"])
+    assert autonomy._wants_help(["--kind", "propose", "set", "--auto", "merge", "on", "--kind", "-h"])
+    assert autonomy._wants_help(["propose", "--auto", "merge", "--help"])
+    assert autonomy._wants_help(["propose", "--auto", "merge", "-h"])
+    assert autonomy._wants_help(["propose", "--auto", "merge", "on", "-h"])
+    assert autonomy._wants_help(["gate", "--auto", "merge", "--help"])
+    assert autonomy._wants_help(["gate", "--auto", "merge", "-h"])
+    assert autonomy._wants_help(["gate", "--auto", "merge", "on", "-h"])
+    assert autonomy._wants_help(["settings", "--kind", "--help"])
+    assert autonomy._wants_help(["--kind", "--help"])
+    assert autonomy._wants_help(["-h"])
     assert not autonomy._wants_help(["propose", "--kind", "merge", "text", "-h"])
     assert not autonomy._wants_help(["--kind", "merge", "propose", "text", "-h"])
+    assert not autonomy._wants_help(["--auto", "merge", "on", "propose", "Fix", "-h", "flag"])
     assert not autonomy._wants_help(["set", "--auto", "merge", "on", "--repo", "--help"])
     assert not autonomy._wants_help(["propose", "--kind", "--help"])
+    assert not autonomy._wants_help(["settings", "--json"])
+    assert not autonomy._wants_help(["--json"])
     assert not autonomy._wants_help([])
     monkeypatch.setattr(sys, "argv", ["autonomy.py", "--help"])
     autonomy.main()
@@ -355,8 +441,11 @@ def test_lifestage_and_importers_help_in_process(
 
     assert importers._wants_help(["--help"])
     assert importers._wants_help(["preview", "-h"])
+    assert importers._wants_help(["detect", "--path", "--help"])
+    assert importers._wants_help(["detect", "--from", "-h"])
     assert not importers._wants_help(["preview", "--path", "--help"])
     assert not importers._wants_help(["detect"])
+    assert not importers._wants_help([])
 
     assert lifestage._wants_help(["--help"])
     assert lifestage._wants_help(["selftest", "--help"])

@@ -32,6 +32,8 @@ END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
 HELP_FLAGS = frozenset({"-h", "--help"})
 VALUE_FLAGS = frozenset({"--model", "--effort", "--name", "--only", "--done", "--approve", "--fallback"})
+_COMPACT_VALUE_FLAGS = frozenset({"--model", "--only"})
+_NO_VALUE_COMMANDS = frozenset({"new", "stop", "bg", "bgstop", "allow", "follow"})
 _INTERNAL_COMMANDS = frozenset({"_run", "_check_merge", "_warm"})
 
 
@@ -39,9 +41,12 @@ def wants_help(argv: list[str]) -> bool:
     """True when a public chat CLI invocation asks for usage."""
     if not argv or argv[0] in _INTERNAL_COMMANDS:
         return False
+    if argv[0] in _NO_VALUE_COMMANDS:
+        return any(arg in HELP_FLAGS for arg in argv)
+    value_flags = _COMPACT_VALUE_FLAGS if argv[0] == "compact" else VALUE_FLAGS
     it = iter(argv)
     for arg in it:
-        if arg in VALUE_FLAGS:
+        if arg in value_flags:
             next(it, None)
         elif arg in HELP_FLAGS:
             return True

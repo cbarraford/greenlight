@@ -1976,38 +1976,53 @@ def _format_audit_what(e):
 _ONE_ARG_FLAGS = frozenset({"--kind", "--gate", "--key"})
 _OPT_ARG_FLAGS = frozenset({"--written-bar", "--repo", "--kinds", "--answers", "--round-times", "--tz"})
 _TWO_ARG_FLAGS = frozenset({"--auto", "--deadline", "--delivery"})
+_CMD_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "propose": frozenset({"--kind"}),
+    "gate": frozenset({"--kind"}),
+    "set": frozenset(SET_FLAGS),
+}
 
 
-def _parse_cli(argv: list[str]) -> tuple[dict[str, Any], list[str]]:
+def _parse_cli(argv: list[str]) -> tuple[dict[str, Any], list[str], list[tuple[str, tuple[Any, ...]]]]:
     flags: dict[str, Any] = {}
     pos: list[str] = []
+    consumed: list[tuple[str, tuple[Any, ...]]] = []
     it = iter(argv)
     for x in it:
         if x == "--loop-limit":
-            flags[x] = next(it, "")
+            val: Any = next(it, "")
+            flags[x] = val
+            consumed.append((x, (val,)))
         elif x in _ONE_ARG_FLAGS:
-            flags[x] = next(it, None)
+            val = next(it, None)
+            flags[x] = val
+            consumed.append((x, (val,)))
         elif x in _OPT_ARG_FLAGS:
-            flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
+            val = next(it, True)  # True: given with no value, a usage error rather than "any"
+            flags[x] = val
+            consumed.append((x, (val,)))
         elif x in _TWO_ARG_FLAGS:  # repeatable two-arg flags
-            flags.setdefault(x, []).append((next(it, None), next(it, None)))
+            pair = (next(it, None), next(it, None))
+            flags.setdefault(x, []).append(pair)
+            consumed.append((x, pair))
         elif x.startswith("--"):
             flags[x] = True
         else:
             pos.append(x)
-    return flags, pos
+    return flags, pos, consumed
 
 
 def _wants_help(argv: list[str]) -> bool:
     if not argv:
         return False
-    flags, pos = _parse_cli(argv)
+    flags, pos, consumed = _parse_cli(argv)
     if "--help" in flags:
         return True
-    if not pos:
-        return False
-    cmd, rest = pos[0], pos[1:]
+    cmd, rest = (pos[0], pos[1:]) if pos else ("settings", [])
     if cmd == "-h":
+        return True
+    accepted = _CMD_VALUE_FLAGS.get(cmd, frozenset())
+    if any(tok in ("-h", "--help") for flag, vals in consumed if flag not in accepted for tok in vals):
         return True
     if cmd in ("propose", "gate"):
         return rest == ["-h"]
@@ -2054,7 +2069,7 @@ def main():
     if _wants_help(a):
         print((__doc__ or "").strip())
         return
-    flags, pos = _parse_cli(a)
+    flags, pos, _ = _parse_cli(a)
     cmd, pos = (pos[0], pos[1:]) if pos else ("settings", [])
     flags |= {"--given": [x for x in a if x.startswith("--")], "--pos": pos}  # set --written-bar refuses what it doesn't take
     opt, rest = flags.get, " ".join(pos)
