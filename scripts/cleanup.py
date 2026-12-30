@@ -127,6 +127,34 @@ _MR_CACHE_DATA: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
 _NOT_FOUND_DATA: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
 
 
+_GH_USER_RE = re.compile(r"\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:_[A-Za-z0-9]{3,8}|\[bot\])?\Z")
+_GH_APP_BOT_RE = re.compile(r"\Aapp/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\Z")
+_GL_USER_RE = re.compile(r"\A[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*\Z")
+
+
+def _valid_forge_user(value, *, forge="gitlab", allow_app_bot=False):
+    """Return `value` when it is a valid forge login/username, else None."""
+    if not isinstance(value, str) or not value:
+        return None
+    if forge == "github":
+        if len(value) > 39:
+            return None
+        if _GH_USER_RE.fullmatch(value) or (allow_app_bot and _GH_APP_BOT_RE.fullmatch(value)):
+            return value
+        return None
+    if forge == "gitlab":
+        if len(value) > 255 or value.lower().endswith((".git", ".atom")):
+            return None
+        return value if _GL_USER_RE.fullmatch(value) else None
+    return None
+
+
+def _canon_forge_user(value, forge):
+    """Canonical comparison key for a validated forge username (maps GitHub `app/<slug>` to `<slug>[bot]`)."""
+    low = value.casefold()
+    return f"{low[4:]}[bot]" if forge == "github" and low.startswith("app/") else low
+
+
 def clear_caches():
     """Reset stat-keyed file caches (used by tests and callers needing fresh reads)."""
     global _LAST_ROWS_CACHE, _LAST_DATA_CACHE, _MR_CACHE_DATA, _NOT_FOUND_DATA
@@ -312,8 +340,9 @@ class Repo:
                 raise RuntimeError(err)
             if getattr(self, "_gh_me", None) is None:
                 try:
-                    login = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
-                    if not isinstance(login, str) or not login:
+                    data = json.loads(run(self._gh_api_cmd("user")).stdout)
+                    login = _valid_forge_user(data.get("login") if isinstance(data, dict) else None, forge="github")
+                    if login is None:
                         raise RuntimeError("missing GitHub login")
                 except Exception as e:
                     self._gh_me_err: str | None = str(e) or type(e).__name__
@@ -327,8 +356,9 @@ class Repo:
                 raise RuntimeError(err)
             if getattr(self, "_gl_me", None) is None:
                 try:
-                    username = self._glab("user")["username"]
-                    if not isinstance(username, str) or not username:
+                    data = self._glab("user")
+                    username = _valid_forge_user(data.get("username") if isinstance(data, dict) else None, forge="gitlab")
+                    if username is None:
                         raise RuntimeError("missing GitLab username")
                 except Exception as e:
                     self._gl_me_err: str | None = str(e) or type(e).__name__
@@ -338,21 +368,17 @@ class Repo:
 
     def is_others_mr(self, mr):
         """True when `mr` is known to be authored by someone else on this repo's forge (fails closed on error)."""
-        if not isinstance(mr, dict):
+        if not isinstance(mr, dict) or self.forge not in ("gitlab", "github"):
             return False
-        author = mr.get("author")
-        if not isinstance(author, str) or not author:
+        author = _valid_forge_user(mr.get("author"), forge=self.forge, allow_app_bot=self.forge == "github")
+        if author is None:
             return False
         try:
-            if self.forge == "gitlab":
-                me = self.gitlab_me()
-            elif self.forge == "github":
-                me = self.github_me()
-            else:
-                return False
+            me = self.gitlab_me() if self.forge == "gitlab" else self.github_me()
         except Exception:  # noqa: BLE001 - fail closed when forge login can't be verified
             return False
-        return isinstance(me, str) and bool(me) and author != me
+        me = _valid_forge_user(me, forge=self.forge)
+        return me is not None and _canon_forge_user(author, self.forge) != _canon_forge_user(me, self.forge)
 
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
@@ -451,7 +477,7 @@ class Repo:
                 continue
             state = self._gl_mr_state(m, pid, branch)
             out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
-                             "author": (m.get("author") or {}).get("username"),
+                             "author": m["author"].get("username") if isinstance(m.get("author"), dict) else None,
                              "source_branch": m.get("source_branch"),
                              "title": m.get("title"), "web_url": m.get("web_url"),
                              "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
@@ -469,7 +495,7 @@ class Repo:
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
-                             "author": (p.get("author") or {}).get("login"),
+                             "author": p["author"].get("login") if isinstance(p.get("author"), dict) else None,
                              "source_branch": p.get("headRefName"),
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
@@ -927,7 +953,7 @@ def _gl_gql_to_rest(node):
     if iid is None or state not in ("opened", "locked", "merged", "closed"):
         return None
     author = node.get("author")
-    if not isinstance(author, dict) or not isinstance(author.get("username"), str) or not author["username"]:
+    if not isinstance(author, dict) or _valid_forge_user(author.get("username"), forge="gitlab") is None:
         return None
     ab_conn = node.get("approvedBy") if isinstance(node.get("approvedBy"), dict) else None
     ab_pi = ab_conn.get("pageInfo") if isinstance(ab_conn, dict) else None
@@ -1026,7 +1052,7 @@ def _cached_merged_gitlab_mr(host, project, iid):
     ent = (cache.get("mrs") or {}).get(f"gitlab:{project}#{iid}") if isinstance(cache, dict) else None
     mr = ent.get("mr") if isinstance(ent, dict) else None
     if not (isinstance(mr, dict) and mr.get("state") == "merged" and mr.get("iid") == iid
-            and mr.get("sha") and isinstance(mr.get("author"), dict) and mr["author"].get("username")):
+            and mr.get("sha") and isinstance(mr.get("author"), dict) and _valid_forge_user(mr["author"].get("username"), forge="gitlab")):
         return None
     want_ep = _gl_endpoint(host)
     mr_ep = _gl_url_endpoint(mr.get("web_url"))

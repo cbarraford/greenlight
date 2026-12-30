@@ -2889,8 +2889,13 @@ def test_forge_identity_caching_and_malformed_responses(gl_home):
         gh_err_rp,
     ) == ("candidate", "MR #123 merged")
 
-    # Malformed/empty successful GitHub `gh api user` responses fail closed on merged PRs and skip open PRs
-    for bad_login in ("", 123):
+    # Malformed/empty/whitespace/padded/non-printable/syntax-invalid GitHub `gh api user` responses fail closed
+    bad_gh_logins = (
+        "", "   ", "\t\n", " gh-me ", "gh-me ", " gh-me", "gh-me\n", "gh\tme",
+        "gh-me\x00", "gh-me\u200b", "gh-me\ufffd", "gh-me/", "gh-me/invalid", "@gh-me",
+        "_", "_gh-me", "a--b", "owner_a_b", "owner_x", "owner_ac-me", "a" * 40, "app/dependabot", 123, None,
+    )
+    for bad_login in bad_gh_logins:
         gh_bad_prs = [
             _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
             _gh_pr(130, "OPEN", "open-pr", head_oid="h130") | {"author": {"login": "teammate"}, "latestReviews": []},
@@ -2902,7 +2907,8 @@ def test_forge_identity_caching_and_malformed_responses(gl_home):
 
         def bad_gh_user(cmd, _orig=orig_bad_run, _bad=bad_login, **kw):
             if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": _bad}), "")
+                payload = [] if _bad is None else {"login": _bad}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
             return _orig(cmd, **kw)
 
         gh_bad_world.run = bad_gh_user
@@ -2916,6 +2922,43 @@ def test_forge_identity_caching_and_malformed_responses(gl_home):
             {"path": "/w/open-130", "branch": "refs/heads/open-pr"},
             _gh_repo("acme/gizmos"),
         ) == ("skip", "MR lookup failed: missing GitHub login")
+
+    # Malformed/whitespace/padded/non-printable/syntax-invalid/case-matching PR author (and non-dict author) fails closed
+    bad_gh_authors = (
+        {"login": ""}, {"login": "   "}, {"login": " gh-me "}, {"login": "gh-me "},
+        {"login": "teammate\n"}, {"login": "gh-me\x00"}, {"login": "gh-me\u200b"}, {"login": "gh-me\ufffd"},
+        {"login": "gh-me/"}, {"login": "@gh-me"}, {"login": "app/"}, {"login": "_"}, {"login": "a--b"},
+        {"login": "owner_a_b"}, {"login": "owner_x"}, {"login": "owner_ac-me"},
+        {"login": "a" * 40}, {"login": "GH-ME"}, {"login": None}, {"login": 123}, "teammate", 123, None,
+    )
+    for bad_author in bad_gh_authors:
+        gh_auth_prs = [_gh_pr(126, "MERGED", "my-deploy", head_oid="h126") | {"author": bad_author}]
+        gh_auth_world = _gh_world(gh_auth_prs)
+        gh_auth_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
+        assert _evaluate(
+            gh_auth_world,
+            {"path": "/w/my-deploy", "branch": "refs/heads/my-deploy"},
+            _gh_repo("acme/gizmos"),
+        ) == ("keep", "MR #126 merged, still to do: deploy")
+
+    # Valid GitHub bot & EMU PR authors still clear post-merge, while matching bot alias (`dependabot[bot]` == `app/dependabot`) stays kept
+    for other_login in ("dependabot[bot]", "app/dependabot", "alice_acme"):
+        gh_bot_prs = [_gh_pr(126, "MERGED", "bot-bump", head_oid="h126") | {"author": {"login": other_login}}]
+        gh_bot_world = _gh_world(gh_bot_prs)
+        gh_bot_world.tree("/w/bot-bump", tip="h126", merge="bot-bump")
+        assert _evaluate(
+            gh_bot_world,
+            {"path": "/w/bot-bump", "branch": "refs/heads/bot-bump"},
+            _gh_repo("acme/gizmos"),
+        ) == ("candidate", "MR #126 merged")
+    gh_bot_self = _gh_repo("acme/gizmos")
+    gh_bot_self._gh_me = "dependabot[bot]"
+    assert gh_bot_self.is_others_mr({"author": "app/dependabot"}) is False
+    assert gh_bot_self.is_others_mr({"author": "app/renovate"}) is True
+    gh_emu_self = _gh_repo("acme/gizmos")
+    gh_emu_self._gh_me = "alice_acme"
+    assert gh_emu_self.is_others_mr({"author": "ALICE_ACME"}) is False
+    assert gh_emu_self.is_others_mr({"author": "bob_acme"}) is True
 
     # GitLab: fail closed when `glab api user` fails (bounded to 1 call per Repo, retried on fresh Repo)
     gl_err_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me="gl-self")
@@ -2946,11 +2989,206 @@ def test_forge_identity_caching_and_malformed_responses(gl_home):
         "MR !124 merged",
     )
 
-    # Malformed/empty successful GitLab `glab api user` responses fail closed
-    for bad_user in ("", None):
+    # Malformed/empty/whitespace/padded/non-printable/syntax-invalid GitLab `glab api user` responses fail closed
+    bad_gl_users = (
+        "", "   ", "\t\n", " gl-self ", "gl-self ", " gl-self", "gl-self\n", "gl\tself",
+        "gl-self\x00", "gl-self\u200b", "gl-self\ufffd", "gl-self/", "@gl-self", "app/bot",
+        ".gl-self", "gl..self", "_", "gl-self-", "a.-b", "gl-self.git", "gl-self.atom", "a" * 256, None,
+    )
+    for bad_user in bad_gl_users:
         gl_bad_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me=bad_user)
         gl_bad_world.tree("/w/mr-124", tip="h124")
         assert _evaluate(gl_bad_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
             "keep",
             "MR !124 merged, still to do: deploy",
         )
+
+    # Malformed/whitespace/padded/non-printable/syntax-invalid/case-matching GitLab MR author (and non-dict author) fails closed
+    bad_gl_authors = (
+        {"username": ""}, {"username": "   "}, {"username": " gl-self "}, {"username": "gl-self "},
+        {"username": "teammate\n"}, {"username": "gl-self\x00"}, {"username": "gl-self\u200b"}, {"username": "gl-self\ufffd"},
+        {"username": "gl-self/"}, {"username": "@gl-self"}, {"username": "app/dependabot"}, {"username": "a..b"},
+        {"username": "_"}, {"username": "gl-self-"}, {"username": "a.-b"},
+        {"username": "gl-self.git"}, {"username": "gl-self.atom"}, {"username": "a" * 256},
+        {"username": "GL-SELF"}, {"username": None}, {"username": 123}, "teammate", 123, None,
+    )
+    for bad_author in bad_gl_authors:
+        gl_mr = _mr(125, "merged", "my-gl-deploy", sha="h125") | {"author": bad_author}
+        gl_auth_world = World([gl_mr], me="gl-self")
+        gl_auth_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+        assert _evaluate(gl_auth_world, {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"}, _repo("acme/gizmos")) == (
+            "keep",
+            "MR !125 merged, still to do: deploy",
+        )
+
+    # Valid dotted GitLab teammate username still clears post-merge
+    gl_dotted = World([_mr(125, "merged", "peer-fix", sha="h125", author="alice.smith")], me="gl-self")
+    gl_dotted.tree("/w/peer-fix", tip="h125", merge="peer-fix")
+    assert _evaluate(gl_dotted, {"path": "/w/peer-fix", "branch": "refs/heads/peer-fix"}, _repo("acme/gizmos")) == (
+        "candidate",
+        "MR !125 merged",
+    )
+
+    # GitLab GraphQL prefetch and merged-MR cache reject malformed author usernames and fall back safely
+    for bad_u in ("   ", " peer ", "peer\ufffd", "peer/", "peer\x00", "peer.git", "_", "peer-", "a.-b"):
+        assert cleanup._gl_gql_to_rest({"iid": "125", "state": "merged", "author": {"username": bad_u}}) is None
+        (cleanup.greenlight.STATE / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+            "mrs": {"gitlab:acme/gizmos#125": {"mr": {
+                "iid": 125, "state": "merged", "sha": "h125",
+                "web_url": "https://gitlab.com/acme/gizmos/-/merge_requests/125",
+                "author": {"username": bad_u},
+            }}}
+        }))
+        cleanup.clear_caches()
+        assert cleanup._cached_merged_gitlab_mr("gitlab.com", "acme/gizmos", 125) is None
+
+    # Direct pre-populated malformed cached identity on Repo still fails closed in is_others_mr
+    gh_cached = _gh_repo("acme/gizmos")
+    gh_cached._gh_me = "   "
+    assert gh_cached.is_others_mr({"author": "teammate"}) is False
+    gl_cached = _repo("acme/gizmos")
+    gl_cached._gl_me = " gl-self "
+    assert gl_cached.is_others_mr({"author": "teammate"}) is False
+
+
+def _make_merged_wt_repo(tmp_path, label, remote_url, branch):
+    bare = tmp_path / f"{label}-bare.git"
+    main_wt = tmp_path / f"{label}-main"
+    feat_wt = tmp_path / f"{label}-feat"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main_wt)], check=True)
+    _git(main_wt, "remote", "add", "origin", str(bare))
+    (main_wt / "README.md").write_text("hi\n")
+    _git(main_wt, "add", "README.md")
+    _git(main_wt, "commit", "-q", "-m", "init")
+    _git(main_wt, "push", "-q", "-u", "origin", "main")
+    _git(main_wt, "remote", "set-head", "origin", "main")
+    _git(main_wt, "worktree", "add", "-q", "-b", branch, str(feat_wt), "origin/main")
+    (feat_wt / "feat.txt").write_text("change\n")
+    _git(feat_wt, "add", "feat.txt")
+    _git(feat_wt, "commit", "-q", "-m", "feat")
+    tip = _git(feat_wt, "rev-parse", "HEAD")
+    _git(feat_wt, "push", "-q", "-u", "origin", branch)
+    _git(main_wt, "merge", "-q", "--no-ff", branch, "-m", "merge feat")
+    _git(main_wt, "push", "-q", "origin", "main")
+    _git(main_wt, "remote", "set-url", "origin", remote_url)
+    return main_wt, feat_wt, tip
+
+
+def test_apply_retains_worktree_and_fullsend_on_malformed_forge_identity(gl_home, tmp_path, monkeypatch, capsys):
+    """End-to-end `cleanup.py apply --json` on real git worktrees must keep clean merged author
+    worktrees and their Full send memberships when current-user or MR/PR author identities are
+    whitespace-only, padded, non-printable, or syntax-invalid on GitHub or GitLab."""
+    import sys
+
+    for k, v in {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_TERMINAL_PROMPT": "0",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    for name in ("gizmos", "gizmos-gl"):
+        (cleanup.greenlight.STATE / "lifecycles" / f"{name}.md").write_text(
+            f"# {name}\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+        )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+
+    gh_main, gh_wt, gh_tip = _make_merged_wt_repo(tmp_path, "gh", "https://github.com/acme/gizmos.git", "my-gh-feat")
+    gl_main, gl_wt, gl_tip = _make_merged_wt_repo(tmp_path, "gl", "https://gitlab.com/acme/gizmos-gl.git", "my-gl-feat")
+
+    cleanup.fullsend.set_member(str(gh_wt), "my-gh-feat", "Merge #201", True, wid="w-gh", branch="my-gh-feat")
+    cleanup.fullsend.set_member(str(gl_wt), "my-gl-feat", "Merge !202", True, wid="w-gl", branch="my-gl-feat")
+
+    state = {"gh_me": "   ", "gl_me": "   ", "gh_author": "gh-owner", "gl_author": "gl-owner"}
+    removed_ids: list[str] = []
+    worktrees = [
+        {"id": "m-gh", "repoId": "r-gh", "path": str(gh_main), "branch": "refs/heads/main", "isMainWorktree": True, "displayName": "gh-main"},
+        {"id": "w-gh", "repoId": "r-gh", "path": str(gh_wt), "branch": "refs/heads/my-gh-feat", "isMainWorktree": False, "displayName": "my-gh-feat"},
+        {"id": "m-gl", "repoId": "r-gl", "path": str(gl_main), "branch": "refs/heads/main", "isMainWorktree": True, "displayName": "gl-main"},
+        {"id": "w-gl", "repoId": "r-gl", "path": str(gl_wt), "branch": "refs/heads/my-gl-feat", "isMainWorktree": False, "displayName": "my-gl-feat"},
+    ]
+
+    def fake_orca(*args):
+        if args[:2] == ("worktree", "list"):
+            return {"worktrees": worktrees}
+        if args[:2] == ("terminal", "list"):
+            return {"terminals": []}
+        if args[:2] == ("worktree", "rm"):
+            removed_ids.append(args[-1])
+            return {}
+        return {}
+
+    orig_run = cleanup.run
+
+    def fake_run(cmd, **kw):
+        if cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, "", "") if "fetch" in cmd else orig_run(cmd, **kw)
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": state["gh_me"]}), "")
+        if cmd[:2] == ["gh", "api"] and "graphql" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if cmd[:3] == ["gh", "pr", "list"]:
+            pr = _gh_pr(201, "MERGED", "my-gh-feat", head_oid=gh_tip) | {"author": {"login": state["gh_author"]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
+        if cmd[0] == "glab" and "graphql" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if cmd[0] == "glab" and cmd[-1] == "user":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"username": state["gl_me"]}), "")
+        if cmd[0] == "glab" and "merge_requests?" in cmd[-1]:
+            mr = _mr(202, "merged", "my-gl-feat", sha=gl_tip) | {"author": {"username": state["gl_author"]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([mr]), "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(cleanup, "orca", fake_orca)
+    monkeypatch.setattr(cleanup, "run", fake_run)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+
+    # 1) Malformed current-user / MR-author identities and valid/case-variant owner controls stay kept
+    for cfg in (
+        {"gh_me": "   ", "gl_me": "   ", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": " gh-owner ", "gl_me": " gl-owner ", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner/", "gl_me": "gl-owner/", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner\ufffd", "gl_me": "gl-owner\ufffd", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner\x00", "gl_me": "@gl-owner", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "_", "gl_me": "gl-owner.git", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "   ", "gl_author": "   "},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": " gh-owner ", "gl_author": " gl-owner "},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "gh-owner/", "gl_author": "gl-owner\ufffd"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "a" * 40, "gl_author": "gl-owner.git"},
+        {"gh_me": "dependabot[bot]", "gl_me": "gl-owner", "gh_author": "app/dependabot", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "owner_a_b", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "GH-OWNER", "gl_author": "GL-OWNER"},
+    ):
+        state.update(cfg)
+        cleanup.clear_caches()
+        cleanup.main()
+        rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+        assert rows["w-gh"]["verdict"] == "keep" and "still to do: deploy" in rows["w-gh"]["reason"]
+        assert rows["w-gl"]["verdict"] == "keep" and "still to do: deploy" in rows["w-gl"]["reason"]
+        assert removed_ids == []
+        assert not cleanup.LOG.exists()
+        assert gh_wt.is_dir() and gl_wt.is_dir()
+        assert cleanup.fullsend.member(str(gh_wt), wid="w-gh") is not None
+        assert cleanup.fullsend.member(str(gl_wt), wid="w-gl") is not None
+
+    # 2) Control: valid distinct teammate authors are removed and their Full send memberships are dropped
+    state.update({"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "teammate", "gl_author": "teammate"})
+    cleanup.clear_caches()
+    cleanup.main()
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["w-gh"]["verdict"] == "candidate" and rows["w-gh"]["removed"] is True
+    assert rows["w-gl"]["verdict"] == "candidate" and rows["w-gl"]["removed"] is True
+    assert sorted(removed_ids) == ["id:w-gh", "id:w-gl"]
+    assert cleanup.LOG.exists()
+    assert cleanup.fullsend.member(str(gh_wt), wid="w-gh") is None
+    assert cleanup.fullsend.member(str(gl_wt), wid="w-gl") is None
