@@ -263,13 +263,48 @@ with tempfile.TemporaryDirectory() as td:
     unsafe_js = check_safety.check_js_unsafe_patterns(root)
     assert len(unsafe_js) == 2, unsafe_js
     if shutil.which("node"):
+        # Valid classic script, module script, .js, and shebang/top-level-return .cjs all pass in 1 node process
+        (root / "app" / "dashboard.html").write_text(
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">\n'
+            '<script>\nconst ok1 = 1;\n</script>\n'
+            '<script type="module">\nexport const ok2 = 2;\n</script>\n'
+        )
+        (root / "tests" / "test_ok.cjs").write_text("#!/usr/bin/env node\nconst x = 42;\nreturn x;\n")
+        (root / "tests" / "test_ok2.js").write_text("const y = 7;\n")
+        (root / "scripts" / "tool.cjs").write_text("#!/usr/bin/env node\nconst z = 9;\n")
+        node_calls = []
+        orig_run = subprocess.run
+
+        def _count_node(*args, **kwargs):
+            cmd = args[0] if args else kwargs.get("args", [])
+            if isinstance(cmd, list | tuple) and cmd and "node" in Path(str(cmd[0])).name:
+                node_calls.append(cmd)
+            return orig_run(*args, **kwargs)
+
+        with mock.patch("subprocess.run", side_effect=_count_node):
+            assert check_safety.check_js_syntax(root) == []
+        assert len(node_calls) == 1, f"expected 1 batched node process, got {len(node_calls)}"
+
+        # Broken classic <script>, <script type="module">, .cjs, and .js are all caught with accurate file/line
         (root / "app" / "stage.html").write_text(
             '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">\n'
-            '<script>\nfunction broken( { return 1; }\n</script>\n'
+            '<script>\nconst ok = 1;\nfunction broken( { return 1; }\n</script>\n'
+            '<script type="module">\nexport const good = 1;\nconst bad = ;\n</script>\n'
         )
-        (root / "tests" / "test_ok.cjs").write_text("const = ;\n")
+        (root / "tests" / "test_ok.cjs").write_text("const a = 1;\nconst = ;\n")
+        (root / "tests" / "test_ok2.js").write_text("const b = 1;\nconst c = 2;\nconst = ;\n")
         js_errs = check_safety.check_js_syntax(root)
-        assert len(js_errs) == 2, js_errs
+        assert len(js_errs) == 4, js_errs
+        assert any("app/stage.html:4" in e for e in js_errs), js_errs
+        assert any("app/stage.html:8" in e and "/private" not in e for e in js_errs), js_errs
+        assert any("tests/test_ok.cjs:2" in e for e in js_errs), js_errs
+        assert any("tests/test_ok2.js:3" in e for e in js_errs), js_errs
+
+        # Real repo syntax check stays batched in a single node process
+        node_calls.clear()
+        with mock.patch("subprocess.run", side_effect=_count_node):
+            assert check_safety.check_js_syntax(ROOT) == []
+        assert len(node_calls) == 1, f"expected 1 batched node process on ROOT, got {len(node_calls)}"
 
 # 8. run_py_tests classifies and executes script, pytest, hybrid ('both'), syntax-error, and empty suites + coverage
 with tempfile.TemporaryDirectory() as td:
