@@ -36,6 +36,7 @@ import bins
 import diag
 import worktrunk
 from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, codex_setup, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from harnesses.claude import claude_setup, claude_theme_footer
 
 from _gl import paths as _paths
 from _gl import repo_config as _repo_config
@@ -1221,10 +1222,17 @@ def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
     capture = ("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}")
     lines = tmux(*capture).splitlines()
+    trimmed = False
     if not join and any(plain(x).strip().startswith("Welcome to Codex,") for x in lines):
         # one tmux sequence: nothing is typed or resized between the rows and the height
         *lines, height = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{pane_height}").splitlines()
         if codex_setup(shown := lines[-int(height):]):  # its menu has the whole screen: what's above is from before Codex started
+            lines, trimmed = shown, True
+    if not join and not trimmed and claude_theme_footer(lines) and not claude_setup(lines):
+        # On alternate screen (e.g. tput smcup), -S -60 prepends primary scrollback that may hold earlier prompts.
+        *lines, meta = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{alternate_on}:#{pane_height}").splitlines()
+        alt, _, height = meta.partition(":")
+        if alt == "1" and height.isdigit() and int(height) > 0 and claude_setup(shown := lines[-int(height):]):
             lines = shown
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
