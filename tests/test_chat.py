@@ -3922,11 +3922,15 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
     for sid in (None, "previous"):
         cmd, _ = chat.harness.argv(engine, "hi", sid=sid, settings=chat._chief_settings(engine))
         flags = " ".join(cmd)
-        assert all(str(p) in flags for p in [home, *roots]) and str(outside) not in flags.replace(f"read_file({outside})", "").replace(f"Read(/{outside}/**)", "")
+        cleaned = flags.replace(f"Read(/{outside}/**)", "")
+        for tool in chat.chief_perms.AGY_READ_TOOLS:
+            cleaned = cleaned.replace(f"{tool}({outside}/**)", "").replace(f"{tool}({outside})", "")
+        assert all(str(p) in flags for p in [home, *roots]) and str(outside) not in cleaned
         assert ("echo private" in flags) == (engine == "claude")
         if engine == "codex":
             assert "workspace-write" not in flags and "features.shell_tool=false" in flags
             assert "chief_read.py" in flags and 'default_permissions="chief"' in flags
+            assert f'"{home}/diag/salt"="none"' in flags and f'"{home}/secrets"="none"' in flags
         else:
             policy = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
             assert any("gh pr view" in rule for rule in policy["allow"])
@@ -3935,10 +3939,14 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
                 assert "--mode" not in cmd
                 settings = json.loads(cmd[cmd.index("--settings") + 1])
                 assert settings["toolPermission"] == "request-review" and not settings["allowNonWorkspaceAccess"]
-                # chief_perms._secret_rules() adds exactly these two, each once; past them the list is what it was
-                for folder in ("secrets", "webhooks"):
-                    policy["deny"].remove(f"read_file({home}/{folder})")
-                assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", f"read_file({outside})"}
+                expected_read_pats = {
+                    str(outside), f"{outside}/**",
+                    *(f"{home}/{p}" for p in ("secrets", "secrets/**", "webhooks", "webhooks/**", "diag/salt", "salt", "**/salt",
+                                              "*.token", "**/*.token", "*.key", "**/*.key", "*.p8", "**/*.p8")),
+                }
+                expected_deny = ({f"{t}(*)" for t in chat.chief_perms.AGY_WRITE_TOOLS}
+                                 | {f"{t}({p})" for t in chat.chief_perms.AGY_READ_TOOLS for p in expected_read_pats})
+                assert set(policy["deny"]) == expected_deny
                 assert set(policy["allow"]) == {f"command({cli} {group} {verb})"
                                                 for cli, group, verbs in chat.chief_perms.FORGE_READS for verb in verbs}
                 assert {cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"} == {
