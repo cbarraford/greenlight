@@ -2269,13 +2269,13 @@ def test_stacked_review_regressions_and_fork_clones(gl_home, tmp_path, monkeypat
         {"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq", "linkedPR": 100}, rp, set(),
     ) == ("keep", "MR #200 is open")
 
-    # 6b. Squash-merged renamed branch exercises _tip_in_finished_mrs's squash_landed path (allow_any_remote=False)
+    # 6b. Squash-merged renamed branch exercises _tip_in_finished_mrs's squash_landed path (strict_mr=True)
     pr_by_branch["pushed-sq"] = [_mk_pr(601, "pushed-sq", "merged", "1" * 40)]
     assert cleanup.evaluate({"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq"}, rp, set()) == (
         "candidate", "MR #601 merged",
     )
 
-    # 6c. Approved-by-me renamed branch exercises _pushed_head_safe path (allow_any_remote=False, bypassing squash_landed)
+    # 6c. Approved-by-me renamed branch exercises _pushed_head_safe path (strict_mr=True, bypassing squash_landed)
     pr_by_branch["pushed-sq"] = [_mk_pr(602, "pushed-sq", "approved by me", "2" * 40)]
     rp.pushed_with = lambda m, tip: m["iid"] == 602
     rp.commit_recoverable = lambda sha: True
@@ -2356,6 +2356,48 @@ def test_stacked_review_regressions_and_fork_clones(gl_home, tmp_path, monkeypat
                              "createdAt": cleanup.NOW_MS}, rp, set())
     assert v_cm[0] == "keep" and "#404" not in v_cm[1], v_cm
 
+    # 11. Stacked child commits WIP then runs `git reset --hard origin/parent` (0 commits after reset):
+    # pre-reset commit must NOT count as ownership -> MUST keep when parent merges!
+    child_reset0 = tmp_path / "child-reset-zero"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reset-zero", str(child_reset0), "origin/parent-a")
+    (child_reset0 / "wip.txt").write_text("wip\n")
+    g(child_reset0, "add", "wip.txt")
+    g(child_reset0, "commit", "-q", "-m", "wip")
+    g(child_reset0, "reset", "-q", "--hard", "origin/parent-a")
+    v_r0 = cleanup.evaluate({"id": "r0", "path": str(child_reset0), "branch": "refs/heads/child-reset-zero",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_r0[0] == "keep" and "#401" not in v_r0[1], v_r0
+
+    # 12. Slash-named parent ending in a BASE_NAMES segment (`alice/dev`): child merges `origin/main` before parent
+    # squash-merges -> must still be treated as stacked_cut=True (NOT base!) -> MUST keep!
+    p_slash = tmp_path / "parent-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "alice/dev", str(p_slash), "origin/main")
+    (p_slash / "ad1.txt").write_text("ad1\n")
+    g(p_slash, "add", "ad1.txt")
+    g(p_slash, "commit", "-q", "-m", "ad1")
+    g(p_slash, "push", "-q", "-u", "origin", "alice/dev")
+    child_slash = tmp_path / "child-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-alice-dev", str(child_slash), "origin/alice/dev")
+    (p_slash / "ad2.txt").write_text("ad2\n")
+    g(p_slash, "add", "ad2.txt")
+    g(p_slash, "commit", "-q", "-m", "ad2")
+    p_slash_s2 = g(p_slash, "rev-parse", "HEAD")
+    g(p_slash, "push", "-q", "origin", "alice/dev")
+    (main_wt / "other2.txt").write_text("other2\n")
+    g(main_wt, "add", "other2.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances 2")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    g(child_slash, "merge", "-q", "--no-edit", "origin/main")
+    g(main_wt, "merge", "-q", "--squash", "alice/dev")
+    g(main_wt, "commit", "-q", "-m", "Squash alice/dev")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    pr_by_branch["alice/dev"] = [_mk_pr(405, "alice/dev", "merged", p_slash_s2)]
+    v_sl = cleanup.evaluate({"id": "sl", "path": str(child_slash), "branch": "refs/heads/child-alice-dev",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_sl[0] == "keep" and "#405" not in v_sl[1], v_sl
+
 
 def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypatch):
     """On GitLab, when local `feat-2` tracks `origin/feat` and names an open teammate MR `!55` where
@@ -2367,5 +2409,3 @@ def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypa
     world.tree("/w/feat-2", tip="h55", merge="feat")
     wt = {"path": "/w/feat-2", "branch": "refs/heads/feat-2", "linkedGitLabMR": 55}
     assert _evaluate(world, wt) == ("keep", "MR !55 is open")
-
-

@@ -1789,19 +1789,18 @@ def _made_commit(gs):
 
 def upstream_reflog_info(path, branch, upstream, base=""):
     """For an MR found only via a different upstream branch name (`branch.<local>.merge`), inspect `branch`'s reflog
-    and return `(allowed, stacked_cut)`:
-    - `allowed`: True only when reflog proves positive ownership (explicit rename from `refs/heads/<upstream>` or a
-      directly authored commit on `branch`). Missing/empty reflogs and bare rebases fail closed.
-    - `stacked_cut`: False only when proven renamed from `upstream` or created directly from a base branch without
-      resetting onto another branch; True otherwise (e.g. stacked cut, reset, or `Created from HEAD`)."""
-    if not (path and os.path.exists(path)):
+    since its latest creation or reset and return `(allowed, stacked_cut)`:
+    - `allowed`: True only when post-reset reflog entries prove ownership (explicit rename from `refs/heads/<upstream>`
+      or a directly authored commit on `branch`). Missing/empty reflogs and bare rebases fail closed.
+    - `stacked_cut`: True unless proven renamed from `upstream` or created directly from a base branch without a reset."""
+    if not (path and os.path.exists(path)):  # synthetic/non-existent paths in mocked tests; real dirs fail closed below
         return True, False
     out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}")
     if not out:
         return False, True
     want_rename = f"Branch: renamed refs/heads/{upstream} to refs/heads/{branch}"
     base_names = {b for b in (base, *BASE_NAMES) if b}
-    renamed = committed = created_from_base = reset_seen = False
+    renamed = committed = created_from_base = False
     for ln in out.splitlines():
         h, _, gs = ln.partition("\t")
         if gs == want_rename:
@@ -1809,14 +1808,19 @@ def upstream_reflog_info(path, branch, upstream, base=""):
         elif h and _direct_commit(gs):
             committed = True
         elif gs.startswith(("branch: Reset", "reset:")):
-            reset_seen = True
+            break
         elif gs.startswith("branch: Created"):
             if gs.startswith("branch: Created from "):
                 src = gs.removeprefix("branch: Created from ").strip()
-                created_from_base = src.rsplit("/", 1)[-1] in base_names
+                src_branch = src.removeprefix("refs/heads/")
+                if src.startswith("refs/remotes/"):
+                    src_branch = src.removeprefix("refs/remotes/").partition("/")[2]
+                elif "/" in src and src.partition("/")[0] in set((ade_common.git(path, "remote") or "origin").splitlines()):
+                    src_branch = src.partition("/")[2]
+                created_from_base = src_branch != upstream and src_branch in base_names
             break
-    proven_non_stacked = renamed or (created_from_base and not reset_seen)
-    return renamed or committed, not proven_non_stacked
+    stacked_cut = not (renamed or created_from_base)
+    return renamed or committed, stacked_cut
 
 
 def _upstream_mr_matches_tip(r, mr, stacked_cut):
@@ -1829,7 +1833,8 @@ def _upstream_mr_matches_tip(r, mr, stacked_cut):
     if stacked_cut:
         if tip == sha or _git_is_ancestor(path, tip, sha):
             return True
-        return any(h and (tip == h or _git_is_ancestor(path, tip, h)) for h in _mr_pushed_heads(r, mr))
+        heads = [h for h in _mr_pushed_heads(r, mr) if h]
+        return tip in heads or any(_git_is_ancestor(path, tip, h) for h in heads)
     return not (tip != sha and _git_is_ancestor(path, sha, tip) and sha not in _own_reflog(path, branch))
 
 

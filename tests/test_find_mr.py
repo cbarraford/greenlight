@@ -572,8 +572,15 @@ assert greenlight.lookup_branch(row("org-child", org_child) | {"_base_remote": "
     "parent-unpushed", True,
 )
 
-# 18g. Stacked child reset onto origin/parent (or created via -B / `switch -c` from HEAD) + local commit:
-# MUST NOT adopt amended/rebased merged parent PR!
+# 18g. Stacked child reset onto origin/parent (with OR without a later commit) or created from a commit SHA:
+# MUST NOT adopt parent's merged PR (neither at parent_sha nor when parent was amended/rebased)!
+reset_zero = f"{T}/child-reset-zero"
+git(main, "worktree", "add", "-q", "-b", "child-reset-zero", reset_zero, "origin/parent-unpushed")
+commit(reset_zero, "wip")
+git(reset_zero, "reset", "-q", "--hard", "origin/parent-unpushed")
+PRS.update({"parent-unpushed": 402, 402: ("merged", p2_sha)})
+assert scanner().find_mr(row("child-reset-zero", reset_zero)) is None
+
 reset_child = f"{T}/child-reset"
 git(main, "worktree", "add", "-q", "-b", "child-reset", reset_child, "origin/parent-unpushed")
 commit(reset_child, "wip")
@@ -588,7 +595,17 @@ git(switch_child, "branch", "-q", "-u", "origin/parent-unpushed")
 commit(switch_child, "child from sha")
 assert scanner().find_mr(row("child-from-head", switch_child)) is None
 
-# 18h. Branch cut from origin/feat under another local name (e.g. local alias), committed and pushed to origin/feat,
+# 18h. Slash-named parent ending in a BASE_NAMES segment (`feat/next`): unpushed child with local commit MUST NOT
+# be treated as created from base and adopt the amended merged parent PR!
+slash_parent = workspace("feat/next")
+git(slash_parent, "push", "-q", "-u", "origin", "feat/next")
+slash_child = f"{T}/child-slash-next"
+git(main, "worktree", "add", "-q", "-b", "child-slash-next", slash_child, "origin/feat/next")
+commit(slash_child, "child on feat/next")
+PRS.update({"feat/next": 404, 404: ("merged", "d" * 40)})
+assert scanner().find_mr(row("child-slash-next", slash_child)) is None
+
+# 18i. Branch cut from origin/feat under another local name (e.g. local alias), committed and pushed to origin/feat,
 # where GitLab rebased before merging -> VERSIONS holds local tip -> MUST still resolve!
 gl_feat = workspace("gl-up-feat")
 git(gl_feat, "push", "-q", "-u", "origin", "gl-up-feat")
@@ -603,6 +620,3 @@ gl_unpushed = f"{T}/gl-stacked-unpushed"
 git(main, "worktree", "add", "-q", "-b", "gl-stacked-unpushed", gl_unpushed, "origin/gl-up-feat")
 commit(gl_unpushed, "unpushed stacked child work")
 assert scanner().find_mr(row("gl-stacked-unpushed", gl_unpushed, forge="gitlab")) is None
-
-
-
