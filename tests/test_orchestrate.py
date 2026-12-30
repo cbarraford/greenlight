@@ -5,7 +5,9 @@ if __name__ != "__main__":
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
 import contextlib, io, json, pathlib, subprocess, time, types
 from unittest import mock
-import greenlight, ws_state, orchestrate
+import asks, greenlight, ws_state, orchestrate
+
+asks._spent = [float("inf")]  # non-Full-send pings compose through asks.py: never call a real model in tests
 
 HOME, MEM = pathlib.Path(os.environ["GREENLIGHT_HOME"]), pathlib.Path(os.environ["GREENLIGHT_MEMORY"])
 greenlight.CONFIG["agents"] = ["claude", "codex"]
