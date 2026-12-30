@@ -3652,10 +3652,11 @@ test("Runway: track dot tooltip opens on keyboard focus, Escape dismisses only t
     assert.equal(await p.evaluate(() => document.activeElement.id), focused[0]);
     assert.equal(await p.locator("li.rwytrack.open").count(), 1, "Escape did not close the open row");
 
-    // Tab away then Shift+Tab back reopens the tooltip
-    await p.keyboard.press("Tab");
+    // Tab away then Shift+Tab back reopens the tooltip (on macOS WebKit, Option includes buttons so Tab doesn't jump to the next .rwydot).
+    const macWebkit = ENGINE === "webkit" && process.platform === "darwin";
+    await p.keyboard.press(macWebkit ? "Alt+Tab" : "Tab");
     assert.equal(await tipOf(p), null);
-    await p.keyboard.press("Shift+Tab");
+    await p.keyboard.press(macWebkit ? "Shift+Alt+Tab" : "Shift+Tab");
     assert.equal((await tipOf(p))?.title, "Alpha work");
 
     // Board refresh while focused updates the tooltip in place and keeps focus on the dot
