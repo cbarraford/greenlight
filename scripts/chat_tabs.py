@@ -40,7 +40,7 @@ DEFAULT_TITLE = "Main"
 TAB_ID_RE = re.compile(r"^(?:main|tab-[1-9][0-9]{0,9})$")
 ORPHAN_DIR_RE = re.compile(r"^chat(?:-phone)?-(tab-[1-9][0-9]{0,9})$")
 SECONDARY_DIR_NAME_RE = re.compile(r"^chat-[1-9][0-9]{0,9}(?:-tab-[1-9][0-9]{0,9})?$")
-CLAUDE_SESSION_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?(?:_window)?$")
+CLAUDE_SESSION_RE = _cc_scope.CLAUDE_SESSION_RE
 CLAUDE_OWNER_RE = re.compile(r"^session_owner_claude(?:\.[0-9a-f]+)?(?:_window)?$")
 CONTINUATION_RE = re.compile(r"^continuation(?:\.[0-9a-f]+)?(?:_window)?\.json$")
 MAX_TABS = 12
@@ -528,7 +528,7 @@ def _merge_source_fork_marker(src: Path, fork_claude: dict[str, str]) -> None:
                 else:
                     existing_sids = {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
                     role = "fork"
-            elif raw is not None:
+            else:
                 role = "fork"
         existing_sids.update(fork_claude)
         state_io.write_private_atomic(marker, json.dumps({"sids": existing_sids, "role": role}))

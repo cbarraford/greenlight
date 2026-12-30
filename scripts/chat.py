@@ -1261,18 +1261,15 @@ def _should_fork_claude(sid, subscription=None):
     return _fork_claude_state(sid, subscription) != "none"
 
 
-_CLAUDE_SESSION_FILE_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?(?:_window)?$")
-
-
 def _remaining_claude_sessions(chat_dir, exclude_name):
-    """Return `{filename: sid}` for any other Claude session files in `chat_dir`."""
+    """Return `{filename: sid}` for any other Claude session files in `chat_dir`, or `None` if enumeration was incomplete."""
     remaining: dict[str, str] = {}
     try:
         entries = os.listdir(chat_dir)
     except OSError:
-        return remaining
+        return None
     for name in entries:
-        if name == exclude_name or not _CLAUDE_SESSION_FILE_RE.fullmatch(name):
+        if name == exclude_name or not _cc_scope.CLAUDE_SESSION_RE.fullmatch(name):
             continue
         p = os.path.join(chat_dir, name)
         try:
@@ -1282,14 +1279,18 @@ def _remaining_claude_sessions(chat_dir, exclude_name):
                 sid = fh.read().strip()
             if sid:
                 remaining[name] = sid
-        except OSError:
+        except FileNotFoundError:
             continue
+        except (OSError, UnicodeDecodeError):
+            return None
     return remaining
 
 
 def _recover_corrupt_fork_marker(marker, path):
     """Preserve fail-closed protection for any sibling Claude sessions when clearing a corrupt `.fork-claude`."""
     others = _remaining_claude_sessions(os.path.dirname(path), os.path.basename(path))
+    if others is None:
+        return
     if others:
         _write_private(marker, json.dumps({"sids": others, "role": "fork"}))
     else:

@@ -961,7 +961,17 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
         rebuilt = json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8"))
         assert rebuilt == {"sids": {"session_window": "win-sid-1"}, "role": "fork"}
         assert chat._should_fork_claude("88888888-aaaa-bbbb-cccc-dddddddddddd") is False
-        # Corrupt JSON marker also preserves sibling session_window on recovery
+        # Corrupt JSON marker preserves corrupt file untouched when sibling enumeration fails (listdir OSError or unreadable sibling)
+        (dst_mac / ".fork-claude").write_text("{corrupt", encoding="utf-8")
+        with monkeypatch.context() as io_mc:
+            io_mc.setattr(chat.os, "listdir", lambda _d: (_ for _ in ()).throw(OSError("transient io")))
+            chat.session("claude", "77777777-aaaa-bbbb-cccc-dddddddddddd")
+            assert (dst_mac / ".fork-claude").read_text(encoding="utf-8") == "{corrupt"
+        (dst_mac / "session_window").write_bytes(b"\xff\xfe\xfd")
+        chat.session("claude", "77777777-aaaa-bbbb-cccc-dddddddddddd")
+        assert (dst_mac / ".fork-claude").read_text(encoding="utf-8") == "{corrupt"
+        (dst_mac / "session_window").write_text("win-sid-1", encoding="utf-8")
+        # Corrupt JSON marker also preserves sibling session_window on recovery once readable
         (dst_mac / ".fork-claude").write_text("{corrupt", encoding="utf-8")
         assert chat._fork_claude_state("88888888-aaaa-bbbb-cccc-dddddddddddd") == "corrupt"
         chat.session("claude", "99999999-aaaa-bbbb-cccc-dddddddddddd")
@@ -986,8 +996,8 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     assert chat_tabs.fork_dir("chat-5", "chat-5-tab-1")["ok"] is False  # rejects existing dst
     assert (home / "chat-5-tab-1" / "session").read_text(encoding="utf-8") == "sec-sid-1"
     assert json.loads((home / "chat-5-tab-1" / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session": "sec-sid-1"}, "role": "fork"}
-    # Corrupt source .fork-claude does not crash fork() or fork_dir() and fails closed as role=fork
-    (sec_src / ".fork-claude").write_text("{broken json", encoding="utf-8")
+    # Corrupt source .fork-claude (including JSON null) does not crash fork() or fork_dir() and fails closed as role=fork
+    (sec_src / ".fork-claude").write_text("null", encoding="utf-8")
     assert chat_tabs.fork_dir("chat-5", "chat-5-tab-3")["ok"] is True
     assert json.loads((sec_src / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session": "sec-sid-1"}, "role": "fork"}
     (src_mac / ".fork-claude").write_text("{broken json", encoding="utf-8")
@@ -995,7 +1005,7 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     assert corrupt_fk["ok"] is True
     assert json.loads((src_mac / ".fork-claude").read_text(encoding="utf-8"))["role"] == "fork"
     assert chat_tabs.close(corrupt_fk["tab"]["id"])["ok"] is True
-    # Copy failure (OSError or ValueError) in fork_dir or fork cleans up dst and does not commit a half-copied tab
+    # Copy failure (OSError or real UnicodeDecodeError/ValueError) in fork_dir or fork cleans up dst and does not commit a tab
     with monkeypatch.context() as mc:
         mc.setattr(chat_tabs, "_fork_chat_dir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         tabs_before = [t["id"] for t in chat_tabs.load()]
@@ -1003,6 +1013,20 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
         assert [t["id"] for t in chat_tabs.load()] == tabs_before
         assert chat_tabs.fork_dir("chat-5", "chat-5-tab-2")["ok"] is False
         assert not (home / "chat-5-tab-2").exists()
+    bad_utf8_src = home / "chat-5"
+    orig_sec_sid = (bad_utf8_src / "session").read_bytes()
+    orig_main_sid = (src_mac / "session").read_bytes()
+    try:
+        (bad_utf8_src / "session").write_bytes(b"\xff\xfe\xfd")
+        assert chat_tabs.fork_dir("chat-5", "chat-5-tab-4")["ok"] is False
+        assert not (home / "chat-5-tab-4").exists()
+        (src_mac / "session").write_bytes(b"\xff\xfe\xfd")
+        tabs_before = [t["id"] for t in chat_tabs.load()]
+        assert chat_tabs.fork("main")["ok"] is False
+        assert [t["id"] for t in chat_tabs.load()] == tabs_before
+    finally:
+        (bad_utf8_src / "session").write_bytes(orig_sec_sid)
+        (src_mac / "session").write_bytes(orig_main_sid)
 
     # 6. HTTP API POST /v1/chief/tabs/fork validates and forks beside source
     token = paired(srv)

@@ -962,20 +962,35 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     fkExec.failForkDir = false
     check("secondary window forkTab does not create tab when fork-dir fails",
           secFk.tabs.map(\.id) == ["main", "tab-1"] && secFk.msgs.last?.role == .note)
-    // Closing secondary window while fork-dir is in flight cleans up the copied host directory
+    // Closing secondary window while fork-dir is in flight cleans up the copied host directory (even after Core deallocates)
     fkExec.deferForkDir = true
     let callsBeforeCloseFork = fkExec.runCalls.count
     secFk.forkTab("main")
     secFk.closed = true
     fkExec.deferredForkDirFinishes.removeFirst()()
-    fkExec.deferForkDir = false
     check("closing secondary window during fork-dir cleans up the copied host directory",
           fkExec.runCalls[callsBeforeCloseFork...].contains(where: { $0.cmd.contains("chat-12-tab-3") && $0.cmd.contains("rm -rf") }))
+    let callsBeforeDeallocFork = fkExec.runCalls.count
+    do {
+        let ephemeralSec = Core(session: 13, executor: fkExec)
+        ephemeralSec.forkTab("main")
+    }
+    fkExec.deferredForkDirFinishes.removeFirst()()
+    fkExec.deferForkDir = false
+    check("deallocating secondary Core mid fork-dir still cleans up the copied host directory",
+          fkExec.runCalls[callsBeforeDeallocFork...].contains(where: { $0.cmd.contains("chat-13-tab-1") && $0.cmd.contains("rm -rf") }))
 
-    // Cross-device fork: meetTabs with forked_from copies local Mac transcript even for reordered nested forks
+    // Cross-device fork: meetTabs with forked_from copies local Mac transcript even for reordered nested forks,
+    // and rejects malformed snapshots with duplicate tab IDs without crashing or advancing tabsRevByHost
     let xdCore = Core(session: 0, executor: ChatTabsExec())
     xdCore.chatHost = "local"
     xdCore.msgs = [Msg(.you, "From Mac"), Msg(.greenlight, "Mac answer")]
+    xdCore.meetTabs([
+        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "main", title: "Dup", created: 1, updated: 1),
+    ], rev: 99, from: "local")
+    check("meetTabs rejects duplicate tab IDs without crashing or advancing revision",
+          xdCore.tabs.map(\.id) == ["main"] && (xdCore.tabsRevByHost["local"] ?? 0) == 0)
     xdCore.meetTabs([
         ChatTabInfo(id: "tab-8", title: "Nested (fork)", created: 2, updated: 2, forked_from: "tab-7"),
         ChatTabInfo(id: "tab-7", title: "Main (fork)", created: 1, updated: 1, forked_from: "main"),

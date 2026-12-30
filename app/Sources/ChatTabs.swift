@@ -267,14 +267,19 @@ extension Core {
         if voice.on { voice.switchTab(to: target.title) }
     }
 
-    func cleanupSecondaryTabDir(_ id: String, on h: String) {
-        guard ChatTabInfo.isValidID(id) else { return }
+    func secondaryTabDirCleanupCmd(_ id: String, on h: String) -> String? {
+        guard ChatTabInfo.isValidID(id) else { return nil }
         let c = chief(on: h, tab: id)
         var cmd = "\(c) stop; \(c) new"
         if id != ChatTabInfo.mainID {
             let p = hostPaths(for: h), dir = chatDirName(session: session, tab: id)
             cmd += "; cd \(shellPath(p.home)) && rm -rf \(shellQuote(dir))"
         }
+        return cmd
+    }
+
+    func cleanupSecondaryTabDir(_ id: String, on h: String) {
+        guard let cmd = secondaryTabDirCleanupCmd(id, on: h) else { return }
         executor.run(cmd, on: h)
     }
 
@@ -458,12 +463,18 @@ extension Core {
                 return
             }
             addingTab = true
+            let cleanupExec = executor
+            let cleanupCmd = secondaryTabDirCleanupCmd(tid, on: targetHost)
             executor.run("\(pyCmd(on: targetHost))/chat_tabs.py fork-dir \(shellQuote(srcDir)) \(shellQuote(dstDir))", on: targetHost) { [weak self] r in
-                guard let self else { return }
+                let succeeded = r.succeeded && (r.decode(ChatTabsReply.self)?.ok == true)
+                guard let self else {
+                    if succeeded, let cleanupCmd { cleanupExec.run(cleanupCmd, on: targetHost) }
+                    return
+                }
                 self.addingTab = false
-                if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true {
+                if succeeded {
                     if self.closed {
-                        self.cleanupSecondaryTabDir(tid, on: targetHost)
+                        if let cleanupCmd { cleanupExec.run(cleanupCmd, on: targetHost) }
                     } else {
                         finish()
                     }
@@ -639,6 +650,8 @@ extension Core {
     /// Apply a shared tab list received from host `h` (rejecting stale out-of-order snapshots, including rev 0 after a positive rev).
     func meetTabs(_ incoming: [ChatTabInfo], rev: Int = 0, from h: String) {
         guard session == 0, !incoming.isEmpty else { return }
+        let newIDs = Set(incoming.map(\.id))
+        guard newIDs.count == incoming.count else { return }
         let hk = hostNorm(h)
         let prevRev = tabsRevByHost[hk] ?? 0
         if prevRev > 0, rev < prevRev { return }
@@ -646,8 +659,7 @@ extension Core {
         syncedTabHosts.insert(hk)
         let oldTabs = hostTabs[hk] ?? [ChatTabInfo.mainDefault()]
         let oldIDs = Set(oldTabs.map(\.id))
-        let newIDs = Set(incoming.map(\.id))
-        let incomingByID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        let incomingByID = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var visited = Set<String>()
         var orderedNew: [ChatTabInfo] = []
         func visitNew(_ tab: ChatTabInfo) {
@@ -943,6 +955,9 @@ struct ChatTabStrip: View, Looked {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             if drag.draggingID != nil { drag.cancel() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            drag.cancelledStart = nil
         }
         .onExitCommand {
             if drag.draggingID != nil { drag.cancel() }

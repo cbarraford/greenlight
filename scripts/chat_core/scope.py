@@ -16,6 +16,7 @@ from typing import Any
 
 WINDOW_SCOPE = "_window"
 LEGACY_SCOPE = re.compile(r"_scope-[0-9a-f]{12}")
+CLAUDE_SESSION_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?(?:_window)?$")
 GENERATION = "conversation.gen"
 ACTIVE_TURN = "turn.active"
 RESETTING = "conversation.reset"
