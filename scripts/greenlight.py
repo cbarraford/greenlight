@@ -3379,8 +3379,12 @@ def _scan_inputs(only=None):
     if scoped:
         wts, term_list = ade_basement.scan_worktrees(os.path.realpath(target))
     else:
-        wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
-        term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
+        listing = orca("worktree", "ps", "--limit", "10000", "--with-terminals")
+        wts = listing["worktrees"]
+        if isinstance(listing.get("terminals"), list):
+            term_list = listing["terminals"]
+        else:
+            term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
     if all("id" in w and "projectId" in w for w in wts):
         full = {w["id"]: w for w in wts}
     else:
