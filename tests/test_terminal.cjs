@@ -6269,7 +6269,7 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.click('#card .hm-why button');
   assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
 
-  // Same-timestamp non-stale rebroadcast must NOT wipe local stale flag
+  // Same-timestamp identical rebroadcast and strictly older snapshot must NOT wipe local stale flag or regress readings
   await p.evaluate(() => term.setHostMetrics({
     idlebox: {
       level: "ok", reasons: [], ts: 1000,
@@ -6279,6 +6279,26 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
     },
   }));
   assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && !el.textContent.includes("Healthy")), true);
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 900,
+      cpu: {pct: 5.0, load1: 0.1, cores: 4, level: "ok"},
+      mem: {used_gb: 2.0, total_gb: 16.0, pct: 12.5, level: "ok"},
+      disk: {free_gb: 200.0, total_gb: 250.0, pct: 20.0, level: "ok"},
+    },
+  }));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && el.textContent.includes("8.0 / 16.0 GB")), true);
+
+  // Same-timestamp live setHostMetrics with changed readings (fast retry recovery) clears Stale back to Healthy
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1000,
+      cpu: {pct: 30.0, load1: 1.2, cores: 4, level: "ok"},
+      mem: {used_gb: 6.0, total_gb: 16.0, pct: 37.5, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Healthy") && document.querySelector("#card")?.textContent?.includes("6.0 / 16.0 GB"));
 
   // Disconnecting all panes AFTER metrics arrived must show Unreachable (NOT stale Healthy), and Retry resumes Stale
   await p.evaluate(() => {
@@ -6290,7 +6310,7 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.click('#card .hm-err button');
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Stale"));
 
-  // Keyboard accessibility: open Host metrics card from sidebar host row via Shift+F10 -> Host metrics…, activate Retry with keyboard, Escape restores focus to host row
+  // Keyboard accessibility: Shift+F10 -> Host metrics…, Tab stays inside #card, live redraw preserves focus in #card, Enter activates Retry, Escape restores focus to host row
   await p.keyboard.press("Escape");
   await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
   await p.focus('#tree .hc > .ws[data-host="idlebox"]');
@@ -6301,24 +6321,51 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.keyboard.press("Enter");
   await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.contains(document.activeElement));
   assert.equal(await p.evaluate(() => document.activeElement?.textContent), "Retry");
+  await p.keyboard.press("Tab");
+  assert.equal(await p.evaluate(() => document.querySelector("#card")?.contains(document.activeElement) && document.activeElement?.textContent === "Retry"), true);
   await p.keyboard.press("Enter");
   assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
+  // Live redraw removing the Retry button while focused must keep focus on #card (never drop to body)
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1001,
+      cpu: {pct: 20.0, load1: 0.8, cores: 4, level: "ok"},
+      mem: {used_gb: 4.0, total_gb: 16.0, pct: 25.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Healthy"));
+  assert.equal(await p.evaluate(() => document.querySelector("#card")?.contains(document.activeElement)), true);
   await p.keyboard.press("Escape");
   await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
   assert.equal(await p.evaluate(() => document.activeElement?.dataset?.host), "idlebox");
 
-  // Closing the last shell on a secondary host with stale metrics replaces dead Retry with "Open shell" guidance
+  // Closing the last shell on a secondary host with stale metrics replaces dead Retry with "Open shell" guidance, and clicking "Open shell" dismisses #card and opens a shell
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1001, stale: true,
+      cpu: {pct: 20.0, load1: 0.8, cores: 4, level: "ok"},
+      mem: {used_gb: 4.0, total_gb: 16.0, pct: 25.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
   await p.hover('#tree .hc > .ws[data-host="idlebox"]');
   await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Stale"));
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to refresh metrics") && document.querySelector("#card .hm-why button")?.textContent === "Open shell");
+  await p.click('#card .hm-why button');
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true && wsTabs("@idlebox").length === 1);
 
   // Clean pane exit while #card is open on a host without metrics refreshes card back to "Open a shell to read metrics"
-  await p.click('#card .hm-why button');  // Open shell button opens a shell on idlebox
-  await p.evaluate(() => { delete hostMetrics.idlebox; hostCardContent($("card"), "idlebox"); });
-  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  await p.evaluate(() => { delete hostMetrics.idlebox; });
+  await p.hover('#tree .hc > .ws[data-host="idlebox"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
+
+  // Closing the window's final tab while a host #card is open hides #card and clears cardHost
+  await p.evaluate(() => { for (const t of [...tabs]) closeTab(t); });
+  assert.equal(await p.evaluate(() => document.querySelector("#card")?.hidden === true && cardHost === null), true);
 
   // Verify light and dark themes both compute distinct status colors (no broken token references)
   for (const mode of ["dark", "light"]) {

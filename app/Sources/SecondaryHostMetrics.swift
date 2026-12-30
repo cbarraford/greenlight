@@ -462,6 +462,10 @@ final class SecondaryHostMetricsPoller {
         for h in hosts { probe(host: h, force: force) }
     }
 
+    func clearCooldown(host targetHost: String) {
+        lastProbedAt.removeValue(forKey: targetHost)
+    }
+
     func terminateHungProbes() {
         let ts = now()
         var timedOut = [String]()

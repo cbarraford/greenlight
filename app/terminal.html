@@ -3739,7 +3739,7 @@ function hostCardContent(c, hostName){
     const isSecondaryClosed = hn !== HOST && hn !== "local" && !hTabs.length;
     if (isSecondaryClosed) {
       const openBtn = Object.assign(el("button", "", "Open shell"), {type: "button"});
-      openBtn.onclick = e => { e.stopPropagation(); openWs(hostKey(hn)) };
+      openBtn.onclick = e => { e.stopPropagation(); $("card").hidden = true; cardHost = null; cardBack = null; openWs(hostKey(hn)) };
       c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Open a shell to refresh metrics"), openBtn));
     } else {
       const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
@@ -3769,10 +3769,16 @@ function applyHostMetrics(raw, redraw = true){
   let changed = false;
   const setOne = (k, v) => {
     const existing = hostMetrics[k];
-    const incoming = (existing?.stale && hostHasReadings(v) && !v.stale && Number(v.ts) <= Number(existing.ts))
-      ? {...v, stale: true} : v;
-    const next = JSON.stringify(incoming), prev = existing ? JSON.stringify(existing) : "";
-    if (next !== prev) { hostMetrics[k] = incoming; changed = true }
+    if (existing?.stale && hostHasReadings(existing) && hostHasReadings(v) && !v.stale) {
+      const oldTs = Number(existing.ts), newTs = Number(v.ts);
+      if (newTs < oldTs) return;
+      if (newTs === oldTs) {
+        const samePayload = JSON.stringify({...existing, stale: undefined}) === JSON.stringify({...v, stale: undefined});
+        if (!redraw || samePayload) return;
+      }
+    }
+    const next = JSON.stringify(v), prev = existing ? JSON.stringify(existing) : "";
+    if (next !== prev) { hostMetrics[k] = v; changed = true }
   };
   if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) setOne(HOST, raw);
   else for (const [k, v] of Object.entries(raw)) if (k && v && typeof v === "object") setOne(k, v);

@@ -842,10 +842,8 @@ final class DashboardStreamCoordinator {
     }
 
     func receiveSecondaryProbeError(_ h: String) {
-        if var existing = bridgeHostMetrics[h], Self.hasReadings(existing) {
-            if (existing["stale"] as? Bool) == true { return }
-            existing["stale"] = true
-            receiveBridgeHostMetrics(h, existing)
+        if let existing = bridgeHostMetrics[h], Self.hasReadings(existing) {
+            markSecondaryHostStale(h)
             return
         }
         if (bridgeHostMetrics[h]?["error"] as? Bool) == true { return }
@@ -860,6 +858,7 @@ final class DashboardStreamCoordinator {
               !Self.hasReadings(existing) else { return false }
         bridgeHostMetrics.removeValue(forKey: targetHost)
         bridgeMetricsGen &+= 1
+        secondaryMetrics.clearCooldown(host: targetHost)
         if var trees = lastTreesObj, var hm = trees["hostMetrics"] as? [String: [String: Any]] {
             hm.removeValue(forKey: targetHost)
             trees["hostMetrics"] = hm.isEmpty ? nil : hm

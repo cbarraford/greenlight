@@ -390,7 +390,8 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         testApp.ptys.removeValue(forKey: "0:2")
         testApp.ptyWs.removeValue(forKey: "0:2")
 
-        // probeSecondaryHostMetrics clearing an error forces an immediate probe even inside minInterval; markSecondaryHostStale sets stale: true
+        // openPane lifecycle: secondaryPaneDidStart clears error + cooldown so secondaryPaneDidProduceOutput probes immediately inside minInterval;
+        // secondaryPaneDidExit marks stale ONLY when exit code == 255 AND it was the last active pane on that secondary host
         var testClock = Date(timeIntervalSince1970: 8000)
         coord.secondaryMetrics.now = { testClock }
         coord.secondaryMetrics.minInterval = 30
@@ -401,14 +402,28 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         testClock = Date(timeIntervalSince1970: 8002)  // +2s < 30s minInterval
         exec.exitCode = 0
         let callsBeforeErrClear = exec.hosts.count
-        coord.probeSecondaryHostMetrics(secondaryName)  // default force: false, but clearing error must still force probe immediately
+        testApp.secondaryPaneDidStart(host: secondaryName)            // clears error AND cooldown before first output
+        let errClearedBeforeOutput = coord.bridgeHostMetrics[secondaryName] == nil
+        testApp.secondaryPaneDidProduceOutput(host: secondaryName)    // default force: false, must still probe immediately!
         let clearedAndProbed = exec.hosts.count == callsBeforeErrClear + 1
             && coord.bridgeHostMetrics[secondaryName]?["error"] == nil
             && HostMetricsSnapshot(dict: coord.bridgeHostMetrics[secondaryName] ?? [:]) != nil
-        coord.markSecondaryHostStale(secondaryName)
-        let markedStaleDirect = (coord.bridgeHostMetrics[secondaryName]?["stale"] as? Bool) == true
-        check("secondaryMetrics: probeSecondaryHostMetrics forces probe when clearing error inside minInterval and markSecondaryHostStale sets stale",
-              errAfterFail && clearedAndProbed && markedStaleDirect)
+
+        // Two open panes on secondaryName: exiting one with 255 keeps fresh metrics; clean exit 0 on last pane does not mark stale; last pane exiting 255 marks stale
+        testApp.ptyWs["0:3"] = "@" + secondaryName
+        testApp.ptys["0:3"] = Pty()
+        testApp.ptys.removeValue(forKey: "0:3")
+        testApp.secondaryPaneDidExit(host: secondaryName, code: 255)
+        let stillFreshWithSibling = coord.bridgeHostMetrics[secondaryName]?["stale"] == nil
+        testApp.ptys.removeValue(forKey: "0:1")
+        testApp.secondaryPaneDidExit(host: secondaryName, code: 0)
+        let stillFreshOnCleanExit = coord.bridgeHostMetrics[secondaryName]?["stale"] == nil
+        testApp.secondaryPaneDidExit(host: secondaryName, code: 255)
+        let markedStaleOnLastDisconnect = (coord.bridgeHostMetrics[secondaryName]?["stale"] as? Bool) == true
+        testApp.ptys["0:1"] = Pty()  // restore open pane for dispatch test below
+        check("secondaryMetrics: pane start clears error+cooldown for immediate first-output probe, and exit-255 marks stale only on last pane",
+              errAfterFail && errClearedBeforeOutput && clearedAndProbed
+              && stillFreshWithSibling && stillFreshOnCleanExit && markedStaleOnLastDisconnect)
 
         // TerminalBridge .probeMetrics dispatch: rejects closed, local, and primary hosts; forces probe for active secondary host inside minInterval
         let web = WKWebView()
