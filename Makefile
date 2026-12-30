@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-fast test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py typecheck-fast build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -52,6 +52,9 @@ typecheck: typecheck-py
 typecheck-py: ## strict zero-error mypy check on all of scripts/ and app/kokoro.py
 	$(PY) scripts/mypy_ratchet.py
 
+typecheck-fast: ## incremental mypy on changed Python files and their direct importers
+	$(PY) scripts/mypy_ratchet.py --changed
+
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, shellcheck)
 	$(PY) scripts/check_diff_quality.py
 
@@ -76,6 +79,11 @@ setup-hooks: ## install versioned .githooks for local pre-commit/pre-push checks
 
 test-py: ## Python tests (what CI runs; auto-routes pytest vs script suites)
 	$(PY) scripts/run_py_tests.py
+
+test-fast: ## fast inner-loop checks: ruff, affected Python tests, and incremental mypy
+	ruff check scripts/ tests/ app/kokoro.py
+	$(PY) scripts/run_py_tests.py --affected
+	$(PY) scripts/mypy_ratchet.py --changed
 
 perf: ## Synthetic backend, interaction, and memory scorecard (requires Chromium and playwright-core)
 	$(PY) tests/bench_dashboard.py

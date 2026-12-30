@@ -3,13 +3,17 @@
 
 check_diff_quality.py types only the lines a change adds, so a renamed function or a changed return type that
 breaks unchanged lines passes it. This runs mypy on all of TARGETS and fails on any error.
+Pass `--changed` (`make typecheck-fast` / `make test-fast`) to typecheck only changed Python files in
+TARGETS plus their direct importers, falling back gracefully to TARGETS on config/git uncertainty.
 """
+import argparse
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import py_affected
 from check_diff_quality import MYPY_VERSION, _mypy_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,9 +21,9 @@ TARGETS = ("scripts", "app/kokoro.py")
 ERR_RE = re.compile(r"^((?:scripts|app)/[^:]+\.py):\d+:(?:\d+:)? error: ")
 
 
-def run_mypy(root=ROOT):
-    """mypy's output on TARGETS; raises RuntimeError when mypy can't run or crashed."""
-    cmd = _mypy_cmd(root, ["--platform", "linux", *TARGETS])  # CI is Linux: the Mac hook checks the same
+def run_mypy(root=ROOT, targets=TARGETS):
+    """mypy's output on `targets`; raises RuntimeError when mypy can't run or crashed."""
+    cmd = _mypy_cmd(root, ["--platform", "linux", *targets])  # CI is Linux: the Mac hook checks the same
     if not cmd:
         raise RuntimeError(f"mypy not found (pip install mypy=={MYPY_VERSION}, or install uv)")
     p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)
@@ -38,10 +42,51 @@ def parse(output):
     return rows
 
 
+def _is_mypy_target(rel: str) -> bool:
+    return rel.endswith(".py") and (rel.startswith("scripts/") or rel == "app/kokoro.py")
+
+
+def select_changed_targets(root: Path, base: str | None = None) -> tuple[tuple[str, ...], str | None]:
+    """Return `(targets, fallback_note)` for `--changed` incremental mypy."""
+    files, _, err = py_affected.changed_files(root, base=base)
+    if files is None:
+        return TARGETS, f"cannot determine changed files ({err}); falling back to full mypy check"
+    triggers = [f for f in files if f in py_affected.MYPY_FALLBACK_FILES]
+    if triggers:
+        return TARGETS, f"shared mypy config/runner changed ({', '.join(triggers)}); falling back to full mypy check"
+    changed_py = [f for f in files if _is_mypy_target(f)]
+    if not changed_py:
+        return (), None
+    importers = py_affected.direct_importers(root, changed_py)
+    existing = tuple(
+        f for f in sorted(set(changed_py) | importers) if _is_mypy_target(f) and (root / f).is_file()
+    )
+    return existing, None
+
+
 def main(argv=None, root=ROOT):
-    _ = argv
+    ap = argparse.ArgumentParser(description="Zero-error mypy check for scripts/ and app/kokoro.py.")
+    ap.add_argument(
+        "--changed",
+        action="store_true",
+        help="Check only changed Python targets and their direct importers (falls back to full check on config/git uncertainty)",
+    )
+    ap.add_argument("--base", default=None, help="Base git ref for --changed (default: origin/main or main)")
+    args = ap.parse_args([] if argv is None else argv)
+
+    targets: tuple[str, ...] = TARGETS
+    incremental = False
+    if args.changed:
+        targets, note = select_changed_targets(Path(root), base=args.base)
+        if note:
+            print(f"note: {note}", file=sys.stderr)
+        if not targets:
+            print("ok  mypy --changed passed (no changed Python targets in scripts/ or app/kokoro.py)")
+            return 0
+        incremental = targets != TARGETS
+
     try:
-        rows = parse(run_mypy(root))
+        rows = parse(run_mypy(root, targets=targets))
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         print(f"MYPY FAIL: {e}", file=sys.stderr)
         return 1
@@ -51,9 +96,12 @@ def main(argv=None, root=ROOT):
             for row in found:
                 print(f"  {row}", file=sys.stderr)
         return 1
-    print("ok  mypy passed (0 errors in scripts/ and app/kokoro.py)")
+    if incremental:
+        print(f"ok  mypy --changed passed (0 errors in {len(targets)} file(s))")
+    else:
+        print("ok  mypy passed (0 errors in scripts/ and app/kokoro.py)")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

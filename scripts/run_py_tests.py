@@ -627,9 +627,62 @@ def _emit_coverage(xml_path, env, json_path=None, fail_under=None, min_file=None
     return errs
 
 
+def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
+    if selection.fallback:
+        print(f"affected: fallback to full suite ({selection.fallback_reason})")
+        suites = [p for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
+        for p in suites:
+            print(f"{_rel(p)}  <- fallback (full suite)")
+        print(f"total: {len(suites)} suite(s) (full suite)")
+        return 0
+    base_label = selection.base_ref or "none"
+    print(f"affected: {len(selection.tests)} suite(s) selected (base: {base_label}, changed: {len(selection.changed)} file(s))")
+    for rel, why in selection.tests.items():
+        print(f"{rel}  <- {why}")
+    return 0
+
+
+def _resolve_run_mode(args, ap):
+    """Return `(files, selected, unqueued_mode, dry_run_rc)` for `--changed`, `--affected`, or full run."""
+    if args.changed and (args.affected or args.list_affected):
+        ap.error("--changed cannot be combined with --affected or --list-affected")
+    if args.changed and args.include_ui:
+        ap.error("--changed never runs the UI suites: it doesn't queue for the host")
+    if args.changed:
+        import local_gates  # noqa: PLC0415
+        files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
+        if files is None:
+            ap.error("cannot determine changed files")
+        return files, _focused_tests(files), "focused", None
+    if args.affected or args.list_affected:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import py_affected  # noqa: PLC0415
+        sel = py_affected.select_affected_tests(
+            ROOT, base=args.base, tests_dir=Path(args.tests_dir), include_ui=args.include_ui, tested_by=TESTED_BY
+        )
+        if args.list_affected:
+            return [], None, None, _print_affected(sel, args.tests_dir, args.include_ui)
+        if sel.fallback:
+            print(f"note: --affected falling back to full suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
+            return [], None, None, None
+        if not sel.tests:
+            base_label = sel.base_ref or "none"
+            print(f"ok  0 affected Python test suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))")
+            return [], set(), "affected", 0
+        base_label = sel.base_ref or "none"
+        print(f"affected: running {len(sel.tests)} suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))", flush=True)
+        return [], {Path(rel).name for rel in sel.tests}, "affected", None
+    return [], None, None, None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run all Greenlight Python test suites (scripts + pytest).")
     ap.add_argument("--changed", action="store_true", help=f"Only changed tests and tests named after changed scripts, for at most {FOCUS_SECS} s")
+    ap.add_argument("--affected", action="store_true", help="Only suites affected by git changes via AST reverse-import graph (falls back to full suite on config/runner/git uncertainty)")
+    ap.add_argument("--list-affected", action="store_true", help="Dry-run: print suites selected by --affected and why, without running them")
+    ap.add_argument("--base", default=None, help="Base git ref for --affected / --list-affected (default: origin/main or main)")
     ap.add_argument("--include-ui", action="store_true", help="Also run the app-launching tests/test_uitest*.py suites")
     ap.add_argument("--tests-dir", default=str(ROOT / "tests"), help="Directory containing test_*.py files")
     ap.add_argument("--coverage", default=None, help="Write combined Cobertura XML coverage report to this path")
@@ -639,17 +692,11 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or host-scaled)")
     args = ap.parse_args(argv)
 
-    if args.changed and args.include_ui:
-        ap.error("--changed never runs the UI suites: it doesn't queue for the host")
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     use_cov = bool(args.coverage)
-    files, selected = [], None
-    if args.changed:
-        import local_gates  # noqa: PLC0415
-        files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
-        if files is None:
-            ap.error("cannot determine changed files")
-        selected = _focused_tests(files)
+    files, selected, unqueued_mode, early_rc = _resolve_run_mode(args, ap)
+    if early_rc is not None:
+        return early_rc
     scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui, selected)
     if args.changed and not (scripts or pytests or bad):
         print("left to CI: every test, none is named after this diff's files")
@@ -664,9 +711,9 @@ def main(argv=None):
         failed.append(rel)
 
     cov_errs: list[str] = []
-    # A focused run is a few suites inside a gate's timeout: queued behind a whole `make test-py`, it would time out unrun.
-    lock = contextlib.nullcontext() if args.changed else host_test_lock("make test-py", slots=default_lock_slots("make test-py"))
-    unqueued = {LOCK_ENV: "focused"} if args.changed else {}
+    # Focused / affected runs are small inner-loop slices: queuing behind a whole `make test-py` would stall them.
+    lock = contextlib.nullcontext() if unqueued_mode else host_test_lock("make test-py", slots=default_lock_slots("make test-py"))
+    unqueued = {LOCK_ENV: unqueued_mode} if unqueued_mode else {}
     with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, lock:
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
