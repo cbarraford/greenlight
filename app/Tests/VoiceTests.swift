@@ -1806,8 +1806,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         try:
             select.select([], [], [], 10)
         except GotTerm:
-            if select.select([sys.stdin], [], [], 3)[0]:
-                sys.stdin.read(1)
+            sys.exit(0 if select.select([sys.stdin], [], [], 3)[0] and sys.stdin.read(1) == "" else 2)
         """
         let freshScript = """
         import struct, sys
@@ -1836,7 +1835,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         s.q.sync {}
         let p2 = s.proc
         let freshPCM = s.q.sync { s.kokoro("second") }
-        let staleIgnored = p1 != nil && !(p1?.isRunning ?? true) && p2 != nil && p2 !== p1 && s.ready && freshPCM == Data([9, 0, 8, 0]) && s.status.isEmpty
+        let staleIgnored = p1 != nil && !(p1?.isRunning ?? true) && p1?.terminationReason == .exit && p1?.terminationStatus == 0 && p2 != nil && p2 !== p1 && s.ready && freshPCM == Data([9, 0, 8, 0]) && s.status.isEmpty
 
         // TOCTOU: kokoro() running on q after stop() already cleared _ready/_proc (before stop's q.async clears kin/kout) must not corrupt status
         let inT = Pipe(), outT = Pipe()
@@ -2030,6 +2029,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         var spokeAfterTurnDone = false
         var spokeAfterInterrupted = false
         var postTurnDoneTypedPlaysNext = false
+        var saidBeforeAudioStopped = false
         var clearedOnHandedSay = false
         if v4.engine.isRunning {
             // 4a: Mid-turn quick-type (before .turnDone) drops old speech and keeps liveDrop true across a typed say() (readCall == nil)
@@ -2051,15 +2051,42 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             let clearedOnInterrupted = !v4.liveDrop && !v4.liveTurnOpen
             v4.liveAudio(tone)
             spokeAfterInterrupted = droppedOnHush && clearedOnInterrupted && v4.speaking == 1
-            // 4c: Quick-type AFTER .turnDone while buffered audio / 0.5s tail still holds speaking == 1 must NOT strand liveDrop == true
             v4.onLive(.turnDone)
-            let stillDraining = v4.speaking == 1 && !v4.liveTurnOpen
+            v4.silence()
+            // 4c: Quick-type AFTER .turnDone while a pending cue (awaiting != nil, trailing transcript) and 0.5s tail still hold speaking == 1 must NOT strand liveDrop == true
+            let tailRun = Run("status?"); tailRun.handOff = "call_tail_4"
+            c4.run = tailRun; v4.calls.insert("call_tail_4"); v4.muted = false
+            v4.say("Build is green.")
+            v4.flushLive()
+            let pendingQueued = v4.awaiting != nil && v4.livePendingRead
+            v4.liveAudio(tone)
+            v4.onLive(.turnDone)  // transcript hasn't arrived yet, so awaiting stays non-nil during playback tail
+            let stillDrainingWithAwaiting = pendingQueued && v4.awaiting != nil && v4.speaking == 1 && !v4.liveTurnOpen && !v4.livePendingRead
+            c4.run = nil; v4.calls.remove("call_tail_4")
             v4.typed("follow up during tail")
-            let tailClearedCleanly = v4.speaking == 0 && !v4.liveDrop
+            let tailClearedCleanly = v4.speaking == 0 && !v4.liveDrop && v4.awaiting == nil
+            v4.onLive(.said("Build is green."))  // trailing transcript after turnDone
             v4.say("Typed tail reply.")
             v4.liveAudio(tone)
-            postTurnDoneTypedPlaysNext = stillDraining && tailClearedCleanly && !v4.liveDrop && v4.speaking == 1
-            // 4d: say() WITH an active readCall clears liveDrop when handing a spoken reply to Live
+            postTurnDoneTypedPlaysNext = stillDrainingWithAwaiting && tailClearedCleanly && !v4.liveDrop && v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4d: .said arriving before the first audible chunk clears awaiting while livePendingRead stays true, so hush() still drops the cancelled reply's audio until .turnDone
+            let preRun = Run("pre-audio?"); preRun.handOff = "call_pre_4"
+            c4.run = preRun; v4.calls.insert("call_pre_4"); v4.muted = false
+            v4.say("Deploy finished.")
+            v4.flushLive()
+            v4.onLive(.said("Deploy finished."))
+            let cueClearedBeforeAudio = v4.awaiting == nil && !v4.liveTurnOpen && v4.livePendingRead
+            v4.hush()
+            let hushedPreAudio = v4.liveDrop && !v4.livePendingRead
+            v4.liveAudio(tone)
+            let droppedCancelledAudio = v4.speaking == 0 && v4.liveDrop
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            saidBeforeAudioStopped = cueClearedBeforeAudio && hushedPreAudio && droppedCancelledAudio && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_pre_4")
+            // 4e: say() WITH an active readCall clears liveDrop when handing a spoken reply to Live
             v4.hush()
             let droppedBeforeHanded = v4.liveDrop
             let spokenRun = Run("spoken question"); spokenRun.handOff = "call_live_4"
@@ -2068,14 +2095,14 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             clearedOnHandedSay = droppedBeforeHanded && !v4.liveDrop
             c4.run = nil; v4.calls.remove("call_live_4")
         }
-        // 4e: stopAll() + openLive() starts with liveDrop == false and liveTurnOpen == false
-        v4.liveTurnOpen = true
+        // 4f: stopAll() + openLive() starts with liveDrop == false, liveTurnOpen == false, and livePendingRead == false
+        v4.liveTurnOpen = true; v4.livePendingRead = true
         v4.stopAll()
         v4.on = true; v4.isLive = true; v4.openLive()
-        let clearedOnReopen = !v4.liveDrop && !v4.liveTurnOpen
+        let clearedOnReopen = !v4.liveDrop && !v4.liveTurnOpen && !v4.livePendingRead
         spin(0.5) { !v4.on }  // wait for stubbed openLive() key lookup to finish before restoring geminiEnv
-        check("voice: quick-type in Gemini Live drops mid-turn audio until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
-              droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && clearedOnHandedSay && clearedOnReopen)
+        check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
+              droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && clearedOnHandedSay && clearedOnReopen)
     }
 }
 

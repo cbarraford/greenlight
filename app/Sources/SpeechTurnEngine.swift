@@ -347,10 +347,14 @@ extension Voice {
         case .cancelled(let id):  // Google closed it: nothing more goes to it, and what you said for it isn't your next turn's
             if asking.remove(id) != nil, asking.isEmpty { heard = "" }  // a twin call for the same words still takes them
             calls.remove(id); reads.removeAll { $0.call == id }
-            if awaiting != nil, awaitCall == id { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
+            if awaitCall == id {
+                awaitCall = nil
+                if !liveTurnOpen { livePendingRead = false; liveDrop = false }
+                if awaiting != nil { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
+            }
             moveIfIdle()
         case .interrupted:
-            liveDrop = false; liveTurnOpen = false
+            liveDrop = false; liveTurnOpen = false; livePendingRead = false
             if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
         case .goAway:
@@ -434,7 +438,7 @@ extension Voice {
     /// a running one's closes at its end.
     func dropReads() {
         let done = reads.filter(\.over).map(\.call)
-        liveBuf = []; awaiting = nil; reads = []
+        liveBuf = []; awaiting = nil; livePendingRead = false; reads = []
         done.forEach { endCall($0) }
     }
 
@@ -464,7 +468,7 @@ extension Voice {
     }
 
     /// The connection's gone, or voice mode is: its calls go with it, and so does whatever was waiting to be read or handed off.
-    func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveTurnOpen = false; liveMoving = false; heard = ""; handleFresh = true }
+    func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; awaitCall = nil; liveTurnOpen = false; livePendingRead = false; liveMoving = false; heard = ""; handleFresh = true }
 
     /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does). Only a turn that
     /// answers a call: core.run is still the run that's ending.
@@ -494,10 +498,17 @@ extension Voice {
 
     private func send(_ text: String, under d: String, last: Bool) {
         awaiting = liveCue(text) ?? (live.api.holdsCalls ? "" : nil); awaitCall = d; liveSaid = ""; liveSeq += 1; handleFresh = false  // Gemini Live: numbers only wait for any of its speech (ponytail: the batch before's trailing transcript counts; GPT-Live's don't wait at all)
+        if live.api.holdsCalls { livePendingRead = true }
         live.send(live.api.read(d, text, last))
         if last { calls.remove(d) }
         let n = liveSeq
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self, self.liveSeq == n, self.awaiting != nil { self.awaiting = nil; self.flushLive(); self.moveIfIdle() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            if let self, self.liveSeq == n, self.awaiting != nil {
+                self.awaiting = nil
+                if !self.liveTurnOpen { self.livePendingRead = false }
+                self.flushLive(); self.moveIfIdle()
+            }
+        }
     }
 
     /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no

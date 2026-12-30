@@ -119,6 +119,7 @@ final class Voice: NSObject, ObservableObject {
     var delegation: String?  // the latest hand-off: GPT-Live reads Chief's lines under it (Gemini Live reads under each turn's own call)
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var liveTurnOpen = false  // Gemini Live is mid-turn (between first audible chunk and turnDone/interrupted)
+    var livePendingRead = false  // a Gemini Live read batch was sent and hasn't opened its turn yet
     var quietFor = 0.0, newCaption = true, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // liveBuf: GPT-Live's lines not yet handed over; awaiting (both voices): the cue of the last batch it hasn't begun
     var awaitCall: String?  // the call that batch went under
