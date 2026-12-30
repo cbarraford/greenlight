@@ -29,8 +29,6 @@ jobs:
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
-      desktop: ${{ steps.matrix.outputs.desktop }}
-      ios: ${{ steps.matrix.outputs.ios }}
       app: ${{ steps.filter.outputs.app }}
       native: ${{ steps.filter.outputs.native }}
       page: ${{ steps.filter.outputs.page }}
@@ -41,8 +39,8 @@ jobs:
         with:
           fetch-depth: 0
       - id: matrix
+        if: github.event_name == 'pull_request'
         env:
-          CI_AFFECTED: ${{ vars.CI_AFFECTED }}
           GREENLIGHT_HOME: ${{ runner.temp }}/ci-matrix
           GREENLIGHT_ME: ci
         run: python3 scripts/ci_matrix.py
@@ -53,7 +51,6 @@ jobs:
         run: echo "Proposed desktop/iPhone shards $SHADOW" >> "$GITHUB_STEP_SUMMARY"
       - id: filter
         env:
-          SKIP_SWIFT: ${{ steps.matrix.outputs.skip_swift }}
           CRON: ${{ github.event.schedule }}
           SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC != 'false' }}
           GH_TOKEN: ${{ github.token }}
@@ -75,7 +72,6 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             app=$(changed "${app_paths[@]}")
             native=$app page=$app
-            if [ "${SKIP_SWIFT:-}" = true ]; then app=false; fi
             perf=$(changed "${perf_paths[@]}")
             if [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then
               iphone=$(changed scripts/ci_matrix.py ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
@@ -235,7 +231,25 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix: ${{ fromJSON(needs.changes.outputs.ios) }}
+      matrix:
+        include:
+          - shard: pair-and-answer
+            flag: --only
+            tests: GreenlightUITests/PairAndAnswer
+          - shard: remaining
+            flag: --skip
+            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
+          - shard: board
+            flag: --only
+            tests: GreenlightUITests/CenterBoard
+          - shard: chief
+            flag: --only
+            tests: GreenlightUITests/ChiefChat
+            show_secs: 30
+          - shard: live
+            flag: --only
+            tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
+            show_secs: 30
     needs: [changes, python-and-lint]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
     runs-on: xcode-27
@@ -342,7 +356,14 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.desktop) }}
+      matrix:
+        include:
+          - name: floors
+            suites: tests/test_uitest.py:floors
+          - name: settings
+            suites: tests/test_uitest.py:settings
+          - name: multi
+            suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
     concurrency:
       group: ${{ github.event_name == 'push' && github.run_attempt == 1 && format('tests-main-native-ui-{0}', matrix.name) || format('tests-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.name) }}

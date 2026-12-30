@@ -1,5 +1,4 @@
 """Exercise the actual Actions filter and required gate without a GitHub runner."""
-import json
 import os
 import subprocess
 import sys
@@ -76,27 +75,17 @@ def test_native_ci(tmp_path):
                 passed = subprocess.run(["bash", "-ec", GATE], env={**env, job: result}, cwd=tmp_path).returncode == 0
                 assert passed == (result == ran), (name, job, result)
 
-    # Drive the real selector on the final dashboard deletion, then the workflow's filter and gate.
+    # The proposal for the final dashboard deletion leaves the required checks intact.
     out.write_text("")
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/ci_matrix.py")],
-                   cwd=tmp_path, env=dict(env, CI_AFFECTED="ios, desktop", GREENLIGHT_HOME=str(tmp_path / "gl"),
+                   cwd=tmp_path, env=dict(env, GREENLIGHT_HOME=str(tmp_path / "gl"),
                                           GREENLIGHT_ME="ci"), check=True)
-    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
-    assert outputs["skip_swift"] == "true"
-    assert [r["name"] for r in json.loads(outputs["desktop"])["include"]] == ["floors", "multi"]
-    out.write_text("")
-    subprocess.run(["bash", "-ec", FILTER], cwd=tmp_path, env=dict(env, SKIP_SWIFT=outputs["skip_swift"]), check=True)
-    assert out.read_text().startswith("app=false\nnative=true\npage=true\n")
-    subprocess.run(["bash", "-ec", GATE], cwd=tmp_path, env=dict(env, APP="false", SWIFT="skipped"), check=True)
+    assert out.read_text() == "shadow=floors,multi/board,chief,live,pair-and-answer,remaining\n"
 
     # Each job, and the gate, reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
     for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
-        matrix = {"macos-native-ui": "desktop", "iphone": "ios"}.get(name)
-        if matrix:
-            assert section.count(f"fromJSON(needs.changes.outputs.{matrix})") == 1
-            section = section.replace(f"fromJSON(needs.changes.outputs.{matrix})", "")
         assert f"needs.changes.outputs.{flag} == 'true'" in section and section.count("needs.changes.outputs.") == 1, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     for job, flag in flags.items():

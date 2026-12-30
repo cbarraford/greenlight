@@ -1,8 +1,7 @@
-"""Mac job selection. Unrecognized inputs keep the entire affected platform."""
+"""Report proposed Mac job selection without changing any CI checks. Unrecognized inputs keep the entire affected platform."""
 from __future__ import annotations
 
 import fnmatch
-import json
 import os
 import subprocess
 import sys
@@ -11,11 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
-NATIVE = {
-    "floors": "tests/test_uitest.py:floors",
-    "settings": "tests/test_uitest.py:settings",
-    "multi": "tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py",
-}
+NATIVE = {"floors", "settings", "multi"}
 PHONE = {
     "pair-and-answer": "PairAndAnswer",
     "board": "CenterBoard",
@@ -49,22 +44,6 @@ PHONE_PATHS = {
 }
 
 
-def iphone_matrix() -> list[dict[str, str]]:
-    rows = []
-    excluded = ["GreenlightUITests/Notifications"]
-    for shard, names in PHONE.items():
-        tests = [f"GreenlightUITests/{name}" for name in names.split(",")]
-        excluded.extend(tests)
-        row = dict(shard=shard, flag="--only", tests=",".join(tests))
-        if shard in ("chief", "live"):
-            row["show_secs"] = "30"
-        rows.append(row)
-    # Includes unit tests, new UI suites and everything outside the four named shards.
-    # Start the longest shard beside pairing so it doesn't run alone at the end of the two-worker queue.
-    rows.insert(1, dict(shard="remaining", flag="--skip", tests=",".join(excluded)))
-    return rows
-
-
 def affected(paths: list[str]) -> tuple[set[str], set[str]]:
     native: set[str] = set()
     phone: set[str] = set()
@@ -90,19 +69,6 @@ def needs_swift(paths: list[str]) -> bool:
     return not paths or any(p not in DESKTOP_PATHS or p.endswith(".swift") for p in paths)
 
 
-def matrices(paths: list[str], enabled: set[str]) -> dict[str, list[dict[str, str]]]:
-    native, phone = affected(paths)
-    ios = [row for row in iphone_matrix() if "ios" not in enabled or row["shard"] in phone]
-    if not any(row["shard"] == "remaining" for row in ios):
-        # The full matrix runs unit tests in remaining. Keep them in one selected simulator instead.
-        ios[0]["tests"] += ",GreenlightTests"
-    return {
-        "desktop": [dict(name=name, suites=suites) for name, suites in NATIVE.items()
-                    if "desktop" not in enabled or name in native],
-        "ios": ios,
-    }
-
-
 def emit() -> None:
     paths = []
     if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
@@ -111,14 +77,10 @@ def emit() -> None:
             paths = os.fsdecode(diff.stdout).split("\0")[:-1]
     native, phone = affected(paths)
     print("Proposed native:", sorted(native), "iPhone:", sorted(phone))
-    enabled = {name.strip() for name in os.getenv("CI_AFFECTED", "").split(",")}
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
-        print(f"skip_swift={str('desktop' in enabled and not needs_swift(paths)).lower()}", file=out)
         if needs_swift(paths):
             native.add("swift")
         print(f"shadow={','.join(sorted(native))}/{','.join(sorted(phone))}", file=out)
-        for platform, rows in matrices(paths, enabled).items():
-            print(f"{platform}={json.dumps({'include': rows})}", file=out)
 
 
 if __name__ == "__main__":

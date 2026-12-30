@@ -1,4 +1,5 @@
-import json
+import re
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -17,17 +18,11 @@ import tryout
     ([], None, None),
 ])
 def test_matrix(paths, native, ios):
-    full = ci_matrix.matrices([], set())
-    assert ci_matrix.matrices(paths, set()) == full
-    active = ci_matrix.matrices(paths, {"desktop", "ios"})
-    assert {r["name"] for r in active["desktop"]} == (native or set(ci_matrix.NATIVE))
-    assert {r["shard"] for r in active["ios"]} == (ios or {*ci_matrix.PHONE, "remaining"})
-    if ios and "remaining" not in ios:
-        assert sum("GreenlightTests" in row["tests"].split(",") for row in active["ios"]) == 1
-    assert ci_matrix.matrices(paths, {"desktop"})["ios"] == full["ios"]
-    assert ci_matrix.matrices(paths, {"ios"})["desktop"] == full["desktop"]
-    checks = {f"iphone ({r['shard']})" for r in active["ios"]}
-    checks.update(f"macos-swift (native-ui-{r['name']})" for r in active["desktop"])
+    desktop, phone = ci_matrix.affected(paths)
+    assert desktop == (native or ci_matrix.NATIVE)
+    assert phone == (ios or {*ci_matrix.PHONE, "remaining"})
+    checks = {f"iphone ({name})" for name in phone}
+    checks.update(f"macos-swift (native-ui-{name})" for name in desktop)
     assert ("test-ui" in tryout.ci_reusable_gates(checks)) == (native is None)
     assert ("test-ios-ci" in tryout.ci_reusable_gates(checks)) == (ios is None)
 
@@ -37,7 +32,6 @@ def test_emit(tmp_path, monkeypatch, event, rc):
     dest = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(dest))
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
-    monkeypatch.setenv("CI_AFFECTED", "desktop,ios")
 
     def diff(cmd, **kwargs):
         assert "--no-renames" in cmd and "-z" in cmd and "HEAD^1..HEAD" in cmd
@@ -46,9 +40,15 @@ def test_emit(tmp_path, monkeypatch, event, rc):
     monkeypatch.setattr(subprocess, "run", diff)
     ci_matrix.emit()
     out = dict(line.split("=", 1) for line in dest.read_text().splitlines())
-    assert len(json.loads(out["desktop"])["include"]) == (2 if event == "pull_request" and not rc else 3)
-    assert len(json.loads(out["ios"])["include"]) == 5
-    assert "/" in out["shadow"]
+    desktop, phone = out["shadow"].split("/")
+    assert desktop == ("floors,multi,swift" if event == "pull_request" and not rc else "floors,multi,settings,swift")
+    assert phone == "board,chief,live,pair-and-answer,remaining"
+
+
+def test_shadow_names_match_workflow():
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
+    assert set(re.findall(r"- shard: ([\w-]+)", workflow)) == {*ci_matrix.PHONE, "remaining"}
+    assert set(re.findall(r"- name: (\w+)\n +suites:", workflow)) == ci_matrix.NATIVE
 
 
 def test_swift_selection():

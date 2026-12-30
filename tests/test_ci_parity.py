@@ -14,7 +14,6 @@ import threading
 from pathlib import Path
 
 import pytest
-import ci_matrix
 import test_uitest
 import tryout
 from _gl.quick_http import QuickHTTPServer
@@ -66,8 +65,7 @@ def test_python_job_runs_every_make_lint_check():
 def test_native_shards_run_every_make_test_ui_suite():
     suites = [cmd.removeprefix("python3 ") for cmd in recipe("test-ui")]
     assert "tests/test_uitest_relaunch.py" in suites
-    assert "matrix: ${{ fromJSON(needs.changes.outputs.desktop) }}" in job("macos-native-ui")
-    sharded = [s for row in ci_matrix.matrices([], set())["desktop"] for s in row["suites"].split()]
+    sharded = [s for row in re.findall(r"^ +suites: (.+)$", job("macos-native-ui"), re.M) for s in row.split()]
     parts = [f"tests/test_uitest.py:{part}" for part in test_uitest.PARTS]
     assert sorted(sharded) == sorted([*parts, *(s for s in suites if s != "tests/test_uitest.py")])  # each in one shard, once
     # A change to a suite alone must start the job.
@@ -81,7 +79,7 @@ def test_native_shards_run_every_make_test_ui_suite():
 
 def test_green_native_shards_stand_in_for_make_test_ui():
     name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
-    shards = [row["name"] for row in ci_matrix.matrices([], set())["desktop"]]
+    shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
     assert name
     checks = {name.group(1).replace("${{ matrix.name }}", s) for s in shards}
     assert len(checks) == len(shards) > 1
@@ -311,7 +309,7 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
 def test_superseded_mac_job_names_match_workflow_definitions():
     swift_name = re.search(r"^    name: (.+)$", job("macos-swift"), re.M)
     native_name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
-    shards = [row["name"] for row in ci_matrix.matrices([], set())["desktop"]]
+    shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
     assert swift_name and native_name and shards
     prefix = native_name.group(1).split("${{", 1)[0]
     named = {k: set(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r"^ +(swift|native) = (\{[^}]+\})$", job("changes"), re.M)}
@@ -501,8 +499,8 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
 
 
 def test_only_the_chat_shards_wait_longer_for_a_screen():
-    assert "matrix: ${{ fromJSON(needs.changes.outputs.ios) }}" in job("iphone")
-    longer = {s["shard"]: s["show_secs"] for s in ci_matrix.iphone_matrix() if "show_secs" in s}
+    shards = re.split(r"- shard: ", job("iphone").split("    needs:", 1)[0])[1:]
+    longer = {s.split()[0]: m[1] for s in shards if (m := re.search(r"show_secs: (\d+)", s))}
     assert longer == {"chief": "30", "live": "30"}
     assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
 

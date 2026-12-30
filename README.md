@@ -653,12 +653,11 @@ use hundreds of API requests. It includes runs created up to 12 hours before the
 can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
 separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
 
-**Roll out affected suites** by leaving `CI_AFFECTED` unset at first. The changes job records the proposed desktop and
-iPhone shards while all applicable suites run. Compare `replay.complete_shadow` and `replay.missed_failures` across
-nonoverlapping windows. Historical diffs are estimates and never count toward the rollout threshold. Require 100 complete
-shadow runs per platform and investigate every missed failure before setting `CI_AFFECTED` to `desktop`, `ios`, or
-`desktop,ios`. Remove a platform from that variable if a regression escapes. Unmapped changes within a platform retain
-its full matrix. Scheduled runs always use full matrices. Run local UI tests when editing scripts the app calls.
+**Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
+Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.
+Historical diff estimates do not count toward the suggested 100 complete shadow runs per platform.
+Investigate missed failures before changing which checks run. Unmapped paths retain the full platform.
+Run local UI tests when editing scripts the app calls.
 
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits. `make perf-gate` fails when a change makes the key ones do more work, and `make fuzz-smoke` runs concurrent writers against the shared state files. CI runs both on pull requests and holds the Swift tests to a coverage floor (`make coverage-swift`).
 
