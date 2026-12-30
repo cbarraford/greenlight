@@ -497,8 +497,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
-        print((__doc__ or "").strip())
-        sys.exit(0)
-    diag.install("conflict_radar")
+    if not any(a in ("-h", "--help") for a in sys.argv[1:]):
+        diag.install("conflict_radar")
     main()

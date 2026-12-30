@@ -2378,8 +2378,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
-        print((__doc__ or "").strip())
-        sys.exit(0)
-    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
+    if not any(a in ("-h", "--help") for a in sys.argv[1:]):
+        diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()

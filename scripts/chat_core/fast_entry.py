@@ -31,18 +31,23 @@ GENERATION = "conversation.gen"
 END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
 HELP_FLAGS = frozenset({"-h", "--help"})
-_SUBCOMMANDS = frozenset({"send", "compact", "new", "stop", "bg", "bgstop", "allow", "follow"})
+VALUE_FLAGS = frozenset({"--model", "--effort", "--name", "--only", "--done", "--approve", "--fallback"})
+_INTERNAL_COMMANDS = frozenset({"_run", "_check_merge", "_warm"})
 
 
 def wants_help(argv: list[str]) -> bool:
-    """True when top-level or subcommand invocation asks for CLI usage."""
-    return bool(
-        argv
-        and (
-            argv[0] in HELP_FLAGS
-            or (len(argv) == 2 and argv[0] in _SUBCOMMANDS and argv[1] in HELP_FLAGS)
-        )
-    )
+    """True when a public chat CLI invocation asks for usage."""
+    if not argv or argv[0] in _INTERNAL_COMMANDS:
+        return False
+    it = iter(argv)
+    for arg in it:
+        if arg in VALUE_FLAGS:
+            next(it, None)
+        elif arg in HELP_FLAGS:
+            return True
+    return False
+
+
 DISK_FULL_RC = 74  # runner exit code when ENOSPC/EDQUOT escaped and stderr could not be written to disk
 DISK_FULL_TEXT = "The disk is full where Greenlight runs. Free some space and send again."
 ENDED_TEXT = "This reply stopped before it finished."
