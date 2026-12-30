@@ -1684,10 +1684,12 @@ def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, 
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
     assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}
 
-    # 3. `auto.py watch` (including flags like `-u` or `--interval 60`) satisfies tick_driver
+    # 3. `auto.py watch` (including flags like `-u`, `--interval 60`, or paths with spaces) satisfies tick_driver
     for line in (
         "  9 01:00 python3 /h/scripts/auto.py watch --interval 60\n",
         " 10 01:00 /usr/bin/python3 -u scripts/auto.py watch\n",
+        " 11 01:00 /Volumes/Work Drive/venv/bin/python3 -u scripts/auto.py watch\n",
+        " 12 01:00 python3 /opt/Work Dir/scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=line, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
@@ -1700,7 +1702,9 @@ def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, 
         " 12 01:00 python3 scripts/auto.py watchtower\n",
         " 13 01:00 python3 /tmp/notauto.py watch\n",
         " 14 01:00 grep python3 scripts/auto.py watch\n",
-        " 15 01:00 python3\n 16 01:00 -u scripts/auto.py watch\n",
+        " 15 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
+        " 16 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
+        " 17 01:00 python3\n 18 01:00 -u scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
@@ -1743,6 +1747,8 @@ def test_doctor_with_fixes_covers_all_failing_checks(diag_env, monkeypatch):
         assert "-L greenlight" not in custom_fixes[name], (name, custom_fixes[name])
         assert "tmux_server.py ensure" not in custom_fixes[name], (name, custom_fixes[name])
         assert "custom-sock" not in custom_fixes[name], (name, custom_fixes[name])  # fixed text only: never leak env value
+    assert "unset GREENLIGHT_TMUX_SOCKET" in custom_fixes["tmux_server"] and "restart" not in custom_fixes["tmux_server"]
+    assert "stop it" in custom_fixes["tmux_fds"] and "restart" not in custom_fixes["tmux_fds"]
     monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
 
     # Stale timer tick_driver points directly to auto.py install (auto.py watch does not refresh auto/last_tick)

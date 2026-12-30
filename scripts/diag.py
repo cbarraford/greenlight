@@ -761,8 +761,8 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "ade": "unset GREENLIGHT_ADE (or set GREENLIGHT_ADE=native); live ADE backends are retired — use python3 scripts/greenlight.py import for legacy sources",
     "ade_config": 'set "ade": "native" or remove "ade" from ~/.greenlight/config.json',
     "playbook_files": "run python3 scripts/trust.py status <repo> to see which committed .greenlight/ files were rejected (too big, invalid JSON, bad name, or symlink outside the repo) and fix them",
-    "tmux_server": 'the greenlight tmux server is running outside launchd (a Force Quit of the app would end its agents): when agents are idle, run tmux -L "${GREENLIGHT_TMUX_SOCKET:-greenlight}" kill-server && python3 scripts/tmux_server.py ensure',
-    "tmux_fds": 'the greenlight tmux server is near its open-file limit: close idle panes/sessions, or when safe restart it under launchd with tmux -L "${GREENLIGHT_TMUX_SOCKET:-greenlight}" kill-server && python3 scripts/tmux_server.py ensure',
+    "tmux_server": "the greenlight tmux server is running outside launchd (a Force Quit of the app would end its agents): when agents are idle, run tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_fds": "the greenlight tmux server is near its open-file limit: close idle panes/sessions, or when safe restart it under launchd with tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
     "tmux_servers": "multiple or unresponsive tmux servers hold the greenlight socket: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, stop the unresponsive/duplicate server, then run python3 scripts/tmux_server.py ensure",
     "ios_mac_bridge": "check SSH access to ios.mac_host in ~/.greenlight/config.json with python3 scripts/ios_bridge.py status <mac_host> (or remove ios.mac_host if you don't use the remote Mac bridge)",
     "tmux": "install tmux (macOS: brew install tmux)",
@@ -822,8 +822,8 @@ _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read fr
 
 
 _TMUX_CUSTOM_FIX = {  # fixed text when GREENLIGHT_TMUX_SOCKET overrides the default socket (launchd only manages "greenlight")
-    "tmux_server": "the tmux server on $GREENLIGHT_TMUX_SOCKET is running outside launchd (only the default greenlight socket uses launchd): unset GREENLIGHT_TMUX_SOCKET to use launchd, or restart it once agents are idle",
-    "tmux_fds": 'the tmux server on $GREENLIGHT_TMUX_SOCKET is near its open-file limit: close idle panes/sessions, or when agents are idle restart it with tmux -L "$GREENLIGHT_TMUX_SOCKET" kill-server',
+    "tmux_server": "the tmux server on $GREENLIGHT_TMUX_SOCKET is running outside launchd (only the default greenlight socket uses launchd): unset GREENLIGHT_TMUX_SOCKET to use the launchd-managed server",
+    "tmux_fds": 'the tmux server on $GREENLIGHT_TMUX_SOCKET is near its open-file limit: close idle panes/sessions, or when agents are idle stop it with tmux -L "$GREENLIGHT_TMUX_SOCKET" kill-server (ends all sessions on that socket; a fresh server starts on next use)',
     "tmux_servers": "multiple or unresponsive tmux servers hold $GREENLIGHT_TMUX_SOCKET: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, then stop the unresponsive/duplicate server",
 }
 
@@ -1123,8 +1123,9 @@ def _etime_secs(t):
     return secs + int(days or 0) * 86400
 
 
+_WATCH_DIR = r"(?:(?:/|\.{1,2}/|~/)[^ \t\n'\"]*(?:[ \t]+(?![/-])[^ \t\n'\"]+)*|[^ \t\n'\"]*)/"
 _WATCH_RE = re.compile(
-    r"^(?:\S*/)?python[\w.]*[ \t]+(?:-\S+[ \t]+)*(?:\S*/)?(?:microtick|auto)\.py[ \t]+watch(?:[ \t]|$)",
+    rf"^(?:{_WATCH_DIR})?python[\w.]*[ \t]+(?:-\S+[ \t]+)*(?:{_WATCH_DIR})?(?:microtick|auto)\.py[ \t]+watch(?:[ \t]|$)",
     re.I,
 )
 
@@ -1153,11 +1154,11 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 pending += 1
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
-        need_driver = timed or pending > 0
-        ok_driver: bool | None = True if watch else (False if need_driver else None)
         if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
             beat = home() / "auto" / "last_tick"
-            ok_driver = beat.exists() and time.time() - beat.stat().st_mtime < 600
+            ok_driver: bool | None = beat.exists() and time.time() - beat.stat().st_mtime < 600
+        else:
+            ok_driver = True if watch else (False if pending > 0 else None)
         add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
     if ps:
