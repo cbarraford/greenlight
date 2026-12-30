@@ -1475,8 +1475,15 @@ def test_a_pinned_model_never_takes_another_harness_answer(decide_env, monkeypat
     seen = [json.loads(ln)["cfg"] for ln in calls_file.read_text().splitlines()]
     assert seen == [str(work_dir), str(home_dir)], seen
 
+    # 1b. When all logins are already capped, a pinned call fails closed immediately without spawning claude or harness.ask.
+    if out != LOGGED_OUT:
+        calls_file.unlink()
+        pinned_capped = decide.batch("rejudge already capped", q, model="claude-opus-5-5", pinned=True)["q"]
+        assert pinned_capped["provider"] == "local" and "all logins capped" in pinned_capped.get("error", ""), pinned_capped
+        assert not calls_file.exists() and not asked, asked
+
     # 2. Unpinned on the exact same model id falls through to harness.ask (and keeps its cache separate from pinned).
-    calls_file.unlink()
+    calls_file.unlink(missing_ok=True)
     loose = decide.batch("rejudge", q, model="claude:claude-opus-5-5")["q"]
     assert loose["provider"] == "haiku" and asked and asked[0].get("fallbacks") is None, (loose, asked)
 
@@ -1774,6 +1781,15 @@ def test_haiku_cli_mixed_model_limit_and_logout_preserves_claude_model_fallback(
         (str(home_dir), "claude-haiku-5-5"),
         (str(work_dir), "claude-sonnet-4-6"),
     ], calls
+
+    # Third call: when work is overall-capped (no Sonnet fallback can answer) and home is logged out, auth outage opens.
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {})
+    harness.record_limit("claude#work", "You've hit your 5-hour limit")
+    log_file.unlink()
+    r3 = decide.bool("mixed diff 3", "Is it ok with no fallback?")
+    assert r3["provider"] == "local" and decide.auth_state() is not None, r3
+    calls = [(c["cfg"], c["model"]) for c in (json.loads(ln) for ln in log_file.read_text().splitlines())]
+    assert calls == [(str(home_dir), "claude-haiku-5-5")], calls
 
 
 def test_haiku_cli_malformed_reply_retry_budget_shared_across_subs_and_fallback(decide_env, monkeypatch, tmp_path):

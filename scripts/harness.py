@@ -1106,10 +1106,22 @@ def complete_text_result(reply):
 
 
 def _ask_order(candidates, exclude, timing):
-    avail = subscription_fallbacks(candidates)
-    if candidates and not avail and timing is not None:
+    """Expand candidates across subscriptions, filtering excluded login keys before cap/fallback checks."""
+    if not exclude:
+        avail = subscription_fallbacks(candidates)
+        if candidates and not avail and timing is not None:
+            timing["quota_wait"] = True
+        return avail
+    expanded = [(keyed, model, effort)
+                for h, model, effort in candidates for sub in subscriptions.for_harness(h)
+                if (keyed := subscriptions.key(h, sub["id"])) not in exclude]
+    ready, skipped = order_by_availability(expanded)
+    if expanded and not ready and timing is not None:
         timing["quota_wait"] = True
-    return [entry for entry in avail if entry[0] not in exclude] if exclude else avail
+    if ready and expanded and expanded[0] in skipped:
+        source, target = subscriptions.split(expanded[0][0])[0], subscriptions.split(ready[0][0])[0]
+        _emit_fallback(source, target, ready[0][1], skipped[expanded[0]])
+    return ready
 
 
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
@@ -1117,6 +1129,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
     providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
+    exclude: bare harness names (e.g. 'claude') or keyed subscription IDs (e.g. 'claude#home') to skip.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
