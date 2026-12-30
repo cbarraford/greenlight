@@ -2031,7 +2031,10 @@ function closeTab(tab = cur, o){ if (tab) { paneOf(tab).forEach(p => kill(p, o?.
 function dropTab(tab){
   clearTimeout(tab.quiet); clearTimeout(tab.retry);
   const i = tabs.indexOf(tab); tabs.splice(i, 1); tab.r.remove(); histDrop(tab);
-  if (!tabs.length) { cur = null; render(); return post({cmd: "hide"}) }  // the last tab: the window goes; T brings a new shell
+  if (!tabs.length) {
+    if (cardHost && !$("card").hidden) { $("card").hidden = true; cardHost = null; cardBack = null }
+    cur = null; render(); return post({cmd: "hide"});
+  }  // the last tab: the window goes; T brings a new shell
   // the closed tab's workspace keeps the focus while it has tabs; else the tab you used last
   const last = a => a.sort((a, b) => b.used - a.used)[0];
   if (tab === cur) show(last(setTabs(tab)) || wsTabs(tab.ws).sort((a, b) => b.used - a.used)[0] || [...tabs].sort((a, b) => b.used - a.used)[0], false, false); else render();
@@ -3138,7 +3141,16 @@ function cardSync(ws){
 function wsMenu(e, ws, w, into){
   if (!into) { clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement }
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
-  if (!ws || ws[0] === "@") return showMenu(e, [["New terminal here", "", () => newTab(ws)], ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [], null, closeAll]);
+  if (!ws || ws[0] === "@") {
+    const row = e.currentTarget || e.target?.closest?.(".ws, .hchip") || cardBack;
+    return showMenu(e, [
+      ["New terminal here", "", () => newTab(ws)],
+      ["Host metrics…", "", () => hostCard({currentTarget: row, hover: false}, hostOf(ws))],
+      ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [],
+      null,
+      closeAll,
+    ]);
+  }
   if (!w?.ade) return showMenu(e, [["New terminal here", "", () => newTab(ws)], ["Copy path", "", () => post({cmd: "copy", text: ws})], null, closeAll]);  // gone from every ADE
   const c = into || $("card"), m = w.mr || {}, open = m.state === "opened", busy = ["working", "waiting"].includes(w.agent) && "Its agent is " + w.agent, n = wsTabs(ws).length;
   const [k, label, glyph] = AGENT[w.agent] || [];
@@ -3658,10 +3670,12 @@ function hostReasonText(m){
   return (m.level === "critical" ? "Critical: " : "High ") + names.join(", ");
 }
 function hostCardContent(c, hostName){
+  const hadFocus = c.contains(document.activeElement);
   const hn = hostNameOf(hostName), m = hostMetricsFor(hostName), display = hostName === "local" ? LOCALNAME : hostName;
   const hasMetrics = hostHasReadings(m);
   const hTabs = tabs.filter(t => hostOf(t.ws) === hn), panes = hTabs.flatMap(paneOf);
   const allDead = panes.length > 0 && panes.every(p => p.dead);
+  const restoreFocus = () => { if (hadFocus && !c.contains(document.activeElement)) (c.querySelector("button:not([disabled])") || c).focus() };
   if (allDead) {
     const pill = h("span", {class: "pill k-r"}, ico("crashed-fill", 12), "Unreachable");
     const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
@@ -3670,11 +3684,13 @@ function hostCardContent(c, hostName){
       h("div", {class: "hd"}, h("b", null, display), pill),
       el("div", "hm-err k-r", ico("crashed-fill", 12), el("span", "", `Can't reach ${display}`), retry),
     );
+    restoreFocus();
     return;
   }
   if (!hasMetrics) {
     if (!hTabs.length) {
       c.replaceChildren(h("div", {class: "hd"}, h("b", null, display)), el("div", "hm-empty", "Open a shell to read metrics"));
+      restoreFocus();
       return;
     }
     if (m?.error) {
@@ -3685,9 +3701,11 @@ function hostCardContent(c, hostName){
         h("div", {class: "hd"}, h("b", null, display), pill),
         el("div", "hm-err k-o", ico("needs-fill", 12), el("span", "", "Couldn't read metrics"), retry),
       );
+      restoreFocus();
       return;
     }
     c.replaceChildren(h("div", {class: "hd"}, h("b", null, display)), el("div", "hm-empty", "Reading metrics…"));
+    restoreFocus();
     return;
   }
   const lvl = m.level === "critical" ? "critical" : m.level === "warn" ? "warn" : "ok";
@@ -3718,29 +3736,43 @@ function hostCardContent(c, hostName){
   const why = hostReasonText(m);
   if (why) c.append(el("div", `hm-why${tone ? " " + tone : ""}`, hostIcon(lvl, 12), h("span", null, why)));
   if (m.stale) {
-    const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
-    retry.onclick = e => { e.stopPropagation(); if (hn === HOST || hn === "local") post({cmd: "trees"}); else post({cmd: "probeMetrics", host: hn}) };
-    c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Couldn't refresh metrics"), retry));
+    const isSecondaryClosed = hn !== HOST && hn !== "local" && !hTabs.length;
+    if (isSecondaryClosed) {
+      const openBtn = Object.assign(el("button", "", "Open shell"), {type: "button"});
+      openBtn.onclick = e => { e.stopPropagation(); openWs(hostKey(hn)) };
+      c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Open a shell to refresh metrics"), openBtn));
+    } else {
+      const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
+      retry.onclick = e => { e.stopPropagation(); if (hn === HOST || hn === "local") post({cmd: "trees"}); else post({cmd: "probeMetrics", host: hn}) };
+      c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Couldn't refresh metrics"), retry));
+    }
   }
+  restoreFocus();
 }
 function hostCard(e, hostName){
   clearTimeout(hoverT);
   const c = $("card");
+  c.tabIndex = -1;
   hostCardContent(c, hostName);
-  c.dataset.kind = "host"; cardBack = null; c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
+  c.dataset.kind = "host"; cardBack = !e.hover ? (e.currentTarget || null) : null;
+  c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
   c.hidden = false; cardWs = null; cardHost = hostName; cardHover = !!e.hover;
   const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX || 0, top: e.clientY || 0};
   const sideRight = $("side")?.getBoundingClientRect?.().right || 0;
   const anchorRight = Math.max(r.right, sideRight);
   c.style.left = (anchorRight + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : anchorRight + 8) + "px";
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
+  if (!e.hover) (c.querySelector("button:not([disabled])") || c).focus();
 }
 function applyHostMetrics(raw, redraw = true){
   if (!raw || typeof raw !== "object") return false;
   let changed = false;
   const setOne = (k, v) => {
-    const next = JSON.stringify(v), prev = hostMetrics[k] ? JSON.stringify(hostMetrics[k]) : "";
-    if (next !== prev) { hostMetrics[k] = v; changed = true }
+    const existing = hostMetrics[k];
+    const incoming = (existing?.stale && hostHasReadings(v) && !v.stale && Number(v.ts) <= Number(existing.ts))
+      ? {...v, stale: true} : v;
+    const next = JSON.stringify(incoming), prev = existing ? JSON.stringify(existing) : "";
+    if (next !== prev) { hostMetrics[k] = incoming; changed = true }
   };
   if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) setOne(HOST, raw);
   else for (const [k, v] of Object.entries(raw)) if (k && v && typeof v === "object") setOne(k, v);
@@ -5701,7 +5733,7 @@ addEventListener("keydown", e => {
     && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
   if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
   if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && (cardWs || cardHost) && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden) && !fsOwnsEsc()) {  // a count's list open with the keys: Esc closes the list first (its own listener)
@@ -5709,7 +5741,7 @@ addEventListener("keydown", e => {
     const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
     const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
-    if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
+    if (!m) { cardBack = null; cardHost = null } back ? back.focus() : cur && cur.focus.t.focus(); return }
   if (e.key === "Escape" && !dlg && !$("find").hidden && !fsOwnsEsc()) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey && !FS.pop) { if (copyModeKey(e)) return }  // a count's list open has the keys (focus is in it, on its count or nowhere)

@@ -837,9 +837,12 @@ final class DashboardStreamCoordinator {
         pushMetricsToTerm(patch)
     }
 
+    private static func hasReadings(_ m: [String: Any]) -> Bool {
+        m["cpu"] != nil || m["mem"] != nil || m["disk"] != nil || m["swap"] != nil
+    }
+
     func receiveSecondaryProbeError(_ h: String) {
-        if var existing = bridgeHostMetrics[h],
-           existing["cpu"] != nil || existing["mem"] != nil || existing["disk"] != nil || existing["swap"] != nil {
+        if var existing = bridgeHostMetrics[h], Self.hasReadings(existing) {
             if (existing["stale"] as? Bool) == true { return }
             existing["stale"] = true
             receiveBridgeHostMetrics(h, existing)
@@ -849,25 +852,38 @@ final class DashboardStreamCoordinator {
         receiveBridgeHostMetrics(h, ["error": true, "ts": Int(secondaryMetrics.now().timeIntervalSince1970)])
     }
 
+    @discardableResult
+    func clearSecondaryHostError(_ targetHost: String) -> Bool {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return false }
+        guard let existing = bridgeHostMetrics[targetHost],
+              (existing["error"] as? Bool) == true,
+              !Self.hasReadings(existing) else { return false }
+        bridgeHostMetrics.removeValue(forKey: targetHost)
+        bridgeMetricsGen &+= 1
+        if var trees = lastTreesObj, var hm = trees["hostMetrics"] as? [String: [String: Any]] {
+            hm.removeValue(forKey: targetHost)
+            trees["hostMetrics"] = hm.isEmpty ? nil : hm
+            lastTreesObj = trees
+            lastTreesJSON = nil
+            treesFlushGen &+= 1
+        }
+        return true
+    }
+
+    func markSecondaryHostStale(_ targetHost: String) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        guard var existing = bridgeHostMetrics[targetHost],
+              Self.hasReadings(existing),
+              (existing["stale"] as? Bool) != true else { return }
+        existing["stale"] = true
+        receiveBridgeHostMetrics(targetHost, existing)
+    }
+
     func probeSecondaryHostMetrics(_ targetHost: String, force: Bool = false) {
         guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
         ensureMetricsHandlers()
-        if (bridgeHostMetrics[targetHost]?["error"] as? Bool) == true,
-           bridgeHostMetrics[targetHost]?["cpu"] == nil,
-           bridgeHostMetrics[targetHost]?["mem"] == nil,
-           bridgeHostMetrics[targetHost]?["disk"] == nil,
-           bridgeHostMetrics[targetHost]?["swap"] == nil {
-            bridgeHostMetrics.removeValue(forKey: targetHost)
-            bridgeMetricsGen &+= 1
-            if var trees = lastTreesObj, var hm = trees["hostMetrics"] as? [String: [String: Any]] {
-                hm.removeValue(forKey: targetHost)
-                trees["hostMetrics"] = hm
-                lastTreesObj = trees
-                lastTreesJSON = nil
-                treesFlushGen &+= 1
-            }
-        }
-        secondaryMetrics.probe(host: targetHost, force: force)
+        let hadError = clearSecondaryHostError(targetHost)
+        secondaryMetrics.probe(host: targetHost, force: force || hadError)
     }
 
     func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
@@ -999,7 +1015,7 @@ final class DashboardStreamCoordinator {
         serverPending: Bool,
         localPending: Bool,
         bridgeMetrics: [String: [String: Any]]
-    ) -> (obj: [String: Any], hm: [String: [String: Any]])? {
+    ) -> (obj: [String: Any], hm: [String: [String: Any]], fromTrees: [String: [String: Any]])? {
         var srv = server, loc = local
         guard var obj = treesToPublish(
             server: &srv,
@@ -1009,12 +1025,11 @@ final class DashboardStreamCoordinator {
             serverPending: serverPending,
             localPending: localPending
         ) else { return nil }
+        let fromTrees = (obj["hostMetrics"] as? [String: [String: Any]]) ?? [:]
         var hm = bridgeMetrics
-        if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
-            for (k, v) in fromTrees { hm[k] = v }
-        }
+        for (k, v) in fromTrees { hm[k] = v }
         if !hm.isEmpty { obj["hostMetrics"] = hm }
-        return (obj, hm)
+        return (obj, hm, fromTrees)
     }
 
     private static func hasUrgentTreesPayload(_ obj: [String: Any]) -> Bool {
@@ -1096,25 +1111,40 @@ final class DashboardStreamCoordinator {
         app.refreshProjects()
 
         if asyncPublish {
-            let objBox = UncheckedBox(value: merged.obj)
-            streamParseQ.async { [weak self] in
-                let js = encodeJSONLiteral(objBox.value)
-                DispatchQueue.main.async {
-                    guard let self, gen == self.treesPublishGen else { return }
-                    if metricsGen != self.bridgeMetricsGen {
-                        var reconciled = objBox.value
-                        var hm = (reconciled["hostMetrics"] as? [String: [String: Any]]) ?? [:]
-                        for (k, v) in self.bridgeHostMetrics { hm[k] = v }
-                        if !hm.isEmpty { reconciled["hostMetrics"] = hm }
-                        self.applyPublishedTrees(obj: reconciled, js: encodeJSONLiteral(reconciled))
-                        return
-                    }
-                    self.applyPublishedTrees(obj: objBox.value, js: js)
-                }
-            }
+            encodeAndApplyPublishedTrees(obj: merged.obj, fromTrees: merged.fromTrees, gen: gen, metricsGen: metricsGen)
             return
         }
         applyPublishedTrees(obj: merged.obj, js: encodeJSONLiteral(merged.obj))
+    }
+
+    private func encodeAndApplyPublishedTrees(
+        obj: [String: Any],
+        fromTrees: [String: [String: Any]],
+        gen: UInt64,
+        metricsGen: UInt64
+    ) {
+        let objBox = UncheckedBox(value: obj)
+        let fromTreesBox = UncheckedBox(value: fromTrees)
+        streamParseQ.async { [weak self] in
+            let js = encodeJSONLiteral(objBox.value)
+            DispatchQueue.main.async {
+                guard let self, gen == self.treesPublishGen else { return }
+                if metricsGen != self.bridgeMetricsGen {
+                    var reconciled = objBox.value
+                    var hm = self.bridgeHostMetrics
+                    for (k, v) in fromTreesBox.value { hm[k] = v }
+                    reconciled["hostMetrics"] = hm.isEmpty ? nil : hm
+                    self.encodeAndApplyPublishedTrees(
+                        obj: reconciled,
+                        fromTrees: fromTreesBox.value,
+                        gen: gen,
+                        metricsGen: self.bridgeMetricsGen
+                    )
+                    return
+                }
+                self.applyPublishedTrees(obj: objBox.value, js: js)
+            }
+        }
     }
 
     private func applyPublishedTrees(obj: [String: Any], js: ValidatedJSON?) {

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import WebKit
 
 func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
     // 1. Linux parsing: first sample (load1 + mem + swap + disk, no cpu.pct yet) and second sample (cpu.pct delta)
@@ -338,29 +340,93 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         check("secondaryMetrics: probe failure after reading marks metrics stale and subsequent success clears stale",
               markedStale && clearedStale)
 
-        // Async publishTrees() race: metrics arriving between snapshot capture and async completion must not be overwritten by stale JSON
+        // Async publishTrees() race: reconciles fresher bridgeHostMetrics, preserves fresh primary fromTrees over frozen bridgeHostMetrics,
+        // and drops secondary error keys cleared by probeSecondaryHostMetrics mid-encode
         coord.asyncPublish = true
-        coord.serverTreesObj = ["trees": [[String: Any]](), "listOk": true]
+        let primaryKey = isLocalHost(host) ? "local" : host
+        coord.bridgeHostMetrics[primaryKey] = ["level": "ok", "reasons": [], "ts": 50, "mem": ["used_gb": 2.0, "total_gb": 16.0, "pct": 12.5, "level": "ok"]]
+        coord.serverTreesObj = [
+            "trees": [[String: Any]](),
+            "listOk": true,
+            "hostMetrics": ["level": "warn", "reasons": ["ram"], "ts": 150, "mem": ["used_gb": 13.0, "total_gb": 16.0, "pct": 81.25, "level": "warn"]],
+        ]
         coord.initialServerTreesDone = true
         coord.bridgeHostMetrics[secondaryName] = ["level": "ok", "reasons": [], "ts": 100, "mem": ["used_gb": 4.0, "total_gb": 16.0, "pct": 25.0, "level": "ok"]]
-        coord.publishTrees()  // dispatches async encode on streamParseQ with mem=25%
-        // Immediately deliver fresher secondary metrics before streamParseQ completes on main
+        let clearedHost = "gpu-err-retry"
+        coord.bridgeHostMetrics[clearedHost] = ["error": true, "ts": 99]
+        coord.publishTrees()  // dispatches async encode on streamParseQ with secondary=25% and clearedHost=error
+        // Mid-encode: deliver fresher metrics for secondaryName AND clear error for clearedHost
         coord.receiveBridgeHostMetrics(secondaryName, ["level": "critical", "reasons": ["ram"], "ts": 200, "mem": ["used_gb": 15.0, "total_gb": 16.0, "pct": 93.75, "level": "critical"]])
+        _ = coord.clearSecondaryHostError(clearedHost)
         let deadline = Date().addingTimeInterval(3.0)
         while coord.lastTreesJSON == nil && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
-        let publishedSnap = ((coord.lastTreesObj?["hostMetrics"] as? [String: [String: Any]])?[secondaryName]).flatMap { HostMetricsSnapshot(dict: $0) }
-        let jsonSnap: HostMetricsSnapshot? = coord.lastTreesJSON?.text.data(using: .utf8)
+        let treesHmMap = coord.lastTreesObj?["hostMetrics"] as? [String: [String: Any]]
+        let publishedSnap = treesHmMap?[secondaryName].flatMap { HostMetricsSnapshot(dict: $0) }
+        let primarySnap = treesHmMap?[primaryKey].flatMap { HostMetricsSnapshot(dict: $0) }
+        let jsonHm = coord.lastTreesJSON?.text.data(using: .utf8)
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            .flatMap { ($0["hostMetrics"] as? [String: [String: Any]])?[secondaryName] }
-            .flatMap { HostMetricsSnapshot(dict: $0) }
+            .flatMap { $0["hostMetrics"] as? [String: [String: Any]] }
+        let jsonSnap = jsonHm?[secondaryName].flatMap { HostMetricsSnapshot(dict: $0) }
+        let jsonPrimary = jsonHm?[primaryKey].flatMap { HostMetricsSnapshot(dict: $0) }
         coord.asyncPublish = false
-        check("secondaryMetrics: async publishTrees reconciles fresher bridgeHostMetrics instead of reverting to stale metrics",
+        check("secondaryMetrics: async publishTrees reconciles fresher bridgeHostMetrics, preserves fresh primary fromTrees, and drops cleared error keys",
               publishedSnap?.level == .critical && publishedSnap?.mem?.pct == 93.75
-              && jsonSnap?.level == .critical && jsonSnap?.mem?.pct == 93.75)
+              && jsonSnap?.level == .critical && jsonSnap?.mem?.pct == 93.75
+              && primarySnap?.mem?.pct == 81.25 && jsonPrimary?.mem?.pct == 81.25
+              && treesHmMap?[clearedHost] == nil && jsonHm?[clearedHost] == nil)
+
+        // Ready-bridge exclusion: askBridgeMetrics skips scriptless probing for secondary hosts served by a ready TermBridge
+        let readyHost = host == "gpu-ready" ? "gpu-ready2" : "gpu-ready"
+        testApp.ptyWs["0:2"] = "@" + readyHost
+        testApp.ptys["0:2"] = Pty()
+        testApp.termBridge.registerReadyBridgeForTesting(host: readyHost, onSend: { _ in })
+        let callsBeforeReady = exec.hosts.count
+        coord.askBridgeMetrics()
+        let probedDuringReady = Array(exec.hosts.dropFirst(callsBeforeReady))
+        check("secondaryMetrics: askBridgeMetrics skips scriptless probe for secondary host with a ready TermBridge",
+              probedDuringReady == [secondaryName] && !probedDuringReady.contains(readyHost))
+        testApp.ptys.removeValue(forKey: "0:2")
+        testApp.ptyWs.removeValue(forKey: "0:2")
+
+        // probeSecondaryHostMetrics clearing an error forces an immediate probe even inside minInterval; markSecondaryHostStale sets stale: true
+        var testClock = Date(timeIntervalSince1970: 8000)
+        coord.secondaryMetrics.now = { testClock }
+        coord.secondaryMetrics.minInterval = 30
+        coord.bridgeHostMetrics.removeValue(forKey: secondaryName)
+        exec.exitCode = 255
+        coord.probeSecondaryHostMetrics(secondaryName, force: true)  // fails -> records error: true, lastProbedAt = 8000
+        let errAfterFail = (coord.bridgeHostMetrics[secondaryName]?["error"] as? Bool) == true
+        testClock = Date(timeIntervalSince1970: 8002)  // +2s < 30s minInterval
+        exec.exitCode = 0
+        let callsBeforeErrClear = exec.hosts.count
+        coord.probeSecondaryHostMetrics(secondaryName)  // default force: false, but clearing error must still force probe immediately
+        let clearedAndProbed = exec.hosts.count == callsBeforeErrClear + 1
+            && coord.bridgeHostMetrics[secondaryName]?["error"] == nil
+            && HostMetricsSnapshot(dict: coord.bridgeHostMetrics[secondaryName] ?? [:]) != nil
+        coord.markSecondaryHostStale(secondaryName)
+        let markedStaleDirect = (coord.bridgeHostMetrics[secondaryName]?["stale"] as? Bool) == true
+        check("secondaryMetrics: probeSecondaryHostMetrics forces probe when clearing error inside minInterval and markSecondaryHostStale sets stale",
+              errAfterFail && clearedAndProbed && markedStaleDirect)
+
+        // TerminalBridge .probeMetrics dispatch: rejects closed, local, and primary hosts; forces probe for active secondary host inside minInterval
+        let web = WKWebView()
+        let win = NSWindow(); win.isReleasedWhenClosed = false; win.contentView = web; testApp.termWins[0] = win
+        let callsBeforeDispatch = exec.hosts.count
+        testApp.termMessage(["cmd": "probeMetrics", "host": "never-opened"], from: web)
+        testApp.termMessage(["cmd": "probeMetrics", "host": "local"], from: web)
+        testApp.termMessage(["cmd": "probeMetrics", "host": primaryKey], from: web)
+        let rejectedUnopened = exec.hosts.count == callsBeforeDispatch
+        testClock = Date(timeIntervalSince1970: 8004)  // still inside 30s minInterval
+        testApp.termMessage(["cmd": "probeMetrics", "host": secondaryName], from: web)
+        let acceptedOpen = exec.hosts.count == callsBeforeDispatch + 1 && exec.hosts.last == secondaryName
+            && coord.bridgeHostMetrics[secondaryName]?["stale"] == nil
+        check("secondaryMetrics: TerminalBridge .probeMetrics authorizes only open secondary hosts and forces probe inside minInterval",
+              rejectedUnopened && acceptedOpen)
 
         // Closing the pane stops further polling for that secondary host
+        coord.secondaryMetrics.minInterval = 0
         let callsBeforeClose = exec.hosts.count
         testApp.ptys.removeValue(forKey: "0:1")
         testApp.ptyWs.removeValue(forKey: "0:1")

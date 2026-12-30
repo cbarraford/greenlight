@@ -2763,6 +2763,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             via = muxSlot != nil ? "mux" : (isRemote ? "direct" : "local")
         }
         let fallback = (isRemote && !allowMux) || (!isRemote && !allowDirectTmux)
+        if isRemote && !sameHost(at.host, host) {
+            self.dashStream.clearSecondaryHostError(at.host)
+        }
         let p = Pty()
         let t0 = Date()
         let gate = directBin != nil ? DirectTmuxGate() : nil
@@ -2819,6 +2822,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
+            if code == 255 && isRemote && !sameHost(at.host, host)
+                && !self.openSecondaryHosts().contains(where: { sameHost($0, at.host) }) {
+                self.dashStream.markSecondaryHostStale(at.host)
+            }
             web?.terminalJS.exited(tid: tid, code: Int(code))
         }
         if let muxSlot {

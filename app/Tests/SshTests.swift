@@ -391,7 +391,7 @@ func sshTest() -> Never {
 
         // Real SSH mux fallback followed by a hung fallback process: terminateHungProbes() must kill the live fallback and emit onProbeError without stale metrics (#1307)
         let machineDir = (log as NSString).deletingLastPathComponent
-        let listenerPid = Int32((try? String(contentsOfFile: "\(machineDir)/sshd.pid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? "") ?? 0
+        let listenerPid = Int32((try? String(contentsOfFile: "\(machineDir)/pid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? "") ?? 0
         defer { if listenerPid > 0 { kill(listenerPid, SIGCONT) } }
         final class TrackingSSHExec: RemoteExecutor {
             let inner = SSHExecutor()
@@ -441,8 +441,8 @@ func sshTest() -> Never {
             if listenerPid > 0 { kill(listenerPid, SIGCONT) }
             spin(0.3, until: { false })
             check("secondaryMetrics: hung mux fallback over real SSH is killed by terminateHungProbes() and emits onProbeError without delivering metrics (#1307)",
-                  wasRunning && killed && !fallbackProc.isRunning && lateFallbackMetrics == 0 && hungErrors == [host],
-                  "wasRunning=\(wasRunning) killed=\(killed) running=\(fallbackProc.isRunning) late=\(lateFallbackMetrics) errors=\(hungErrors)")
+                  listenerPid > 0 && wasRunning && killed && !fallbackProc.isRunning && lateFallbackMetrics == 0 && hungErrors == [host],
+                  "listenerPid=\(listenerPid) wasRunning=\(wasRunning) killed=\(killed) running=\(fallbackProc.isRunning) late=\(lateFallbackMetrics) errors=\(hungErrors)")
         } else {
             if listenerPid > 0 { kill(listenerPid, SIGCONT) }
             hungPoller.stopAll()
