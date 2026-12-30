@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -272,19 +273,62 @@ def test_bins_python_prefers_stable_matching_symlink_and_config_override(gl_home
     old_py = old_bin / "python3"
     old_py.write_text("#!/bin/sh\n")
     old_py.chmod(0o755)
+    alt_py = old_bin / "python3-custom"
+    alt_py.write_text("#!/bin/sh\n")
+    alt_py.chmod(0o755)
+    nonexec_py = old_bin / "python3-noexec"
+    nonexec_py.write_text("#!/bin/sh\n")
+    nonexec_py.chmod(0o644)
 
     monkeypatch.setattr(bins.sys, "executable", str(cellar))
-    monkeypatch.setattr(bins, "_dirs", lambda: [str(brew_bin)])
-    # Bare PATH with a different python3 still resolves the stable symlink matching sys.executable.
+    # A non-matching dir before a matching dir skips the mismatch and resolves the stable symlink.
+    monkeypatch.setattr(bins, "_dirs", lambda: [str(old_bin), str(brew_bin)])
     monkeypatch.setenv("PATH", str(old_bin))
     assert bins.python() == str(stable)
     # PATH containing the matching symlink returns it directly.
     monkeypatch.setenv("PATH", f"{brew_bin}{os.pathsep}{old_bin}")
     assert bins.python() == str(stable)
-    # Unmatched sys.executable (e.g. uv) falls back to sys.executable itself.
-    monkeypatch.setattr(bins, "_dirs", list)
+    # Non-matching _dirs entry and relative _dirs entry are ignored, falling back to sys.executable.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bins, "_dirs", lambda: [str(old_bin), "brew"])
     monkeypatch.setenv("PATH", str(old_bin))
     assert bins.python() == str(cellar)
-    # Explicit config.json bins.python3 override wins.
+    # Explicit config.json bins.python3 absolute override wins.
     (gl_home / "config.json").write_text(json.dumps({"bins": {"python3": str(old_py)}}))
     assert bins.python() == str(old_py)
+    # Bare-name bins.python3 override resolves through PATH/_lookup.
+    (gl_home / "config.json").write_text(json.dumps({"bins": {"python3": "python3-custom"}}))
+    assert bins.python() == str(alt_py)
+    # Non-executable or missing bins.python3 override is ignored and falls through to sys.executable.
+    for bad in (str(nonexec_py), str(tmp_path / "missing-py"), "missing-py-name"):
+        (gl_home / "config.json").write_text(json.dumps({"bins": {"python3": bad}}))
+        assert bins.python() == str(cellar), bad
+    # Missing or non-executable sys.executable falls back to _lookup("python3"), or None if absent.
+    (gl_home / "config.json").write_text(json.dumps({}))
+    monkeypatch.setattr(bins.sys, "executable", "")
+    monkeypatch.setattr(bins, "_dirs", list)
+    monkeypatch.setenv("PATH", str(old_bin))
+    assert bins.python() == str(old_py)
+    monkeypatch.setattr(bins.sys, "executable", str(nonexec_py))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    assert bins.python() is None
+
+
+def test_bins_python_script_cmd_handles_missing_and_directory_python_and_missing_script(tmp_path, monkeypatch):
+    script = tmp_path / "probe.py"
+    script.write_text("import sys; print('|'.join(sys.argv[1:])); sys.exit(2)\n")
+    py_dir = tmp_path / "bin"
+    py_dir.mkdir()
+    (py_dir / "python3").symlink_to(sys.executable)
+    env = {"PATH": f"{py_dir}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path)}
+
+    for saved_py in (sys.executable, "/nonexistent/greenlight-python3", str(tmp_path), None):
+        monkeypatch.setattr(bins, "python", lambda p=saved_py: p)
+        cmd = bins.python_script_cmd(str(script), "--flag", "val with spaces")
+        res = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env=env, check=False)
+        assert res.returncode == 2 and res.stdout == "--flag|val with spaces\n", (saved_py, res.returncode, res.stdout, res.stderr)
+
+    # Missing script skips silently (exit 0).
+    cmd_missing = bins.python_script_cmd(str(tmp_path / "gone.py"), "--flag")
+    res_missing = subprocess.run(["/bin/sh", "-c", cmd_missing], capture_output=True, text=True, env=env, check=False)
+    assert res_missing.returncode == 0 and res_missing.stdout == "", (res_missing.returncode, res_missing.stderr)

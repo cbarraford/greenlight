@@ -96,7 +96,8 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     flags = harness.ask_hook("claude")
     assert flags[0] == "--settings" and harness.ask_hook("codex") == [] and harness.ask_hook("agy") == []
     cmd = json.loads(flags[1])["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert cmd.endswith("agent_hook.py --claude-stop-ask || true") and Path(shlex.split(cmd)[1]).is_file(), cmd
+    stop_script = next(w for w in shlex.split(cmd) if w.endswith("agent_hook.py"))
+    assert "--claude-stop-ask" in cmd and cmd.endswith(" || true") and Path(stop_script).is_file(), cmd
     hooks = json.loads(flags[1])["hooks"]
     assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
     assert hooks["PreToolUse"][1]["matcher"] == "^Bash$"
@@ -1245,55 +1246,65 @@ def test_claude_rm_guard_fails_open_when_script_deleted(harness_env, tmp_path, m
 
 
 def test_claude_hooks_work_with_minimal_system_path_and_fallback(harness_env, tmp_path, monkeypatch):
-    """Both headless and interactive Claude hooks enforce exit-2 rm denials and work under `env -i PATH=/usr/bin:/bin`."""
+    """Headless and interactive Claude hooks (guard, stop-ask, relay) work under minimal PATH and missing/directory saved Python."""
     import tempfile
 
     import hook_relay
 
-    bare_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-    for saved_py in (None, "/nonexistent/greenlight-python3"):
-        with monkeypatch.context() as mp:
-            if saved_py is not None:
-                mp.setattr(harness.bins, "python", lambda p=saved_py: p)
-            harness._hook_settings.cache_clear()
-            try:
-                headless_cmd, _ = harness.argv("claude", "hi")
-                headless_s = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
-                interactive_s = json.loads(harness.ask_hook("claude")[1])
-            finally:
-                harness._hook_settings.cache_clear()
-        for settings in (headless_s, interactive_s):
-            bash_hook = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")["hooks"][0]["command"]
-            denied = subprocess.run(
-                ["/bin/sh", "-c", bash_hook],
-                input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $FOO/bar"}}),
-                capture_output=True, text=True, env=bare_env, check=False,
-            )
-            assert denied.returncode == 2 and "Blocked:" in denied.stderr, (saved_py, denied.returncode, denied.stderr)
+    sys_py_ok = (
+        os.path.isfile("/usr/bin/python3") and os.access("/usr/bin/python3", os.X_OK)
+        and subprocess.run(["/usr/bin/python3", "-c", "pass"], capture_output=True, check=False).returncode == 0
+    )
+    if sys_py_ok:
+        minimal_path = "/usr/bin:/bin"
+    else:
+        fallback_bin = tmp_path / "sysbin"
+        fallback_bin.mkdir()
+        (fallback_bin / "python3").symlink_to(sys.executable)
+        minimal_path = f"{fallback_bin}{os.pathsep}/usr/bin:/bin"
 
-    harness._hook_settings.cache_clear()
+    bare_env = {"PATH": minimal_path, "HOME": str(tmp_path)}
     with tempfile.TemporaryDirectory(prefix="gl-har39-", dir="/tmp") as home:
         monkeypatch.setenv("GREENLIGHT_HOME", home)
         Path(home, "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
-        interactive_s = json.loads(harness.ask_hook("claude")[1])
-        stop_cmd = interactive_s["hooks"]["Stop"][0]["hooks"][0]["command"]
-        stop_res = subprocess.run(
-            ["/bin/sh", "-c", stop_cmd],
-            input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
-            capture_output=True, text=True, env={**bare_env, "GREENLIGHT_HOME": home}, check=False,
-        )
-        assert stop_res.returncode == 0 and json.loads(stop_res.stdout)["decision"] == "block", (stop_res.stdout, stop_res.stderr)
+        for saved_py in (None, "/nonexistent/greenlight-python3", str(tmp_path)):
+            with monkeypatch.context() as mp:
+                if saved_py is not None:
+                    mp.setattr(harness.bins, "python", lambda p=saved_py: p)
+                harness._hook_settings.cache_clear()
+                try:
+                    headless_cmd, _ = harness.argv("claude", "hi")
+                    headless_s = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
+                    interactive_s = json.loads(harness.ask_hook("claude")[1])
+                finally:
+                    harness._hook_settings.cache_clear()
+            for settings in (headless_s, interactive_s):
+                bash_hook = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")["hooks"][0]["command"]
+                denied = subprocess.run(
+                    ["/bin/sh", "-c", bash_hook],
+                    input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $FOO/bar"}}),
+                    capture_output=True, text=True, env=bare_env, check=False,
+                )
+                assert denied.returncode == 2 and "Blocked:" in denied.stderr, (saved_py, denied.returncode, denied.stderr)
 
-        relay_cmd = interactive_s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-        sock = hook_relay.listen()
-        assert sock is not None
-        try:
-            relay_env = {**bare_env, "GREENLIGHT_HOME": home, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"}
-            relay_res = subprocess.run(["/bin/sh", "-c", relay_cmd], input="", capture_output=True, text=True, env=relay_env, check=False)
-            assert relay_res.returncode == 0 and relay_res.stdout == "{}\n", (relay_res.returncode, relay_res.stderr)
-            assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
-        finally:
-            hook_relay.close(sock)
+            stop_cmd = interactive_s["hooks"]["Stop"][0]["hooks"][0]["command"]
+            stop_res = subprocess.run(
+                ["/bin/sh", "-c", stop_cmd],
+                input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
+                capture_output=True, text=True, env={**bare_env, "GREENLIGHT_HOME": home}, check=False,
+            )
+            assert stop_res.returncode == 0 and json.loads(stop_res.stdout)["decision"] == "block", (saved_py, stop_res.stdout, stop_res.stderr)
+
+            relay_cmd = interactive_s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            sock = hook_relay.listen()
+            assert sock is not None
+            try:
+                relay_env = {**bare_env, "GREENLIGHT_HOME": home, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"}
+                relay_res = subprocess.run(["/bin/sh", "-c", relay_cmd], input="", capture_output=True, text=True, env=relay_env, check=False)
+                assert relay_res.returncode == 0 and relay_res.stdout == "{}\n", (saved_py, relay_res.returncode, relay_res.stderr)
+                assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+            finally:
+                hook_relay.close(sock)
 
 
 def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):

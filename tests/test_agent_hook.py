@@ -1151,14 +1151,14 @@ def test_rm_guard_direct_import_and_tee_passthrough(tmp_path):
 
 
 def test_hook_modules_stay_python39_compatible():
-    """Hook-path modules run under bare macOS `/usr/bin/python3` (3.9.6): forbid runtime 3.10+ constructs."""
+    """Hook-path modules run under bare macOS `/usr/bin/python3` (3.9.6): forbid 3.10+ grammar and runtime constructs."""
     import ast
     from pathlib import Path
 
     scripts_dir = Path(agent_hook.__file__).resolve().parent
     for name in ("agent_hook.py", "rm_guard.py", "hook_relay.py", "diag.py", "bins.py"):
         src = (scripts_dir / name).read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=name)
+        tree = ast.parse(src, filename=name, feature_version=(3, 9))
         has_future_ann = any(
             isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
             for n in tree.body
@@ -1168,16 +1168,46 @@ def test_hook_modules_stay_python39_compatible():
                 if node.func.id == "zip":
                     assert not any(kw.arg == "strict" for kw in node.keywords), f"{name}:{node.lineno}: zip(strict=...) requires 3.10+"
                 if node.func.id in ("isinstance", "issubclass") and len(node.args) >= 2:
-                    assert not (isinstance(node.args[1], ast.BinOp) and isinstance(node.args[1].op, ast.BitOr)), (
+                    assert not any(isinstance(s, ast.BinOp) and isinstance(s.op, ast.BitOr) for s in ast.walk(node.args[1])), (
                         f"{name}:{node.lineno}: {node.func.id}(..., A | B) requires 3.10+"
                     )
-            if not has_future_ann and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                anns = [node.returns, *(a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs))]
+            if not has_future_ann:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                    if node.args.vararg is not None:
+                        args.append(node.args.vararg)
+                    if node.args.kwarg is not None:
+                        args.append(node.args.kwarg)
+                    anns = [node.returns, *(a.annotation for a in args)]
+                elif isinstance(node, ast.Module | ast.ClassDef):
+                    anns = [stmt.annotation for stmt in node.body if isinstance(stmt, ast.AnnAssign)]
+                else:
+                    anns = []
                 for ann in anns:
                     if ann is not None:
                         assert not any(isinstance(s, ast.BinOp) and isinstance(s.op, ast.BitOr) for s in ast.walk(ann)), (
                             f"{name}:{ann.lineno}: runtime X | Y annotation requires 3.10+ or future annotations"
                         )
+
+
+def test_full_send_reason_degrades_cleanly_on_python_version_system_exit(tmp_path, monkeypatch):
+    """`_full_send_reason` catches SystemExit from `_gl`'s Python 3.12 guard so `--claude-stop-ask` degrades to ASK_REASON."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "fullsend":
+            raise SystemExit("greenlight requires Python 3.12+")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "fullsend", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert agent_hook._full_send_reason(str(tmp_path)) == ""
+    assert agent_hook.handle_claude_stop_ask({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}) == {
+        "decision": "block",
+        "reason": agent_hook.ASK_REASON,
+    }
 
 
 def test_agent_hook_works_under_system_python3(tmp_path, monkeypatch):

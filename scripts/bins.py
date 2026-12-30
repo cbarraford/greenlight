@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -104,6 +105,10 @@ def _lookup(name):
     return shutil.which(name) or next((p for d in _dirs() if is_executable(p := os.path.join(d, name))), None)
 
 
+def _abs_executable(p):
+    return bool(p) and os.path.isabs(p) and is_executable(p)
+
+
 def python():
     """An absolute path to a stable Python matching this runtime, or None.
 
@@ -113,21 +118,31 @@ def python():
     ov = configured("python3")
     if ov:
         p = ov if os.sep in ov else _lookup(ov)
-        if p and os.path.isabs(p) and is_executable(p):
+        if _abs_executable(p):
             return p
     exe = sys.executable or ""
-    if not exe or not os.path.isabs(exe) or not is_executable(exe):
+    if not _abs_executable(exe):
         p = _lookup("python3")
-        return p if p and os.path.isabs(p) and is_executable(p) else None
+        return p if _abs_executable(p) else None
     exe_real = os.path.realpath(exe)
-    which_py = shutil.which("python3")
-    if which_py and os.path.isabs(which_py) and is_executable(which_py) and os.path.realpath(which_py) == exe_real:
-        return which_py
-    for d in _dirs():
-        cand = os.path.join(d, "python3")
-        if is_executable(cand) and os.path.realpath(cand) == exe_real:
+    candidates = (shutil.which("python3"), *(os.path.join(d, "python3") for d in _dirs()))
+    for cand in candidates:
+        if cand and _abs_executable(cand) and os.path.realpath(cand) == exe_real:
             return cand
     return exe
+
+
+def python_script_cmd(script: str, *args: str) -> str:
+    """Shell command running `script` with Greenlight's resolved Python, falling back to `python3` on PATH.
+
+    Skips silently if `script` is gone; preserves the script's exit code via `exec`.
+    """
+    py = str(python() or "")
+    return shlex.join([
+        "sh", "-c",
+        's=$1; p=$2; shift 2; if [ -f "$s" ]; then py=python3; if [ -f "$p" ] && [ -x "$p" ]; then py="$p"; fi; exec "$py" "$s" "$@"; fi',
+        "_", script, py, *args,
+    ])
 
 
 def ensure_path(environ=None):
