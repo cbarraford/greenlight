@@ -13409,13 +13409,17 @@ test("List view: closePage restores prior scrollTop within 2px and focuses click
   const p = await boot(page.context().browser(), {view: "list"});
   try {
     await p.setViewportSize({width: 1200, height: 828});
-    const pucks = Array.from({length: 44}, (_, i) => ({
-      ...puck(`ws-${i}`, `Goal for workspace ${i}`, "idle"),
-      state: i < 4 ? "needs" : "queued",
-      step: "mr_open",
-      why: `Waiting on step ${i}`,
-    }));
-    await p.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks});
+    const longGoal = Array.from({length: 60}, (_, j) => `Line ${j + 1}: keep workspace page tall enough to scroll internally.`).join("\n");
+    const makePucks = (promote = null) => Array.from({length: 44}, (_, i) => {
+      const name = `ws-${i}`;
+      return {
+        ...puck(name, i === 0 ? longGoal : `Goal for workspace ${i}`, "idle"),
+        state: i < 4 || name === promote ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks: makePucks()});
     const scrolled = await p.evaluate(() => {
       const m = document.getElementById("main");
       m.scrollTop = 1200;
@@ -13454,10 +13458,36 @@ test("List view: closePage restores prior scrollTop within 2px and focuses click
     assert.ok(Math.abs(after.rowTop - scrolled.rowTop) <= 2, `clicked row must stay at y=${scrolled.rowTop}, jumped to ${after.rowTop}`);
     assert.equal(after.focused, scrolled.name, "focus returns to the clicked row");
 
-    // Also verify closing from a page scrolled internally returns to the prior List scrollTop (0 here).
-    await p.evaluate(() => { document.getElementById("main").scrollTop = 0 });
+    // Calling closePage() when no page is open must be a no-op and keep List scrollTop intact.
+    await p.evaluate(() => window.mc.paletteAction("closePage"));
+    assert.ok(Math.abs((await p.evaluate(() => document.getElementById("main").scrollTop)) - 1200) <= 2, "no-op closePage must not reset List scrollTop");
+
+    // If a rescan moves the open workspace out of the saved viewport (Queued -> Needs you), closing scrolls it into view.
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    await p.evaluate(s => mc.update(s), {ts: 20, scanned: 20, pucks: makePucks(scrolled.name)});
+    await p.keyboard.press("Escape");
+    const moved = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const mr = m.getBoundingClientRect();
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      const rr = row?.getBoundingClientRect();
+      return {
+        focused: document.activeElement?.dataset?.name || null,
+        inView: !!(rr && rr.top >= mr.top - 1 && rr.bottom <= mr.bottom + 1),
+      };
+    }, scrolled.name);
+    assert.equal(moved.focused, scrolled.name, "focus returns to the moved row");
+    assert.equal(moved.inView, true, "moved row must be scrolled into view on closePage instead of staying focused off-screen");
+
+    // Also verify closing from a genuinely overflowing page scrolled internally returns to prior List scrollTop=0.
+    await p.evaluate(s => { mc.update(s); document.getElementById("main").scrollTop = 0 }, {ts: 30, scanned: 30, pucks: makePucks()});
     await p.click(`article.lrow[data-name="ws-0"]`);
-    await p.evaluate(() => { document.getElementById("main").scrollTop = 180 });
+    const pageScrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 180;
+      return {scrollTop: m.scrollTop, scrollHeight: m.scrollHeight, clientHeight: m.clientHeight};
+    });
+    assert.ok(pageScrolled.scrollTop >= 150, `ws-0 page must actually scroll before Escape (got ${pageScrolled.scrollTop}, h=${pageScrolled.scrollHeight}/${pageScrolled.clientHeight})`);
     await p.keyboard.press("Escape");
     assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 0, "closing page resets to prior top=0, not page scroll");
     assert.deepEqual(p._errs, []);
@@ -13466,15 +13496,22 @@ test("List view: closePage restores prior scrollTop within 2px and focuses click
 
 test("Workspace page: rescan landing with unchanged puck clears footer indicator without replacing #main DOM or detaching textarea", async page => {
   const now = Math.floor(Date.now() / 1000);
-  const baseSnap = (ts, scanned, extra = {}) => ({
-    ts, scanned,
+  const mrA = {iid: 10, ref: "#10", forge: "github", title: "Alpha PR", state: "opened", draft: true};
+  const mrB = {iid: 11, ref: "#11", forge: "github", title: "Beta PR", state: "opened", draft: true};
+  const baseSnap = (ts, scanned, extra = {}, snapExtra = {}) => ({
+    ts, scanned, ...snapExtra,
     pucks: [
-      {...puck("plan-a", "Alpha", "idle"), state: "queued", step: "mr_open", why: "Ready to open MR", ...extra},
-      puck("plan-b", "Beta", "working"),
+      {...puck("plan-a", "Alpha", "idle"), state: "queued", step: "mr_open", why: "Ready to open MR", mr: mrA, moves: [{kind: "ready"}], ...extra},
+      {...puck("plan-b", "Beta", "idle"), state: "needs", step: "ready", why: "Ready to mark", mr: mrB, moves: [{kind: "ready"}]},
     ],
   });
   await page.evaluate(s => mc.update(s), baseSnap(now - 60, now - 60));
+
+  // Open plan-a, click the real #rescan-btn while on the page, then focus & edit Goal while Refreshing… is active.
   await page.click(".cell[data-name='plan-a']");
+  await page.click("#rescan-btn");
+  assert.match(await page.textContent("#foot .scan"), /Refreshing/);
+  assert.equal(await page.$eval("#rescan-btn", b => b.disabled), true);
   await page.click("#wp-goal");
   await page.fill("#wp-goaltext", "my unsaved draft");
   await page.evaluate(() => {
@@ -13486,12 +13523,7 @@ test("Workspace page: rescan landing with unchanged puck clears footer indicator
     window.__interactive = [...document.querySelectorAll("#main button, #main textarea, #main input, #main a[href]")];
   });
 
-  // Trigger rescan via paletteAction (as command palette does) and confirm footer shows Refreshing…
-  await page.evaluate(() => window.mc.paletteAction("rescan"));
-  assert.match(await page.textContent("#foot .scan"), /Refreshing/);
-  assert.equal(await page.$eval("#rescan-btn", b => b.disabled), true);
-
-  // Rescan lands with bumped ts/scanned and identical workspace payload -> must NOT tear down #main.
+  // Rescan lands with bumped ts/scanned and identical plan-a -> must NOT tear down #main.
   await page.evaluate(s => mc.update(s), baseSnap(now, now));
   const afterRescan = await page.evaluate(() => {
     const tx = document.getElementById("wp-goaltext");
@@ -13528,8 +13560,63 @@ test("Workspace page: rescan landing with unchanged puck clears footer indicator
   assert.equal(await page.$("#foot .scanerr"), null, "good scan clears rescanErr in footer");
   assert.equal(await page.evaluate(() => document.querySelector("#main > .wp") === window.__wpNode), true, "clearing rescanErr must not tear down #main");
 
-  // When the open workspace DOES change on rescan, #main re-renders with the updated facts.
-  await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {why: "Needs rebase on main"}));
+  // Another workspace's ui.acting settling while plan-a is open and unchanged must NOT tear down plan-a's page DOM.
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-b']");
+  await page.click("#wp-ready");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-b", ref: "#11"}));
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-a']");
+  await page.fill("#wp-goaltext", "other acting draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(0, 5);
+    window.__wpNode2 = document.querySelector("#main > .wp");
+    window.__txNode2 = tx;
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {}, {scan_started: now + 10}));
+  const afterOtherAct = await page.evaluate(() => ({
+    actingLeft: Object.keys(ui.acting).length,
+    sameWp: document.querySelector("#main > .wp") === window.__wpNode2,
+    sameTx: document.getElementById("wp-goaltext") === window.__txNode2,
+    txActive: document.activeElement === window.__txNode2,
+  }));
+  assert.equal(afterOtherAct.actingLeft, 0, "other workspace's ui.acting must settle");
+  assert.equal(afterOtherAct.sameWp, true, "other workspace settling must not tear down open #main > .wp");
+  assert.equal(afterOtherAct.sameTx, true, "other workspace settling must not detach Goal textarea");
+  assert.equal(afterOtherAct.txActive, true, "other workspace settling must keep Goal textarea focus");
+
+  // 1) Open workspace's OWN ui.acting settling with unchanged puck JSON must re-render to re-enable #wp-ready.
+  await page.click("#wp-ready");
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), true, "clicking #wp-ready disables it while acting");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-a", ref: "#10"}));
+  await page.evaluate(s => mc.update(s), baseSnap(now + 20, now + 20, {}, {scan_started: now + 20}));
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), false, "settling open workspace's own ui.acting must re-render #wp-ready");
+
+  // 2) Open workspace's OWN optimistic ui.parking cleared by rescan with unchanged puck JSON must re-render #wp-park.
+  await page.click("#wp-park");
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "true", "optimistic park toggles #wp-park on");
+  await page.click("#rescan-btn");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 30, now + 30));
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "false", "dropped optimistic park on rescan must re-render #wp-park");
+
+  // 3) Cross-host twin flipping full_send while open page's puck JSON stays identical must re-render #wp-fullsend.
+  const twinSnap = (ts, scanned, localFs) => ({
+    ts, scanned,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), path: "/local/plan-a", _runHost: "", full_send: localFs},
+      {...puck("plan-a", "Alpha", "idle"), path: "/devbox/plan-a", _runHost: "devbox", full_send: false},
+    ],
+  });
+  await page.evaluate(s => { closePage(); mc.update(s); openPage("plan-a", {host: "devbox", path: "/devbox/plan-a"}) }, twinSnap(now + 40, now + 40, false));
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "twin Full send starts off");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 45, now + 45, true));
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "twin flipping full_send with unchanged page puck must re-render #wp-fullsend");
+
+  // When the open workspace itself DOES change on rescan, #main re-renders with the updated facts.
+  await page.evaluate(s => { closePage(); mc.update(s); openPage("plan-a") }, baseSnap(now + 50, now + 50));
+  await page.evaluate(s => mc.update(s), baseSnap(now + 55, now + 55, {why: "Needs rebase on main"}));
   assert.match(await page.textContent("#main"), /Needs rebase on main/, "changed open workspace must still re-render");
 });
 

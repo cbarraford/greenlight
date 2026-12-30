@@ -2766,6 +2766,13 @@ function sharedLead(names){  // how many leading words every name shares (0 for 
 
 /* honeycomb: urgent in the middle, filling an ellipse stretched to the pane; past R=40 it fills the width and scrolls */
 const HONEY_CACHE = new Map();
+function honeyPick(cells, n, R){
+  const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
+  const x0 = minX - R, y0 = minY - R;
+  return {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+}
 function honeyTry(n, W, H, R, maxA){
   const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
   const cols = Math.max(1, Math.floor((W - 32) / cw - .5)), rows = Math.ceil(n * 1.3 / cols) + 2;
@@ -2779,16 +2786,12 @@ function honeyTry(n, W, H, R, maxA){
         cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
       }
     }
-    const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
-    const x0 = minX - R, y0 = minY - R;
-    const out = {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+    const out = honeyPick(cells, n, R);
     if (out.h + 16 <= H && out.w + 32 <= W) return {fit: true, out};
     if (a * 1.5 > maxA) return {fit: false, out};
   }
 }
-function honeyPack(n, W, R, maxA){
+function honeyPack(n, W, R, maxA){  // width-constrained fallback at minR: wraps vertically inside W - 32
   const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
   const halfW = Math.max(0, (W - 32 - 2 * R) / 2), safeW = Math.max(0, halfW - 1e-6);
   const evenCols = Math.floor(safeW / cw) * 2 + 1;
@@ -2802,11 +2805,7 @@ function honeyPack(n, W, R, maxA){
       if (Math.abs(x) <= halfW) cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
     }
   }
-  const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
-  const x0 = minX - R, y0 = minY - R;
-  return {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+  return honeyPick(cells, n, R);
 }
 function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may stretch sideways
   const ck = `${n}|${Math.round(W)}|${Math.round(H)}|${minR}|${maxA}`;
@@ -9197,7 +9196,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name, top = ui.page?.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); if (main) main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back, !top) }  // Esc from a page opened off the ring: restore scroll and put the ring back
+function closePage(){ if (!ui.page) return; const back = ui.page.back, name = ui.page.name, top = ui.page.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: restore scroll and put the ring back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
