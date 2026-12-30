@@ -101,7 +101,7 @@ def _gl_live_node(
         },
         "approvalsRequired": req,
         "approvalsLeft": left,
-        "approvedBy": {"nodes": [{"username": u} for u in (approved_by or ["bob"])]},
+        "approvedBy": {"pageInfo": {"hasNextPage": False}, "nodes": [{"username": u} for u in (approved_by or ["bob"])]},
     }
 
 
@@ -143,7 +143,7 @@ def test_gl_live_and_gl_renew_batches_running_and_expired_skips_fresh(tmp_path: 
                             _gl_live_node(2, pl_status="SUCCESS", dms="MERGEABLE", approved_by=["alice", "bob"], left=0),
                             _gl_live_node(4, pl_status="FAILED", dms="CI_MUST_PASS"),
                             _gl_live_node(5, notes=3),
-                            _gl_live_node(6, pl_status="SUCCESS", dms="MERGE_REQUEST_BLOCKED"),
+                            _gl_live_node(6, pl_status="SUCCESS", dms="BLOCKED_STATUS"),
                         ]
                     }
                 }
@@ -154,6 +154,8 @@ def test_gl_live_and_gl_renew_batches_running_and_expired_skips_fresh(tmp_path: 
         run=fake_run,
         forge_host=lambda p: "",
         forge_for_host=lambda h: "gitlab",
+        CONFIG={},
+        repo_main=lambda p: None,
         lifecycle_doc=lambda p: {"stages": [{"done": "ci_green"}]},
     )
     forge.gl_renew(cache2, listed, gl=gl_stub)
@@ -194,21 +196,72 @@ def test_gl_renew_fails_closed_for_check_stage_and_graphql_errors(tmp_path: Path
         run=lambda cmd, **_kw: json.dumps({"data": {"project": {"mergeRequests": {"nodes": [_gl_live_node(10)]}}}}),
         forge_host=lambda p: "",
         forge_for_host=lambda h: "gitlab",
+        CONFIG={},
+        repo_main=lambda p: None,
         lifecycle_doc=lambda p: {"stages": [{"done": "check=lint"}]},
     )
     forge.gl_renew(cache2, listed, gl=gl_checks)
     assert cache2.get("gitlab", "acme/app", 10, fp) is None
 
-    # GraphQL errors (e.g. GitLab CE missing EE field) fail closed without raising
-    cache3 = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
-    gl_err = types.SimpleNamespace(
-        run=lambda cmd, **_kw: json.dumps({"errors": [{"message": "Field approvalsLeft doesn't exist"}]}),
-        forge_host=lambda p: "",
-        forge_for_host=lambda h: "gitlab",
-        lifecycle_doc=lambda p: {"stages": [{"done": "ci_green"}]},
-    )
-    forge.gl_renew(cache3, listed, gl=gl_err)
-    assert cache3.get("gitlab", "acme/app", 10, fp) is None
+    # GraphQL errors (e.g. GitLab CE missing EE field) and malformed envelopes fail closed without raising
+    for bad_payload in (
+        {"errors": [{"message": "Field approvalsLeft doesn't exist"}]},
+        {"data": ["unexpected"]},
+        {"data": {"project": "not-a-dict"}},
+    ):
+        cache3 = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
+        gl_err = types.SimpleNamespace(
+            run=lambda cmd, _p=bad_payload, **_kw: json.dumps(_p),
+            forge_host=lambda p: "",
+            forge_for_host=lambda h: "gitlab",
+            CONFIG={},
+            repo_main=lambda p: None,
+            lifecycle_doc=lambda p: {"stages": [{"done": "ci_green"}]},
+        )
+        forge.gl_renew(cache3, listed, gl=gl_err)
+        assert cache3.get("gitlab", "acme/app", 10, fp) is None
+
+
+def test_gl_renew_strict_validation_and_blocked_status_preservation(tmp_path: Path):
+    """BLOCKED_STATUS preserves blockers on already-blocked MRs; unknown enums, missing fields, and truncated approvals fail closed."""
+    state = tmp_path / "state"
+    state.mkdir()
+    listed = {("acme/app", 1): _gl_listed(1, status="merge_request_blocked")}
+    fp = forge.mr_fingerprint(listed[("acme/app", 1)])
+    base_mr = _gl_full_mr(1, pl_status="running", dms="merge_request_blocked") | {
+        "_blocked_by": [99], "_blocked_by_refs": [["acme/app", 99]],
+    }
+    cache = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
+    cache.put("gitlab", "acme/app", 1, fp, base_mr)
+    cache.save(prune=True)
+
+    def run_renew(node):
+        c = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
+        stub = types.SimpleNamespace(
+            run=lambda cmd, **_kw: json.dumps({"data": {"project": {"mergeRequests": {"nodes": [node]}}}}),
+            forge_host=lambda p: "",
+            forge_for_host=lambda h: "gitlab",
+            CONFIG={},
+            repo_main=lambda p: None,
+            lifecycle_doc=lambda p: {"stages": [{"done": "ci_green"}]},
+        )
+        forge.gl_renew(c, listed, gl=stub)
+        return c.get("gitlab", "acme/app", 1, fp)
+
+    # Already-blocked MR renewed with GraphQL BLOCKED_STATUS preserves REST detailed_merge_status and _blocked_by!
+    ok = run_renew(_gl_live_node(1, pl_status="SUCCESS", dms="BLOCKED_STATUS"))
+    assert ok is not None and ok["detailed_merge_status"] == "merge_request_blocked" and ok["_blocked_by"] == [99]
+
+    # Unknown enum, missing headPipeline, truncated approvedBy, empty username, non-bool draft, invalid timestamps -> fail closed
+    for bad_node in (
+        _gl_live_node(1, dms="SOME_FUTURE_ENUM"),
+        {k: v for k, v in _gl_live_node(1).items() if k != "headPipeline"},
+        _gl_live_node(1) | {"approvedBy": {"pageInfo": {"hasNextPage": True}, "nodes": [{"username": "bob"}]}},
+        _gl_live_node(1) | {"approvedBy": {"pageInfo": {"hasNextPage": False}, "nodes": [{"username": ""}]}},
+        _gl_live_node(1) | {"draft": None},
+        _gl_live_node(1, updated_at="not-a-timestamp"),
+    ):
+        assert run_renew(bad_node) is None, bad_node
 
 
 def test_merged_gitlab_mr_cached_under_merged_fp(tmp_path: Path):
@@ -247,48 +300,108 @@ def test_gl_branch_mrs_batches_and_falls_back_on_truncation():
             }
         })
 
-    gl_stub = types.SimpleNamespace(run=fake_run, forge_host=lambda p: "git.corp.local", forge_for_host=lambda h: "gitlab")
+    gl_stub = types.SimpleNamespace(
+        run=fake_run, forge_host=lambda p: "git.corp.local", forge_for_host=lambda h: "gitlab",
+        CONFIG={}, repo_main=lambda p: None,
+    )
     got = forge.gl_branch_mrs("acme/app", ["feat-a", "feat-b", "feat-none"], gl=gl_stub)
     assert got == {"feat-a": 9, "feat-b": 12, "feat-none": None}
     assert len(calls) == 1 and calls[0][:4] == ["glab", "api", "--hostname", "git.corp.local"]
 
-    # Truncated response omits batch so caller falls back per-branch
-    gl_trunc = types.SimpleNamespace(
-        run=lambda cmd, **_kw: json.dumps({"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": True}, "nodes": []}}}}),
-        forge_host=lambda p: "",
-        forge_for_host=lambda h: "gitlab",
-    )
-    assert forge.gl_branch_mrs("acme/app", ["feat-a", "feat-b"], gl=gl_trunc) == {}
+    # Truncated response, missing pageInfo, malformed node, or bad envelope omit batch so caller falls back per-branch
+    for bad_payload in (
+        {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": True}, "nodes": []}}}},
+        {"data": {"project": {"mergeRequests": {"nodes": []}}}},
+        {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "bad", "sourceBranch": "feat-a"}]}}}},
+        {"data": ["bad"]},
+    ):
+        gl_bad = types.SimpleNamespace(
+            run=lambda cmd, _p=bad_payload, **_kw: json.dumps(_p),
+            forge_host=lambda p: "", forge_for_host=lambda h: "gitlab", CONFIG={}, repo_main=lambda p: None,
+        )
+        assert forge.gl_branch_mrs("acme/app", ["feat-a", "feat-b"], gl=gl_bad) == {}
 
 
-def test_rowscanner_closing_caches_gitlab_404_issues(gl_home, monkeypatch):
+def test_gl_host_flags_and_rowscanner_gitlab_branch_wiring(gl_home, monkeypatch):
+    """_gl_host_flags honors GITLAB_HOST, and RowScanner.look_up_branches/_by_branch_forge batch GitLab without colliding with GitHub."""
+    monkeypatch.setenv("GITLAB_HOST", "git.corp.local")
+    monkeypatch.setattr(greenlight, "CONFIG", {"forges": {"git.corp.local": "gitlab"}})
+    monkeypatch.setattr(greenlight, "repo_main", lambda p: "/repos/acme")
+    assert forge._gl_host_flags("acme/app", gl=greenlight) == ["--hostname", "gitlab.com"]
+    monkeypatch.delenv("GITLAB_HOST")
+
+    gl_batch_calls: list[tuple[str, set[str]]] = []
+    monkeypatch.setattr(greenlight, "gl_branch_mrs", lambda proj, brs: gl_batch_calls.append((proj, set(brs))) or {"b1": 11, "b2": None})
+    monkeypatch.setattr(greenlight, "gh_branch_prs", lambda proj, brs, head_repo="": {"b1": 99, "b2": 100})
+    monkeypatch.setattr(greenlight, "_local_head_sha", lambda r: "sha1")
+    monkeypatch.setattr(greenlight, "lookup_branch", lambda r: (r["branch"], True))
+    monkeypatch.setattr(greenlight, "gl", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected REST call")))
+
+    c = greenlight.MrCache(full_scan=True)
+    s = greenlight.RowScanner(({}, {}, {}, {}), c, {}, {}, {}, False)
+    rows = [
+        {"forge": "gitlab", "project": "acme/app", "branch": "b1", "linked_mr": None, "path": ""},
+        {"forge": "gitlab", "project": "acme/app", "branch": "b2", "linked_mr": None, "path": ""},
+        {"forge": "github", "project": "acme/app", "branch": "b1", "linked_mr": None, "path": ""},
+        {"forge": "github", "project": "acme/app", "branch": "b2", "linked_mr": None, "path": ""},
+    ]
+    s.look_up_branches(rows)
+    assert gl_batch_calls == [("acme/app", {"b1", "b2"})]
+    assert s._by_branch_forge(rows[0], "b1") == 11
+    assert s._by_branch_forge(rows[1], "b2") is None
+    assert s._by_branch_forge(rows[2], "b1") == 99
+
+
+def test_rowscanner_closing_caches_gitlab_404_clears_on_success_and_ignores_non_404(gl_home, monkeypatch):
     gl_calls: list[str] = []
+    mode = {"behavior": "404"}
 
     def fake_gl(path, host=""):
         gl_calls.append(path)
-        e = RuntimeError(f"glab api {path}: HTTP 404 Not Found")
-        e._gl_class = "not_found"  # type: ignore[attr-defined]
-        raise e
+        if mode["behavior"] == "503":
+            e = RuntimeError(f"glab api {path}: HTTP 503 Service Unavailable")
+            e._gl_class = "transient"  # type: ignore[attr-defined]
+            raise e
+        if mode["behavior"] == "404":
+            e = RuntimeError(f"glab api {path}: HTTP 404 Not Found")
+            e._gl_class = "not_found"  # type: ignore[attr-defined]
+            raise e
+        return [{"iid": 77, "state": "opened"}]
 
     monkeypatch.setattr(greenlight, "gl", fake_gl)
     row = {"forge": "gitlab", "project": "acme/app", "path": "/tmp/x", "branch": "feat"}
+
+    # 503 on issue #404 must NEVER be cached as 404!
+    mode["behavior"] = "503"
+    c0 = greenlight.MrCache(full_scan=True)
+    s0 = greenlight.RowScanner(({}, {}, {}, {}), c0, {}, {}, {}, True)
+    assert s0.closing(row, 404) is None
+    c0.save(prune=True)
+    assert "gitlab:acme/app:issue#404" not in greenlight.MrCache(full_scan=True).nf_entries
+
+    # Real 404 is cached and reused on ordinary scan
+    mode["behavior"] = "404"
+    gl_calls.clear()
     c1 = greenlight.MrCache(full_scan=True)
     s1 = greenlight.RowScanner(({}, {}, {}, {}), c1, {}, {}, {}, True)
-    assert s1.closing(row, 999) is None
-    assert len(gl_calls) == 1
+    assert s1.closing(row, 999) is None and len(gl_calls) == 1
     c1.save(prune=True)
 
-    # Second scan reuses cached 404 -> 0 gl calls!
     c2 = greenlight.MrCache(full_scan=True)
     s2 = greenlight.RowScanner(({}, {}, {}, {}), c2, {}, {}, {}, True)
-    assert s2.closing(row, 999) is None
-    assert len(gl_calls) == 1
+    assert s2.closing(row, 999) is None and len(gl_calls) == 1
 
-    # force_refresh bypasses negative cache
-    c3 = greenlight.MrCache(full_scan=True, force_refresh=True)
+    # force_refresh succeeds -> clears negative cache even when saved with prune=False (_merge_disk_not_found)!
+    mode["behavior"] = "ok"
+    c3 = greenlight.MrCache(full_scan=False, force_refresh=True)
     s3 = greenlight.RowScanner(({}, {}, {}, {}), c3, {}, {}, {}, True)
-    assert s3.closing(row, 999) is None
-    assert len(gl_calls) == 2
+    assert s3.closing(row, 999) == 77 and len(gl_calls) == 2
+    c3.save(prune=False)
+
+    # Subsequent ordinary scan sees the cleared entry and fetches live
+    c4 = greenlight.MrCache(full_scan=True)
+    s4 = greenlight.RowScanner(({}, {}, {}, {}), c4, {}, {}, {}, True)
+    assert s4.closing(row, 999) == 77 and len(gl_calls) == 3
 
 
 def test_cleanup_gitlab_seeding_blocking_skip_not_found_cache_and_merged_reuse(gl_home, monkeypatch):
@@ -326,12 +439,36 @@ def test_cleanup_gitlab_seeding_blocking_skip_not_found_cache_and_merged_reuse(g
             "gitlab:acme/widgets#60": {
                 "at": now - 5,
                 "mr": {"iid": 60, "state": "opened", "sha": "h60", "source_branch": "feat-cached",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/60",
+                       "source_project_id": 1, "target_project_id": 1,
                        "target_branch": "main", "author": {"username": "peer"}, "_approved_by": [], "_can_approve": True},
             },
             "gitlab:acme/widgets#70": {
                 "at": now - 500,
                 "mr": {"iid": 70, "state": "merged", "sha": "h70", "source_branch": "done-70",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/70",
                        "target_branch": "main", "merged_at": "2026-12-28T10:00:00Z", "author": {"username": cleanup.ME}},
+            },
+            "gitlab:acme/widgets#71": {
+                "at": now - 5,
+                "mr": {"iid": 71, "state": "opened", "sha": "h71", "source_branch": "fork-collision",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/71",
+                       "source_project_id": 999, "target_project_id": 1,
+                       "target_branch": "main", "author": {"username": "stranger"}, "_approved_by": [], "_can_approve": True},
+            },
+            "gitlab:acme/widgets#72": {
+                "at": now - 5,
+                "mr": {"iid": 72, "state": "opened", "sha": "h72", "source_branch": "superseded",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/72",
+                       "source_project_id": 1, "target_project_id": 1,
+                       "target_branch": "main", "author": {"username": cleanup.ME}, "_approved_by": [], "_can_approve": True},
+            },
+            "gitlab:acme/widgets#73": {
+                "at": now - 5,
+                "mr": {"iid": 73, "state": "merged", "sha": "h73", "source_branch": "superseded",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/73",
+                       "source_project_id": 1, "target_project_id": 1,
+                       "target_branch": "main", "author": {"username": cleanup.ME}},
             },
         },
         "branches": {},
@@ -340,6 +477,12 @@ def test_cleanup_gitlab_seeding_blocking_skip_not_found_cache_and_merged_reuse(g
     assert cleanup._seed_from_mr_cache(repo, "/w/c60", "feat-cached", "feat-cached", [], "h60", now) == [
         {"label": "!60", "iid": 60, "state": "open", "sha": "h60", "merged_at": None, "target": "main"}
     ]
+    # Stranger's fork MR and stale open MR superseded by newer merged MR are NOT seeded
+    assert cleanup._seed_from_mr_cache(repo, "/w/c71", "fork-collision", "fork-collision", [], "h71", now) is None
+    assert cleanup._seed_from_mr_cache(repo, "/w/c72", "superseded", "superseded", [], "h72", now) is None
+    # Host-scoped merged MR cache never matches a different GitLab host
+    assert cleanup._cached_merged_gitlab_mr("gitlab.com", "acme/widgets", 70) is not None
+    assert cleanup._cached_merged_gitlab_mr("git.corp.local", "acme/widgets", 70) is None
 
     # 3. Repo.mrs() reuses merged #70 from mr_cache.json, skips /approvals when blocking.cached() is blocking/None,
     #    and caches 404 MR #999 so a second pass makes 0 calls for #999!
@@ -407,7 +550,7 @@ def test_cleanup_gitlab_prefetch_batches_branches_and_iids(gl_home, monkeypatch)
                                 "mergedAt": "2026-12-28T00:00:00Z", "closedAt": None,
                                 "sourceBranch": "feat-10", "targetBranch": "main",
                                 "sourceProjectId": 1, "targetProjectId": 1,
-                                "author": {"username": cleanup.ME}, "approvedBy": {"nodes": []},
+                                "author": {"username": cleanup.ME}, "approvedBy": {"pageInfo": {"hasNextPage": False}, "nodes": []},
                             },
                             {
                                 "iid": "11", "state": "opened", "diffHeadSha": "s11", "title": "T11",
@@ -415,7 +558,8 @@ def test_cleanup_gitlab_prefetch_batches_branches_and_iids(gl_home, monkeypatch)
                                 "mergedAt": None, "closedAt": None,
                                 "sourceBranch": "feat-11", "targetBranch": "main",
                                 "sourceProjectId": 1, "targetProjectId": 1,
-                                "author": {"username": "peer"}, "approvedBy": {"nodes": [{"username": cleanup.ME}]},
+                                "author": {"username": "peer"},
+                                "approvedBy": {"pageInfo": {"hasNextPage": False}, "nodes": [{"username": cleanup.ME}]},
                             },
                         ],
                     },
@@ -436,3 +580,82 @@ def test_cleanup_gitlab_prefetch_batches_branches_and_iids(gl_home, monkeypatch)
     assert repo.mrs("feat-10", [999])[0]["state"] == "merged"
     assert repo.mrs("feat-11", [])[0]["state"] == "approved by me"
     assert len(calls) == 1
+    assert "first: 1" in calls[0][-1]  # byIid uses exact count, not 100
+
+
+def test_cleanup_edge_cases_503_on_404_malformed_prefetch_fresh_paths_and_prefetch_wiring(gl_home, monkeypatch):
+    """Covers cleanup.run _gl_class preservation, 503 on !404, malformed prefetch fail-closed, fresh paths, and _prefetch wiring."""
+    cleanup.clear_caches()
+    repo = cleanup.Repo.__new__(cleanup.Repo)
+    repo.path, repo.error, repo.host, repo.project, repo.base, repo.default = "/r", None, "gitlab.com", "acme/widgets", "origin/main", "main"
+    repo._forge = "gitlab"
+
+    # 1. cleanup.run preserves _gl_class from greenlight.run; a 503 on MR !404 is NEVER cached in cleanup_not_found.json
+    def fake_gl_run(cmd, **_kw):
+        e = RuntimeError("glab api projects/acme%2Fwidgets/merge_requests/404: HTTP 503 Service Unavailable")
+        e._gl_class = "transient"  # type: ignore[attr-defined]
+        raise e
+
+    monkeypatch.setattr(cleanup.greenlight, "run", fake_gl_run)
+    try:
+        repo.mrs(None, [404])
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert getattr(exc, "_gl_class", None) == "transient"
+    assert not cleanup._is_not_found("gitlab.com", "acme/widgets", 404)
+
+    # 2. Malformed GraphQL prefetch nodes (null author / missing pageInfo) fail closed instead of caching 404 or empty list
+    found_b: dict = {}
+    found_i: dict = {}
+    bad_proj = {
+        "byBranch": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "5", "state": "opened", "author": None}]},
+        "byIid": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "5", "state": "opened", "author": None}]},
+    }
+    cleanup._collect_gl_prefetched_branches(bad_proj, ["b5"], found_b)
+    cleanup._collect_gl_prefetched_iids(bad_proj, [5], found_i)
+    assert found_b == {} and found_i == {}
+    no_pi = {"byBranch": {"nodes": []}, "byIid": {"nodes": []}}
+    cleanup._collect_gl_prefetched_branches(no_pi, ["b5"], found_b)
+    cleanup._collect_gl_prefetched_iids(no_pi, [5], found_i)
+    assert found_b == {} and found_i == {}
+
+    # 3. Direct resolution clears stale negative cache, and GREENLIGHT_CLEANUP_FRESH_PATHS / allow_seed=False bypass negative cache
+    cleanup._record_not_found("gitlab.com", "acme/widgets", 123)
+    assert cleanup._is_not_found("gitlab.com", "acme/widgets", 123)
+    live_calls: list[str] = []
+
+    def live_run(cmd, **_kw):
+        live_calls.append(cmd[-1])
+        if cmd[-1].endswith("/merge_requests/123"):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "iid": 123, "state": "opened", "sha": "h123", "source_branch": "feat-123",
+                "target_branch": "main", "author": {"username": cleanup.ME},
+            }), "")
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    monkeypatch.setattr(cleanup, "run", live_run)
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", json.dumps(["/w/fresh"]))
+    monkeypatch.setattr(cleanup.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(cleanup, "git", lambda p, *a, **k: "h123" if a[:1] == ("rev-parse",) else "")
+    verdict, reason = cleanup.evaluate(
+        {"id": "w1", "path": "/w/fresh", "branch": "refs/heads/feat-123", "linkedGitLabMR": 123},
+        repo, set(), allow_seed=True,
+    )
+    assert verdict == "keep" and "!123" in reason and any("/merge_requests/123" in c for c in live_calls)
+    assert not cleanup._is_not_found("gitlab.com", "acme/widgets", 123)
+
+    # 4. Module-level cleanup._prefetch passes unseeded branches and non-cached iids to GitLab Repo.prefetch
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
+    cleanup._record_not_found("gitlab.com", "acme/widgets", 888)
+    prefetched: list[tuple[list[str], list[int]]] = []
+    monkeypatch.setattr(repo, "prefetch", lambda names, iids=(): prefetched.append((list(names), list(iids))))
+    wts = [
+        {"id": "w1", "repoId": "r1", "path": "/w/a", "branch": "refs/heads/feat-a", "linkedGitLabMR": 888},
+        {"id": "w2", "repoId": "r1", "path": "/w/b", "branch": "refs/heads/feat-b", "linkedGitLabMR": 777},
+    ]
+    cleanup._prefetch(wts, {"r1": repo})
+    assert prefetched == [(["feat-a", "feat-b"], [777])]
+
+    # 5. Repo._glab_host_flags emits --hostname gitlab.com when GITLAB_HOST points elsewhere
+    monkeypatch.setenv("GITLAB_HOST", "git.corp.local")
+    assert repo._glab_host_flags() == ["--hostname", "gitlab.com"]

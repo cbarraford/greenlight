@@ -6,6 +6,8 @@ import gzip
 import http.client
 import http.server
 import json
+import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -16,6 +18,7 @@ from unittest import mock
 import pytest
 
 from _gl import glab_http, proc
+from _gl.quick_http import QuickHTTPServer
 
 
 @pytest.fixture(autouse=True)
@@ -24,8 +27,9 @@ def _clean_glab_http(monkeypatch, tmp_path):
     monkeypatch.setenv("GLAB_CONFIG_DIR", str(tmp_path / "glab-cfg"))
     for var in (
         "GREENLIGHT_GLAB_HTTP", "GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN",
-        "GITLAB_HOST", "GITLAB_URI", "GL_HOST", "HTTPS_PROXY", "https_proxy",
-        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CURL_CA_BUNDLE",
+        "GITLAB_HOST", "GITLAB_URI", "GL_HOST", "GITLAB_API_HOST",
+        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "CURL_CA_BUNDLE",
     ):
         monkeypatch.delenv(var, raising=False)
     yield
@@ -40,7 +44,7 @@ def _write_cfg(tmp_path: Path, text: str) -> Path:
     return p
 
 
-class _CountingServer(http.server.ThreadingHTTPServer):
+class _CountingServer(QuickHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, handler_cls):
@@ -59,6 +63,21 @@ def _start_loopback(handler_cls):
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     return srv, port
+
+
+def test_loopback_server_binds_without_reverse_dns(monkeypatch):
+    """Test server uses QuickHTTPServer so slow/failing socket.getfqdn never stalls startup."""
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+    monkeypatch.setattr(socket, "getfqdn", lambda *_a, **_k: (_ for _ in ()).throw(OSError("dns stalled")))
+    srv, port = _start_loopback(_Ok)
+    try:
+        assert port > 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_parse_glab_api_cmd_valid_and_rejected():
@@ -112,6 +131,10 @@ def test_parse_glab_api_cmd_valid_and_rejected():
         ["glab", "api", "graphql", "-f", "query=mutation { mergeRequestUpdate(input: {}) { errors } }"],
         ["glab", "api", "graphql", "-f", "query=subscription { mergeRequestMergeStatusUpdated { id } }"],
         ["glab", "api", "graphql", "-f", "query=query { a } mutation { b }"],
+        ["glab", "api", "graphql", "-f", "operationName=Op", "-f", "query=query Op { currentUser { username } }"],
+        ["glab", "api", "graphql", "-F", "query=@q.graphql"],
+        ["glab", "api", "graphql", "-F", "x=@file.txt", "-f", "query={ currentUser { username } }"],
+        ["glab", "api", "graphql", "-F", "flag=True", "-f", "query={ currentUser { username } }"],
     ]
     for cmd in rejected:
         assert glab_http.parse_glab_api_cmd(cmd) is None, cmd
@@ -157,21 +180,18 @@ hosts:
     notoken.example.com:
         api_protocol: https
 """)
-    # Main host with subfolder
+    # Main host with subfolder; repr never exposes token
     a = glab_http.resolve_host_auth("")
-    assert a == glab_http.HostAuth(
-        host="gitlab.com", api_host="gitlab.com", port=443,
-        subfolder="apps/gitlab", token="glpat-main-tok", is_oauth2=False,
-    )
+    assert a is not None and a.host == "gitlab.com" and a.api_host == "gitlab.com" and a.port == 443
+    assert a.subfolder == "apps/gitlab" and a.token == "glpat-main-tok" and a.is_oauth2 is False
+    assert "glpat-main-tok" not in repr(a)
     # Cached hit returns same auth
     assert glab_http.resolve_host_auth("gitlab.com") == a
 
     # Self-hosted OAuth2 with custom port
     c = glab_http.resolve_host_auth("corp.example.com")
-    assert c == glab_http.HostAuth(
-        host="corp.example.com", api_host="api.corp.example.com", port=8443,
-        subfolder="", token="oauth-tok-1", is_oauth2=True,
-    )
+    assert c is not None and c.host == "corp.example.com" and c.api_host == "api.corp.example.com"
+    assert c.port == 8443 and c.subfolder == "" and c.token == "oauth-tok-1" and c.is_oauth2 is True
     # IPv6 api_host
     v6 = glab_http.resolve_host_auth("ipv6.example.com")
     assert v6 is not None and v6.api_host == "::1" and v6.port == 8443
@@ -184,10 +204,16 @@ hosts:
     ):
         assert glab_http.resolve_host_auth(bad) is None, bad
 
-    # Env token overrides keyring & config
+    # Env token applies to the default host only, never leaking across explicit --hostname to another host
     monkeypatch.setenv("OAUTH_TOKEN", "env-oauth-tok")
+    oa = glab_http.resolve_host_auth("")
+    assert oa is not None and oa.token == "env-oauth-tok" and oa.is_oauth2 is True
+    assert glab_http.resolve_host_auth("corp.example.com").token == "oauth-tok-1"  # type: ignore[union-attr]
+    assert glab_http.resolve_host_auth("keyring.example.com") is None
+    monkeypatch.setenv("GITLAB_HOST", "keyring.example.com")
     ka = glab_http.resolve_host_auth("keyring.example.com")
     assert ka is not None and ka.token == "env-oauth-tok" and ka.is_oauth2 is True
+    monkeypatch.delenv("GITLAB_HOST")
     monkeypatch.setenv("GITLAB_TOKEN", "env-pat-tok")
     pa = glab_http.resolve_host_auth("gitlab.com")
     assert pa is not None and pa.token == "env-pat-tok" and pa.is_oauth2 is False
@@ -200,12 +226,53 @@ hosts:
     monkeypatch.delenv("HTTPS_PROXY")
     monkeypatch.delenv("NO_PROXY")
 
-    # CURL_CA_BUNDLE and GREENLIGHT_GLAB_HTTP=0 fall back
+    # GITLAB_API_HOST, CURL_CA_BUNDLE and GREENLIGHT_GLAB_HTTP=0 fall back
+    monkeypatch.setenv("GITLAB_API_HOST", "api.alt.example.com")
+    assert glab_http.resolve_host_auth("gitlab.com") is None
+    monkeypatch.delenv("GITLAB_API_HOST")
     monkeypatch.setenv("CURL_CA_BUNDLE", "/tmp/ca.pem")
     assert glab_http.resolve_host_auth("gitlab.com") is None
     monkeypatch.delenv("CURL_CA_BUNDLE")
     monkeypatch.setenv("GREENLIGHT_GLAB_HTTP", "0")
     assert glab_http.resolve_host_auth("gitlab.com") is None
+
+
+def test_yaml_inline_host_comment_nested_mappings_and_tags_never_cross_contaminate(tmp_path):
+    """Inline comments on host headers, nested mapping keys, and YAML tags never leak one host's token to another."""
+    _write_cfg(tmp_path, """
+hosts:
+    first.example.com:
+        token: tok-first
+        custom_headers:
+          - name: X-One
+            token: nested-not-host-token
+    second.example.com: # work instance
+        token: tok-second
+    tagged.example.com:
+        token: !!null
+    anchored.example.com:
+        token: &a tok-anchored
+""")
+    # first.example.com has custom_headers (fallback), and second.example.com gets its own token (never overwriting first)
+    assert glab_http.resolve_host_auth("first.example.com") is None
+    s = glab_http.resolve_host_auth("second.example.com")
+    assert s is not None and s.token == "tok-second"
+    assert glab_http.resolve_host_auth("tagged.example.com") is None
+    assert glab_http.resolve_host_auth("anchored.example.com") is None
+
+    # Verify two clean hosts with inline comment stay completely isolated
+    _write_cfg(tmp_path, """
+hosts:
+    a.example.com:
+        token: tok-a
+    b.example.com: # comment on host header
+        token: tok-b
+""")
+    glab_http.reset_caches()
+    a = glab_http.resolve_host_auth("a.example.com")
+    b = glab_http.resolve_host_auth("b.example.com")
+    assert a is not None and a.token == "tok-a"
+    assert b is not None and b.token == "tok-b"
 
 
 def test_is_native_glab_binary_distinguishes_stubs_from_native(tmp_path, monkeypatch):
@@ -339,7 +406,7 @@ hosts:
 
 def test_http_status_mapping_privacy_fallback_and_proc_retries(tmp_path):
     counts = {"429": 0, "502": 0}
-    token = "glpat-super-secret-xyz"
+    token = "tok-super-secret-xyz"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -399,9 +466,8 @@ hosts:
             assert p404 is not None and p404.returncode == 1
             assert "404" in p404.stderr and "[REDACTED]" in p404.stderr and token not in p404.stderr
 
-            # 302 redirect and 401 return None (clean fallback to glab CLI)
+            # 302 redirect returns None (clean fallback to glab CLI)
             assert glab_http.try_request(["glab", "api", "--hostname", "gitlab.local", "redirect"], pool=pool, require_native_binary=False) is None
-            assert glab_http.try_request(["glab", "api", "--hostname", "gitlab.local", "unauth"], pool=pool, require_native_binary=False) is None
 
             # Timeout raises subprocess.TimeoutExpired
             with pytest.raises(subprocess.TimeoutExpired):
@@ -418,7 +484,7 @@ hosts:
                 span_d: dict = {}
                 out = proc.run_with_retries(
                     ["glab", "api", "--hostname", "gitlab.local", "ratelimit"],
-                    timeout=5, tries=3, d=span_d, slot_cm=lambda *_a, **_kw: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: None),
+                    timeout=5, tries=3, d=span_d, slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
                 )
                 assert json.loads(out) == {"ok": "after-429"}
                 assert span_d.get("via") == "http" and span_d.get("rate_limited_tries") == 1
@@ -426,7 +492,7 @@ hosts:
                 span_d2: dict = {}
                 out2 = proc.run_with_retries(
                     ["glab", "api", "--hostname", "gitlab.local", "transient"],
-                    timeout=5, tries=3, d=span_d2, slot_cm=lambda *_a, **_kw: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: None),
+                    timeout=5, tries=3, d=span_d2, slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
                 )
                 assert json.loads(out2) == {"ok": "after-502"}
                 assert span_d2.get("via") == "http" and span_d2.get("tries") == 2
@@ -435,10 +501,13 @@ hosts:
                 with pytest.raises(RuntimeError) as exc_info:
                     proc.run_with_retries(
                         ["glab", "api", "--hostname", "gitlab.local", "notfound"],
-                        timeout=5, tries=3, d=span_404, slot_cm=lambda *_a, **_kw: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: None),
+                        timeout=5, tries=3, d=span_404, slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
                     )
                 assert getattr(exc_info.value, "_gl_class", None) == "not_found"
                 assert span_404.get("tries") == 1 and span_404.get("via") == "http"
+
+            # 401 returns None (clean fallback to glab CLI for OAuth2 refresh)
+            assert glab_http.try_request(["glab", "api", "--hostname", "gitlab.local", "unauth"], pool=pool, require_native_binary=False) is None
         finally:
             pool.close_all()
     finally:
@@ -446,25 +515,211 @@ hosts:
         srv.server_close()
 
 
-def test_ssl_error_marks_host_fallback_and_transport_error_falls_back(tmp_path):
+def test_ssl_error_marks_host_fallback_and_stale_tls_reconnects(tmp_path):
     _write_cfg(tmp_path, """
 hosts:
     sslfail.local:
         token: tok1
     connfail.local:
         token: tok2
+    eof.local:
+        token: tok3
 """)
     ssl_pool = mock.MagicMock()
-    ssl_pool.request.side_effect = ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+    ssl_pool.request.side_effect = ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED")
     assert glab_http.try_request(["glab", "api", "--hostname", "sslfail.local", "user"], pool=ssl_pool, require_native_binary=False) is None
-    # Subsequent call skips HTTP immediately for this host without touching pool again
     assert glab_http.resolve_host_auth("sslfail.local") is None
+
+    # Transient TLS EOF / ZeroReturn does not blacklist the host
+    eof_pool = mock.MagicMock()
+    eof_pool.request.side_effect = ssl.SSLEOFError("EOF occurred in violation of protocol")
+    assert glab_http.try_request(["glab", "api", "--hostname", "eof.local", "user"], pool=eof_pool, require_native_binary=False) is None
+    assert glab_http.resolve_host_auth("eof.local") is not None
 
     err_pool = mock.MagicMock()
     err_pool.request.side_effect = ConnectionRefusedError("refused")
     assert glab_http.try_request(["glab", "api", "--hostname", "connfail.local", "user"], pool=err_pool, require_native_binary=False) is None
-    # Transport blip does not permanently blacklist the host
     assert glab_http.resolve_host_auth("connfail.local") is not None
+
+
+def test_real_loopback_tls_verification_rejects_untrusted_cert(tmp_path):
+    """Production default HTTPSConnection verifies TLS certificates and rejects untrusted self-signed certs."""
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("openssl not available")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(cert),
+         "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1"],
+        check=True, capture_output=True,
+    )
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = _CountingServer(_H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    try:
+        _write_cfg(tmp_path, f"hosts:\n    tls.local:\n        api_host: 127.0.0.1:{port}\n        token: tok\n")
+        pool = glab_http.GlabHttpPool()  # default factory: real HTTPSConnection + ssl.create_default_context()
+        try:
+            assert glab_http.try_request(["glab", "api", "--hostname", "tls.local", "user"], pool=pool, require_native_binary=False) is None
+            assert glab_http.resolve_host_auth("tls.local") is None
+        finally:
+            pool.close_all()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_path, monkeypatch):
+    """Covers token boundary/reason redaction, gzip bomb cap, truncated body/gzip, 401 memoization, and overall deadline."""
+    token = "tok-boundary-secret-value-987654321"
+    unauth_hits = 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            nonlocal unauth_hits
+            if self.path.endswith("/boundary"):
+                body = ("x" * 290 + token + "tail").encode("utf-8")
+                self.send_response(400, f"Bad {token}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.endswith("/bomb"):
+                gz = gzip.compress(b"A" * 4096)
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
+            elif self.path.endswith("/badgzip"):
+                bad = b"\x1f\x8b\x08\x00truncated"
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(bad)))
+                self.end_headers()
+                self.wfile.write(bad)
+            elif self.path.endswith("/trunc"):
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"partial":')
+                self.close_connection = True
+            elif self.path.endswith("/trickle"):
+                self.send_response(200)
+                self.send_header("Content-Length", "50")
+                self.end_headers()
+                for _ in range(10):
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        self.wfile.write(b"a" * 5)
+                        self.wfile.flush()
+                    time.sleep(0.04)
+            elif self.path.endswith("/unauth"):
+                unauth_hits += 1
+                self.send_response(401)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+    srv, port = _start_loopback(Handler)
+    try:
+        cfg_p = _write_cfg(tmp_path, f"hosts:\n    sec.local:\n        api_host: 127.0.0.1:{port}\n        token: {token}\n")
+        pool = glab_http.GlabHttpPool(conn_factory=lambda h, p, t: http.client.HTTPConnection(h, p, timeout=t))
+        try:
+            # 1. Token crossing 300-char boundary AND echoed in HTTP reason phrase is fully redacted
+            res = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "boundary"], pool=pool, require_native_binary=False)
+            assert res is not None and res.returncode == 1
+            assert token not in res.stderr and "tok-boundary" not in res.stderr and "[REDACTED]" in res.stderr
+
+            # 2. Gzip bomb exceeding _MAX_BODY_BYTES decompressed falls back cleanly
+            monkeypatch.setattr(glab_http, "_MAX_BODY_BYTES", 512)
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "bomb"], pool=pool, require_native_binary=False) is None
+            monkeypatch.setattr(glab_http, "_MAX_BODY_BYTES", 50 * 1024 * 1024)
+
+            # 3. Malformed/truncated gzip falls back cleanly without releasing/closing another worker's socket
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "badgzip"], pool=pool, require_native_binary=False) is None
+            assert not pool._idle.get(("127.0.0.1", port))
+
+            # 4. Truncated Content-Length body never returns rc=0
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "trunc"], pool=pool, require_native_binary=False) is None
+
+            # 5. Slow trickling response still hits overall monotonic deadline
+            with pytest.raises(subprocess.TimeoutExpired):
+                glab_http.try_request(["glab", "api", "--hostname", "sec.local", "trickle"], timeout=0.12, pool=pool, require_native_binary=False)
+
+            # 6. 401 is memoized for unchanged (config stat, token) so repeated calls don't keep failing over HTTP
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "unauth"], pool=pool, require_native_binary=False) is None
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "unauth"], pool=pool, require_native_binary=False) is None
+            assert unauth_hits == 1
+            # Updating config with a new token clears the 401 block
+            cfg_p.write_text(f"hosts:\n    sec.local:\n        api_host: 127.0.0.1:{port}\n        token: new-tok-2\n", encoding="utf-8")
+            assert glab_http.resolve_host_auth("sec.local") is not None
+        finally:
+            pool.close_all()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_proc_end_to_end_native_glab_uses_http_with_zero_subprocesses(tmp_path, monkeypatch):
+    """Unpatched proc.run_with_retries -> glab_http.try_request (require_native_binary=True) executes 0 subprocesses."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_elf = bindir / "glab"
+    fake_elf.write_bytes(b"\x7fELF" + b"\x00" * 32)
+    fake_elf.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            body = b'{"username":"e2e"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, port = _start_loopback(_H)
+    try:
+        _write_cfg(tmp_path, f"hosts:\n    gitlab.com:\n        api_host: 127.0.0.1:{port}\n        token: tok-e2e\n")
+        pool = glab_http.GlabHttpPool(conn_factory=lambda h, p, t: http.client.HTTPConnection(h, p, timeout=t))
+        monkeypatch.setattr(glab_http, "_POOL", pool)
+        try:
+            span_d: dict = {}
+            out = proc.run_with_retries(
+                ["glab", "api", "user"], timeout=5, tries=1, d=span_d,
+                slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
+            )
+            assert json.loads(out) == {"username": "e2e"}
+            assert span_d.get("via") == "http"
+            # Note: fake_elf is not a real executable ELF (would raise OSError if subprocess.run were called)
+        finally:
+            pool.close_all()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_proc_respects_mocked_subprocess_run(tmp_path):
@@ -474,7 +729,7 @@ def test_proc_respects_mocked_subprocess_run(tmp_path):
             mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["glab"], 0, "[]", "")):
         out = proc.run_with_retries(
             ["glab", "api", "user"], timeout=5, tries=1,
-            slot_cm=lambda *_a, **_kw: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: None),
+            slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
         )
         assert out == "[]"
 

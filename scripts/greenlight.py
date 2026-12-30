@@ -1087,17 +1087,25 @@ class MrCache(_forge.MrCache):
         self.branch_deleted: set[str] = set()
         self.branch_hits = self.branch_misses = 0
         nf = raw.get("not_found") if isinstance(raw, dict) else None
-        self.nf_entries: dict[str, float] = {
-            k: float(v) for k, v in nf.items() if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
-        } if isinstance(nf, dict) else {}
+        self.nf_entries: dict[str, float] = self._parse_not_found(nf)
         self.nf_seen: set[str] = set()
         self.nf_written: dict[str, float] = {}
+        self.nf_deleted: set[str] = set()
+
+    @staticmethod
+    def _parse_not_found(raw: Any) -> dict[str, float]:
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: float(v) for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
+        }
 
     def is_not_found(self, key: str) -> bool:
         with self.lock:
-            self.nf_seen.add(key)
             if self.force:
                 return False
+            self.nf_seen.add(key)
             at = self.nf_entries.get(key)
             return at is not None and 0 <= time.time() - at <= NOT_FOUND_CACHE_TTL
 
@@ -1107,12 +1115,22 @@ class MrCache(_forge.MrCache):
             self.nf_seen.add(key)
             self.nf_entries[key] = now
             self.nf_written[key] = now
+            self.nf_deleted.discard(key)
 
-    def _merge_disk_not_found(self, disk: Any, snap_written: dict[str, float]) -> dict[str, float]:
+    def clear_not_found(self, key: str) -> None:
+        with self.lock:
+            self.nf_entries.pop(key, None)
+            self.nf_written.pop(key, None)
+            self.nf_seen.discard(key)
+            self.nf_deleted.add(key)
+
+    def _merge_disk_not_found(
+        self, disk: Any, snap_written: dict[str, float], snap_deleted: set[str],
+    ) -> dict[str, float]:
         raw = disk.get("not_found") if isinstance(disk, dict) else None
-        merged: dict[str, float] = {
-            k: float(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
-        } if isinstance(raw, dict) else {}
+        merged = self._parse_not_found(raw)
+        for k in snap_deleted:
+            merged.pop(k, None)
         merged.update(snap_written)
         now = time.time()
         return {k: v for k, v in merged.items() if 0 <= now - v <= NOT_FOUND_CACHE_TTL}
@@ -1171,7 +1189,8 @@ class MrCache(_forge.MrCache):
             snap_written, snap_deleted = dict(self.written), set(self.deleted)
             snap_b_entries, snap_b_seen = dict(self.branch_entries), set(self.branch_seen)
             snap_b_written, snap_b_deleted = dict(self.branch_written), set(self.branch_deleted)
-            snap_nf_entries, snap_nf_seen, snap_nf_written = dict(self.nf_entries), set(self.nf_seen), dict(self.nf_written)
+            snap_nf_entries, snap_nf_seen = dict(self.nf_entries), set(self.nf_seen)
+            snap_nf_written, snap_nf_deleted = dict(self.nf_written), set(self.nf_deleted)
             scans = self.scans
         with contextlib.suppress(OSError):
             self.state.mkdir(parents=True, exist_ok=True)
@@ -1193,7 +1212,8 @@ class MrCache(_forge.MrCache):
                     }
                     keep_nf = {
                         k: v for k, v in snap_nf_entries.items()
-                        if (k in snap_nf_seen or k.startswith(kept_b)) and 0 <= now - v <= NOT_FOUND_CACHE_TTL
+                        if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
+                        and 0 <= now - v <= NOT_FOUND_CACHE_TTL
                     }
                     out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
                     if keep_nf:
@@ -1201,7 +1221,7 @@ class MrCache(_forge.MrCache):
                 else:
                     out = self._merge_disk(snap_written, snap_deleted, scans)
                     out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
-                    merged_nf = self._merge_disk_not_found(disk, snap_nf_written)
+                    merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
                     if merged_nf:
                         out["not_found"] = merged_nf
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -3403,10 +3423,12 @@ class RowScanner:
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
         except RuntimeError as e:  # no such issue (or not visible): fall back to the branch
-            if getattr(e, "_gl_class", None) == "not_found" or re.search(r"\b404\b|not found", str(e), re.I):
+            if getattr(e, "_gl_class", None) == "not_found":
                 if self.cache is not None and hasattr(self.cache, "put_not_found"):
                     self.cache.put_not_found(nf_key)
             return None
+        if self.cache is not None and hasattr(self.cache, "clear_not_found"):
+            self.cache.clear_not_found(nf_key)
         return hits[0]["iid"] if hits else None
 
     def look_up_branches(self, rows):
@@ -3429,16 +3451,16 @@ class RowScanner:
         for (project, hr), branches in want_gh.items():
             if len(branches) > 1:
                 found = gh_branch_prs(project, branches, head_repo=hr)
-                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
+                self.looked_up |= {("github", project, hr, b): n for b, n in found.items()}
         for project, branches in want_gl.items():
             if len(branches) > 1:
                 found = gl_branch_mrs(project, branches)
-                self.looked_up |= {(project, "", b): n for b, n in found.items()}
+                self.looked_up |= {("gitlab", project, "", b): n for b, n in found.items()}
 
     def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
-            key = (r["project"], head_repo.lower(), branch)
+            key = ("github", r["project"], head_repo.lower(), branch)
             if key in self.looked_up:
                 return self.looked_up[key]
             if head_repo:
@@ -3448,7 +3470,7 @@ class RowScanner:
                 return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
-        key = (r["project"], "", branch)
+        key = ("gitlab", r["project"], "", branch)
         if key in self.looked_up:
             return self.looked_up[key]
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})

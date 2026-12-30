@@ -48,8 +48,34 @@ GL_LIVE_BATCH = 20  # batched GitLab GraphQL live-status query size
 GL_LIVE_FIELDS = (
     "iid state updatedAt draft conflicts detailedMergeStatus diffHeadSha "
     "userNotesCount resolvableDiscussionsCount resolvedDiscussionsCount "
-    "headPipeline { id status path } approvalsRequired approvalsLeft approvedBy { nodes { username } }"
+    "headPipeline { id status path } approvalsRequired approvalsLeft "
+    "approvedBy { pageInfo { hasNextPage } nodes { username } }"
 )
+# Explicit GitLab GraphQL DetailedMergeStatus enum -> REST detailed_merge_status mapping.
+# Unknown values fail closed to a full REST read so renewal never invents or loses blocker state.
+GL_DETAILED_MERGE_STATUS: dict[str, str] = {
+    "APPROVALS_SYNCING": "approvals_syncing",
+    "BLOCKED_STATUS": "merge_request_blocked",
+    "BROKEN_STATUS": "broken_status",
+    "CHECKING": "checking",
+    "CI_MUST_PASS": "ci_must_pass",
+    "CI_STILL_RUNNING": "ci_still_running",
+    "COMMITS_STATUS": "commits_status",
+    "CONFLICT": "conflict",
+    "DISCUSSIONS_NOT_RESOLVED": "discussions_not_resolved",
+    "DRAFT_STATUS": "draft_status",
+    "EXTERNAL_STATUS_CHECKS": "status_checks_must_pass",
+    "JIRA_ASSOCIATION": "jira_association_missing",
+    "MERGEABLE": "mergeable",
+    "NEED_REBASE": "need_rebase",
+    "NOT_APPROVED": "not_approved",
+    "NOT_OPEN": "not_open",
+    "PREPARING": "preparing",
+    "REQUESTED_CHANGES": "requested_changes",
+    "SECURITY_POLICY_VIOLATIONS": "security_policy_violations",
+    "TITLE_REGEX": "title_regex",
+    "UNCHECKED": "unchecked",
+}
 # GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
 # point (100 made it two), and gh_pr() pages on when a PR has more.
 GH_OPEN_PRS = 60  # ... and with this many open PRs listed beside it, still one
@@ -497,7 +523,7 @@ class MrCache:
         e = self.entries.get(self.key(forge, project, iid))
         at = e.get("at") if isinstance(e, dict) else 0
         limit = min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl
-        if not self.refresh and isinstance(at, int | float) and at > 0 and time.time() - at <= limit:
+        if not self.refresh and isinstance(at, int | float) and not isinstance(at, bool) and at > 0 and time.time() - at <= limit:
             return None
         return mr
 
@@ -1038,8 +1064,32 @@ def gh_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> 
 
 
 def _gl_host_flags(project: str, *, gl: Any) -> list[str]:
-    h = gitlab_host(project, gl=gl)
-    return ["--hostname", h] if h and h != "gitlab.com" else []
+    h = gitlab_host(project, gl=gl) or _public_host("glab", project, gl=gl)
+    return ["--hostname", h] if h else []
+
+
+def _parse_gl_iid(raw: Any) -> int | None:
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+def _gl_graphql_project(project: str, query: str, *, gl: Any) -> dict[str, Any] | None:
+    """Execute a read-only GitLab GraphQL query and return validated `data.project`, else None."""
+    with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        hflags = _gl_host_flags(project, gl=gl)
+        payload = json.loads(gl.run(
+            ["glab", "api", *hflags, "graphql", "-f", f"path={project}", "-f", f"query={query}"],
+            timeout=45,
+        ))
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        data = payload.get("data")
+        proj = data.get("project") if isinstance(data, dict) else None
+        return proj if isinstance(proj, dict) else None
+    return None
 
 
 def _iso_sec(raw: Any) -> int | None:
@@ -1072,7 +1122,6 @@ def gl_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
     """{iid: GL_LIVE_FIELDS} for many GitLab MRs in one batched GraphQL call per GL_LIVE_BATCH."""
     todo = sorted({int(n) for n in numbers})
     out: dict[int, dict[str, Any]] = {}
-    hflags = _gl_host_flags(project, gl=gl)
     for i in range(0, len(todo), GL_LIVE_BATCH):
         batch = todo[i:i + GL_LIVE_BATCH]
         iids_lit = ", ".join(json.dumps(str(n)) for n in batch)
@@ -1080,27 +1129,23 @@ def gl_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
             f"query($path: ID!) {{ project(fullPath: $path) {{ "
             f"mergeRequests(iids: [{iids_lit}], first: {len(batch)}) {{ nodes {{ {GL_LIVE_FIELDS} }} }} }} }}"
         )
-        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):
-            payload = json.loads(gl.run(
-                ["glab", "api", *hflags, "graphql", "-f", f"path={project}", "-f", f"query={query}"],
-                timeout=45,
-            ))
-            if not isinstance(payload, dict) or payload.get("errors"):
+        proj = _gl_graphql_project(project, query, gl=gl)
+        conn = proj.get("mergeRequests") if isinstance(proj, dict) else None
+        nodes = conn.get("nodes") if isinstance(conn, dict) else None
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict):
                 continue
-            nodes = (((payload.get("data") or {}).get("project") or {}).get("mergeRequests") or {}).get("nodes")
-            if not isinstance(nodes, list):
-                continue
-            for node in nodes:
-                if not isinstance(node, dict):
-                    continue
-                iid_raw = node.get("iid")
-                if isinstance(iid_raw, int | str) and str(iid_raw).isdigit():
-                    out[int(iid_raw)] = node
+            if (iid := _parse_gl_iid(node.get("iid"))) is not None:
+                out[iid] = node
     return out
 
 
 def _gl_live_pipeline(p: dict[str, Any], mr: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-    pl = p.get("headPipeline")
+    if "headPipeline" not in p:
+        return False, None
+    pl = p["headPipeline"]
     if pl is None:
         return True, None
     if not isinstance(pl, dict):
@@ -1123,10 +1168,11 @@ def _gl_live_approvals(p: dict[str, Any]) -> tuple[list[str], int, int] | None:
     req = _nn_int(p.get("approvalsRequired"))
     left = _nn_int(p.get("approvalsLeft"))
     ab = p.get("approvedBy")
+    pi = ab.get("pageInfo") if isinstance(ab, dict) else None
     nodes = ab.get("nodes") if isinstance(ab, dict) else None
-    if req is None or left is None or not isinstance(nodes, list):
+    if req is None or left is None or not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
         return None
-    users = [u["username"] for u in nodes if isinstance(u, dict) and isinstance(u.get("username"), str)]
+    users = [u["username"] for u in nodes if isinstance(u, dict) and isinstance(u.get("username"), str) and u["username"]]
     if len(users) != len(nodes):
         return None
     return users, req, left
@@ -1154,13 +1200,17 @@ def _gl_renew_one(
     sha = p.get("diffHeadSha")
     if not isinstance(sha, str) or not sha or sha != mr.get("sha"):
         return
-    if _iso_sec(p.get("updatedAt")) != _iso_sec(mr.get("updated_at")):
+    upd_new, upd_old = _iso_sec(p.get("updatedAt")), _iso_sec(mr.get("updated_at"))
+    if upd_new is None or upd_old is None or upd_new != upd_old:
+        return
+    if not isinstance(p.get("conflicts"), bool) or not isinstance(p.get("draft"), bool):
         return
     seen = [_nn_int(p.get("userNotesCount")), _nn_int(p.get("resolvableDiscussionsCount")), _nn_int(p.get("resolvedDiscussionsCount"))]
     if any(v is None for v in seen) or seen != mr.get("_gl_seen"):
         return
     approvals = _gl_live_approvals(p)
-    dms = str(p.get("detailedMergeStatus") or "").lower()
+    dms_raw = p.get("detailedMergeStatus")
+    dms = GL_DETAILED_MERGE_STATUS.get(dms_raw) if isinstance(dms_raw, str) else None
     if approvals is None or not dms:
         return
     if dms == "merge_request_blocked" and mr.get("detailed_merge_status") != "merge_request_blocked":
@@ -1172,8 +1222,8 @@ def _gl_renew_one(
     updated = dict(mr) | {
         "head_pipeline": new_pl,
         "detailed_merge_status": dms,
-        "has_conflicts": bool(p.get("conflicts")),
-        "draft": bool(p.get("draft")),
+        "has_conflicts": p["conflicts"],
+        "draft": p["draft"],
         "blocking_discussions_resolved": seen[1] == seen[2],
         "_approved_by": approved_by,
         "_approvals_required": req,
@@ -1199,17 +1249,17 @@ def gl_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> 
             if isinstance(mr.get("_gl_seen"), list):
                 due.setdefault(project, {})[int(iid)] = (fp, mr)
     for project, mrs in due.items():
-        need_checks = any(s["done"].startswith("check=") for s in gl.lifecycle_doc(project)["stages"])
-        for n, p in gl_live(project, mrs, gl=gl).items():
-            with contextlib.suppress(RuntimeError, KeyError, TypeError, AttributeError):
-                _gl_renew_one(cache, project, n, *mrs[n], p, need_checks=need_checks)
+        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError):
+            need_checks = any(s["done"].startswith("check=") for s in gl.lifecycle_doc(project)["stages"])
+            for n, p in gl_live(project, mrs, gl=gl).items():
+                with contextlib.suppress(RuntimeError, KeyError, TypeError, AttributeError):
+                    _gl_renew_one(cache, project, n, *mrs[n], p, need_checks=need_checks)
 
 
 def gl_branch_mrs(project: str, branches: Any, *, gl: Any) -> dict[str, int | None]:
     """{branch: newest MR iid of any state, or None} for many GitLab source branches in one GraphQL call per batch."""
     todo = sorted({str(b) for b in branches if b})
     out: dict[str, int | None] = {}
-    hflags = _gl_host_flags(project, gl=gl)
     for i in range(0, len(todo), GL_LIVE_BATCH):
         batch = todo[i:i + GL_LIVE_BATCH]
         b_lit = ", ".join(json.dumps(b, ensure_ascii=False) for b in batch)
@@ -1218,32 +1268,27 @@ def gl_branch_mrs(project: str, branches: Any, *, gl: Any) -> dict[str, int | No
             f"mergeRequests(sourceBranches: [{b_lit}], first: 100) {{ "
             f"pageInfo {{ hasNextPage }} nodes {{ iid sourceBranch createdAt }} }} }} }}"
         )
-        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):
-            payload = json.loads(gl.run(
-                ["glab", "api", *hflags, "graphql", "-f", f"path={project}", "-f", f"query={query}"],
-                timeout=45,
-            ))
-            if not isinstance(payload, dict) or payload.get("errors"):
-                continue
-            conn = ((payload.get("data") or {}).get("project") or {}).get("mergeRequests")
-            if not isinstance(conn, dict) or (conn.get("pageInfo") or {}).get("hasNextPage"):
-                continue
-            nodes = conn.get("nodes")
-            if not isinstance(nodes, list):
-                continue
-            out |= _newest_gl_branch_iids(batch, nodes)
+        proj = _gl_graphql_project(project, query, gl=gl)
+        conn = proj.get("mergeRequests") if isinstance(proj, dict) else None
+        pi = conn.get("pageInfo") if isinstance(conn, dict) else None
+        nodes = conn.get("nodes") if isinstance(conn, dict) else None
+        if not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
+            continue
+        parsed = _newest_gl_branch_iids(batch, nodes)
+        if parsed is not None:
+            out |= parsed
     return out
 
 
-def _newest_gl_branch_iids(batch: list[str], nodes: list[Any]) -> dict[str, int | None]:
+def _newest_gl_branch_iids(batch: list[str], nodes: list[Any]) -> dict[str, int | None] | None:
     best: dict[str, tuple[str, int]] = {}
     for node in nodes:
         if not isinstance(node, dict):
-            continue
-        br, iid_raw = node.get("sourceBranch"), node.get("iid")
-        if not isinstance(br, str) or not br or not (isinstance(iid_raw, int | str) and str(iid_raw).isdigit()):
-            continue
-        iid = int(iid_raw)
+            return None
+        br = node.get("sourceBranch")
+        iid = _parse_gl_iid(node.get("iid"))
+        if not isinstance(br, str) or not br or iid is None:
+            return None
         stamp = str(node.get("createdAt") or "")
         prev = best.get(br)
         if prev is None or (stamp, iid) > prev:

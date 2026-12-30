@@ -12,6 +12,7 @@ import atexit
 import contextlib
 import dataclasses
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -21,6 +22,7 @@ import ssl
 import subprocess
 import threading
 import time
+import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from typing import Any
 _MAX_IDLE_PER_HOST = 8
 _IDLE_TTL_S = 60.0
 _MAX_BODY_BYTES = 50 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 _NATIVE_MAGICS = (
     b"\x7fELF",
     b"\xfe\xed\xfa\xce",
@@ -44,6 +47,8 @@ _STALE_CONN_ERRORS = (
     http.client.ResponseNotReady,
     ConnectionResetError,
     BrokenPipeError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
 )
 _READONLY_GQL_RE = re.compile(r"^(?:query(?:\s|\(|$|\{)|\{)")
 _WRITE_GQL_OP_RE = re.compile(r"(?:^|[}\s])(?:mutation|subscription)(?:\s|\(|$|\{)")
@@ -52,9 +57,11 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _HOST_CHARS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 _LOCK = threading.Lock()
-_CONFIG_CACHE: tuple[tuple[str, int, int, int] | None, dict[str, Any]] = (None, {})
-_BIN_CACHE: tuple[tuple[str, str, int, int, int] | None, bool] = (None, False)
+_CONFIG_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, Any]] = (None, {})
+_BIN_CACHE: tuple[tuple[str, str, int, int, int, int] | None, bool] = (None, False)
 _FALLBACK_HOSTS: set[str] = set()
+_UNAUTH_CACHE: set[tuple[tuple[str, int, int, int, int] | None, str, str]] = set()
+_YAML_SPECIAL_PREFIXES = ("!", "&", "*", "|", ">")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,8 +79,9 @@ class HostAuth:
     api_host: str
     port: int
     subfolder: str
-    token: str
+    token: str = dataclasses.field(repr=False)
     is_oauth2: bool = False
+    cfg_stat: tuple[str, int, int, int, int] | None = None
 
 
 def reset_caches() -> None:
@@ -83,6 +91,7 @@ def reset_caches() -> None:
         _CONFIG_CACHE = (None, {})
         _BIN_CACHE = (None, False)
         _FALLBACK_HOSTS.clear()
+        _UNAUTH_CACHE.clear()
     _POOL.close_all()
 
 
@@ -98,16 +107,22 @@ def _http_disabled() -> bool:
     return raw in _FALSY
 
 
+_UNSUPPORTED = object()
+
+
 def _coerce_field(raw: str) -> Any:
-    low = raw.lower()
-    if low == "true":
+    if raw.startswith(("@", "[", "{")):
+        return _UNSUPPORTED
+    if raw == "true":
         return True
-    if low == "false":
+    if raw == "false":
         return False
-    if low == "null":
+    if raw == "null":
         return None
     if re.fullmatch(r"-?\d+", raw):
         return int(raw)
+    if raw.lower() in ("true", "false", "null"):
+        return _UNSUPPORTED
     return raw
 
 
@@ -183,10 +198,17 @@ def _build_graphql_request(host: str, method: str, fields: list[tuple[str, str, 
     query = ""
     variables: dict[str, Any] = {}
     for k, v, typed in fields:
+        if k == "operationName":
+            return None
         if k == "query":
+            if typed and v.startswith("@"):
+                return None
             query = v
         else:
-            variables[k] = _coerce_field(v) if typed else v
+            coerced = _coerce_field(v) if typed else v
+            if coerced is _UNSUPPORTED:
+                return None
+            variables[k] = coerced
     if not query or not _is_readonly_graphql(query):
         return None
     payload: dict[str, Any] = {"query": query}
@@ -196,60 +218,102 @@ def _build_graphql_request(host: str, method: str, fields: list[tuple[str, str, 
     return GlabRequest(host=host, method="POST", path="/api/graphql", body=body, is_graphql=True)
 
 
-def _unquote_yaml_scalar(raw: str) -> str:
+def _strip_unquoted_comment(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0] == '"':
+        if m := re.match(r'^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$', s):
+            return f'"{m.group(1)}"'
+        return s
+    if s[0] == "'":
+        if m := re.match(r"^'((?:[^']|'')*)'(?:\s*(?:#.*)?)?$", s):
+            return f"'{m.group(1)}'"
+        return s
+    return re.sub(r"\s+#.*$", "", s).strip()
+
+
+def _unquote_yaml_scalar(raw: str) -> str | None:
+    """Decode a plain/quoted YAML scalar; return None for tags, anchors, aliases, or block scalars."""
     s = raw.strip()
     if not s:
         return ""
     if s[0] == '"':
         if m := re.match(r'^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$', s):
             return m.group(1).replace('\\"', '"').replace("\\\\", "\\")
-    elif s[0] == "'":
+        return None
+    if s[0] == "'":
         if m := re.match(r"^'((?:[^']|'')*)'(?:\s*(?:#.*)?)?$", s):
             return m.group(1).replace("''", "'")
-    return re.sub(r"\s+#.*$", "", s).strip()
+        return None
+    bare = re.sub(r"\s+#.*$", "", s).strip()
+    if bare.startswith(_YAML_SPECIAL_PREFIXES):
+        return None
+    if bare.lower() in ("null", "~"):
+        return ""
+    return bare
 
 
-def _parse_host_kv(entry: dict[str, Any], stripped: str, cur_key: str) -> str:
+def _parse_host_kv(entry: dict[str, Any], stripped: str, indent: int, prop_indent: int, cur_key: str) -> tuple[int, str]:
+    if prop_indent >= 0 and indent > prop_indent:
+        if stripped.startswith("- ") and cur_key == "custom_headers":
+            entry["custom_headers"] = "present"
+        return prop_indent, cur_key
     if stripped.startswith("- "):
         if cur_key == "custom_headers":
             entry["custom_headers"] = "present"
-        return cur_key
+        return prop_indent, cur_key
     if ":" not in stripped:
-        return cur_key
+        return prop_indent, cur_key
+    if prop_indent < 0:
+        prop_indent = indent
     k, v = stripped.split(":", 1)
     key = k.strip()
     val = _unquote_yaml_scalar(v)
+    if val is None:
+        entry[key] = _UNSUPPORTED
+        return prop_indent, key
     if key == "custom_headers" and val in ("", "[]"):
         val = ""
     entry[key] = val
-    return key
+    return prop_indent, key
+
+
+def _parse_host_header(stripped: str) -> str | None:
+    clean = _strip_unquoted_comment(stripped)
+    if not clean.endswith(":"):
+        return None
+    name = _unquote_yaml_scalar(clean[:-1])
+    return name.lower() if name else None
 
 
 def _parse_glab_yaml(text: str) -> dict[str, Any]:
     """Minimal stdlib YAML parser for `glab-cli/config.yml` (`host` and `hosts.<h>.*`)."""
     out: dict[str, Any] = {"host": "", "hosts": {}}
-    in_hosts, host_indent, cur_host, cur_key = False, -1, "", ""
+    in_hosts, host_indent, prop_indent, cur_host, cur_key = False, -1, -1, "", ""
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
         if indent == 0:
-            in_hosts = stripped == "hosts:"
-            host_indent, cur_host, cur_key = -1, "", ""
+            in_hosts = _strip_unquoted_comment(stripped) == "hosts:"
+            host_indent, prop_indent, cur_host, cur_key = -1, -1, "", ""
             if not in_hosts and ":" in stripped and stripped.split(":", 1)[0].strip() == "host":
-                out["host"] = _unquote_yaml_scalar(stripped.split(":", 1)[1])
+                val = _unquote_yaml_scalar(stripped.split(":", 1)[1])
+                out["host"] = val if val is not None else ""
             continue
         if not in_hosts:
             continue
         if host_indent < 0 or indent <= host_indent:
-            if stripped.endswith(":"):
-                host_indent, cur_key = indent, ""
-                cur_host = _unquote_yaml_scalar(stripped[:-1]).lower()
+            prop_indent, cur_host, cur_key = -1, "", ""
+            if hdr := _parse_host_header(stripped):
+                host_indent = indent
+                cur_host = hdr
                 out["hosts"].setdefault(cur_host, {})
             continue
         if cur_host:
-            cur_key = _parse_host_kv(out["hosts"][cur_host], stripped, cur_key)
+            prop_indent, cur_key = _parse_host_kv(out["hosts"][cur_host], stripped, indent, prop_indent, cur_key)
     return out
 
 
@@ -266,26 +330,26 @@ def _config_path() -> Path | None:
     return next((p for p in candidates if p.is_file()), None)
 
 
-def _load_glab_config() -> dict[str, Any]:
+def _load_glab_config() -> tuple[tuple[str, int, int, int, int] | None, dict[str, Any]]:
     global _CONFIG_CACHE
     path = _config_path()
     if path is None:
-        return {"host": "", "hosts": {}}
+        return None, {"host": "", "hosts": {}}
     try:
         st = path.stat()
     except OSError:
-        return {"host": "", "hosts": {}}
-    key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        return None, {"host": "", "hosts": {}}
+    key = (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _LOCK:
         if _CONFIG_CACHE[0] == key:
-            return _CONFIG_CACHE[1]
+            return key, _CONFIG_CACHE[1]
     try:
         parsed = _parse_glab_yaml(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
-        return {"host": "", "hosts": {}}
+        return None, {"host": "", "hosts": {}}
     with _LOCK:
         _CONFIG_CACHE = (key, parsed)
-    return parsed
+    return key, parsed
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -337,6 +401,8 @@ def _proxy_applies(target_host: str) -> bool:
 
 
 def _host_has_custom_transport(hcfg: dict[str, Any]) -> bool:
+    if any(v is _UNSUPPORTED for v in hcfg.values()):
+        return True
     proto = str(hcfg.get("api_protocol") or "https").strip().lower()
     if proto and proto != "https":
         return True
@@ -354,18 +420,18 @@ def _env_token() -> tuple[str, bool] | None:
     return None
 
 
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
 def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
     """Resolve GitLab host, endpoint, and token from env + `glab` config, or None to fallback."""
-    if _http_disabled() or os.environ.get("CURL_CA_BUNDLE"):
+    if _http_disabled() or os.environ.get("CURL_CA_BUNDLE") or os.environ.get("GITLAB_API_HOST"):
         return None
-    cfg = _load_glab_config()
-    raw_host = (
-        explicit_host
-        or next((v for k in ("GITLAB_HOST", "GITLAB_URI", "GL_HOST") if (v := os.environ.get(k))), "")
-        or str(cfg.get("host") or "")
-        or "gitlab.com"
-    )
-    host = _normalize_host(raw_host)
+    cfg_stat, cfg = _load_glab_config()
+    env_host = next((v for k in ("GITLAB_HOST", "GITLAB_URI", "GL_HOST") if (v := os.environ.get(k))), "")
+    default_host = _normalize_host(env_host or str(cfg.get("host") or "") or "gitlab.com")
+    host = _normalize_host(explicit_host) if explicit_host else default_host
     if not host:
         return None
     with _LOCK:
@@ -377,7 +443,7 @@ def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
     ep = _split_host_port(str(hcfg.get("api_host") or host))
     if ep is None or _proxy_applies(ep[0]):
         return None
-    env_tok = _env_token()
+    env_tok = _env_token() if (not explicit_host or host == default_host) else None
     if env_tok is not None:
         token, is_oauth2 = env_tok
     else:
@@ -390,8 +456,14 @@ def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
             str(hcfg.get("is_oauth2") or "").strip().lower() in _TRUTHY
             or bool(hcfg.get("oauth2_refresh_token"))
         )
+    with _LOCK:
+        if (cfg_stat, host, _token_digest(token)) in _UNAUTH_CACHE:
+            return None
     subfolder = str(hcfg.get("subfolder") or "").strip("/")
-    return HostAuth(host=host, api_host=ep[0], port=ep[1], subfolder=subfolder, token=token, is_oauth2=is_oauth2)
+    return HostAuth(
+        host=host, api_host=ep[0], port=ep[1], subfolder=subfolder,
+        token=token, is_oauth2=is_oauth2, cfg_stat=cfg_stat,
+    )
 
 
 def is_native_glab_binary(
@@ -414,7 +486,7 @@ def is_native_glab_binary(
         st = os.stat(exe)
     except OSError:
         return False
-    key = (path_env, exe, st.st_ino, st.st_mtime_ns, st.st_size)
+    key = (path_env, exe, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _LOCK:
         if _BIN_CACHE[0] == key:
             return _BIN_CACHE[1]
@@ -427,6 +499,50 @@ def is_native_glab_binary(
     with _LOCK:
         _BIN_CACHE = (key, native)
     return native
+
+
+def _remaining(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("request deadline exceeded")
+    return rem
+
+
+def _set_conn_timeout(conn: http.client.HTTPConnection, timeout: float) -> None:
+    conn.timeout = timeout
+    if conn.sock is not None:
+        with contextlib.suppress(OSError):
+            conn.sock.settimeout(timeout)
+
+
+def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse, deadline: float) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        _set_conn_timeout(conn, _remaining(deadline))
+        chunk = resp.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_BODY_BYTES:
+            raise ValueError("response body exceeds safety limit")
+        chunks.append(chunk)
+    if isinstance(resp.length, int) and resp.length > 0:
+        raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+    return b"".join(chunks)
+
+
+def _decompress_gzip_bounded(raw: bytes) -> bytes:
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = decomp.decompress(raw, _MAX_BODY_BYTES + 1)
+    if len(out) > _MAX_BODY_BYTES or decomp.unconsumed_tail:
+        raise ValueError("decompressed response exceeds safety limit")
+    tail = decomp.flush()
+    if len(out) + len(tail) > _MAX_BODY_BYTES:
+        raise ValueError("decompressed response exceeds safety limit")
+    if not decomp.eof:
+        raise EOFError("truncated gzip stream")
+    return out + tail
 
 
 class GlabHttpPool:
@@ -462,21 +578,28 @@ class GlabHttpPool:
         stale: list[http.client.HTTPConnection] = []
         chosen: http.client.HTTPConnection | None = None
         with self._lock:
-            bucket = self._idle.get((host, port))
-            while bucket:
-                conn, ts = bucket.pop()
-                if now - ts <= self._idle_ttl:
-                    chosen = conn
-                    break
-                stale.append(conn)
+            for key in list(self._idle):
+                bucket = self._idle[key]
+                fresh: list[tuple[http.client.HTTPConnection, float]] = []
+                for conn, ts in bucket:
+                    if now - ts <= self._idle_ttl:
+                        fresh.append((conn, ts))
+                    else:
+                        stale.append(conn)
+                if fresh:
+                    self._idle[key] = fresh
+                else:
+                    self._idle.pop(key, None)
+            target = self._idle.get((host, port))
+            if target:
+                chosen = target.pop()[0]
+                if not target:
+                    self._idle.pop((host, port), None)
         for conn in stale:
             with contextlib.suppress(Exception):
                 conn.close()
         if chosen is not None:
-            chosen.timeout = timeout
-            if chosen.sock is not None:
-                with contextlib.suppress(OSError):
-                    chosen.sock.settimeout(timeout)
+            _set_conn_timeout(chosen, timeout)
             return chosen, True
         return self._new_conn(host, port, timeout), False
 
@@ -510,48 +633,50 @@ class GlabHttpPool:
         body: bytes | None,
         timeout: float,
     ) -> tuple[int, str, dict[str, str], bytes]:
-        """Execute one read-only HTTP request, transparently retrying once on a stale pooled socket."""
-        conn, reused = self._borrow(host, port, timeout)
+        """Execute one read-only HTTP request within one monotonic deadline, retrying once on a stale socket."""
+        deadline = time.monotonic() + timeout
+        conn, reused = self._borrow(host, port, _remaining(deadline))
         for attempt in range(2):
+            released = False
             try:
+                _set_conn_timeout(conn, _remaining(deadline))
                 conn.request(method, path, body=body, headers=headers)
+                _set_conn_timeout(conn, _remaining(deadline))
                 resp = conn.getresponse()
-                raw = resp.read(_MAX_BODY_BYTES + 1)
-                if len(raw) > _MAX_BODY_BYTES:
-                    with contextlib.suppress(Exception):
-                        conn.close()
-                    raise ValueError("response body exceeds safety limit")
+                raw = _read_bounded(conn, resp, deadline)
                 status, reason = resp.status, resp.reason or ""
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                keep = (
-                    not resp.will_close
-                    and status < 500
-                    and resp_headers.get("connection", "").lower() != "close"
-                )
-                if keep:
+                if resp_headers.get("content-encoding", "").lower() == "gzip" and raw:
+                    raw = _decompress_gzip_bounded(raw)
+                if not resp.will_close and status < 500:
                     self._release(host, port, conn)
+                    released = True
                 else:
                     with contextlib.suppress(Exception):
                         conn.close()
-                if resp_headers.get("content-encoding", "").lower() == "gzip" and raw:
-                    raw = gzip.decompress(raw)
                 return status, reason, resp_headers, raw
             except _STALE_CONN_ERRORS:
-                with contextlib.suppress(Exception):
-                    conn.close()
+                if not released:
+                    with contextlib.suppress(Exception):
+                        conn.close()
                 if reused and attempt == 0:
-                    conn, reused = self._new_conn(host, port, timeout), False
+                    conn, reused = self._new_conn(host, port, _remaining(deadline)), False
                     continue
                 raise
             except BaseException:
-                with contextlib.suppress(Exception):
-                    conn.close()
+                if not released:
+                    with contextlib.suppress(Exception):
+                        conn.close()
                 raise
         raise http.client.RemoteDisconnected("connection closed")
 
 
 _POOL = GlabHttpPool()
 atexit.register(_POOL.close_all)
+
+
+def _redact(text: str, token: str) -> str:
+    return text.replace(token, "[REDACTED]") if token else text
 
 
 def _safe_error_detail(body_text: str, token: str) -> str:
@@ -568,10 +693,7 @@ def _safe_error_detail(body_text: str, token: str) -> str:
         pass
     if not detail:
         detail = body_text.strip()
-    detail = detail[:300]
-    if token:
-        detail = detail.replace(token, "[REDACTED]")
-    return detail
+    return _redact(detail, token)[:300]
 
 
 def _build_headers(auth: HostAuth, body: bytes | None) -> dict[str, str]:
@@ -602,18 +724,21 @@ def _map_response(
     if 300 <= status < 400:
         return None
     if status == 401:
+        with _LOCK:
+            _UNAUTH_CACHE.add((auth.cfg_stat, auth.host, _token_digest(auth.token)))
         invalidate_config_cache()
         return None
     text = raw.decode("utf-8", errors="replace")
     if 200 <= status < 300:
         return subprocess.CompletedProcess(list(cmd), 0, text, "")
+    safe_reason = _redact(reason, auth.token)[:100]
     detail = _safe_error_detail(text, auth.token)
     ra = headers.get("retry-after", "").strip()
     ra_note = f" (Retry-After: {ra})" if status == 429 and ra.isdigit() else ""
-    err = f"HTTP {status} {reason}{ra_note}".strip()
+    err = f"HTTP {status} {safe_reason}{ra_note}".strip()
     if detail:
         err = f"{err}: {detail}"
-    return subprocess.CompletedProcess(list(cmd), 1, "", err)
+    return subprocess.CompletedProcess(list(cmd), 1, "", _redact(err, auth.token))
 
 
 def try_request(
@@ -643,10 +768,10 @@ def try_request(
         )
     except TimeoutError:
         raise subprocess.TimeoutExpired(list(cmd), eff_timeout) from None
-    except ssl.SSLError:
+    except ssl.SSLCertVerificationError:
         with _LOCK:
             _FALLBACK_HOSTS.add(auth.host)
         return None
-    except (OSError, http.client.HTTPException, ValueError, gzip.BadGzipFile):
+    except (OSError, http.client.HTTPException, ValueError, gzip.BadGzipFile, EOFError, zlib.error):
         return None
     return _map_response(cmd, auth, status, reason, resp_headers, raw)
