@@ -632,6 +632,19 @@ final class UITestServer {
                     "lastChatRole": app.greenlight.msgs.last?.role.rawValue ?? "",
                     "lastChatFailed": app.greenlight.msgs.last?.failed ?? false,
                     "lastChatCanvas": app.greenlight.msgs.last?.canvas ?? false,
+                    "lastChatBlockKinds": (app.greenlight.msgs.last?.resolvedBlocks ?? []).map { b -> String in
+                        switch b {
+                        case .prose: return "prose"
+                        case .code: return "code"
+                        case .table: return "table"
+                        case .chart: return "chart"
+                        case .timeline: return "timeline"
+                        case .card(_, let c): return "card:\(c.kind)"
+                        case .fallback: return "fallback"
+                        case .streamingPlaceholder: return "pending"
+                        }
+                    },
+                    "visualContextCount": app.greenlight.visualContexts.count,
                     "canvasShown": app.greenlight.canvas.has, "canvasCollapsed": app.greenlight.canvas.collapsed,
                     "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed != nil, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
                     "pendingApproval": app.greenlight.hasPendingApproval,

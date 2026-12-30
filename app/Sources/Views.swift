@@ -286,13 +286,20 @@ struct RunCard: View, Looked {
         v.padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)
             .overlay(Rectangle().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
     }
-    /// The reply as it streams, with the look's cursor.
-    var liveText: some View {
-        let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
-        let rest = unmood(staged(r.live).shown)
-        // the size and frame MsgView's reply has, so the text doesn't jump when the run lands
-        return Text("\(mono ? Text("\(c.name.lowercased())> ").foregroundColor(dim) : Text(""))\(Text(mdStreaming(rest)))\(cur)")
-            .font(chatFace(size: DS.TypeRole.bodyCopy.size)).lineSpacing(DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3).textSelection(.enabled).foregroundColor(fg)
+    /// The reply as it streams, with the look's cursor. Renders completed inline tables/charts/code cleanly without raw flicker (#1308).
+    @ViewBuilder var liveText: some View {
+        let blocks = parseReplyBlocks(r.live, streaming: true, host: r.runHost, observedAt: r.start)
+        let hasStructured = blocks.contains(where: \.isStructured)
+        if hasStructured {
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: r.start, failed: false, streaming: true)
+            if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
+        } else {
+            let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
+            let rest = unmood(staged(r.live).shown)
+            // the size and frame MsgView's reply has, so the text doesn't jump when the run lands
+            Text("\(mono ? Text("\(c.name.lowercased())> ").foregroundColor(dim) : Text(""))\(Text(mdStreaming(rest)))\(cur)")
+                .font(chatFace(size: DS.TypeRole.bodyCopy.size)).lineSpacing(DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3).textSelection(.enabled).foregroundColor(fg)
+        }
     }
     /// The step count (unless the title has it), the plan, time left and what just finished, and the speed.
     func stats(counted: Bool) -> String {
@@ -320,7 +327,7 @@ struct MsgView: View, Looked {
             let open = !m.options.isEmpty && ask != nil && ask?.answer == nil
             let (said, q) = open ? asked : (m.text, nil)
             VStack(alignment: .leading, spacing: DS.Space.s12) {
-                turn(said)  // the reply, then how the run went: above any choices the reply ends on
+                turn(said, splitQuestion: q)  // the reply, then how the run went: above any choices the reply ends on
                 if m.canvas && c.canvas.has {  // it drew the canvas above (#208): not after a relaunch or a new chat, when there's none
                     Label { Text("Updated the canvas") } icon: { Image(ds: "panel", size: iconSize(DS.TypeRole.caption.size)) }
                         .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
@@ -352,14 +359,36 @@ struct MsgView: View, Looked {
     }
 
     /// What was said and how the run went. Phosphor leads with the name's prompt.
-    @ViewBuilder func turn(_ said: String) -> some View {
+    @ViewBuilder func turn(_ said: String, splitQuestion: String? = nil) -> some View {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
             let answer = dotAnswer(said, count: mono ? nil : m.count)
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
-            if !answer.prose.isEmpty { MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
+            let blocks = resolvedTurnBlocks(splitQuestion: splitQuestion)
+            if blocks.contains(where: \.isVisual) {
+                ReplyBlocksView(blocks: blocks, c: c, host: m.host ?? c.chatHost, observedAt: m.start, failed: m.failed)
+            } else if !answer.prose.isEmpty {
+                MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg)
+                    .contextMenu {
+                        Button("Ask about this excerpt") {
+                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: m.host ?? c.chatHost, observedAt: m.start))
+                        }
+                    }
+            }
             work
         }
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
+    }
+
+    private func resolvedTurnBlocks(splitQuestion: String?) -> [ReplyBlock] {
+        var blocks = m.resolvedBlocks
+        guard let q = splitQuestion, !q.isEmpty, let lastIdx = blocks.indices.last, case .prose(let id, let text) = blocks[lastIdx] else { return blocks }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines) == q.trimmingCharacters(in: .whitespacesAndNewlines) {
+            blocks.removeLast()
+        } else if text.hasSuffix(q) {
+            let trimmed = String(text.dropLast(q.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { blocks.removeLast() } else { blocks[lastIdx] = .prose(id: id, text: trimmed) }
+        }
+        return blocks
     }
 
     static func closedAnswerPresentation(_ answer: String) -> (icon: String, label: String, value: String?) {
@@ -875,7 +904,7 @@ struct ChatView: View, Looked {
 
     var footer: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if !c.attached.isEmpty {
+            if !c.attached.isEmpty || !c.visualContexts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: DS.Space.s8) {
                         ForEach(c.attached) { a in
@@ -886,6 +915,15 @@ struct ChatView: View, Looked {
                                     Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
                                 }.buttonStyle(.plain).accessibilityLabel("Remove \(a.label) from the chat")
                             }).help(a.sent ? "Already sent to \(c.name)" : "Goes to \(c.name) with your next message")
+                        }
+                        ForEach(c.visualContexts) { vc in
+                            chipBox(HStack(spacing: DS.Space.s4) {
+                                Image(ds: "chat-text", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(accent)
+                                tag(vc.label, DS.TypeRole.labelSm).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
+                                Button { c.removeVisualContext(vc.id) } label: {
+                                    Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
+                                }.buttonStyle(.plain).accessibilityLabel("Remove \(vc.label) from follow-up")
+                            }).help("Selected \(vc.kind) — attached to your next message without sending automatically")
                         }
                     }
                 }

@@ -56,6 +56,7 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
         ("core-offline", { runCoreOfflineUnitTests(check: check) }),
         ("glance-offline", { runGlanceOfflineUnitTests(check: check) }),
         ("voice-offline", { runVoiceOfflineUnitTests(check: check) }),
+        ("reply-blocks", { runReplyBlocksUnitTests(check: check) }),
         ("palette", { runPaletteOfflineUnitTests(check: check) }),
         ("perf", { runPerfOfflineUnitTests(check: check) }),
         ("session", { runSessionUnitTests(check: check) }),

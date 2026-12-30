@@ -106,21 +106,29 @@ final class Msg: ObservableObject, Identifiable {
     @Published var expanded = false
     var start: Date? = nil  // when its run began: dots that come together only as the reply lands
     var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
+    var blocks: [ReplyBlock] = []  // ordered inline text and visual blocks persisted with this message (#1308)
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
+
+    /// Persisted inline blocks when available, else parsed from `text` so older transcripts stay readable and render tables/code.
+    var resolvedBlocks: [ReplyBlock] {
+        if !blocks.isEmpty { return blocks }
+        return parseReplyBlocks(text, streaming: false, host: host, observedAt: start)
+    }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
         var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
+        var blocks: [ReplyBlock]? = nil
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
                              approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count,
-                             asksPlainly: asksPlainly ? true : nil) }
+                             asksPlainly: asksPlainly ? true : nil, blocks: blocks.isEmpty ? nil : blocks) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false
+        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false; blocks = s.blocks ?? []
     }
 }
 
@@ -780,7 +788,7 @@ final class Run: ObservableObject {
     var answering: Answering?  // the chat question this turn answers: Sent once its reply came, else back with the reason
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
-    var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer
+    var files: [ChatFile] = [], visualContexts: [VisualContext] = [], text = ""  // what it sent; a failed turn puts them back in the composer
     var spoken = false  // said out loud in voice mode: its files went with it from the stage's tray
     var model = ""  // the --model it was sent with: the picker can change mid-turn
     var fellBack = false  // a fallback event just set r.status: keep it visible across the immediate start event

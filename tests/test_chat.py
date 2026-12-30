@@ -2154,6 +2154,13 @@ def test_prompt_no_mood_emoji():
     assert "[hexes: name, name]" in chat.PROMPT and "Options: first | second | third" in chat.PROMPT
 
 
+def test_prompt_inline_visual_guidance():
+    """Chief knows when to use inline tables, charts (with null, never 0), timelines, and flow/lifecycle diagrams (#1308)."""
+    assert "use null for missing observations, never 0" in chat.PROMPT
+    assert "duration_min" in chat.PROMPT and "inferred_causes" in chat.PROMPT
+    assert "revalidate the live host and workspace state" in chat.PROMPT
+
+
 def test_verbose_adds_whole_input_output_and_thinking():
     """Settings › Verbose activity: the same events plus the whole call and its output, and thinking as think events."""
     long_out = "\n".join(f"line {i}" for i in range(2000))

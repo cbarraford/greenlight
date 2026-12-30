@@ -81,7 +81,7 @@ final class Canvas: ObservableObject {
         n.loaded = { [weak self] in self?.flush() }
         return StageWebViewFactory.make(url: u, nav: n)
     }()
-    func draw(_ f: String, _ arg: Any) {
+    func draw(_ f: String, _ arg: Any, scrollToBottom: Bool = true) {
         has = true; last = (f, arg); pending.append((f, [arg])); if collapsed { fresh = true }
         if blanked {
             blanked = false
@@ -94,7 +94,23 @@ final class Canvas: ObservableObject {
         } else {
             _ = web
         }
-        core?.canvasTick += 1  // the transcript keeps its newest reply in view as the panel changes
+        if scrollToBottom { core?.canvasTick += 1 }  // the transcript keeps its newest reply in view as the panel changes
+    }
+    /// Opens an inline reply visual in the shared Canvas or its floating popout without shifting the transcript's reading position (#1308).
+    func inspect(_ block: ReplyBlock, popout: Bool = false) {
+        guard let payload = block.stageCallPayload() else { return }
+        if popout {
+            guard let c = core else { return }
+            last = payload
+            let p = pop ?? CanvasPopout(onClose: { [weak self] in self?.pop = nil })
+            pop = p
+            p.show(payload.f, payload.arg, core: c, targets: targets)
+            Diag.event("action", ["cmd": "canvas_popout"])
+            return
+        }
+        if collapsed { collapsed = false }
+        draw(payload.f, payload.arg, scrollToBottom: false)
+        Diag.event("action", ["cmd": "canvas_expand"])
     }
     /// Blanks the hidden/collapsed canvas WebView (releasing stage.html DOM/canvas memory) while preserving `last` for instant reload on reveal.
     func evictIfHidden() {

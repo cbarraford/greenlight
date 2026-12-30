@@ -139,7 +139,21 @@ final class Core: ObservableObject {
     }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
+    @Published var visualContexts: [VisualContext] = []  // selected inline table rows, chart points, timeline phases or excerpts for follow-up (#1308)
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
+
+    /// Attaches a selected visual item to the composer without altering the user's draft or sending automatically (#1308).
+    func attachVisualContext(_ ctx: VisualContext) {
+        if let idx = visualContexts.firstIndex(where: { $0.id == ctx.id }) {
+            visualContexts[idx] = ctx
+        } else {
+            visualContexts.append(ctx)
+        }
+    }
+
+    func removeVisualContext(_ id: String) {
+        visualContexts.removeAll { $0.id == id }
+    }
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
         didSet {
             shownCache = nil
@@ -1856,14 +1870,22 @@ final class Core: ObservableObject {
                 + new.map(\.text).joined(separator: "\n") + "\n\n" + payload
             for i in attached.indices { attached[i].sent = true }
         }
+        let sentVisuals = visualContexts
+        if !sentVisuals.isEmpty {
+            let block = "The user attached these selected items from earlier visual replies as follow-up context. "
+                + "Revalidate the live host/workspace state before taking any mutating action:\n"
+                + sentVisuals.map { $0.promptBlock() }.joined(separator: "\n\n")
+            payload = block + "\n\n" + payload
+            visualContexts = []
+        }
         if !focus.isEmpty && focus != focusSent {  // only when it changed: the chat session remembers the last one
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.visualContexts = sentVisuals; r.spoken = spoken; r.handOff = call; r.answering = answering; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call
+        let r = Run(you, on: h); r.files = fs; r.visualContexts = sentVisuals; r.text = shown ?? text; r.spoken = spoken; r.handOff = call
         start(r, chatSend(on: h) + " --attach", stdin: body)
     }
 
@@ -1989,6 +2011,7 @@ final class Core: ObservableObject {
         } else {
             for i in attached.indices { attached[i].sent = false }  // the new conversation hasn't seen them
         }
+        visualContexts = []
         msgs = [Msg(.note, note)]
         savedScroll = nil; scrollSaveWork?.cancel(); scrollSaveWork = nil; ud.removeObject(forKey: scrollKey)
         focusSent = ""  // the new conversation hasn't heard where you are
@@ -2369,6 +2392,9 @@ final class Core: ObservableObject {
             fileSays(out.isEmpty ? "Your files are back above the field, to send again."
                      : "Not sent and no room beside the files you added: \(out.joined(separator: ", ")). Attach them again to send them.")
         }
+        if !ok && !r.visualContexts.isEmpty {
+            for vc in r.visualContexts where !visualContexts.contains(where: { $0.id == vc.id }) { visualContexts.append(vc) }
+        }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
         let parts = st.parts, options = parts.options, count = ok && !r.stopping ? st.count : nil
@@ -2381,6 +2407,7 @@ final class Core: ObservableObject {
         }
         let onChat = sameHost(r.runHost, chatHost)
         let m = r.reply(body, ok: ok)
+        m.blocks = parseReplyBlocks(text, streaming: false, host: r.runHost, observedAt: Date())
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired

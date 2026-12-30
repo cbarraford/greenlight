@@ -151,6 +151,34 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   }
   await p.evaluate(() => stage.chart({ chart: "pie", labels: ["a", "b"], series: [{ values: [3, 1] }] }));
   assert.equal(await p.locator("svg.chart path").count(), 2);
+  // #1308 & #1302: missing/null observations stay Unknown or a dotted gap (never coerced to 0), measured 0 stays 0,
+  // and means average only over measured observations; line charts also support gaps, limit lines, pins and >40 points
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "CI latency", unit: "min", labels: ["Mon", "Tue", "Wed"], series: [{ name: "ci", values: [10, null, 0] }] }));
+  assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["10 min", "Unknown", "0 min"]);
+  assert.equal(await p.locator(".bars .track.unknown").count(), 1);
+  assert.match(await p.textContent(".foot"), /total 10 min · avg 5 min \(2 of 3\) · peak Mon/);
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Partial", partial: true, labels: ["a", "b"], series: [{ name: "x", values: [4, null] }] }));
+  assert.match(await p.textContent(".foot"), /partial data/);
+  await p.evaluate(() => stage.chart({ chart: "pie", title: "Split", labels: ["ok", "missing", "zero"], series: [{ values: [3, null, 0] }] }));
+  assert.match(await p.textContent(".legend"), /Unknown missing/);
+  await p.evaluate(() => stage.chart({ chart: "line", title: "build-1 memory", unit: "%", min: 0, max: 100, limit: 80, limitLabel: "80% limit",
+    labels: ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00"],
+    series: [{ name: "mem", values: [60, 72, null, null, 84, 88] }],
+    pins: [{ index: 4, label: "Passed 80%", at: "14:00" }] }));
+  assert.equal(await p.locator("svg.chart line.gap").count(), 1, "line chart draws dotted baseline across null gap");
+  assert.equal(await p.locator("svg.chart line.limit").count(), 1, "line chart draws threshold limit line");
+  assert.equal(await p.locator("svg.chart circle.pin-dot").count(), 1, "line chart draws numbered pin");
+  assert.equal(await p.locator("svg.chart circle:not(.pin-dot)").count(), 4, "null points do not render circles");
+  assert.ok((await p.getAttribute("svg.chart", "aria-label") || "").includes("build-1 memory"));
+  const sixty = Array.from({ length: 60 }, (_, i) => i);
+  await p.evaluate(n => stage.chart({ chart: "line", title: "60 pts", labels: n.map(i => "t" + i), series: [{ name: "v", values: n }] }), sixty);
+  assert.ok((await p.getAttribute("svg.chart", "aria-label") || "").includes("60 measured"), "line chart retains >40 points (#1302)");
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Merge !42", items: [
+    { at: "10:00", label: "CI build", duration_min: 18 },
+    { at: "10:18", label: "Review wait", duration_min: 47, tone: "needs" },
+    { at: "11:05", label: "Merge", duration_min: 11, tone: "ok" },
+  ] }));
+  assert.equal(await p.locator(".phases i").count(), 3, "timeline with durations draws proportional phase segments");
   // the native templates: facts in, text only out, in every look
   await p.evaluate(() => stage.spec({ kind: "table", eyebrow: "the board", title: "2 workspaces", columns: ["Workspace", "MR", "CI", "<b>Next</b>"],
     rows: [["auth-login", "#42", "failed", "<img src=x onerror=alert(1)>"], ["billing", "#44", "passed", "merge"]], tones: ["bad", "nope"] }));

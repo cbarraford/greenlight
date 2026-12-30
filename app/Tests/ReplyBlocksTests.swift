@@ -1,0 +1,260 @@
+import Foundation
+
+// MARK: - Inline Reply Visuals Unit Tests (#1308)
+
+func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
+    let observed = Date(timeIntervalSince1970: 1_760_000_000)
+
+    // 1. Multi-block ordering: prose, Markdown table, chart, fenced code, timeline, prose all preserved in order.
+    do {
+        let reply = """
+        Two workspaces need your decision now.
+
+        | Workspace | Step | Age | Status | Blocker |
+        |---|---|---|---|---|
+        | auth-fix | Review | 2h | Needs me | Waiting on your merge approval |
+        | billing-api | CI | 15m | Working | Running integration suite |
+        | cache-clean | Build | 3d | Crashed | OOM in unit tests |
+
+        Friday's CI latency spiked during the afternoon run:
+
+        ```stage
+        {"chart":"bar","title":"CI duration","unit":"min","source":"GitLab CI","observed_at":"2026-10-09T14:00:00Z","labels":["Wed","Thu","Fri"],"series":[{"name":"Duration","values":[10,null,0]}],"evidence":["10 min nominal","Runner metrics unavailable","0 min cached hit"],"inferred_causes":[null,null,"Warm cache avoided rebuild"]}
+        ```
+
+        Reproduce locally with:
+
+        ```bash
+        make test-py
+        ```
+
+        Here is why !42 took 76 minutes:
+
+        ```stage
+        {"kind":"timeline","title":"Merge timeline !42","total_duration":"76m","source":"GitLab MR","items":[{"at":"10:00","label":"CI build","duration_min":18,"detail":"Unit + integration"},{"at":"10:18","label":"Review wait","duration_min":47,"tone":"needs","detail":"Waiting on code owner","events":["PR marked ready at 10:18","Approved by @alice at 11:05"]},{"at":"11:05","label":"Merge train","duration_min":11,"tone":"ok","detail":"Fast-forward merge"}]}
+        ```
+
+        Summary complete.
+        [hexes: auth-fix, cache-clean]
+        """
+
+        let blocks = parseReplyBlocks(reply, streaming: false, host: "mini", observedAt: observed)
+        let kinds = blocks.map { b -> String in
+            switch b {
+            case .prose: return "prose"
+            case .table: return "table"
+            case .chart: return "chart"
+            case .code: return "code"
+            case .timeline: return "timeline"
+            case .card: return "card"
+            case .fallback: return "fallback"
+            case .streamingPlaceholder: return "pending"
+            }
+        }
+        check("reply-blocks: preserves prose, table, chart, code, timeline and trailing prose in exact order (#1308)",
+              kinds == ["prose", "table", "prose", "chart", "prose", "code", "prose", "timeline", "prose"])
+
+        // Workspace table interactions: filter Needs me, sort by Age, select row, export visible MD & CSV.
+        if case .table(_, let tbl) = blocks[1] {
+            check("reply-blocks: workspace table detects Needs me filter and tones",
+                  tbl.supportsNeedsFilter && tbl.rowNeedsUser(0) && !tbl.rowNeedsUser(1) && tbl.rowNeedsUser(2))
+            let byAgeAsc = tbl.visibleRowIndices(filter: .all, sortColumn: 2, ascending: true)
+            let byAgeDesc = tbl.visibleRowIndices(filter: .all, sortColumn: 2, ascending: false)
+            check("reply-blocks: workspace table sorts durations accurately (15m < 2h < 3d)",
+                  byAgeAsc == [1, 0, 2] && byAgeDesc == [2, 0, 1])
+            let needsOnly = tbl.visibleRowIndices(filter: .needsMe, sortColumn: 2, ascending: false)
+            check("reply-blocks: workspace table filters to Needs me and exports only visible rows as MD/CSV",
+                  needsOnly == [2, 0]
+                  && tbl.markdownExport(rowIndices: needsOnly).contains("cache-clean")
+                  && !tbl.markdownExport(rowIndices: needsOnly).contains("billing-api")
+                  && tbl.csvExport(rowIndices: needsOnly).contains("auth-fix,Review,2h,Needs me")
+                  && !tbl.csvExport(rowIndices: needsOnly).contains("billing-api"))
+            let ctx = tbl.followUpContext(rowIndex: 0, fallbackHost: "mini")
+            check("reply-blocks: table Ask about this carries host, workspace identity, blocker and observedAt",
+                  ctx?.workspace == "auth-fix" && ctx?.host == "mini" && ctx?.observedAt == observed
+                  && (ctx?.summary.contains("Waiting on your merge approval") == true))
+        } else {
+            check("reply-blocks: second block is parsed as a TableBlock", false)
+        }
+
+        // Chart unknown values: [10, null, 0] preserves Unknown and measured 0, reports mean 5 across 2 of 3 observations.
+        if case .chart(_, let ch) = blocks[3] {
+            let stats = ch.stats()
+            let tblView = ch.asTableBlock()
+            check("reply-blocks: chart preserves [10, null, 0] without coercing null to 0 and computes mean 5 across 2 of 3 (#1308)",
+                  ch.series.first?.values == [10.0, nil, 0.0]
+                  && stats.knownCount == 2 && stats.totalCount == 3 && stats.unknownCount == 1
+                  && stats.sum == 10.0 && stats.mean == 5.0
+                  && stats.summaryText(labels: ch.labels, unit: ch.meta.unit).contains("Mean 5 min across 2 of 3 observations")
+                  && tblView.rows.count == 3
+                  && tblView.rows[0][1] == "10 min" && tblView.rows[1][1] == "Unknown" && tblView.rows[2][1] == "0 min")
+            check("reply-blocks: chart separates observed evidence from inferred causes and keeps selection metadata",
+                  ch.observedEvidence(at: 2) == "0 min cached hit"
+                  && ch.inferredCause(at: 2) == "Warm cache avoided rebuild"
+                  && ch.meta.source == "GitLab CI" && ch.meta.unit == "min"
+                  && (ch.followUpContext(labelIndex: 2)?.summary.contains("Observed: 0 min cached hit") == true)
+                  && (ch.followUpContext(labelIndex: 2)?.summary.contains("Inferred cause: Warm cache avoided rebuild") == true))
+        } else {
+            check("reply-blocks: fourth block is parsed as a ChartBlock", false)
+        }
+
+        // Code block preservation
+        if case .code(_, let code) = blocks[5] {
+            check("reply-blocks: fenced code block keeps language, exact body and completion flag",
+                  code.language == "bash" && code.code == "make test-py" && code.complete)
+        } else {
+            check("reply-blocks: sixth block is parsed as a CodeBlock", false)
+        }
+
+        // Merge timeline proportional phases and bounding events
+        if case .timeline(_, let tl) = blocks[7] {
+            check("reply-blocks: merge timeline computes 76m total, proportional phases and 47m longest phase with bounding events",
+                  tl.hasProportionalPhases && tl.totalDurationMinutes == 76
+                  && tl.longestPhaseIndex == 1
+                  && tl.items[1].events == ["PR marked ready at 10:18", "Approved by @alice at 11:05"]
+                  && (tl.followUpContext(itemIndex: 1)?.summary.contains("Approved by @alice at 11:05") == true))
+        } else {
+            check("reply-blocks: eighth block is parsed as a TimelineBlock", false)
+        }
+    }
+
+    // 2. Streaming stability & malformed / interrupted / HTML fallbacks
+    do {
+        let partialStream = "Lead conclusion.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```stage\n{\"chart\":\"bar\",\"title\":\"Half"
+        let liveBlocks = parseReplyBlocks(partialStream, streaming: true, host: "mini", observedAt: observed)
+        check("reply-blocks: streaming renders completed table and holds incomplete stage block as placeholder without raw JSON flicker",
+              liveBlocks.count == 3
+              && { if case .table = liveBlocks[1] { return true }; return false }()
+              && { if case .streamingPlaceholder = liveBlocks[2] { return true }; return false }())
+
+        let interruptedBlocks = parseReplyBlocks(partialStream, streaming: false, host: "mini", observedAt: observed)
+        check("reply-blocks: interrupted stage block falls back to readable text and preserves raw source",
+              interruptedBlocks.count == 3
+              && { if case .fallback(_, let fb) = interruptedBlocks[2] { return fb.title == "Half" && !fb.rawSource.isEmpty }; return false }())
+
+        let malformed = "Check:\n```stage\n{\"title\":\"Broken\",\"items\":[\"a\", \"b\n```"
+        let malformedBlocks = parseReplyBlocks(malformed, streaming: false)
+        check("reply-blocks: malformed JSON stage block falls back cleanly to readable lines and raw source",
+              malformedBlocks.contains { if case .fallback(_, let fb) = $0 { return fb.title == "Broken" && fb.lines.contains("a") && !fb.rawSource.isEmpty }; return false })
+
+        let htmlReply = "Diagram:\n```stage html\n<div><b>Sandboxed</b></div>\n```"
+        let htmlBlocks = parseReplyBlocks(htmlReply, streaming: false)
+        let htmlPayload = htmlBlocks.compactMap { $0.stageCallPayload() }.first
+        check("reply-blocks: HTML stage block stays fallback inline (no WebView per message) and opens via sandboxed stage.html on expand",
+              htmlBlocks.contains { if case .fallback(_, let fb) = $0 { return fb.isHTML && fb.rawSource.contains("Sandboxed") }; return false }
+              && htmlPayload?.f == "stage.html")
+    }
+
+    // 3. Persistence across relaunch (even after 8+ cards) & backward compatibility with older transcripts
+    do {
+        var savedMsgs = [Msg.Saved]()
+        for i in 1...9 {
+            let m = Msg(.greenlight, "Card \(i)")
+            m.host = i % 2 == 0 ? "mgmt" : "mini"
+            m.start = observed.addingTimeInterval(Double(i * 60))
+            m.blocks = parseReplyBlocks("Card \(i).\n```stage\n{\"chart\":\"bar\",\"title\":\"Metric \(i)\",\"unit\":\"ms\",\"source\":\"bench\",\"labels\":[\"A\",\"B\"],\"series\":[{\"name\":\"p95\",\"values\":[\(i * 10),null]}]}\n```",
+                                        streaming: false, host: m.host, observedAt: m.start)
+            savedMsgs.append(m.saved)
+        }
+        let encoded = try? JSONEncoder().encode(savedMsgs)
+        let decoded = encoded.flatMap { try? JSONDecoder().decode([Msg.Saved].self, from: $0) }?.map(Msg.init) ?? []
+        let firstSurvives = decoded.first.map { msg -> Bool in
+            guard case .chart(_, let ch) = msg.resolvedBlocks.last else { return false }
+            return ch.meta.title == "Metric 1" && ch.meta.unit == "ms" && ch.meta.source == "bench" && ch.meta.host == "mini"
+                && ch.series.first?.values == [10.0, nil]
+        } ?? false
+        check("reply-blocks: all 9 visual replies persist full structured data, title, unit, source, host and observedAt across relaunch (#1308)",
+              decoded.count == 9 && firstSurvives)
+
+        // Older transcript JSON without `blocks` key still decodes and renders its Markdown table inline.
+        let legacyJSON = #"[{"role":"greenlight","text":"Status:\n\n| WS | State |\n|---|---|\n| legacy-ws | Needs you |","steps":[],"duration":1.2,"options":[],"failed":false}]"#
+        let legacyDecoded = (try? JSONDecoder().decode([Msg.Saved].self, from: Data(legacyJSON.utf8)))?.map(Msg.init) ?? []
+        check("reply-blocks: older transcripts without persisted blocks still decode cleanly and render Markdown tables inline",
+              legacyDecoded.count == 1
+              && legacyDecoded[0].blocks.isEmpty
+              && legacyDecoded[0].resolvedBlocks.contains { if case .table(_, let t) = $0 { return t.rows.first?.first == "legacy-ws" }; return false })
+    }
+
+    // 4. Same-named workspaces on different hosts + Ask about this preserves draft and never sends automatically
+    do {
+        let sameNameJSON = """
+        ```stage
+        {"kind":"table","title":"Workspaces","columns":["Workspace","Host","Status"],"rows":[["api","mini","Needs me"],["api","mgmt","Working"]],"hosts":["mini","mgmt"],"workspaces":["api","api"]}
+        ```
+        """
+        let blocks = parseReplyBlocks(sameNameJSON, streaming: false, observedAt: observed)
+        if case .table(_, let tbl) = blocks.first {
+            let ctxMini = tbl.followUpContext(rowIndex: 0)
+            let ctxMgmt = tbl.followUpContext(rowIndex: 1)
+            check("reply-blocks: same-named workspaces on different hosts keep distinct host identities and context IDs",
+                  ctxMini?.host == "mini" && ctxMgmt?.host == "mgmt" && ctxMini?.id != ctxMgmt?.id
+                  && (ctxMini?.promptBlock().contains("host: mini") == true)
+                  && (ctxMgmt?.promptBlock().contains("host: mgmt") == true))
+
+            let core = Core(session: -1308)
+            let savedCollapsed = ud.object(forKey: "canvasCollapsed")
+            defer {
+                if let savedCollapsed { ud.set(savedCollapsed, forKey: "canvasCollapsed") }
+                else { ud.removeObject(forKey: "canvasCollapsed") }
+                try? FileManager.default.removeItem(at: core.transcriptFile)
+                try? FileManager.default.removeItem(at: core.questionsURL)
+            }
+            core.input = "Draft I am already typing"
+            if let ctxMini { core.attachVisualContext(ctxMini) }
+            check("reply-blocks: Ask about this attaches context without clobbering user draft or triggering send",
+                  core.input == "Draft I am already typing" && core.run == nil && core.visualContexts.count == 1)
+            if let ctxMini { core.attachVisualContext(ctxMini) }  // deduplicate
+            check("reply-blocks: attaching the same visual context twice deduplicates",
+                  core.visualContexts.count == 1)
+            core.removeVisualContext(ctxMini?.id ?? "")
+            check("reply-blocks: removing visual context leaves draft intact",
+                  core.visualContexts.isEmpty && core.input == "Draft I am already typing")
+
+            // Canvas expand preserves transcript scroll position (does not bump canvasTick)
+            let tickBefore = core.canvasTick
+            core.canvas.collapsed = true
+            core.canvas.inspect(blocks[0], popout: false)
+            check("reply-blocks: expanding an inline visual to Canvas preserves reading position (no canvasTick jump)",
+                  core.canvas.has && core.canvasTick == tickBefore && !core.canvas.collapsed)
+        } else {
+            check("reply-blocks: same-name table parsed cleanly", false)
+        }
+    }
+
+    // 5. Dependency flow/lifecycle diagram outline & source + #1302 line chart limit/pins/gaps
+    do {
+        let flowAndLine = """
+        ```stage
+        {"kind":"flow","title":"Merge blockers","items":[{"label":"Fix CI","tone":"bad","detail":"unit test flake"},{"label":"Rebase on main","tone":"needs"},{"label":"Merge !42","tone":"ok"}]}
+        ```
+
+        ```stage
+        {"chart":"line","title":"build-1 memory","unit":"%","min":0,"max":100,"limit":80,"limitLabel":"80% limit","labels":["10:00","11:00","12:00","13:00","14:00"],"series":[{"name":"Memory","values":[59,null,74,82,86]}],"pins":[{"index":3,"label":"Passed 80%","at":"13:00"}]}
+        ```
+        """
+        let blocks = parseReplyBlocks(flowAndLine, streaming: false)
+        let okFlow: Bool = {
+            guard blocks.count == 2, case .card(_, let card) = blocks[0] else { return false }
+            return card.isDiagramLike && card.outlineText().contains("1. Fix CI") && !card.rawSource.isEmpty
+        }()
+        let okLine: Bool = {
+            guard blocks.count == 2, case .chart(_, let ch) = blocks[1] else { return false }
+            return ch.kind == "line" && ch.minValue == 0 && ch.maxValue == 100 && ch.limit == 80
+                && ch.series.first?.values == [59.0, nil, 74.0, 82.0, 86.0]
+                && ch.pins.count == 1 && ch.pins[0].label == "Passed 80%"
+                && ch.stageChartDict()["limit"] as? Double == 80
+        }()
+        check("reply-blocks: flow diagram exposes outline/source and line chart preserves #1302 gaps/limit/pins/scale",
+              okFlow && okLine)
+    }
+
+    // 6. Duration parser edge cases
+    check("reply-blocks: parseDurationSeconds handles s/m/h/d/w, compound durations, just now, and unknowns",
+          parseDurationSeconds("45s") == 45
+          && parseDurationSeconds("47 min") == 2820
+          && parseDurationSeconds("1h 16m") == 4560
+          && parseDurationSeconds("3d") == 259_200
+          && parseDurationSeconds("just now") == 0
+          && parseDurationSeconds("Unknown") == nil
+          && parseDurationSeconds("not a duration") == nil)
+}

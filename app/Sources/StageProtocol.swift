@@ -944,7 +944,8 @@ func stageMarkdown(_ f: String, _ arg: Any) -> String {
         out.append("### \(sec["label"] as? String ?? "")\n" + (sec["rows"] as? [[String: Any]] ?? []).map { line($0, "ref", ["title", "age", "why"]) }.joined(separator: "\n"))
     }
     if let labels = o["labels"] as? [Any], let series = o["series"] as? [[String: Any]] {
-        out.append(series.map { sr in "- **\(sr["name"] as? String ?? "")**: " + zip(labels, sr["values"] as? [Any] ?? []).map { "\($0) \($1)" }.joined(separator: ", ") }.joined(separator: "\n"))
+        let fmtV = { (v: Any) -> String in v is NSNull ? "Unknown" : "\(v)" }
+        out.append(series.map { sr in "- **\(sr["name"] as? String ?? "")**: " + zip(labels, sr["values"] as? [Any] ?? []).map { "\($0) \(fmtV($1))" }.joined(separator: ", ") }.joined(separator: "\n"))
     }
     if !s("note").isEmpty { out.append("_\(s("note"))_") }
     return out.joined(separator: "\n\n")
