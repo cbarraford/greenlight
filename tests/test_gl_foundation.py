@@ -397,6 +397,9 @@ def test_proc_forge_slot_and_busy(gl_home: Path) -> None:
 def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc._backoff["spent"] = 0.0
     proc._slots["starved"] = False
+    monkeypatch.setenv("GLAB_CONFIG_DIR", str(gl_home / "no-glab-cfg"))
+    for var in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
 
     # Success
     ok = subprocess.CompletedProcess(["echo", "hi"], 0, "hi\n", "")
