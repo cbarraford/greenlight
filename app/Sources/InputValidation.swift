@@ -6,9 +6,14 @@ func isValidWorkspaceName(_ s: String) -> Bool {
     s.range(of: ##"\A[\w .@+~(),/#=%-]{1,200}\z"##, options: .regularExpression) != nil
 }
 
-/// A folder's full path, spaces and all ("~/My Projects/app", iCloud's com~apple~CloudDocs): always pass it on through `shellQuote`.
+/// True when any slash-separated segment is literally `..` (splitting on raw UTF-8 `/` so a trailing combining mark cannot hide a slash).
+func hasParentTraversalSegment(_ s: String) -> Bool {
+    s.utf8.split(separator: UInt8(ascii: "/")).contains { $0.elementsEqual("..".utf8) }
+}
+
+/// A folder's full path, spaces and all ("~/My Projects/app", "Alice's Projects/R&D", iCloud's com~apple~CloudDocs): always pass it on through `shellQuote`.
 func isValidPosixPath(_ s: String) -> Bool {
-    s.range(of: ##"\A/[\w ./@+~(),#=%-]{1,300}\z"##, options: .regularExpression) != nil && !s.contains("..")
+    s.range(of: ##"\A/[\w ./@+~(),#=%'&\[\]-]{1,300}\z"##, options: .regularExpression) != nil && !hasParentTraversalSegment(s)
 }
 
 func isValidRepoName(_ s: String) -> Bool {

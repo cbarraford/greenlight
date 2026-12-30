@@ -9,14 +9,30 @@ import os
 import re
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 NAME_RE = re.compile(r"^[\w .@+~(),/#=%-]{1,200}\Z")  # a workspace, spaces and all; the app's isValidWorkspaceName
-TREE_PATH_RE = re.compile(r"^/[\w ./@+~(),#=%-]{1,300}\Z")  # its folder; the app's isValidPosixPath
+TREE_PATH_RE = re.compile(r"^/[\w\u0300-\u036f ./@+~(),#=%'&\[\]-]{1,300}\Z")  # its folder; the app's isValidPosixPath
+_TREE_PATH_CHAR_RE = re.compile(r"^[\w ./@+~(),#=%'&\[\]\u200c\u200d-]\Z")
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")  # a Basement pane's tmux session (the page names them mc-…)
 TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
+
+
+def valid_tree_path(path: str) -> bool:
+    """Return True when ``path`` is a safe absolute POSIX tree path (matches Swift ``isValidPosixPath``)."""
+    if not isinstance(path, str) or len(path) < 2 or len(path) > 301 or not path.startswith("/"):
+        return False
+    if ".." in path.split("/"):
+        return False
+    if TREE_PATH_RE.match(path):
+        return True
+    return all(
+        _TREE_PATH_CHAR_RE.match(ch) is not None or unicodedata.category(ch) in ("Mn", "Mc", "Me")
+        for ch in path[1:]
+    )
 
 _CACHE_LOCK = threading.Lock()
 _LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any]]] = {}
