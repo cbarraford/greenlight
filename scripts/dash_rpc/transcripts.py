@@ -428,9 +428,14 @@ def _default_tree_diff(path: str, mode: str) -> dict[str, Any]:
 
 
 def _find_live_ws(agents_map: dict[str, Any], name: str, path: str | None = None) -> dict[str, Any] | None:
-    if path:
-        return next((w for w, _ in agents_map.values() if w["displayName"] == name and same_path(w.get("path"), path)), None)
-    return next((w for w, _ in agents_map.values() if w["displayName"] == name), None)
+    matches = [
+        w
+        for w, _ in agents_map.values()
+        if w["displayName"] == name and (not path or same_path(w.get("path"), path))
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous workspace {name!r}: pass --path")
+    return matches[0] if matches else None
 
 
 def transcript(
@@ -444,7 +449,10 @@ def transcript(
     """A page of the agent's log in the workspace, oldest first, ending just before ``before`` ("<stem>:<index>")."""
     agents_map = resolve("live_agents", _default_live_agents, source=source)()
     files_fn = resolve("transcript_files", transcript_files, source=source)
-    w = _find_live_ws(agents_map, name, path)
+    try:
+        w = _find_live_ws(agents_map, name, path)
+    except ValueError as e:
+        return {"error": str(e), "before": before}
     if not w:
         return {"error": f"no workspace {name}", "before": before}
     all_paths = [ww["path"] for ww, _ in agents_map.values() if ww.get("path")]
@@ -517,7 +525,10 @@ def log_extras(name: str, *, path: str | None = None, source: DashDataSource | N
         ws_path_fn = resolve("_ws_path", _ws_path, source=source)
         files_fn = resolve("transcript_files", transcript_files, source=source)
         diff_fn = resolve("tree_diff", _default_tree_diff, source=source)
-        ws_path = ws_path_fn(name, path=path) if path else ws_path_fn(name)
+        try:
+            ws_path = ws_path_fn(name, path=path) if path else ws_path_fn(name)
+        except ValueError as e:
+            return {"error": str(e)}
         if not ws_path:
             return {"error": f"no workspace {name}"}
         files = files_fn(ws_path)

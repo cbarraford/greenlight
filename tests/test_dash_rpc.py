@@ -1107,12 +1107,167 @@ def test_duplicate_name_cli_routes_by_path_across_park_fullsend_steward_and_logs
         {"name": "fix-ci", "path": str(p_b), "sig": "sigB", "suggest_key": "keyB", "advice": ""},
     ]
     monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": snap_pucks})
-    monkeypatch.setattr(dash, "cached_suggest", lambda _name: {})
     monkeypatch.setattr(dash, "suggest_facts", lambda p, _d: {"path": p["path"]})
-    monkeypatch.setattr(dash, "ask", lambda prompt, *_a, **_kw: f"Fix B\nWork on {p_b}")
-    monkeypatch.setattr(page_design, "_fast_cached_suggest", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dash, "ask", lambda prompt, *_a, **_kw: f"Fix {Path(json.loads(prompt.split('Facts:\n', 1)[1])['path']).parent.name}\nWork on {json.loads(prompt.split('Facts:\n', 1)[1])['path']}")
     monkeypatch.setattr(dash, "DASH", home / "dash")
+    # Ambiguous without --path on transcript, logextras, logshare, and suggest
+    assert "ambiguous" in (transcripts.transcript("fix-ci").get("error") or "")
+    assert "ambiguous" in (transcripts.log_extras("fix-ci").get("error") or "")
+    assert "ambiguous" in (page_design.suggest("fix-ci").get("error") or "")
+    monkeypatch.setattr("sys.stdin", io.StringIO("log line\n"))
+    dash.main(["logshare", "fix-ci", "--req", "10"])
+    assert "ambiguous" in (json.loads(capsys.readouterr().out).get("error") or "")
+
     dash.main(["suggest", "fix-ci", "--path", str(p_b)])
     sg_out = json.loads(capsys.readouterr().out)
     assert sg_out["sig"] == "sigB" and sg_out["key"] == "keyB" and sg_out["path"] == str(p_b)
+
+
+def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, tmp_path):
+    import blocking
+    import greenlight
+    import ws_state
+    from dash_rpc import page_design
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(dash, "DASH", home / "dash")
+    monkeypatch.setattr(blocking, "cached", dict)
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    common = {"name": "fix-ci", "goal": "Fix tests", "branch": "fix-ci", "mr": None, "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}}
+    rows = [
+        {**common, "id": "wt-a", "card": "repoA:fix-ci", "path": str(p_a)},
+        {**common, "id": "wt-b", "card": "repoB:fix-ci", "path": str(p_b)},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    key = page_design.suggest_key(rows[0], {}, None, {})
+    assert key == page_design.suggest_key(rows[1], {}, None, {})
+    pucks = [
+        {"name": "fix-ci", "path": str(p_a), "page_id": f"fix-ci@{ws_state.digest(str(p_a))}", "sig": "sA", "suggest_key": key, "advice": ""},
+        {"name": "fix-ci", "path": str(p_b), "page_id": f"fix-ci@{ws_state.digest(str(p_b))}", "sig": "sB", "suggest_key": key, "advice": ""},
+    ]
+    asked: list[str] = []
+    monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": pucks})
+    monkeypatch.setattr(dash, "suggest_facts", lambda p, _d: {"path": p["path"]})
+    monkeypatch.setattr(
+        dash,
+        "ask",
+        lambda prompt, *_a, **_kw: (
+            asked.append(prompt),
+            f"Run {Path(json.loads(prompt.split('Facts:\n', 1)[1])['path']).parent.name}\nDo work in {json.loads(prompt.split('Facts:\n', 1)[1])['path']}",
+        )[1],
+    )
+
+    out_a = page_design.suggest("fix-ci", path=str(p_a))
+    assert str(p_a) in out_a["prompt"] and len(asked) == 1
+    # Repo B has identical suggest_key but MUST NOT receive Repo A's cached prompt via _fast_cached_suggest or usable_suggest
+    out_b = page_design.suggest("fix-ci", path=str(p_b))
+    assert str(p_b) in out_b["prompt"] and str(p_a) not in out_b["prompt"] and len(asked) == 2
+    # Subsequent call for Repo A hits the real on-disk _fast_cached_suggest without calling snapshot or ask
+    monkeypatch.setattr(dash, "snapshot", lambda **_kw: (_ for _ in ()).throw(AssertionError("should hit fast cache")))
+    fast_a = page_design.suggest("fix-ci", path=str(p_a))
+    fast_b = page_design.suggest("fix-ci", path=str(p_b))
+    assert str(p_a) in fast_a["prompt"] and str(p_b) in fast_b["prompt"] and len(asked) == 2
+
+
+def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_path):
+    import fullsend
+    import greenlight
+    import orchestrate
+    import ws_state
+    from dash_rpc import admin
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    p_repo = tmp_path / "repo"
+    p_sub = tmp_path / "repo-sub"
+    p_repo.mkdir()
+    p_sub.mkdir()
+    rows = [
+        {"id": "wt-1", "name": "repo", "card": "repo", "path": str(p_repo)},
+        {"id": "wt-2", "name": "fix-ci", "card": "repo:fix-ci", "path": str(p_sub)},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    ws_state.set_steward("repo", True)
+    open_pings = {
+        "@drift:repo:old111": 100,
+        "@drift:repo:fix-ci:other222": 100,
+        "@drift:repo:new333": 9_999_999_999,  # newer than confirm started (simulated concurrent _act_drift)
+    }
+    resolved: list[str] = []
+    monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why: (resolved.append(pk), open_pings.pop(pk, None)))
+
+    # Idempotent confirm on card `repo` closes ONLY its older orphan ping, NEVER `repo:fix-ci` or newer concurrent ping
+    out = admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert out["ok"] is True
+    assert resolved == ["@drift:repo:old111"]
+    assert "@drift:repo:fix-ci:other222" in open_pings
+    assert "@drift:repo:new333" in open_pings
+
+    # Active drift confirm closes ONLY the exact ping_key returned by confirm_drift
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "deadbeef", "old_value": "11112222", "ping_key": "@drift:repo:active444", "ts": 200}
+        ws_state.save(c)
+    open_pings["@drift:repo:active444"] = 200
+    resolved.clear()
+    admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert resolved == ["@drift:repo:active444"]
+    assert "@drift:repo:new333" in open_pings
+
+    # orchestrate._act_confirm_drift is a silent no-op if drift was already cleared concurrently
+    monkeypatch.setattr(fullsend, "is_member", lambda _r: True)
+    before_act = len(ws_state.load("repo")["activity"])
+    assert orchestrate._act_confirm_drift(rows[0], "repo") == []
+    assert len(ws_state.load("repo")["activity"]) == before_act
+
+
+def test_dash_cli_opt_path_validation_and_fullsend_gone_fallback(monkeypatch, tmp_path):
+    import fullsend
+    import greenlight
+    import ws_state
+    from dash_rpc import admin
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(fullsend, "FILE", home / "fullsend.json", raising=False)
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+
+    # _opt_path rejects missing, empty, or NUL path values
+    for bad in (["ws", "--path"], ["ws", "--path", ""], ["ws", "--path", "/bad\x00path"]):
+        with pytest.raises(SystemExit, match="bad --path"):
+            dash._opt_path(bad)
+
+    # _cli_named_ws handles --path with missing or invalid workspace name cleanly (no IndexError / bypass)
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path)]) is False
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path)]) is False
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "bad\nname"]) is False
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "--model", "x"]) is False
+
+    # fullsend_op("off", ..., path=...) falls back to _leave_gone(path) when workspace disappeared from last.json
+    gone_path = str(tmp_path / "repoB" / "gone-ws")
+    seen_removed: list[str] = []
+    monkeypatch.setattr(
+        fullsend,
+        "remove_at",
+        lambda p: (seen_removed.append(p), {"name": "gone-ws", "card": "repoB:gone-ws", "id": "wt-gone"})[1],
+    )
+    out = admin.fullsend_op("off", "gone-ws", path=gone_path)
+    assert out["ok"] is True and out["full_send"] is False
+    assert seen_removed == [gone_path]
 

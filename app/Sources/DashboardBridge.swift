@@ -58,7 +58,7 @@ extension App {
         }
         let targetError: (String, String?, String?) -> String? = { name, rawHost, path in
             if !isValidWorkspaceName(name) { return badNameErr }
-            if let path, path.contains("\0") { return "invalid workspace path" }
+            if let path, path.contains("\0") || path.utf8.count > 4096 { return "invalid workspace path" }
             if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil { return "target host changed" }
             return nil
         }
@@ -248,7 +248,7 @@ extension App {
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
             let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
-            let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(h):\(path ?? ""):\(before.isEmpty ? "new" : "older:\(name):\(before)")"
+            let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(before.isEmpty ? "new" : "older:\(h):\(path ?? ""):\(name):\(before)")"
             let token = beginCancelableRPC(slotKey)
             let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(pathFlag)\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onFinish: { [weak self, weak from] result in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
@@ -466,7 +466,7 @@ extension App {
             if let why = targetError(name, rawHost, path) {
                 var err: [String: Any] = ["name": name, "error": why]
                 attachTarget(&err, rawHost, path)
-                from.dashboardJS.suggest(err)
+                from.dashboardJS.suggest(err, ticket: retry)
                 return
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)

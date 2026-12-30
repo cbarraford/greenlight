@@ -784,11 +784,33 @@ def _row_at(arg, rows):
     return hits[0] if hits else None
 
 
+def _arg_matches_row(arg, row, project=None):
+    """Whether `arg` (workspace name, card key, path, or #N/!N MR ref) identifies `row`."""
+    if not arg:
+        return True
+    if arg in (row.get("name"), row.get("card")):
+        return True
+    arg_real = _real_path(arg)
+    if arg_real and arg_real == _real_path(row.get("path")):
+        return True
+    if m := MR_REF_RE.match(arg.strip()):
+        forge = "github" if m.group("sigil") == "#" else "gitlab"
+        iid, proj = int(m.group("iid")), (project or m.group("proj") or "").strip()
+        return (
+            (row.get("mr") or {}).get("iid") == iid
+            and row.get("forge") == forge
+            and (not proj or row.get("project") == proj or str(row.get("project") or "").endswith("/" + proj))
+        )
+    return False
+
+
 def resolve_card_key(arg, project=None, rows=None, *, ws_path=None):
     """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     if ws_path:
         if row := _row_at(ws_path, rows):
+            if not _arg_matches_row(arg, row, project):
+                raise LookupError(f"workspace {arg!r} not found at {ws_path!r}")
             return row["card"], row
         raise LookupError(f"no scanned workspace found at {ws_path!r}")
     m = MR_REF_RE.match((arg or "").strip())
@@ -874,6 +896,10 @@ def confirm_drift(name):
         kind, ping_key, now = drift.get("kind"), drift.get("ping_key"), int(time.time())
         prev = dict(c.get("steward_confirmed_prev") or {})
         prev["ts"] = now
+        if ping_key:
+            prev["ping_key"] = ping_key
+        else:
+            prev.pop("ping_key", None)
         if kind == "target_changed":
             new_target = drift.get("target") or c.get("steward_target") or ""
             if c.get("steward"):
@@ -898,7 +924,7 @@ def confirm_drift(name):
         c["steward_drift"] = None
         append_activity(c, msg, kind="confirm", sha=drift.get("sha") or "", target=drift.get("target") or "")
         save(c)
-        return c, ping_key
+        return c, ping_key or ""
 
 
 def _clear_steward_state(c, *, reset_activity=False):
@@ -2393,13 +2419,19 @@ def _cli_steward(args, opt):
         phone_origin.refuse()
     c, ping_key = (set_steward(key, op == "on", row=row) if op in ("on", "off")
                    else confirm_drift(key) if op == "confirm" else (load(key), None))
-    if ping_key or op == "off":
+    if ping_key or op in ("off", "confirm"):
         with contextlib.suppress(Exception):
             import greenlight
             open_pings = greenlight.pinged()
-            to_close = ([ping_key] if ping_key and ping_key in open_pings else []) + (
-                [k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else []
-            )
+            if ping_key:
+                to_close = [ping_key] if ping_key in open_pings else []
+            elif op == "confirm":
+                last_pk = (c.get("steward_confirmed_prev") or {}).get("ping_key")
+                to_close = [last_pk] if last_pk and last_pk in open_pings else []
+            else:
+                to_close = []
+            if op == "off":
+                to_close += [k for k in open_pings if k.startswith("@rereview:") and k.rpartition(":")[0] == f"@rereview:{key}"]
             for pk in dict.fromkeys(to_close):
                 greenlight.resolve(pk, f"steward {op}")
     if op == "log":

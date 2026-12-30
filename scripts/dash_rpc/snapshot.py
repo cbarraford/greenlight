@@ -1112,7 +1112,7 @@ def _dashboard_puck(
     key, parts, puck["sig"] = page_sigs(puck, source=source)
     puck["built"] = page_change(page_data, key, parts, whole=puck["sig"])[0] == "hit"
     puck["advice"] = advice(r, attempts=att)
-    puck.update(suggestion_fields(r["name"], r, att, puck["advice"], blk, puck["sig"], frame=frame, source=source))
+    puck.update(suggestion_fields(page_id, r, att, puck["advice"], blk, puck["sig"], frame=frame, source=source))
     return puck
 
 

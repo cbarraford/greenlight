@@ -359,6 +359,17 @@ def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
     assert ping_key is None
     assert len(card["activity"]) == before
 
+    # Confirming an active drift records its ping_key in steward_confirmed_prev for idempotent re-confirms
+    with ws_state.lock():
+        c = ws_state.load("ws-idle")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "abcd1234", "old_value": "00001111", "ping_key": "@drift:ws-idle:abc", "ts": 10}
+        ws_state.save(c)
+    card2, pk2 = ws_state.confirm_drift("ws-idle")
+    assert pk2 == "@drift:ws-idle:abc"
+    assert card2["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
+    card3, pk3 = ws_state.confirm_drift("ws-idle")
+    assert pk3 is None and card3["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
+
 
 def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_path):
     p_a = tmp_path / "repoA" / "fix-ci"
@@ -366,12 +377,23 @@ def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_
     p_a.mkdir(parents=True)
     p_b.mkdir(parents=True)
     rows = [
-        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a)},
-        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b)},
+        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a), "forge": "github", "project": "acme/repoA", "mr": {"iid": 11}},
+        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b), "forge": "github", "project": "acme/repoB", "mr": {"iid": 22}},
     ]
     with pytest.raises(ValueError, match="ambiguous workspace"):
         ws_state.resolve_card_key("fix-ci", rows=rows)
     key, row = ws_state.resolve_card_key("fix-ci", rows=rows, ws_path=str(p_b))
     assert key == "repoB:fix-ci"
     assert row is not None and row["id"] == "wt-b"
+    # Card key, MR ref, and path arg match the row at ws_path
+    assert ws_state.resolve_card_key("repoB:fix-ci", rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    assert ws_state.resolve_card_key("#22", rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    assert ws_state.resolve_card_key(str(p_b), rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    # Stale or mismatched arg at a reused path must fail closed rather than mutating the replacement
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("other-ws", rows=rows, ws_path=str(p_b))
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("repoA:fix-ci", rows=rows, ws_path=str(p_b))
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("#11", rows=rows, ws_path=str(p_b))
 

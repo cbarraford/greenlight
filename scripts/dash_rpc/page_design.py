@@ -362,21 +362,23 @@ def ask(
     )
 
 
+def _suggest_cache_id(name: str, ws_path: str | None = None, *, shared: bool = False) -> str:
+    """Cache slot for a workspace suggestion: ``name@digest(path)`` when duplicate names share a host, else ``name``."""
+    if shared and ws_path:
+        import ws_state  # noqa: PLC0415
+
+        return f"{name}@{ws_state.digest(ws_path)}"
+    return name
+
+
 def _fast_cached_suggest(
     name: str,
-    cached: dict[str, Any],
+    cached: dict[str, Any] | None = None,
     *,
     path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any] | None:
     """Validate a cached suggestion directly against last.json before running a live worktree/ps/tmux snapshot."""
-    if not isinstance(cached, dict) or "key" not in cached:
-        return None
-    prompt = cached.get("prompt")
-    if not (isinstance(prompt, str) and prompt.strip() and not cached.get("stale") and not cached.get("error")):
-        return None
-    if "label" not in cached or not (bool(cached["label"]) or cached.get("ok") is True):
-        return None
     import blocking  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     from dash_rpc.source import _load_last_json  # noqa: PLC0415
@@ -389,14 +391,25 @@ def _fast_cached_suggest(
     raw_rows = snap.get("rows") if isinstance(snap, dict) else None
     if not isinstance(raw_rows, list):
         return None
-    matches = [
-        r for r in raw_rows if isinstance(r, dict) and r.get("name") == name and (not path or same_path(r.get("path"), path))
-    ]
+    all_same = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name]
+    matches = [r for r in all_same if not path or same_path(r.get("path"), path)]
     if len(matches) != 1:
         return None
     r = dict(matches[0])
     ws_path = r.get("path")
     if not isinstance(ws_path, str) or not ws_path or not os.path.exists(ws_path):
+        return None
+    cache_id = _suggest_cache_id(name, ws_path, shared=len(all_same) > 1)
+    if cached is None or cache_id != name:
+        cached = resolve("cached_suggest", cached_suggest, source=source)(cache_id)
+    if not isinstance(cached, dict) or "key" not in cached:
+        return None
+    if cached.get("path") and not same_path(cached.get("path"), ws_path):
+        return None
+    prompt = cached.get("prompt")
+    if not (isinstance(prompt, str) and prompt.strip() and not cached.get("stale") and not cached.get("error")):
+        return None
+    if "label" not in cached or not (bool(cached["label"]) or cached.get("ok") is True):
         return None
     _normalize_row(r)
     blk = blocking.cached()
@@ -415,7 +428,8 @@ def _fast_cached_suggest(
         {"state": st, "step": r["next"]["step"], "owner": r["next"]["owner"], "agent": r.get("agent") or {}, "mr": r.get("mr"), "attempts": att},
         source=source,
     )
-    return cached | {"sig": sig_val, "key": key}
+    out = {k: v for k, v in cached.items() if k != "path"} | {"sig": sig_val, "key": key}
+    return out | ({"path": ws_path} if path else {})
 
 
 def suggest(
@@ -437,24 +451,31 @@ def suggest(
         facts_fn = resolve("suggest_facts", suggest_facts, source=source)
         ask_fn = resolve("ask", ask, source=source)
         t = time.monotonic()
-        cached = cached_fn(name)
-        if (fast := _fast_cached_suggest(name, cached, path=path, source=source)) is not None:
+        if (fast := _fast_cached_suggest(name, None, path=path, source=source)) is not None:
             sp["snap_secs"] = time.monotonic() - t
             sp["op"] = "hit"
             return fast
         detail = snap_fn(full=True, only_name=name)
-        p = next((p for p in detail["pucks"] if p["name"] == name and (not path or same_path(p.get("path"), path))), None)
+        same_name = [p for p in detail["pucks"] if p["name"] == name]
+        matches = [p for p in same_name if not path or same_path(p.get("path"), path)]
         sp["snap_secs"] = time.monotonic() - t
+        if len(matches) > 1:
+            sp["op"] = "ambiguous"
+            return {"name": name, "error": f"ambiguous workspace {name!r}: pass --path"}
+        p = matches[0] if matches else None
         if not p:
             sp["op"] = "gone"
             return {"name": name, "error": f"no workspace {name}"}
-        cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        cache_id = p.get("page_id") or _suggest_cache_id(name, p.get("path"), shared=len(same_name) > 1)
+        cached = cached_fn(cache_id)
+        cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(cache_id)}.json", p["sig"], p.get("suggest_key") or p["sig"]
         if usable_suggest(cached, p):
             sp["op"] = "hit"
-            if "key" not in cached and p.get("suggest_key"):
+            if ("key" not in cached and p.get("suggest_key")) or (p.get("path") and not cached.get("path")):
                 with contextlib.suppress(OSError):
-                    _write_json(cache, cached | {"key": key})
-            return cached | {"sig": s, "key": key}
+                    _write_json(cache, cached | {"key": key, **({"path": p["path"]} if p.get("path") else {})})
+            hit = {k: v for k, v in cached.items() if k != "path"} | {"sig": s, "key": key}
+            return hit | ({"path": p["path"]} if path and p.get("path") else {})
         t = time.monotonic()
         prompt = suggest_prompt(p, facts_fn(p, detail))
         sp["facts_secs"], sp["prompt_chars"] = time.monotonic() - t, len(prompt)
@@ -472,8 +493,16 @@ def suggest(
             }
         sp["op"] = "asked"
         tip, text = split_advice(text)
-        out = {"name": name, "sig": s, "key": key, "prompt": text[:1000], "label": label, "advice": tip[:300]}
-        _write_json(cache, out | {"ok": True})
+        out = {
+            "name": name,
+            "sig": s,
+            "key": key,
+            "prompt": text[:1000],
+            "label": label,
+            "advice": tip[:300],
+            **({"path": p["path"]} if path and p.get("path") else {}),
+        }
+        _write_json(cache, out | {"ok": True, **({"path": p["path"]} if p.get("path") else {})})
         return out
 
 
@@ -597,6 +626,8 @@ def fresh_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
 
 def usable_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
     """Both the snapshot and a direct reply must have a current, runnable prompt."""
+    if sg.get("path") and p.get("path") and not same_path(sg.get("path"), p.get("path")):
+        return False
     prompt = sg.get("prompt")
     return isinstance(prompt, str) and bool(prompt.strip()) and not sg.get("stale") and not sg.get("error") and fresh_suggest(sg, p)
 
@@ -663,10 +694,13 @@ def suggestion_fields(
             frame.suggestions[name] = cached_fn(name)
         sg = frame.suggestions[name]
     out: dict[str, Any] = {"suggest_key": key, "suggestion": None}
-    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+    ws_path = r.get("path")
+    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv, **({"path": ws_path} if ws_path else {})}):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
     for old in _stale_candidates(name, sg, frame, source=source):
+        if old.get("path") and ws_path and not same_path(old.get("path"), ws_path):
+            continue
         if isinstance(old.get("prompt"), str) and old["prompt"] and (old.get("label") or old.get("ok") is True):
             out["suggestion_stale"] = {"label": old.get("label") or "", "prompt": old["prompt"]}
             break
@@ -681,11 +715,24 @@ def _stale_candidates(name: str, current: dict[str, Any], frame: Any, *, source:
     yield previous[name]
 
 
-def _clear_suggest_cache(name: str, *, source: DashDataSource | None = None) -> None:
+def _clear_suggest_cache(name: str, path: str | None = None, *, source: DashDataSource | None = None) -> None:
     """Move a workspace's cached suggestion to ``suggest/prev/`` so cards show it greyed out."""
-    if name:
-        d = dash_dir(source=source)
-        f = d / "suggest" / f"{safe(name)}.json"
+    if not name:
+        return
+    d = dash_dir(source=source)
+    files: list[Any] = []
+    if path:
+        files.append(d / "suggest" / f"{safe(_suggest_cache_id(name, path, shared=True))}.json")
+        base_file = d / "suggest" / f"{safe(name)}.json"
+        base = _read_cached_json_file(base_file) or {}
+        if not base.get("path") or same_path(base.get("path"), path):
+            files.append(base_file)
+    else:
+        sdir = d / "suggest"
+        files.append(sdir / f"{safe(name)}.json")
+        with contextlib.suppress(OSError):
+            files.extend(sdir.glob(f"{safe(name)}@*.json"))
+    for f in dict.fromkeys(files):
         with contextlib.suppress(OSError):
             (d / "suggest" / "prev").mkdir(parents=True, exist_ok=True)
             os.replace(f, d / "suggest" / "prev" / f.name)

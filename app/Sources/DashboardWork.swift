@@ -4,11 +4,22 @@ import WebKit
 /// Keep just the work eligible on the latest board. Capacity, host, model, and retry time are
 /// checked at launch, including on heartbeats when a slot has opened or a retry has come due.
 struct DashboardWork {
-    struct Page {
+    private static func cleanField(_ raw: Any?) -> String? {
+        (raw as? String).flatMap { $0.isEmpty || $0.contains("\0") ? nil : $0 }
+    }
+
+    struct Page: Equatable {
         let name: String
         let signature: String
         let path: String?
         let host: String?
+
+        init(name: String, signature: String, path: String?, host: String?) {
+            self.name = name
+            self.signature = signature
+            self.path = path
+            self.host = host
+        }
 
         init?(_ row: [String: Any]) {
             guard row["built"] as? Bool == false, row["state"] as? String != "done",
@@ -16,8 +27,8 @@ struct DashboardWork {
                   isValidWorkspaceName(name) else { return nil }
             self.name = name
             self.signature = signature
-            path = (row["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            host = (row["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            path = DashboardWork.cleanField(row["path"])
+            host = DashboardWork.cleanField(row["_runHost"])
         }
     }
 
@@ -28,53 +39,113 @@ struct DashboardWork {
         let path: String?
     }
 
-    static func suggestFlightKey(name: String, host: String?, path: String?) -> String {
+    static func pageFlightKey(name: String, host: String?, path: String?) -> String {
         guard host != nil || path != nil else { return name }
         return "\(host ?? "")\0\(path ?? "")\0\(name)"
+    }
+
+    static func suggestFlightKey(name: String, host: String?, path: String?) -> String {
+        pageFlightKey(name: name, host: host, path: path)
+    }
+
+    static func displayName(forFlightKey key: String) -> String {
+        key.split(separator: "\0", omittingEmptySubsequences: false).last.map(String.init) ?? key
+    }
+
+    struct BuildingSet: Equatable {
+        private var keys = Set<String>()
+        var count: Int { keys.count }
+        var isEmpty: Bool { keys.isEmpty }
+        var names: [String] { keys.map(DashboardWork.displayName(forFlightKey:)).sorted() }
+
+        @discardableResult
+        mutating func insert(_ key: String) -> (inserted: Bool, memberAfterInsert: String) {
+            keys.insert(key)
+        }
+
+        @discardableResult
+        mutating func remove(_ keyOrName: String) -> String? {
+            if let exact = keys.remove(keyOrName) { return exact }
+            let matching = keys.filter { DashboardWork.displayName(forFlightKey: $0) == keyOrName }
+            guard !matching.isEmpty else { return nil }
+            for k in matching { keys.remove(k) }
+            return keyOrName
+        }
     }
 
     private var pages = [Page]()
     private var suggestions = [SuggestItem]()
     private var tried = [String: String]()
     private var suggestTried = [String: SuggestTry]()
-    var building = Set<String>()
+    var building = BuildingSet()
     var suggesting = SuggestFlights()
-    private var sent: (building: Set<String>, parallel: Int)?
+    private var sent: (building: [String], parallel: Int)?
+
+    var buildingNames: [String] {
+        building.names
+    }
 
     mutating func replaceRows(_ rows: [[String: Any]]) {
         pages = rows.compactMap(Page.init)
         suggestions = rows.compactMap { row in
             guard let pick = backgroundSuggest(row) else { return nil }
-            let path = (row["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let runHost = (row["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let path = Self.cleanField(row["path"])
+            let runHost = Self.cleanField(row["_runHost"])
             return SuggestItem(name: pick.name, key: pick.key, host: runHost, path: path)
         }
     }
 
-    mutating func startPages(limit: Int) -> [Page] {
+    mutating func startPages(
+        limit: Int,
+        resolveHost: ((Page) -> String?)? = nil
+    ) -> [Page] {
         var starting = [Page]()
         for page in pages {
             guard building.count < limit else { break }
-            guard tried[page.name] != page.signature, building.insert(page.name).inserted else { continue }
-            tried[page.name] = page.signature
-            starting.append(page)
+            let resolvedHost: String?
+            if let resolveHost {
+                guard let h = resolveHost(page) else { continue }
+                resolvedHost = h
+            } else {
+                resolvedHost = page.host
+            }
+            let fk = Self.pageFlightKey(name: page.name, host: resolvedHost, path: page.path)
+            guard tried[fk] != page.signature, building.insert(fk).inserted else { continue }
+            tried[fk] = page.signature
+            starting.append(Page(name: page.name, signature: page.signature, path: page.path, host: resolvedHost))
         }
         return starting
     }
 
-    mutating func dueSuggestionItems(now: Date, limit: Int = 3, defaultHost: String? = nil) -> [SuggestItem] {
+    mutating func finishPage(_ page: Page) {
+        building.remove(Self.pageFlightKey(name: page.name, host: page.host, path: page.path))
+    }
+
+    mutating func dueSuggestionItems(
+        now: Date,
+        limit: Int = 3,
+        defaultHost: String? = nil,
+        resolveHost: ((SuggestItem) -> String?)? = nil
+    ) -> [SuggestItem] {
         var picked = [SuggestItem]()
         var pickedKeys = Set<String>()
         for pick in suggestions {
             guard suggesting.count + picked.count < limit else { break }
-            let fk = Self.suggestFlightKey(name: pick.name, host: pick.host ?? defaultHost, path: pick.path)
+            let resolvedHost: String?
+            if let resolveHost {
+                guard let h = resolveHost(pick) else { continue }
+                resolvedHost = h
+            } else {
+                resolvedHost = pick.host ?? defaultHost
+            }
+            let fk = Self.suggestFlightKey(name: pick.name, host: resolvedHost, path: pick.path)
             guard !suggesting.contains(fk), !suggesting.contains(pick.name), !pickedKeys.contains(fk),
                   suggestDue(suggestTried[fk], key: pick.key, now: now) else { continue }
             let prev = suggestTried[fk]
             let attempts = (prev?.key == pick.key ? (prev?.attempts ?? 0) : 0) + 1
             suggestTried[fk] = SuggestTry(key: pick.key, at: now, attempts: attempts)
             pickedKeys.insert(fk)
-            picked.append(pick)
+            picked.append(SuggestItem(name: pick.name, key: pick.key, host: resolvedHost, path: pick.path))
         }
         return picked
     }
@@ -84,8 +155,9 @@ struct DashboardWork {
     }
 
     mutating func shouldPublish(parallel: Int, force: Bool) -> Bool {
-        if !force, let sent, sent.parallel == parallel, sent.building == building { return false }
-        sent = (building, parallel)
+        let names = buildingNames
+        if !force, let sent, sent.parallel == parallel, sent.building == names { return false }
+        sent = (names, parallel)
         return true
     }
 
@@ -105,14 +177,26 @@ extension App {
             || termWebs.contains { dashStream.isWebVisible($0) }
     }
 
+    private func resolveBackgroundHost(_ explicitHost: String?, name: String, path: String?) -> String? {
+        if let explicitHost, !explicitHost.isEmpty {
+            return explicitHost == host || explicitHost == "local" ? explicitHost : nil
+        }
+        return workspaceHost(name: name, path: path, fallback: host)
+    }
+
     /// Launches eligible background page builds and next-step suggestions when the user is active/visible.
-    func kickBackgroundWork() {
-        guard shouldRunBackgroundWork else { return }
-        for page in dashboardWork.startPages(limit: greenlight.designParallel) { buildPage(page) }
+    func kickBackgroundWork(force: Bool = false) {
+        guard force || shouldRunBackgroundWork else { return }
+        let pages = dashboardWork.startPages(limit: greenlight.designParallel) { [self] page in
+            resolveBackgroundHost(page.host, name: page.name, path: page.path)
+        }
+        for page in pages { buildPage(page) }
         pushBuilds(force: false)
-        for item in dashboardWork.dueSuggestionItems(now: Date(), defaultHost: host) {
-            let h = item.host.flatMap { $0 == host || $0 == "local" ? $0 : nil }
-            suggest(item.name, host: h, path: item.path)
+        let items = dashboardWork.dueSuggestionItems(now: Date()) { [self] item in
+            resolveBackgroundHost(item.host, name: item.name, path: item.path)
+        }
+        for item in items {
+            suggest(item.name, host: item.host, path: item.path)
         }
     }
 
@@ -144,14 +228,17 @@ extension App {
     }
 
     private func buildPage(_ page: DashboardWork.Page) {
-        let resolvedHost = page.host.flatMap { $0 == host || $0 == "local" ? $0 : nil }
-        let h = resolvedHost ?? workspaceHost(name: page.name, path: page.path, fallback: host)
+        guard let h = resolveBackgroundHost(page.host, name: page.name, path: page.path) else {
+            dashboardWork.finishPage(page)
+            pushBuilds()
+            return
+        }
         let pathFlag = page.path.map { " --path \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
         let cmd = "\(pyCmd(on: h))/dash.py page \(shellQuote(page.name))\(pathFlag) --model \(shellQuote(greenlight.designModel))"
             + " --effort \(shellQuote(greenlight.designEffort))\(fbs) >/dev/null"
         ssh(cmd, on: h, onExit: { [weak self] _ in
-            self?.dashboardWork.building.remove(page.name)
+            self?.dashboardWork.finishPage(page)
             self?.pushBuilds()
         })
     }
@@ -165,7 +252,7 @@ extension App {
         }
         let parallel = greenlight.designParallel
         guard dashboardWork.shouldPublish(parallel: parallel, force: force) else { return }
-        let payload: [Any] = [["building": dashboardWork.building.sorted(), "parallel": parallel]]
+        let payload: [Any] = [["building": dashboardWork.buildingNames, "parallel": parallel]]
         visible.forEach { $0.callJS("window.mc && mc.builds", payload) }
     }
 

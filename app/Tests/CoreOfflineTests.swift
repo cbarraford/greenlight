@@ -1324,8 +1324,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ]
         ], fallbackHost: "other-box")
         var bridgeReplies = [(String, [String: Any])]()
+        let firstObj: (String) -> [String: Any]? = { ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [Any])?.first as? [String: Any] }
         callJSObserver = { w, fn, json in
-            guard w === web, let arg = firstArg(json) else { return }
+            guard w === web, let arg = firstObj(json) else { return }
             bridgeReplies.append((fn, arg))
         }
         app.readyDash.insert(ObjectIdentifier(web))
@@ -1348,27 +1349,73 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && mock.calls[6].remote.contains("dash.py suggest 'twin'")
               && bridgeReplies.allSatisfy { $0.1["host"] as? String == "local" && $0.1["path"] as? String == "/mac/repoB/twin" })
         mock.reset(); bridgeReplies = []
+        var rawSuggestArgs = [[Any]]()
+        callJSObserver = { w, fn, json in
+            guard w === web else { return }
+            if let arg = firstObj(json) { bridgeReplies.append((fn, arg)) }
+            if fn.contains("mc.suggest"), let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [Any] {
+                rawSuggestArgs.append(arr)
+            }
+        }
         app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
         app.dashMessage(["cmd": "park", "name": "twin", "on": true, "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
         app.dashMessage(["cmd": "fullsend", "op": "on", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
         app.dashMessage(["cmd": "transcript", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
-        app.dashMessage(["cmd": "suggest", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "suggest", "name": "twin", "retry": "t-fixci-1", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
         app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/mac/bad\0path"], from: web)
-        check("bridge: steward, park, fullsend, transcript, and suggest refuse removed host or NUL path without falling back",
-              mock.calls.isEmpty && bridgeReplies.count == 6
-              && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false })
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/" + String(repeating: "a", count: 5000)], from: web)
+        check("bridge: steward, park, fullsend, transcript, and suggest refuse removed host, NUL path, or over-long path without falling back, and suggest error echoes retry ticket",
+              mock.calls.isEmpty && bridgeReplies.count == 7
+              && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false }
+              && rawSuggestArgs.count == 1 && rawSuggestArgs[0].count >= 2 && rawSuggestArgs[0][1] as? String == "t-fixci-1")
 
-        // Background suggest queue keeps dual-host twins independent by (host, path)
+        // Background page & suggest queues keep dual-host twins independent by (host, path) and skip removed hosts without falling back
         var twinWork = DashboardWork()
         twinWork.replaceRows([
-            ["name": "twin", "path": "/srv/twin", "_runHost": "box", "sig": "s1", "suggest_key": "k1", "built": true, "suggestion": NSNull()],
-            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "s2", "suggest_key": "k2", "built": true, "suggestion": NSNull()],
+            ["name": "twin", "path": "/srv/twin", "_runHost": "box", "sig": "s1", "suggest_key": "k1", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "s1", "suggest_key": "k2", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/gone/twin", "_runHost": "removed-box", "sig": "s1", "suggest_key": "k3", "built": false, "suggestion": NSNull()],
         ])
-        let twinItems = twinWork.dueSuggestionItems(now: Date(timeIntervalSince1970: 1_000_000), limit: 3, defaultHost: "box")
-        check("bridge: DashboardWork background suggestions keep dual-host twins distinct by host and path",
+        let allowedHosts: Set<String> = ["box", "local"]
+        let startedPages = twinWork.startPages(limit: 4) { p in p.host.flatMap { allowedHosts.contains($0) ? $0 : nil } }
+        check("bridge: DashboardWork startPages keeps identical-sig twins distinct by host/path, publishes display names, and skips removed hosts",
+              startedPages.count == 2
+              && startedPages[0].host == "box" && startedPages[0].path == "/srv/twin"
+              && startedPages[1].host == "local" && startedPages[1].path == "/mac/twin"
+              && twinWork.buildingNames == ["twin", "twin"])
+        for p in startedPages { twinWork.finishPage(p) }
+        check("bridge: DashboardWork finishPage clears per-target flight keys and prevents redundant rebuilds on same signature",
+              twinWork.building.isEmpty
+              && twinWork.startPages(limit: 4) { p in p.host.flatMap { allowedHosts.contains($0) ? $0 : nil } }.isEmpty)
+        let twinItems = twinWork.dueSuggestionItems(now: Date(timeIntervalSince1970: 1_000_000), limit: 4) { item in
+            item.host.flatMap { allowedHosts.contains($0) ? $0 : nil }
+        }
+        check("bridge: DashboardWork background suggestions keep dual-host twins distinct by host/path and skip removed hosts",
               twinItems.count == 2
               && twinItems[0].host == "box" && twinItems[0].path == "/srv/twin"
               && twinItems[1].host == "local" && twinItems[1].path == "/mac/twin")
+
+        // End-to-end App.kickBackgroundWork routes buildPage and suggest by host + --path and never falls back from a removed host
+        mock.reset()
+        app.dashboardWork = DashboardWork()
+        app.dashboardWork.replaceRows([
+            ["name": "twin", "path": "/srv/twin", "_runHost": host, "sig": "ps1", "suggest_key": "sk1", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "ps1", "suggest_key": "sk2", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/old/twin", "_runHost": "removed-host", "sig": "ps1", "suggest_key": "sk3", "built": false, "suggestion": NSNull()],
+        ])
+        app.kickBackgroundWork(force: true)
+        let bgPageCalls = mock.calls.filter { $0.remote.contains("dash.py page ") }
+        let bgSuggestCalls = mock.calls.filter { $0.remote.contains("dash.py suggest ") }
+        check("bridge: App.kickBackgroundWork executes buildPage and suggest for each valid twin with --path and skips removed hosts",
+              bgPageCalls.count == 2
+              && app.dashboardWork.building.isEmpty
+              && bgPageCalls.contains { $0.host == host && $0.remote.contains("dash.py page 'twin' --path '/srv/twin'") }
+              && bgPageCalls.contains { $0.host == "local" && $0.remote.contains("dash.py page 'twin' --path '/mac/twin'") }
+              && !bgPageCalls.contains { $0.remote.contains("/old/twin") }
+              && bgSuggestCalls.count == 2
+              && bgSuggestCalls.contains { $0.host == host && $0.remote.contains("dash.py suggest 'twin' --path '/srv/twin'") }
+              && bgSuggestCalls.contains { $0.host == "local" && $0.remote.contains("dash.py suggest 'twin' --path '/mac/twin'") }
+              && !bgSuggestCalls.contains { $0.remote.contains("/old/twin") })
     }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"

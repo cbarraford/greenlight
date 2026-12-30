@@ -719,6 +719,8 @@ def _cli_named_ws(a: list[str]) -> bool:
         from dash_rpc.page_design import suggest as _suggest  # noqa: PLC0415
 
         path, rest = _opt_path(a[1:])
+        if not rest or rest[0].startswith("-") or not NAME_RE.match(rest[0]):
+            return False
         base: dict[str, Any] = {"name": rest[0], **({"path": path} if path else {})}
         kw = {"path": path} if path else {}
         _cli_json(a, lambda: _resolve("suggest", _suggest)(rest[0], **kw, **_model_opts(rest)), base)
@@ -730,6 +732,8 @@ def _cli_named_ws(a: list[str]) -> bool:
         from dash_rpc.transcripts import transcript as _transcript  # noqa: PLC0415
 
         path, rest = _opt_path(a[1:])
+        if not rest or rest[0].startswith("-") or not NAME_RE.match(rest[0]):
+            return False
         before = rest[rest.index("--before") + 1] if "--before" in rest[:-1] else None
         if before and not re.fullmatch(r"[\w.-]{1,200}:\d{1,9}", before):
             sys.exit("bad --before")

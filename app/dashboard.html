@@ -2051,7 +2051,7 @@ const ui = {view: savedView("view"),  // a view no longer offered (the old CI or
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, rwyTop: null, floorTop: {}, rwyPicked: "", runwayAll: false, rwyAsk: null, rwyIn: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, rwyMatchAll: {}, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, your place while the board is empty, each floor's saved scroll, the part picked in a goal, all of Chief's calls shown, the question picked, the one you're answering in an open row, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown, expanded search sections; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
-  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
+  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, parkPath: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
@@ -9274,7 +9274,7 @@ function hoverCard(p, tab = "overview"){
     verifyThumbsEl(verifyForCard(p)),
     ...body,
   ];
-  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
+  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-path": p.path || "", "data-host": p._runHost || "", "data-tab": tab},
     h("div", {class: "row"}, statusPill(st.color.slice(2), st.label),
       h("span", {class: "hm"}, !sa ? "not scanned yet" : sa === "now" ? "scanned just now" : `scanned ${sa} ago`)),
     h("div", {class: "hhd"}, mr ? h("div", {class: "id"}, h("b", {}, mrRef(mr)), h("span", {class: "hm"}, [p.project, mr.author].filter(Boolean).join(" · "))) : h("span", {class: "hm"}, p.project),
@@ -9319,7 +9319,7 @@ function syncCard(){
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
-  const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  const s0 = sugGet(p) || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
   // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
   if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
@@ -9511,7 +9511,7 @@ function rememberCI(p, target, facts){
   searchStale();  // its state may have changed with it
   // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
   // Only this twin's own click: another twin's pending one keeps its target.
-  if (fixCI(p) && supersededCI(p) && ui.autorun.get(p.name)?.target === cardTarget(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
+  if (fixCI(p) && supersededCI(p) && ui.autorun.get(p.name)?.target === cardTarget(p) && ui.autorun.delete(p.name) && sugGet(p)?.loading) sugGet(p).expired = true;
 }
 function supersededCI(p){
   const live = liveCIFor(p);
@@ -9537,7 +9537,7 @@ function ciActions(p, page){
 function nextBtn(p, page = false){
   if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
   suggestCon(p);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const s0 = sugGet(p), sg = s0?.sig === skey(p) ? s0 : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -9562,7 +9562,9 @@ function nextBtn(p, page = false){
 // The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
 const actionPuck = name => ui.page?.name === name ? pagePuck() : puckOf(name);
 function relabelCard(name){  // the open card's button now says what it will send
-  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
+  const card = document.getElementById("hcard"), sameCard = card && card.dataset.name === name;
+  const cardPuck = sameCard && (arr(ui.snap?.pucks).find(x => x.name === name && (!card.dataset.path || x.path === card.dataset.path) && (!card.dataset.host || !x._runHost || x._runHost === card.dataset.host)) || puckOf(name));
+  const b = sameCard && card.querySelector(".nx"), p = b && cardPuck;
   const update = (el, fresh) => {
     if (!fresh) return el.remove();
     const focused = document.activeElement === el;
@@ -9573,7 +9575,7 @@ function relabelCard(name){  // the open card's button now says what it will sen
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
   const pp = wp && actionPuck(name);
   if (pp) update(wp, nextBtn(pp, true));
-  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
+  const rec = sameCard && card.querySelector(".rec"), q = rec && cardPuck;
   if (q) rec.replaceWith(recEl(q) || "");
 }
 // The cache key intentionally survives some scans (including agent changes). A retry grants
@@ -9596,10 +9598,10 @@ function targetFields(p){
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
-  const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
+  const p = actionPuck(name), target = nextTarget(p), sg = sugGet(p);
   if (!target || isActing(p) || ui.autorun.has(name)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
-  if (sg?.error) delete ui.sug[name];
+  if (sg?.error) sugDel(p);
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
   const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
@@ -9630,6 +9632,7 @@ function dropGone(){  // a refresh without a workspace (merged, cleaned up): it 
   const live = ui.rawPuckMap, liveByKey = ui.rawPuckByKey;
   if (live.size) {
     if (ui.ask) for (const k of Object.keys(ui.ask)) if (!liveByKey.has(k) && !ui.ask[k]?.sending) delete ui.ask[k];  // an answer on its way stays until it's heard
+    if (ui.sugByKey) for (const k of Object.keys(ui.sugByKey)) if (!liveByKey.has(k)) delete ui.sugByKey[k];
     for (const bag of [ui.sug, ui.ansd]) {
       if (!bag) continue;
       for (const k of Object.keys(bag)) if (!live.has(k) && !bag[k]?.sending) delete bag[k];
@@ -9825,7 +9828,8 @@ function renderDock(fromRender){
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
   const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
   for (const p of new Map(copies.map(p => [parkKey(p), p])).values()) {
-    ui.parking[parkKey(p)] = on; delete ui.parkSet[parkKey(p)];
+    const k = parkKey(p);
+    ui.parking[k] = on; ui.parkPath[k] = p.path || ""; delete ui.parkSet[k];
     post({cmd: "park", name: p.name, on, ...onTarget(p)});
   }
   render();
@@ -9920,7 +9924,26 @@ document.addEventListener("pointerdown", e => {
 
 /* ---------- to the Basement: Basement on a page ---------- */
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
-ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
+ui.sug = {}; ui.sugByKey = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
+function sugGet(p){
+  if (!p) return null;
+  const k = wsKey(p);
+  if (Object.hasOwn(ui.sugByKey, k)) return ui.sugByKey[k];
+  const legacy = ui.sug[p.name];
+  return legacy && (!legacy._k || legacy._k === k) ? legacy : null;
+}
+function sugSet(p, val){
+  if (!p) return;
+  const k = wsKey(p), v = {...val, _k: k};
+  ui.sugByKey[k] = v;
+  if (!ui.sug[p.name] || ui.sug[p.name]._k === k || actionPuck(p.name) === p) ui.sug[p.name] = v;
+}
+function sugDel(p){
+  if (!p) return;
+  const k = wsKey(p);
+  delete ui.sugByKey[k];
+  if (ui.sug[p.name] && (!ui.sug[p.name]._k || ui.sug[p.name]._k === k)) delete ui.sug[p.name];
+}
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
 function toBasement(ws){ const p = typeof ws !== "string" ? ws : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
@@ -9941,9 +9964,9 @@ const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || nul
 const skey = p => p.suggest_key || p.sig;
 function suggestCon(target, retry){
   const p = typeof target === "object" && target ? target : actionPuck(target);
-  const name = p ? p.name : target, sg = ui.sug[name];
+  const name = p ? p.name : target, sg = sugGet(p);
   if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
-  ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
+  sugSet(p, {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)});  // the last one stays up, greyed, meanwhile
   post({cmd: "suggest", name, retry, ...onTarget(p)});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
@@ -10743,17 +10766,17 @@ function updateHostClocks(snap){
 function parkTs(snap, host){ return (arr(snap.halves).find(x => x.host === host) || snap).ts }  // when that copy's host last looked
 function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
-    const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
-    if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
+    const sg = sugGet(p), k = skey(p), old = !p.suggestion && p.suggestion_stale;
+    if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { sugSet(p, {name: p.name, sig: k, ...p.suggestion}); relabelCard(p.name) }
     else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})};  // the last step, greyed until the new one lands
+      sugSet(p, {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})});  // the last step, greyed until the new one lands
       relabelCard(p.name);
     }
   }
   for (const p of snap.pucks) {
     const k = parkKey(p), set = ui.parkSet[k], ts = parkTs(snap, p._runHost);
     if (set && ts !== set.ts) { set.ts = ts; set.n++ }
-    if (ui.parking[k] === !!p.hidden || set?.n > 1) { delete ui.parking[k]; delete ui.parkSet[k] }  // the snapshot caught up; or it's done and its host still says otherwise (it needed you since): the first frame after can be from before
+    if (ui.parking[k] === !!p.hidden || set?.n > 1) { delete ui.parking[k]; delete ui.parkSet[k]; delete ui.parkPath[k] }  // the snapshot caught up; or it's done and its host still says otherwise (it needed you since): the first frame after can be from before
   }
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
@@ -10768,7 +10791,7 @@ function reconcilePending(snap, fromHeartbeat = false){
   }
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
-    for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
+    for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) { delete ui.parking[n]; delete ui.parkPath[n] }  // sent before it and no snapshot shows it: lost
   }
   if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
   settle(snap);
@@ -10966,46 +10989,50 @@ window.mc = {
     const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
     const matched = (r.path || r.host) && arr(ui.snap?.pucks).find(x => x.name === name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
-    const p = (pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target)) || matched || actionPuck(name);
-    if (!p) { delete ui.sug[name]; return }
-    const sg = ui.sug[name];
+    const pendingPuck = pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target);
+    const forPending = !!(pending && (!matched || !pendingPuck || matched === pendingPuck));
+    const p = (forPending && pendingPuck) || matched || actionPuck(name);
+    if (!p) { if (forPending) ui.autorun.delete(name); delete ui.sug[name]; return }
+    const sg = sugGet(p);
     // Current bridges always send a ticket (empty for passive replies). Only legacy
     // non-CI actions still accept a callback with no second argument.
-    const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
+    const requested = forPending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
     // A newer click in another window owns the launch. Settle this one as a passive reply.
-    if (pending && !requested && !displaced.includes(pending.retry)) return;
-    const shown = actionPuck(name);
-    if (!requested && matched && shown && matched !== shown) return;  // passive answer for another twin/repo: don't overwrite the active view's suggestion
-    if (pending) ui.autorun.delete(name);
-    if (!pending && fixCI(p) && supersededCI(p)) {
+    if (forPending && !requested && !displaced.includes(pending.retry)) return;
+    if (forPending) ui.autorun.delete(name);
+    if (!forPending && fixCI(p) && supersededCI(p)) {
       // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
-      if (sg?.expired) ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
-      else if (sg?.loading) delete ui.sug[name];
+      if (sg?.expired) sugSet(p, {error:"Fix CI request expired", sig:skey(p)});
+      else if (sg?.loading) sugDel(p);
       relabelCard(name); return;
     }
-    if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
-      ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+    if (forPending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
+      sugSet(p, {error:"Fix CI request expired", sig:skey(p)});
       relabelCard(name); return;
     }
     if (key !== skey(p) || !key) {
       if (!requested && !sg?.loading) return;
       if (sg?.loading && sg.sig !== skey(p)) {
         // Native joined the old ask. Its completion frees the slot for this state.
-        delete ui.sug[name];
+        sugDel(p);
       } else {
-        ui.sug[name] = {error:r.error || "No current prompt received", sig:skey(p)};
+        sugSet(p, {error:r.error || "No current prompt received", sig:skey(p)});
       }
       relabelCard(name); return;
     }
     const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
-    ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
+    sugSet(p, valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)});
     if (requested && pending.target === nextTarget(p) && valid && !isActing(p))
       act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: r.prompt}));
     relabelCard(name);
   },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
-  ran(r){ if (r.ok || r.waiting === "trust") delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
+  ran(r){ if (r.ok || r.waiting === "trust") {  // the agent changes the state; the next suggestion follows it
+      const hits = arr(ui.snap?.pucks).filter(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+      if (hits.length) for (const x of hits) sugDel(x);
+      else delete ui.sug[r.name];
+    }
     const ks = actingKeys({name: r.name, host: r.host, path: r.path, kinds: ["run"]});
     if (r.waiting === "trust") for (const k of ks) ui.acting[k].fail = `${r.name}: waiting on a trust prompt`;
     const err = r.ok ? null : r.status || r.error || "it didn't start";
@@ -11015,10 +11042,11 @@ window.mc = {
     const hit = r.path && arr(ui.snap?.pucks).find(p => p.name === r.name && p.path === r.path && (!r.host || !p._runHost || p._runHost === r.host));
     const hitKey = hit ? parkKey(hit) : null;
     for (const k in ui.parking) {
-      if (hitKey && k !== hitKey) continue;
+      if (hitKey) { if (k !== hitKey) continue }
+      else if (r.path) { if (ui.parkPath[k] !== r.path) continue }
       const [, name, at] = k.split("\n");
       if (name !== r.name || r.host && at && at !== r.host) continue;  // no host: a refusal before it had one
-      if (r.error) { delete ui.parking[k]; delete ui.parkSet[k] }
+      if (r.error) { delete ui.parking[k]; delete ui.parkSet[k]; delete ui.parkPath[k] }
       else if (/\(parked\)/i.test(r.goal) === ui.parking[k]) ui.parkSet[k] = {ts: parkTs(ui.snap, at), n: 0};  // not a late answer to the click before
     }
     if (r.error) render();
@@ -11084,13 +11112,21 @@ window.mc = {
     for (const op of r.op ? [r.op] : ["confirm", "off"]) dqHeard(`d:${op}:${r.name}`, r.error, r.host, r.path);  // the app names no op when it refuses the name itself
     if (r.error) {
       const same = `d:${JSON.stringify([r.name]).slice(0, -1)},`;  // as dqWsId starts them
+      const hit = (r.host || r.path) && arr(ui.snap?.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+      const hitId = hit ? dqWsId("d", hit) : null;
       if (r.op !== "on") for (const id of Object.keys(ui.dq.done)) {
         if (!id.startsWith(same)) continue;
-        if (r.host || r.path) {
-          let parts; try { parts = JSON.parse(id.slice(2)) } catch { parts = null }
-          if (Array.isArray(parts)) {
-            if (r.host && parts[1] && parts[1] !== r.host) continue;
-            if (r.path && parts[2] && parts[2] !== r.path) continue;
+        if (hitId) { if (id !== hitId) continue }
+        else if (r.host || r.path) {
+          const q = arr(ui.snap?.pucks).find(x => dqWsId("d", x) === id);
+          if (q) {
+            if ((r.path && q.path !== r.path) || (r.host && q._runHost && q._runHost !== r.host)) continue;
+          } else {
+            let parts; try { parts = JSON.parse(id.slice(2)) } catch { parts = null }
+            if (Array.isArray(parts)) {
+              if (r.path && parts[2]) { if (parts[2] !== r.path) continue }
+              else if (r.host && parts[1] && parts[1] !== r.host) continue;
+            }
           }
         }
         delete ui.dq.done[id];
@@ -11108,7 +11144,9 @@ window.mc = {
     }
     render();
     const old = document.getElementById("hcard");
-    if (old && old.dataset.name === r.name) {
+    if (old && old.dataset.name === r.name
+        && (!r.path || !old.dataset.path || old.dataset.path === r.path)
+        && (!r.host || !old.dataset.host || old.dataset.host === r.host)) {
       const p = arr(ui.snap?.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host)) || puckOf(r.name);
       if (p) {
         const fresh = hoverCard(p, old.dataset.tab || "overview");

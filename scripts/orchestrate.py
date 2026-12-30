@@ -1729,8 +1729,13 @@ def _parent_merged(r, old, new):
 def _act_confirm_drift(r, name):
     """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change or a merged
     parent's target)."""
-    moved = (ws_state.load(r["card"]).get("steward_drift") or {}).get("kind") == "target_changed"
+    drift = ws_state.load(r["card"]).get("steward_drift")
+    if not drift:
+        return []
+    moved = drift.get("kind") == "target_changed"
     c, pk = ws_state.confirm_drift(r["card"])
+    if pk is None:
+        return []
     chief = fullsend.is_member(r) and not _drift_confirmed_in_inbox({"ping_key": pk, "ts": 0}, ws_state.decision_records())
     if pk and pk in greenlight.pinged():
         with contextlib.suppress(Exception):

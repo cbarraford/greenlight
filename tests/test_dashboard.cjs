@@ -13442,8 +13442,35 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   assert.equal(await page.locator(".toast").count(), 0, "no error toast on idempotent confirm");
   await page.evaluate(() => dqClose());
 
-  // 2. Open Repo B's workspace page directly and click Steward, Full send, Park, and View log (transcript + logextras + logshare)
-  await page.evaluate(() => { window.__posts = []; openPage("fix-ci", {host: "box", path: "/srv/repoB/fix-ci"}) });
+  // 1b. Desk error recovery clears ui.dq.done when p.host differs from p._runHost (e.g. host="mac-mini", _runHost="local")
+  const localDrift = {...localTwin, host: "mac-mini", steward: true, steward_drift: {kind: "head_changed", sha: "cafe1234", ts: 101}};
+  const boxDrift = {...repoB, host: "devbox-01", steward: true, steward_drift: {kind: "head_changed", sha: "deadbeef", ts: 100}};
+  await page.evaluate(s => mc.update(s), {ts: 11, scanned: 11, pucks: [repoA, boxDrift, localDrift]});
+  await page.evaluate(() => {
+    const l = ui.snap.pucks.find(p => p.path === "/mac/repoB/fix-ci");
+    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
+    ui.dq.done[dqWsId("d", l)] = true;
+    ui.dq.done[dqWsId("d", b)] = true;
+    mc.steward({op: "confirm", name: "fix-ci", path: "/mac/repoB/fix-ci", host: "local", error: "transient error"});
+  });
+  const dqRemaining = await page.evaluate(() => Object.keys(ui.dq.done));
+  assert.ok(!dqRemaining.some(id => id.includes("/mac/repoB/fix-ci")), "local drift done flag cleared despite host !== _runHost");
+  assert.ok(dqRemaining.some(id => id.includes("/srv/repoB/fix-ci")), "box drift done flag preserved");
+
+  // 1c. Steward broadcast for repoB must NOT overwrite an open hover card for repoA
+  await page.evaluate(() => {
+    const a = ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci");
+    hideCard();
+    document.body.append(hoverCard(a));
+    mc.steward({ok: true, op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: true, steward_drift: null});
+  });
+  assert.equal(await page.evaluate(() => document.getElementById("hcard")?.dataset.path), "/srv/repoA/fix-ci", "repoA hover card untouched by repoB broadcast");
+  await page.evaluate(() => hideCard());
+
+  // 2. Switch to List view and click Repo B's row (real interaction) to open its page, then click Steward, Full send, Park, and View log
+  await page.evaluate(() => { window.__posts = [] });
+  await page.click("#bar .seg button[data-view=list]");
+  await page.locator("article.lrow", {hasText: "Fix CI in B"}).first().click();
   await page.click("#wp-steward");
   const stPage = (await posts(page, "steward")).at(-1);
   assert.deepEqual(stPage, {cmd: "steward", op: "off", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
@@ -13459,6 +13486,10 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   assert.ok(parkPosts.some(m => m.name === "fix-ci" && m.path === "/srv/repoB/fix-ci" && m.host === "box" && m.on === true), JSON.stringify(parkPosts));
   assert.ok(!parkPosts.some(m => m.path === "/srv/repoA/fix-ci"), "repoA must not be parked when parking repoB");
 
+  // 2b. Stale park error for a vanished path must NOT clear repoB's pending park entry
+  await page.evaluate(() => mc.parked({name: "fix-ci", path: "/srv/gone-repo/fix-ci", host: "box", error: "no workspace"}));
+  assert.ok(await page.evaluate(() => Object.keys(ui.parking).length > 0), "repoB pending park preserved on unrelated gone-path error");
+
   // 3. View log from Repo B's workspace page sends host & path on transcript, logextras, and logshare
   await page.click("#wp-viewlog");
   const trPost = (await posts(page, "transcript")).at(-1);
@@ -13472,13 +13503,38 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   assert.equal(shPost?.host, "box");
   await page.keyboard.press("Escape");
   await page.click("#aout-back");
+  await page.click("#pb-back");
 
-  // 4. Suggest on Repo A's workspace page sends host & path for Repo A
-  await page.evaluate(() => { window.__posts = []; openPage("fix-ci", {host: "box", path: "/srv/repoA/fix-ci"}) });
-  const sugPost = (await posts(page, "suggest")).at(-1);
-  assert.equal(sugPost?.name, "fix-ci");
-  assert.equal(sugPost?.path, "/srv/repoA/fix-ci");
-  assert.equal(sugPost?.host, "box");
+  // 4. Switching between two idle same-named workspaces while suggest is in flight must NOT deadlock loading or clobber prompts
+  const repoBIdle = {...repoB, agent: {type: "claude", state: "idle"}, steward_drift: undefined};
+  await page.evaluate(s => { ui.parking = {}; ui.parkPath = {}; ui.fsing = {}; ui.fsTwinOf = {}; ui.sug = {}; ui.sugByKey = {}; window.__posts = []; mc.update(s) }, {ts: 12, scanned: 12, pucks: [repoA, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  const sugA = (await posts(page, "suggest")).at(-1);
+  assert.equal(sugA?.path, "/srv/repoA/fix-ci");
+  // Navigate back and click Repo B while Repo A's suggest is still loading
+  await page.click("#pb-back");
+  await page.locator("article.lrow", {hasText: "Fix CI in B"}).first().click();
+  const sugB = (await posts(page, "suggest")).at(-1);
+  assert.equal(sugB?.path, "/srv/repoB/fix-ci", "repoB must request its own suggest even while repoA is loading");
+  // Repo A's passive reply arrives while Repo B is open: must settle Repo A without overwriting Repo B or trapping loading
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA", sig: "sigA", label: "Fix A", prompt: "Fix repo A CI"}, "", []));
+  assert.equal(await page.locator("#wp-next").textContent(), "Preparing fix prompt", "repoB still awaiting its own reply");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", key: "keyB", sig: "sigB", label: "Fix B", prompt: "Fix repo B CI"}, "", []));
+  assert.equal(await page.locator("#wp-next").textContent(), "Fix B", "repoB settles with its own prompt");
+
+  // 4b. Fix CI click + targetError reply carrying retry ticket must clear ui.autorun and show Retry Fix CI
+  await page.evaluate(() => {
+    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
+    sugSet(b, {error: "previous failure", sig: "keyB"});
+    relabelCard("fix-ci");
+    window.__posts = [];
+  });
+  await page.click("#wp-next");
+  const retryPost = (await posts(page, "suggest")).at(-1);
+  assert.ok(retryPost?.retry, "Fix CI retry sends ticket");
+  await page.evaluate(t => mc.suggest({name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", error: "target host changed"}, t, []), retryPost.retry);
+  assert.equal(await page.evaluate(() => ui.autorun.size), 0, "autorun cleared on targetError reply with ticket");
+  assert.equal(await page.locator("#wp-next").textContent(), "Retry Fix CI");
 });
 
 (async () => {
