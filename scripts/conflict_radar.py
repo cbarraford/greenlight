@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import stacks  # noqa: E402
 import ws_state  # noqa: E402
+from _gl.diff_paths import parse_diff_path, split_diff_lines, unquote_git_path  # noqa: E402
 
 DEFAULT_IGNORE = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
                   "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "CHANGELOG.md")
@@ -87,30 +88,18 @@ def work_key(row):
     return (repo_key(row), f"mr:{mr['iid']}" if mr.get("iid") else f"branch:{row.get('branch') or row.get('id')}")
 
 
-def _unquote(p):
-    if len(p) > 1 and p[0] == p[-1] == '"':
-        p = p[1:-1].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
-    return p
-
-
-def _file_path(line):
-    """`--- a/x` / `+++ b/x` → x; /dev/null → None."""
-    p = _unquote(line[4:].rstrip("\t").strip())
-    return None if p == "/dev/null" else p[2:] if p[:2] in ("a/", "b/") else p
-
-
 def _binary_path(line):
     """`Binary files a/x and b/x differ` (or /dev/null on either side) → x."""
     body = line[len("Binary files "):-len(" differ")]
     if body.startswith("/dev/null and "):
-        p = _unquote(body[len("/dev/null and "):])
+        p = unquote_git_path(body[len("/dev/null and "):])
         return p[2:] if p.startswith("b/") else p
     if body.endswith(" and /dev/null"):
-        p = _unquote(body[:-len(" and /dev/null")])
+        p = unquote_git_path(body[:-len(" and /dev/null")])
         return p[2:] if p.startswith("a/") else p
     mid = body.find(" and ")
     while mid != -1:
-        left, right = _unquote(body[:mid]), _unquote(body[mid + 5:])
+        left, right = unquote_git_path(body[:mid]), unquote_git_path(body[mid + 5:])
         lp = left[2:] if left.startswith("a/") else left
         rp = right[2:] if right.startswith("b/") else right
         if lp == rp and lp:
@@ -137,7 +126,7 @@ def parse_hunks(diff_text):
     A pure insertion after line N is (N, N); a new file's hunk is (0, 0); a binary diff is (0, 0, 'binary')."""
     out: dict[str, list[tuple[int, int, str]]] = {}
     old, new, rem_old, rem_new = None, None, 0, 0
-    for line in (diff_text or "").splitlines():
+    for line in split_diff_lines(diff_text):
         if rem_old > 0 or rem_new > 0:
             consumed, rem_old, rem_new = _step_hunk(line, rem_old, rem_new)
             if consumed:
@@ -145,9 +134,9 @@ def parse_hunks(diff_text):
         if line.startswith("diff --git "):
             old = new = None
         elif line.startswith("--- "):
-            old = _file_path(line)
+            old = parse_diff_path(line)
         elif line.startswith("+++ "):
-            new = _file_path(line)
+            new = parse_diff_path(line)
         elif line.startswith("Binary files ") and line.endswith(" differ"):
             if bname := _binary_path(line):
                 out.setdefault(bname, []).append((0, 0, "binary"))
@@ -307,7 +296,7 @@ def _lines(rs):
 
 def short(overlaps):
     """One phrase for a board line: "hunk conflict with a, b; file overlap with c"."""
-    ov = [o for o in overlaps or [] if isinstance(o, dict)]
+    ov = [o for o in overlaps if isinstance(o, dict)] if isinstance(overlaps, list) else []
     parts = []
     for sev, label in ((HUNK, "hunk conflict"), (FILE, "file overlap")):
         names = [o.get("ws") or "?" for o in ov if o.get("severity") == sev]

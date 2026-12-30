@@ -1137,19 +1137,25 @@ def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch)
     monkeypatch.setenv("CODEX_HOME", str(codex_dir))
     monkeypatch.setenv("AGY_HOME", str(agy_dir))
 
+    now = time.time()
+    older = now - 60
+
     # Populate Claude project dir with unrelated sessions + 1 target session
     c_sid = "11111111-2222-3333-4444-555555555555"
     c_proj = claude_dir / "projects" / ade_common.project_folder(str(ws))
     c_proj.mkdir(parents=True)
     for i in range(30):
-        (c_proj / f"00000000-0000-0000-0000-{i:012d}.jsonl").write_text(
+        dummy = c_proj / f"00000000-0000-0000-0000-{i:012d}.jsonl"
+        dummy.write_text(
             json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}) + "\n"
         )
+        os.utime(dummy, (older, older))
     c_q = [{"question": "Ship Claude?", "options": [{"label": "Yes"}]}]
     c_file = c_proj / f"{c_sid}.jsonl"
     c_file.write_text(json.dumps({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": c_q}}
     ]}}) + "\n")
+    os.utime(c_file, (now, now))
 
     # Populate Codex with 40 unrelated rollouts + 1 target rollout
     x_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1157,17 +1163,21 @@ def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch)
     day.mkdir(parents=True)
     for i in range(40):
         u_sid = f"c0de0000-0000-0000-0000-{i:012d}"
-        (day / f"rollout-2026-12-30T10-00-00-{u_sid}.jsonl").write_text(
+        dummy = day / f"rollout-2026-12-30T10-00-00-{u_sid}.jsonl"
+        dummy.write_text(
             json.dumps({"type": "session_meta", "payload": {"cwd": f"/other/ws/{i}", "source": "cli", "id": u_sid}}) + "\n"
         )
+        os.utime(dummy, (older, older))
     x_q = [{"question": "Ship Codex?", "options": [{"label": "Yes"}]}]
-    (day / f"rollout-2026-12-30T11-00-00-{x_sid}.jsonl").write_text(
+    x_file = day / f"rollout-2026-12-30T11-00-00-{x_sid}.jsonl"
+    x_file.write_text(
         json.dumps({"type": "session_meta", "payload": {"cwd": str(ws), "source": "cli", "id": x_sid}}) + "\n"
         + json.dumps({"type": "response_item", "payload": {
             "type": "function_call", "name": "request_user_input", "call_id": "c1",
             "arguments": json.dumps({"questions": x_q}),
         }}) + "\n"
     )
+    os.utime(x_file, (now, now))
 
     # Populate agy SQLite DB + 1 target transcript
     a_sid = "99999999-8888-7777-6666-555555555555"
@@ -1183,6 +1193,7 @@ def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch)
     a_file.write_text(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
         {"name": "ask_question", "args": {"questions": json.dumps(a_q)}}
     ]}) + "\n")
+    os.utime(a_file, (now, now))
 
     def measure(fn):
         agent_sessions.clear_caches()

@@ -611,6 +611,13 @@ def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: lis
     return "me", "mergeable, nothing blocks it: merge it?", merge
 
 
+def _with_stale_rules_note(mr: dict[str, Any], verdict: tuple[str, str, Any]) -> tuple[str, str, Any]:
+    owner, action, cmd = verdict
+    if mr.get("_branch_rules_stale") and owner in ("me", "greenlight", "reviewers", "ci"):
+        return owner, f"{action} (branch rules refresh failed; using cached rules)", cmd
+    return verdict
+
+
 def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext) -> tuple[str, str, Any]:
     proj, iid = ws["project"], mr["iid"]
     opts = gl.lifecycle_opts(proj)
@@ -619,6 +626,16 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext
 
     github = ws.get("forge") == "github"
     how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
+    base, default = mr.get("target_branch"), mr.get("_default_branch") or gl._repo_default_branch(ws.get("path"))
+    if not how:
+        if default and base != default and not flag_on(opts, "merge_any_base") and mr.get("_base_mr") and not gl.intents(ws, mr)["is_held"]:
+            return "dependency", f"targets {base}: waiting on {gl.ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
+        if mr.get("_merge_methods_blocked"):
+            return _with_stale_rules_note(
+                mr,
+                ("me", "no usable merge method: repository and branch rules allow none or could not be parsed (check rulesets and branch protection)", None),
+            )
+        return "me", "merge_method is empty in config: set merge, squash, or rebase", None
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]
@@ -626,13 +643,12 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext
         else ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"] + ([f"--{how}"] if how != "merge" else [])
     )
     if gl.intents(ws, mr)["is_held"]:
-        return "me", "mergeable, but the goal says hold: merge now?", merge
-    base, default = mr.get("target_branch"), mr.get("_default_branch") or gl._repo_default_branch(ws.get("path"))
+        return _with_stale_rules_note(mr, ("me", "mergeable, but the goal says hold: merge now?", merge))
     if default and base != default and not flag_on(opts, "merge_any_base"):
         if mr.get("_base_mr"):
             return "dependency", f"targets {base}: waiting on {gl.ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
-        return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
-    return merge_approval(ws, mr, opts, merge, gl=gl)
+        return _with_stale_rules_note(mr, ("me", f"mergeable into {base}, not {default}: merge it by hand?", None))
+    return _with_stale_rules_note(mr, merge_approval(ws, mr, opts, merge, gl=gl))
 
 
 def check(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], milestone: dict[str, Any] | None, *, gl: EvaluatorContext) -> tuple[str, str, Any] | None:
