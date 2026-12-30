@@ -255,6 +255,7 @@ class StandbyPool:
         self.opts_argv: list[str] = []
         self.warm_name: str | None = None
         self.warm_cwd: str = ""
+        self.warm_session: str = ""
         self.warm_proc: subprocess.Popen[bytes] | None = None
         self.warm_at = 0.0
         self.last_size: tuple[int, int] = (80, 24)
@@ -496,6 +497,7 @@ class StandbyPool:
             name = self.warm_name
             self.warm_name = None
             self.warm_cwd = ""
+            self.warm_session = ""
             if name and self.has_session(name):
                 self.kill_session(name)
 
@@ -543,6 +545,7 @@ class StandbyPool:
         old_proc = self.warm_proc
         self.warm_name = None
         self.warm_cwd = ""
+        self.warm_session = ""
         self.warm_proc = None
         if old_proc is not None and old_proc.poll() is None:
             with contextlib.suppress(OSError):
@@ -551,20 +554,25 @@ class StandbyPool:
         else:
             self.kill_session(old)
 
-    def warm(self, cwd: str) -> None:
+    def warm(self, cwd: str, target_session: str = "") -> None:
         if not self.tmux_bin:
             return
         target = resolve_cwd(cwd)
+        want_session = valid_session(target_session) or ""
         if ensure_server(self.socket, self.tmux_bin, self.env):
             return  # a deaf server holds the socket: warm nothing (the pane's own launch says why)
         self.tick()
-        if self.warm_name and self.warm_cwd == target:
+        if self.warm_name and self.warm_cwd == target and self.warm_session == want_session:
             if self.warm_proc is not None or self.has_session(self.warm_name):
                 return
             self.warm_name = None
+            self.warm_session = ""
         self._retire_current()
         name = f"{WARM_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
         cols, rows = self.last_size
+        env_args = ["-e", f"GREENLIGHT_TMUX_SOCKET={self.socket}"]
+        if want_session:
+            env_args += ["-e", f"GREENLIGHT_SESSION={want_session}"]
         argv = [
             *self._base(),
             *self.ensure_opts_prefix(),
@@ -578,6 +586,7 @@ class StandbyPool:
             str(cols),
             "-y",
             str(rows),
+            *env_args,
             *_pane_argv(target, f"exec {shlex.quote(default_shell(self.env))} -l"),
         ]
         try:
@@ -592,10 +601,12 @@ class StandbyPool:
             )
             self.warm_name = name
             self.warm_cwd = target
+            self.warm_session = want_session
             self.warm_at = time.monotonic()
         except (OSError, ValueError):
             self.warm_name = None
             self.warm_cwd = ""
+            self.warm_session = ""
             self.warm_proc = None
 
     def _retire_claimed(self, proc: subprocess.Popen[bytes], started: float, kill: bool) -> None:
@@ -607,11 +618,33 @@ class StandbyPool:
         self._retired.append((proc, ""))
         self._retired_at[proc] = started
 
+    def _claim_argv(self, name: str, session: str, target: str, warm_session: str) -> list[str]:
+        """Tmux command to claim standby `name` as `session`.
+
+        When warmed with `target_session == session`, the pre-warmed shell already has the right env so
+        only `rename-session` runs (zero respawn). For legacy callers without `next_session`, configure and
+        respawn the private `gl-warm-*` session *before* renaming so a collision on `session` can never
+        respawn or kill another caller's live session.
+        """
+        if warm_session == session:
+            return ["rename-session", "-t", f"={name}", session]
+        shell_cmd = _pane_argv(target, f"exec {shlex.quote(default_shell(self.env))} -l")
+        return [
+            "set-environment", "-t", f"={name}", "GREENLIGHT_SESSION", session,
+            ";", "set-environment", "-t", f"={name}", "GREENLIGHT_TMUX_SOCKET", self.socket,
+            ";", "respawn-pane", "-k", "-t", f"={name}:",
+            "-c", target.replace("#", "##"),
+            "-e", f"GREENLIGHT_SESSION={session}",
+            "-e", f"GREENLIGHT_TMUX_SOCKET={self.socket}",
+            *shell_cmd,
+            ";", "rename-session", "-t", f"={name}", session,
+        ]
+
     def claim(self, cwd: str, session: str) -> bool:
         if not self.tmux_bin or not self.warm_name:
             return False
         target = resolve_cwd(cwd)
-        if self.warm_cwd != target:
+        if self.warm_cwd != target or (self.warm_session and self.warm_session != session):
             return False
         retired_proc: subprocess.Popen[bytes] | None = None
         retired_at = self.warm_at if self.warm_at else time.monotonic()
@@ -630,15 +663,18 @@ class StandbyPool:
                 name = self.warm_name
                 self.warm_name = None
                 self.warm_cwd = ""
+                self.warm_session = ""
                 self.warm_at = 0.0
                 if name and self.has_session(name):
                     self.kill_session(name)
                 return False
         name = self.warm_name
+        warm_session = self.warm_session
         self.warm_name = None
         self.warm_cwd = ""
+        self.warm_session = ""
         self.warm_at = 0.0
-        if self._run_quick(["rename-session", "-t", f"={name}", session], timeout=2.0) == 0:
+        if self._run_quick(self._claim_argv(name, session, target, warm_session), timeout=2.0) == 0:
             if retired_proc is not None:
                 self._retire_claimed(retired_proc, retired_at, kill=False)
             return True
@@ -667,6 +703,7 @@ class StandbyPool:
             name = self.warm_name
             self.warm_name = None
             self.warm_cwd = ""
+            self.warm_session = ""
             self.kill_session(name)
         for proc, name in self._retired:
             if proc.poll() is None:
@@ -762,6 +799,7 @@ class TermBridge:
     ) -> None:
         self.env = build_env()
         self.socket = valid_socket(socket or os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight")
+        self.env["GREENLIGHT_TMUX_SOCKET"] = self.socket
         ov = bins.configured("tmux")
         if ov:
             cand = ov if os.sep in ov else shutil.which(ov, path=self.env["PATH"]) or bins.find(ov)
@@ -939,9 +977,19 @@ class TermBridge:
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
         prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
-        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##")]  # a format: ade_basement._spawn
+        argv = [
+            *base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##"),  # a format: ade_basement._spawn
+            "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={self.socket}",
+        ]
         argv += _pane_argv(cwd, run_cmd or f"exec {shlex.quote(shell)} -l")  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
+
+    def _pane_env(self, session: str, argv: list[str]) -> dict[str, str]:
+        env = dict(self.env)
+        env["GREENLIGHT_TMUX_SOCKET"] = self.socket
+        if not self.tmux_bin or not argv or argv[0] != self.tmux_bin:
+            env["GREENLIGHT_SESSION"] = session
+        return env
 
     def _spawn_pty(self, pane_id: str, session: str, cwd: str, cols: int, rows: int, argv: list[str]) -> PaneProc:
         master_fd, slave_fd = os.openpty()
@@ -954,7 +1002,7 @@ class TermBridge:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 cwd=cwd,
-                env=self.env,
+                env=self._pane_env(session, argv),
                 preexec_fn=_attach_ctty,
                 close_fds=True,
             )
@@ -1034,7 +1082,7 @@ class TermBridge:
             self._flush_out()
             # A background launch without a source must not displace the focused pane's standby.
             if not self._stop and not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
-                self.pool.warm(cwd)
+                self.pool.warm(cwd, target_session=valid_session(msg.get("next_session")) or "")
         except (OSError, ValueError):
             if tmp_file:
                 with contextlib.suppress(OSError):
@@ -1168,7 +1216,7 @@ class TermBridge:
         elif op == "close":
             self._handle_close(msg)
         elif op == "warm":
-            self.pool.warm(self._pane_dir(msg))
+            self.pool.warm(self._pane_dir(msg), target_session=valid_session(msg.get("next_session")) or "")
         elif op == "turn":
             self._handle_turn(msg)
         elif op == "kill":
