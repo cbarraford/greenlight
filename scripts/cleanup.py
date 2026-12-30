@@ -1276,11 +1276,11 @@ def _prefetch(wts, repos):
             path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
             if w.get("repoId") != rid:
                 continue
-            if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
-                continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
             if repo.forge == "github" and not branch:
                 continue
             with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
+                if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
+                    continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
                 if _precheck_worktree(w, repo, path, branch):
                     continue
                 lookup = _lookup_branch(path, branch, repo)[0]

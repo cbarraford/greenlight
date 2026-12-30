@@ -718,9 +718,10 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
                 self.send_response(200)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                self.wfile.write(b"2\r\n{}\r\n")
+                self.wfile.write(b"2\r\n{}\r\n0\r\n")
                 self.wfile.flush()
-                for piece in (b"0\r\n", b"X-T1: a\r\n", b"X-T2: b\r\n", b"\r\n"):
+                # Fragment a single trailer line across 12 slow writes (600ms total) to test per-recv deadline refresh
+                for piece in (b"X", b"-", b"T", b":", b" ", b"a", b"b", b"c", b"d", b"\r", b"\n", b"\r\n"):
                     time.sleep(0.05)
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                         self.wfile.write(piece)
@@ -775,9 +776,11 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
             assert ch2 is not None and json.loads(ch2.stdout) == {"a": 1}
             assert srv.accepted_sockets == socks_after_chunked
 
-            # 2c. Trickling chunked terminal chunk + trailers cannot escape the monotonic deadline
+            # 2c. Trickling fragmented single trailer line cannot escape the monotonic deadline
+            t_ch = time.monotonic()
             with pytest.raises(subprocess.TimeoutExpired):
                 glab_http.try_request(["glab", "api", "--hostname", "sec.local", "chunked-slow"], timeout=0.08, pool=pool, require_native_binary=False)
+            assert time.monotonic() - t_ch < 0.30
 
             # 3. Malformed/truncated gzip falls back cleanly without releasing/closing another worker's socket
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "badgzip"], pool=pool, require_native_binary=False) is None

@@ -519,27 +519,66 @@ def _set_conn_timeout(conn: http.client.HTTPConnection, timeout: float) -> None:
 
 
 class _DeadlineReader:
-    """Proxy around HTTPResponse.fp that refreshes the socket timeout before every read/readline."""
+    """Proxy around HTTPResponse.fp that refreshes the socket timeout before every underlying read."""
 
-    def __init__(self, fp: Any, conn: http.client.HTTPConnection, deadline: float) -> None:
+    def __init__(self, fp: Any, conn: http.client.HTTPConnection, sock: Any, deadline: float) -> None:
         self._fp = fp
         self._conn = conn
+        self._sock = sock
         self._deadline = deadline
 
     def _arm(self) -> None:
-        _set_conn_timeout(self._conn, _remaining(self._deadline))
-
-    def read(self, amt: int | None = None) -> bytes:
-        self._arm()
-        return self._fp.read() if amt is None else self._fp.read(amt)
+        rem = _remaining(self._deadline)
+        _set_conn_timeout(self._conn, rem)
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.settimeout(rem)
 
     def read1(self, amt: int = -1) -> bytes:
         self._arm()
-        return self._fp.read1(amt)
+        data = self._fp.read1(amt)
+        _remaining(self._deadline)
+        return data
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is None or amt < 0:
+            chunks: list[bytes] = []
+            while chunk := self.read1(_READ_CHUNK_BYTES):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        chunks = []
+        left = amt
+        while left > 0:
+            chunk = self.read1(left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
 
     def readline(self, limit: int = -1) -> bytes:
-        self._arm()
-        return self._fp.readline(limit)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            self._arm()
+            buf = self._fp.peek(1)
+            _remaining(self._deadline)
+            if not buf:
+                break
+            nl = buf.find(b"\n")
+            want = nl + 1 if nl >= 0 else len(buf)
+            if limit >= 0:
+                want = min(want, limit - total)
+            if want <= 0:
+                break
+            piece = self._fp.read1(want)
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+            if piece.endswith(b"\n") or (limit >= 0 and total >= limit):
+                break
+        return b"".join(chunks)
 
     def flush(self) -> None:
         self._fp.flush()
@@ -548,9 +587,15 @@ class _DeadlineReader:
         self._fp.close()
 
 
-def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse, deadline: float) -> bytes:
+def _read_bounded(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    deadline: float,
+    *,
+    sock: Any = None,
+) -> bytes:
     if getattr(resp, "fp", None) is not None:
-        resp.fp = _DeadlineReader(resp.fp, conn, deadline)  # type: ignore[assignment]
+        resp.fp = _DeadlineReader(resp.fp, conn, sock or conn.sock, deadline)  # type: ignore[assignment]
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -597,7 +642,9 @@ def _decompress_gzip_bounded(raw: bytes, deadline: float) -> bytes:
         total += len(tail)
         if tail:
             parts.append(tail)
-    return b"".join(parts)
+    out_bytes = b"".join(parts)
+    _remaining(deadline)
+    return out_bytes
 
 
 class GlabHttpPool:
@@ -697,8 +744,9 @@ class GlabHttpPool:
                 _set_conn_timeout(conn, _remaining(deadline))
                 conn.request(method, path, body=body, headers=headers)
                 _set_conn_timeout(conn, _remaining(deadline))
+                sock = conn.sock
                 resp = conn.getresponse()
-                raw = _read_bounded(conn, resp, deadline)
+                raw = _read_bounded(conn, resp, deadline, sock=sock)
                 status, reason = resp.status, resp.reason or ""
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 if hasattr(resp, "close"):
