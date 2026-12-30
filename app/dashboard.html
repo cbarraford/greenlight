@@ -2440,6 +2440,7 @@ function askedHere(q, p){
 }
 const wsHost = p => p?.host || p?._runHost || "";  // the scan's own host when present (survives dual-host merge tagging _runHost), else _runHost
 const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.name || ""]) : "";
+const cardKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.project || p.repo || "", p.name || ""]) : "";
 const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ? ui.ask[wsKey(x)] : undefined };
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
@@ -9239,7 +9240,7 @@ function hoverCard(p, tab = "overview"){
   const swapTab = next => () => {
     ui.cardTab = next;
     const old = document.getElementById("hcard"); if (!old) return;
-    const fresh = hoverCard(puckOf(p.name) || p, next);
+    const fresh = hoverCard(cardPuck(old) || p, next);
     fresh.style.left = old.style.left; fresh.style.top = old.style.top;
     fresh.addEventListener("mouseleave", leaveCard);
     old.replaceWith(fresh);
@@ -9279,10 +9280,21 @@ function hoverCard(p, tab = "overview"){
       h("span", {class: "hfx"}, gs === "crashed" ? `${a.type ? who : "Agent"} crashed` : a.type ? `${who} ${{working: "is working", waiting: "is waiting"}[a.state] || "is idle"}` : "No agent",
         a.type && a.state !== "working" && a.idle_h != null ? h("span", {class: "hm"}, ` · ${ago(a.idle_h)}`) : null),
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
+  card._cardKey = cardKey(p);
+  card._wsKey = wsKey(p);
   card._target = cardTarget(p);
   card._pipeline = mr?.pipeline_url;
   card._syncSig = cardSyncSig(p);
   return card;
+}
+function cardPuck(card){
+  if (!card) return null;
+  if (card._cardKey) {
+    const p = ui.puckByKey?.get(card._wsKey);
+    if (p && cardKey(p) === card._cardKey) return p;
+    return arr(ui.snap?.pucks).find(x => cardKey(x) === card._cardKey) || null;
+  }
+  return card.dataset.name ? puckOf(card.dataset.name) : null;
 }
 function agentBusy(p){
   const a = p && p.agent;
@@ -9299,7 +9311,7 @@ function cardSyncSig(p){
 function syncCard(){
   const old = document.getElementById("hcard");
   if (!old || !old.dataset.name) return;
-  const p = puckOf(old.dataset.name);
+  const p = cardPuck(old);
   if (!p) return hideCard();
   const sig = cardSyncSig(p);
   if (old._syncSig === sig) return;
@@ -9359,7 +9371,7 @@ function askChiefStuck(p, label, att){
 function resetAttemptsFor(p){
   hideCard();
   post({cmd: "resetAttempts", path: p.path, name: p.name});
-  const live = puckOf(p.name); if (live) delete live.attempts;
+  const live = ui.puckByKey?.get(wsKey(p)) || puckOf(p.name); if (live) delete live.attempts;
   note("Attempts reset", `${p.name} is ready for a fresh try.`);
   render();
 }
@@ -9520,7 +9532,7 @@ function ciActions(p, page){
   if (page && !prepare && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
     prepare ? nextBtn(p, true) : null,
-    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
+    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
       openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
     }}, "View diff") : null,
@@ -9539,22 +9551,27 @@ function nextBtn(p, page = false){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
   if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
-    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p.name)},
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p)},
     !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
   return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { nextStep(p.name) }},
+    onclick: () => { nextStep(p) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
-// The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
-const actionPuck = name => ui.page?.name === name ? pagePuck() : puckOf(name);
+// The workspace a name-keyed action means: the open page's host twin, else the open hover card's puck, else the board's first row of that name.
+const actionPuck = name => {
+  if (ui.page?.name === name) return pagePuck();
+  const card = cardEl();
+  if (card?.dataset.name === name) return cardPuck(card);
+  return puckOf(name);
+};
 function relabelCard(name){  // the open card's button now says what it will send
-  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
+  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && cardPuck(card);
   const update = (el, fresh) => {
     if (!fresh) return el.remove();
     const focused = document.activeElement === el;
@@ -9565,7 +9582,7 @@ function relabelCard(name){  // the open card's button now says what it will sen
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
   const pp = wp && actionPuck(name);
   if (pp) update(wp, nextBtn(pp, true));
-  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
+  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && cardPuck(card);
   if (q) rec.replaceWith(recEl(q) || "");
 }
 // The cache key intentionally survives some scans (including agent changes). A retry grants
@@ -9587,15 +9604,16 @@ function targetFields(p){
     .map(value => JSON.stringify(value ?? null, orderedFields));
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
-function nextStep(name){
-  const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
-  if (!target || isActing(p) || ui.autorun.has(name)) return;
+function nextStep(target){
+  const p = typeof target === "string" ? actionPuck(target) : target, name = p?.name || target;
+  const targetSig = nextTarget(p), sg = ui.sug[name];
+  if (!targetSig || isActing(p) || ui.autorun.has(name)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
   if (sg?.error) delete ui.sug[name];
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
   const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
-  ui.autorun.set(name, {target, retry, page});
+  ui.autorun.set(name, {target: targetSig, retry, page});
   suggestCon(name, retry);
   relabelCard(name);
 }
@@ -9618,6 +9636,16 @@ addEventListener("pointermove", e => {
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
 const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
+const cardMatchesEl = (card, el, p = dkAt(el)) => !!(card && (card._cardKey && p ? card._cardKey === cardKey(p) : card.dataset.name === (p ? p.name : el?.dataset.dock)));
+function cardHex(card){  // the hex an open card belongs to (disambiguates same-named workspaces across repos/hosts)
+  if (!card || !card.dataset.name) return null;
+  const q = `.cell[data-dock="${CSS.escape(card.dataset.name)}"],.fp[data-dock="${CSS.escape(card.dataset.name)}"]`;
+  if (card._cardKey) {
+    for (const el of document.querySelectorAll(q)) if (el._p && cardKey(el._p) === card._cardKey) return el;
+    return null;
+  }
+  return document.querySelector(q);
+}
 function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
   const live = ui.rawPuckMap, liveByKey = ui.rawPuckByKey;
   if (live.size) {
@@ -9634,20 +9662,20 @@ function dropGone(){  // a refresh without a workspace (merged, cleaned up): it 
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again
 }
 function orphanCard(){  // after a refresh: a card whose hex is gone (workspace done, parked elsewhere, filtered) goes with it; one whose hex moved follows it
-  const card = cardEl(), el = card && hexOn(card.dataset.name);
+  const card = cardEl(), el = cardHex(card);
   if (el) placeCard(card, el); else if (card) hideCard();
 }
 document.addEventListener("mouseover", e => {
   hcPt = [e.clientX, e.clientY];
   if (e.target.closest("#hcard")) { hcOn = null; hcPend = null; hcFrom = null; return clearTimeout(hcT) }
-  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
   if (!el) { if (hcOn) leaveHex(hcOn); return }
   hcOn = el;
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
-  if (card && card.dataset.name === p.name) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
+  if (card && cardMatchesEl(card, el, p)) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
   if (card && aiming()) { hcPend = {el, p}; return wantCard(el, p, HC.rest) }  // passing through on the way to the card
   wantCard(el, p, card || performance.now() - hcGone < HC.warmFor ? HC.warm : HC.open);
 });
@@ -9663,7 +9691,7 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }
 function refreshActionCard(refreshed){
-  const card = cardEl(), current = card && puckOf(card.dataset.name);
+  const card = cardEl(), current = cardPuck(card);
   if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
     const fresh = hoverCard(current, card.dataset.tab);
     fresh.style.animation = "none";
@@ -9680,7 +9708,7 @@ const hoverThumbs = new Map();
 let hoverThumbReq = null;
 function hoverThumbKey(p){
   const v = p?.mr?.verify, shots = arr(v && v.screenshots);
-  return shots.length ? `${p.name}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
+  return shots.length ? `${p.name}|${p.path || ""}|${p.project || p.repo || ""}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
 }
 function rememberHoverThumbs(puck){
   const k = hoverThumbKey(puck), thumbs = arr(puck?.mr?.verify?.thumbs);
@@ -9723,14 +9751,14 @@ function showCard(el, p){
   placeCard(card, el);
 }
 document.addEventListener("focusin", e => {  // a hex reached by Tab shows its card as the pointer would
-  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   if (p && !p.members && el.matches(":focus-visible") && !ui.cardBack) { clearTimeout(hcT); showCard(el, p) }
 });
 document.addEventListener("focusout", e => { if (e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard"))) leaveCard() });
 function leaveHex(el){
   hcOn = null;
   const card = cardEl();
-  if (card && card.dataset.name === el.dataset.dock) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
+  if (card && cardMatchesEl(card, el)) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
   leaveCard();
 }
 document.addEventListener("mouseout", e => {
@@ -9744,7 +9772,7 @@ addEventListener("wheel", e => { if (!(e.target.closest && e.target.closest("#hc
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#hcard")) hideCard() }, true);
 document.addEventListener("keydown", e => {
   const card = document.getElementById("hcard"); if (!card) return;
-  const from = hexOn(card.dataset.name);
+  const from = cardHex(card);
   if (e.key === "Tab" && !e.shiftKey && from && document.activeElement === from) { const b = card.querySelector("button:not([disabled]),a[href]"); if (b) { e.preventDefault(); clearTimeout(hcT); b.focus() } }
   else if (e.key === "Escape" && card.contains(document.activeElement)) { e.preventDefault(); e.stopImmediatePropagation(); hideCard(); if (from) { ui.cardBack = true; from.focus({preventScroll: true}); ui.cardBack = false } }
 }, true);
@@ -9754,8 +9782,9 @@ document.addEventListener("focusout", e => { const card = document.getElementByI
 const DOCK_R = 22, PARK_R = 22;  // 44px hexes in 60-64px columns; a drop lands on the rail it's over
 ui.dock = []; ui.dk = {};  // dock: [{key, item}] in the chat's context; dk: name -> draggable item from the last render
 function dockable(it){ ui.dk[it.name] = it; return it.name }
-function dkAt(el){  // the item an element stands for: twins share a name (and ui.dk's slot), so a hex's data-host picks its own copy
-  const it = ui.dk[el.dataset.dock], host = el.dataset.host;
+function dkAt(el){  // the item an element stands for: twins and same-named repos share a name (and ui.dk's slot), so prefer the element's own puck
+  if (el?._p) return el._p;
+  const it = ui.dk[el?.dataset.dock], host = el?.dataset.host;
   return it && host && !it.members ? arr(ui.snap?.pucks).find(p => p.name === it.name && p._runHost === host) || it : it;
 }
 const inDock = p => ui.dock.some(d => d.key === p.name || (d.item.members || []).some(m => m.name === p.name));  // itself, or in a docked stack
@@ -10902,7 +10931,7 @@ window.mc = {
     ringBack(p.name); return focusedWs() === p.name },
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();
-    const on = [...ui.picked].map(n => [hexOn(n), ui.dk[n]]).filter(([e, p]) => e && p && !p.members);
+    const on = [...ui.picked].map(n => { const e = hexOn(n); return [e, e && dkAt(e)] }).filter(([e, p]) => e && p && !p.members);
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
@@ -11085,7 +11114,7 @@ window.mc = {
     render();
     const old = document.getElementById("hcard");
     if (old && old.dataset.name === r.name) {
-      const p = puckOf(r.name);
+      const p = cardPuck(old);
       if (p) {
         const fresh = hoverCard(p, old.dataset.tab || "overview");
         fresh.style.left = old.style.left; fresh.style.top = old.style.top;

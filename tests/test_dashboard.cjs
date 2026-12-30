@@ -13405,6 +13405,142 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
   } finally { await p.close() }
 });
 
+test("same-named workspaces in two repos show each hex's own hover card, keyboard card, tabs, and actions", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const mkDup = (repo, pathStr, iid, title, state, pipeline, why, extra = {}) => ({
+    ...puck("fix-ci", title, "idle"),
+    path: pathStr,
+    project: repo,
+    state,
+    step: state === "ci" ? "ci_green" : "merge",
+    steps: ["mr_open", "ci_green", "merge"],
+    step_index: state === "ci" ? 1 : 2,
+    why,
+    action: why,
+    agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: {
+      iid, ref: `#${iid}`, forge: "github", state: "opened", title,
+      pipeline, target_branch: "main", sha: `sha${iid}`,
+      mergeable: state === "needs", conflicts: false,
+      pipeline_url: `https://ci.example/${repo}/${iid}`,
+      web_url: `https://github.com/${repo}/pull/${iid}`,
+    },
+    moves: [{kind: "merge", how: "squash", target: "main"}],
+    activity: [{ts: now - 30, kind: "stage", summary: `${repo} activity`}],
+    sig: `${repo}-${iid}-${state}`,
+    ...extra,
+  });
+  const repoA = mkDup("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", "CI failed on A");
+  const repoB = mkDup("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success", "Review B");
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA, repoB]});
+  assert.equal(await page.locator(".cell[data-name='fix-ci']").count(), 2, "both same-named hexes render");
+
+  // Discover render order (needs sorts before ci) and assert each cell's hover card matches its own repo.
+  const order = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => ({
+    project: e._p.project, path: e._p.path, iid: e._p.mr.iid, title: e._p.mr.title,
+  })));
+  assert.equal(order.length, 2);
+  assert.notEqual(order[0].project, order[1].project);
+  const cells = page.locator(".cell[data-name='fix-ci']");
+
+  // 1. Hover cell 0 -> shows cell 0's PR and repo.
+  await cells.nth(0).hover();
+  await page.waitForSelector("#hcard");
+  let cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(`#${order[0].iid}`), `cell 0 card should show #${order[0].iid}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[0].project), `cell 0 card should show ${order[0].project}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[0].title), `cell 0 card should show ${order[0].title}, got: ${cardText}`);
+
+  // 2. Move off (cell 0's card opens to its right, over cell 1), hover cell 1 -> shows cell 1's PR and repo,
+  //    then hover cell 0 directly while cell 1's card is open -> card swaps live across same-named hexes.
+  await page.mouse.move(0, 0);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => {
+    const c = document.getElementById("hcard");
+    return c && c.textContent.includes(`#${iid}`);
+  }, order[1].iid, {timeout: 3000});
+  cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(order[1].project), `cell 1 card should show ${order[1].project}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[1].title), `cell 1 card should show ${order[1].title}, got: ${cardText}`);
+  await cells.nth(0).hover();
+  await page.waitForFunction(iid => {
+    const c = document.getElementById("hcard");
+    return c && c.textContent.includes(`#${iid}`);
+  }, order[0].iid, {timeout: 3000});
+  await page.mouse.move(0, 0);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+
+  // 3. Log tab on cell 1's card shows cell 1's own activity log (and Overview stays on cell 1).
+  await page.click("#hcard [role='tab']:has-text('Log')");
+  cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(`${order[1].project} activity`), `Log tab should show ${order[1].project} activity, got: ${cardText}`);
+  assert.ok(!cardText.includes(`${order[0].project} activity`), "Log tab must not leak the other repo's log");
+  await page.click("#hcard [role='tab']:has-text('Overview')");
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "Overview tab stays on cell 1");
+
+  // 4. Open terminal on Repo A's failed-CI card posts Repo A's path (not Repo B's).
+  const idxA = order.findIndex(o => o.project === "org/repoA");
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => hideCard());
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.evaluate(() => { window.__posts = [] });
+  await page.click("#hcard #ci-terminal");
+  const basePost = (await posts(page, "basement")).pop();
+  assert.equal(basePost?.path, "/w/repoA/fix-ci", "Open terminal targets Repo A's path");
+
+  // 5. Merge on cell 0 targets cell 0's path and PR; Merge on cell 1 targets cell 1's path and PR.
+  for (const idx of [0, 1]) {
+    await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 1 + idx, scanned: now + 1 + idx, pucks: [repoA, repoB]});
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => hideCard());
+    await cells.nth(idx).hover();
+    await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[idx].iid, {timeout: 3000});
+    await page.click("#hcard .mg .go");
+    await page.click("#hcard .mg .go");
+    const m = (await posts(page, "merge")).pop();
+    assert.equal(m?.path, order[idx].path, `cell ${idx} merge should target ${order[idx].path}`);
+    assert.equal(m?.expected?.iid, order[idx].iid, `cell ${idx} merge should expect #${order[idx].iid}`);
+    assert.equal(m?.expected?.project, order[idx].project, `cell ${idx} merge should expect ${order[idx].project}`);
+  }
+
+  // 6. Refresh while cell 1's card is open keeps it on cell 1; removing cell 1 hides the card instead of falling back to cell 0.
+  await page.evaluate(s => { ui.acting = {}; mc.update(s) }, {ts: now + 10, scanned: now + 10, pucks: [repoA, repoB]});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+  const repoA2 = {...repoA, sig: "org/repoA-101-refreshed", mr: {...repoA.mr, sha: "sha101b"}};
+  const repoB2 = {...repoB, sig: "org/repoB-202-refreshed", mr: {...repoB.mr, sha: "sha202b"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 11, scanned: now + 11, pucks: [repoA2, repoB2]});
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "snapshot refresh keeps cell 1's card bound to cell 1");
+  const onlyFirst = order[0].project === "org/repoA" ? [repoA2] : [repoB2];
+  await page.evaluate(s => mc.update(s), {ts: now + 12, scanned: now + 12, pucks: onlyFirst});
+  assert.equal(await page.$("#hcard"), null, "removing the hovered repo's workspace hides #hcard instead of jumping to the other repo");
+
+  // 7. Keyboard focus: Tab onto each cell opens its own card, Tab enters the card, Escape returns focus to that same cell.
+  await page.evaluate(s => mc.update(s), {ts: now + 13, scanned: now + 13, pucks: [repoA, repoB]});
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => hideCard());
+  for (const idx of [0, 1]) {
+    // Establish keyboard modality before focusing so :focus-visible matches in Chromium.
+    await page.keyboard.press("Tab");
+    await page.evaluate(i => { document.querySelectorAll(".cell[data-name='fix-ci']")[i].focus() }, idx);
+    await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[idx].iid, {timeout: 3000});
+    await page.keyboard.press("Tab");
+    const inCard = await page.evaluate(() => !!document.activeElement?.closest("#hcard"));
+    assert.equal(inCard, true, `Tab from cell ${idx} should move focus into #hcard`);
+    await page.keyboard.press("Escape");
+    const backIdx = await page.evaluate(() => [...document.querySelectorAll(".cell[data-name='fix-ci']")].indexOf(document.activeElement));
+    assert.equal(backIdx, idx, `Escape from cell ${idx}'s #hcard should return focus to cell ${idx}`);
+  }
+
+  // 8. dkAt(el) picks each hex's own puck even on the same host (used when opening hover cards).
+  const dkPaths = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => dkAt(e)?.path));
+  assert.deepEqual(dkPaths, [order[0].path, order[1].path], "dkAt(el) returns each hex's own puck across repos");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
