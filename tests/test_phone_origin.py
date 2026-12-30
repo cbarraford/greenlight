@@ -617,6 +617,7 @@ def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone, monke
         "gh pr list && du --exclude-=passwd .",
         "gh pr list && du --exclude- passwd .",
         "gh pr list && du --exclude -- -X/etc/passwd .",
+        "gh pr list && du --exclude -- . -X/etc/passwd",
         "gh pr list | grep -e -- -f/etc/hosts",
         "gh pr list | grep -- - /etc/hosts",
         "gh pr list | grep - /etc/hosts",
@@ -643,6 +644,12 @@ def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone, monke
         "gh pr list --search ..",
         f"gh pr list && grep --files-with-matches hello {ws}/readme.txt",
         f"gh pr list && grep --files-without-match nope {ws}/readme.txt",
+        "gh pr list | wc -l --",
+        "gh pr list | cut -f1 --",
+        f"gh pr list | wc -l -- {ws}/readme.txt",
+        f"gh pr list | cut -f1 -- {ws}/readme.txt",
+        f"gh pr list && ls -la -- {ws}/readme.txt",
+        f"gh pr list && grep -r hello {ws}",
     ):
         for test_cwd in (cwd, str(phone / "chat-phone")):
             assert not phone_origin.may_tell(cmd, test_cwd), (cmd, test_cwd)

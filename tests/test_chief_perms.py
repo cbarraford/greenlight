@@ -2,6 +2,9 @@
 import json
 import os
 import stat
+import subprocess
+import sys
+import time
 
 import pytest
 
@@ -181,10 +184,6 @@ def test_codex_and_agy_chief_args_deny_all_secret_rules(home, tmp_path, monkeypa
 
 
 def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monkeypatch):
-    import stat
-    import subprocess
-    import sys
-
     inside = tmp_path / "inside"
     inside.mkdir()
     rows = [{"path": str(inside)}]
@@ -210,5 +209,50 @@ def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monk
     deny = set(policy["permissions"]["deny"])
     assert f"read_file({home}/diag/salt)" in deny
     assert f"read_file({excluded[0]})" in deny and f"grep_search({excluded[-1]}/**)" in deny
-    # Same policy reuses the exact cached file without creating duplicates.
-    assert cp.chief_args("agy", cp.profile())[agy_flags.index("--settings") + 1] == settings_arg
+
+    # Rewriting repairs tampered content, loosened permissions (0o644), or a symlink without touching the symlink target, and refreshes mtime.
+    stale = time.time() - 300
+    os.utime(settings_arg, (stale, stale))
+    with open(settings_arg, "w") as fh:
+        fh.write('{"permissions": {"deny": []}}')
+    os.chmod(settings_arg, 0o644)
+    repaired = cp.chief_args("agy", cp.profile())[agy_flags.index("--settings") + 1]
+    assert repaired == settings_arg
+    st = os.lstat(settings_arg)
+    assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_mtime > stale + 100
+    with open(settings_arg) as fh:
+        assert json.load(fh) == policy
+
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("untouched")
+    os.remove(settings_arg)
+    os.symlink(decoy, settings_arg)
+    cp.chief_args("agy", cp.profile())
+    assert not os.path.islink(settings_arg) and stat.S_IMODE(os.lstat(settings_arg).st_mode) == 0o600
+    assert decoy.read_text() == "untouched"
+
+    # Eviction removes stale cached policies past _AGY_SETTINGS_KEEP and stale .tmp files, while preserving fresh concurrent ones.
+    settings_dir = os.path.dirname(settings_arg)
+    now = time.time()
+    stale_old = []
+    for i in range(cp._AGY_SETTINGS_KEEP + 3):
+        p = os.path.join(settings_dir, f"agy-old{i:013d}.json")
+        with open(p, "w") as fh:
+            fh.write("{}")
+        ts = now - 500 + i
+        os.utime(p, (ts, ts))
+        stale_old.append(p)
+    fresh_concurrent = os.path.join(settings_dir, "agy-fresh0000000000.json")
+    stale_tmp = os.path.join(settings_dir, ".agy-stale.tmp")
+    fresh_tmp = os.path.join(settings_dir, ".agy-fresh.tmp")
+    for p, ts in ((fresh_concurrent, now - 5), (stale_tmp, now - 300), (fresh_tmp, now - 5)):
+        with open(p, "w") as fh:
+            fh.write("{}")
+        os.utime(p, (ts, ts))
+
+    cp.chief_args("agy", cp.profile())
+    assert os.path.exists(settings_arg) and os.path.exists(fresh_concurrent) and os.path.exists(fresh_tmp)
+    assert not os.path.exists(stale_tmp)
+    # The oldest stale entries past the 15 newest + current are evicted, while the newer stale ones survive.
+    assert not any(os.path.exists(p) for p in stale_old[:5])
+    assert all(os.path.exists(p) for p in stale_old[-14:])

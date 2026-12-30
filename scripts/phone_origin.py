@@ -283,9 +283,16 @@ def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]]
     return chief_perms._segments_with_ops(norm)
 
 
+def _may_consume_dashes(head: str, prev: str) -> bool:
+    """Whether `prev` immediately before `--` could consume `--` as its own option-argument."""
+    if not prev.startswith("-") or prev == "-" or "=" in prev:
+        return False
+    return head != "cat" and not (head in GREPS and GREP_BARE.fullmatch(prev))
+
+
 def _split_plain_args(head: str, rest: list[str]) -> tuple[list[str], list[str]] | None:
     """Split argv after the command into option flags (before `--`) and positional arguments (including anything after `--`).
-    Returns None (fail closed) when `--` follows a flag that could consume `--` as its own option-argument."""
+    Returns None (fail closed) when `--` could be consumed as an option-argument and another flag-like token follows."""
     has_dd = "--" in rest
     if has_dd:
         i = rest.index("--")
@@ -296,13 +303,19 @@ def _split_plain_args(head: str, rest: list[str]) -> tuple[list[str], list[str]]
         before = [a + nxt if re.fullmatch("-[ABCm]", a) and nxt.isdecimal() else a
                   for prev, a, nxt in zip(["", *before], before, [*before[1:], ""], strict=False)
                   if not (a.isdecimal() and re.fullmatch("-[ABCm]", prev))]
-    if has_dd and before:
-        prev = before[-1]
-        if prev.startswith("-") and prev != "-" and "=" not in prev and head != "cat" and not (head in GREPS and GREP_BARE.fullmatch(prev)):
-            return None
+    if has_dd and before and any(a.startswith("-") and a != "-" for a in after) and _may_consume_dashes(head, before[-1]):
+        return None
     flags = [a for a in before if a.startswith("-") and a != "-"]
     pos = [a for a in before if not a.startswith("-") or a == "-"] + after
     return flags, pos
+
+
+def _grep_operands(flags: list[str], pos: list[str]) -> tuple[bool, list[str], bool]:
+    """For grep-family commands: `(bare, file_pos, searches_cwd)` after dropping the pattern when flags are all bare."""
+    bare = all(GREP_BARE.fullmatch(a) for a in flags) and not any(_GREP_FILE_FLAG.match(a) for a in flags)
+    recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
+    file_pos = pos[1:] if pos and bare else list(pos)
+    return bare, file_pos, recursive and (not file_pos or not bare)
 
 
 def _word_touches_secret(cmd_name: str, word: str, cwd: str, limits: _WalkLimits | None) -> bool:
@@ -314,7 +327,7 @@ def _word_touches_secret(cmd_name: str, word: str, cwd: str, limits: _WalkLimits
         return True
     for name in paths:
         real = os.path.realpath(os.path.join(cwd, name))
-        if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real, limits=limits):
+        if secret(real) or cmd_name not in ("ls", "du", "stat") and _has_secret(real, limits=limits):
             return True
     return False
 
@@ -343,12 +356,9 @@ def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None =
     if head in GREPS:
         if any(_GREP_LINKS.match(a) or _GREP_FILE_FLAG.match(a) for a in flags):  # follows links or reads patterns from a file
             return False
-        bare = all(GREP_BARE.fullmatch(a) for a in flags)
-        recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
-        if pos and bare:
-            pos = pos[1:]  # what it looks for. With any other flag that could be a file, so it's checked as one
-        files = [a for a in pos if a != "-"]
-        if recursive and (not pos or not bare):
+        _, file_pos, searches_cwd = _grep_operands(flags, pos)
+        files = [a for a in file_pos if a != "-"]
+        if searches_cwd:
             files.append(cwd)
     else:
         files = [a for a in pos if a != "-"]
@@ -448,20 +458,19 @@ def _cd_unsafe(parts: list[tuple[list[str], bool]], ops: list[str]) -> bool:
 
 def _may_tell_words(argv: list[str], cmd_name: str) -> list[str] | None:
     """Words of `argv` that could name or walk a filesystem path; None means ambiguous `--` (fail closed)."""
-    if argv[0] in FORGE and forge_read(argv) or cmd_name in NO_FILES:
+    if forge_read(argv) or cmd_name in NO_FILES:
         return []
     if cmd_name in ("cut", "column"):
         split = _split_plain_args(cmd_name, argv[1:])
         return None if split is None else split[1]
     if cmd_name in GREPS:
-        here_too = any(_GREP_RECURSIVE.match(a) for a in argv[1:])
         split = _split_plain_args(cmd_name, argv[1:])
         if split is None:
             return None
         flags, pos = split
-        if pos and not any(_GREP_FILE_FLAG.match(a) for a in flags) and all(GREP_BARE.fullmatch(a) for a in flags):
-            return [*flags, *pos[1:], *(["."] if here_too else [])]
-        return [*argv[1:], *(["."] if here_too else [])]
+        bare, file_pos, searches_cwd = _grep_operands(flags, pos)
+        base = [*flags, *file_pos] if bare else list(argv[1:])
+        return [*base, *(["."] if searches_cwd else [])]
     return [*argv[1:], *(["."] if cmd_name == "rg" else [])]
 
 
