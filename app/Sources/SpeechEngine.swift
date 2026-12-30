@@ -39,6 +39,9 @@ final class Speech {
         get { procLock.withLock { _ready } }
         set { procLock.withLock { _ready = newValue } }
     }
+    var stopGen: Int { procLock.withLock { _stopGen } }
+    /// Test seam to launch a stub Kokoro process instead of `uv run kokoro.py`.
+    var kokoroLaunch: (() -> (executable: String, arguments: [String], stderrPath: String?))?
     private let statusLock = NSLock()
     private var _status = ""  // why the last line wasn't in the chosen voice, "" when it was
     var status: String {
@@ -162,7 +165,8 @@ final class Speech {
 
     func kokoro(_ text: String) -> Data? {
         guard let kin, let kout else { return nil }
-        let (p, g) = procLock.withLock { (_proc, _stopGen) }
+        let (p, g, isReady) = procLock.withLock { (_proc, _stopGen, _ready) }
+        guard isReady else { return nil }
         do {
             return try kokoroRead(text, kin: kin, kout: kout, voice: kokoroVoice)
         } catch {  // it died: restart it once it had been working (a failed start stays failed, no respawn loop)
@@ -178,7 +182,7 @@ final class Speech {
                 if let p, p.isRunning { p.terminate() }
                 try? self.kin?.close(); try? self.kout?.close()
                 self.kin = nil; self.kout = nil
-                if owned.wasReady { warm() }
+                if owned.wasReady { warm(expectedGen: g) }
             }
             return nil
         }
@@ -186,23 +190,34 @@ final class Speech {
 
     /// Start Kokoro if it's the voice (at launch, on picking it, and as voice mode starts); a warm-up line loads the model before the first real one.
     /// It also clears a stuck ElevenLabs failure: you may have fixed it (a new key, voice ID or plan).
-    func warm() {
-        let warmG = procLock.withLock { _stopGen }
+    func warm(expectedGen: Int? = nil) {
+        let warmG = expectedGen ?? procLock.withLock { _stopGen }
         q.async {
-            if self.stuck != nil { self.stuck = nil; self.status = "" }
             guard self.procLock.withLock({ self._stopGen == warmG }) else { return }
+            if self.stuck != nil { self.stuck = nil; self.status = "" }
             let k = self.kind
             if let a = LiveAPI.of(k) { _ = a.key(); return }
             if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
             guard k == "kokoro", self.proc == nil else { return }
-            guard let uv = toolPath("uv"), let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }
+            let launch: (executable: String, arguments: [String], stderrPath: String?)
+            if let custom = self.kokoroLaunch {
+                launch = custom()
+            } else {
+                guard let uv = toolPath("uv"), let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else {
+                    self.status = "Kokoro needs uv (brew install uv)"; return
+                }
+                launch = (uv, ["run", "-q", script], NSHomeDirectory() + "/Library/Logs/Greenlight-kokoro.log")
+            }
             let p = Process(), i = Pipe(), o = Pipe()
-            p.executableURL = URL(fileURLWithPath: uv)
-            p.arguments = ["run", "-q", script]
+            p.executableURL = URL(fileURLWithPath: launch.executable)
+            p.arguments = launch.arguments
             p.standardInput = i; p.standardOutput = o
-            let log = NSHomeDirectory() + "/Library/Logs/Greenlight-kokoro.log"
-            FileManager.default.createFile(atPath: log, contents: nil)
-            p.standardError = FileHandle(forWritingAtPath: log)
+            if let log = launch.stderrPath {
+                FileManager.default.createFile(atPath: log, contents: nil)
+                p.standardError = FileHandle(forWritingAtPath: log)
+            } else {
+                p.standardError = FileHandle.nullDevice
+            }
             self.status = "Kokoro is loading (the first time downloads about 1 GB)"
             do { try p.run() } catch { self.status = "Kokoro: \(error.localizedDescription)"; return }
             let wIn = i.fileHandleForWriting, wOut = o.fileHandleForReading, v = self.kokoroVoice
@@ -257,11 +272,13 @@ final class Speech {
             _proc = nil
             return (old, _stopGen)
         }
+        status = ""
         if let p, p.isRunning { p.terminate() }
         q.async {
             guard self.procLock.withLock({ self._stopGen == stopG && self._proc == nil }) else { return }
             try? self.kin?.close(); try? self.kout?.close()
             self.kin = nil; self.kout = nil
+            self.status = ""
         }
     }
 

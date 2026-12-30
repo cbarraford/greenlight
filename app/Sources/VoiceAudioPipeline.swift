@@ -355,9 +355,8 @@ extension Voice {
             }
         }  // the reply (or anything said) takes over from the status line; the wait word doesn't
         if isLive {  // GPT-Live and Gemini Live acknowledge by themselves (no filler); without a hand-off (a typed message) they can't speak, and Apple's voice doesn't stand in
-            guard !filler else { return }
+            guard !filler, let id = readCall else { return }
             liveDrop = false
-            guard let id = readCall else { return }
             if live.api.holdsCalls { queueRead(id, [t]) } else { liveBuf.append(t) }
             return DispatchQueue.main.async { [weak self] in self?.flushLive() }  // the lines of one burst (a finished reply) go as one
         }
