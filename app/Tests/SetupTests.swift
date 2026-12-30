@@ -169,8 +169,8 @@ func checkSetup(check: (String, Bool) -> Void) {
     let oldAuthRow = oldProbed?.rows.first(where: { $0.id == "auth" })
     let oldWtRow = oldProbed?.rows.first(where: { $0.id == "wt" })
     check("setup: probe catches old gh (< 2.48) and old wt (< 0.35 on stderr) as Too old instead of green Ready: \(String(describing: oldProbed))",
-          oldAuthRow?.ok == false && oldAuthRow?.lack == "Too old" && (oldAuthRow?.detail.contains("2.45.0") == true)
-          && oldWtRow?.ok == false && oldWtRow?.lack == "Too old" && (oldWtRow?.detail.contains("0.34.1") == true))
+          oldAuthRow?.ok == false && oldAuthRow?.lack == "Too old" && (oldAuthRow?.detail.hasPrefix("gh 2.45.0 is older than 2.48") == true)
+          && oldWtRow?.ok == false && oldWtRow?.lack == "Too old" && (oldWtRow?.detail.hasPrefix("wt 0.34.1 is older than 0.35") == true))
     // Current versions (>= 2.48, >= 0.35, >= 1.37) pass probe cleanly
     tool("\(home)/.local/bin/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.48.0 (2024-04-17)'; exit 0; fi; exit 0")
     tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.35.0'; exit 0; fi; exit 0")
@@ -179,29 +179,49 @@ func checkSetup(check: (String, Bool) -> Void) {
     check("setup: probe accepts current gh (2.48.0) and wt (0.35.0) as Ready: \(String(describing: okProbed))",
           okProbed?.rows.first(where: { $0.id == "auth" })?.ok == true
           && okProbed?.rows.first(where: { $0.id == "wt" })?.ok == true)
-    // Outdated gh on Ubuntu 24.04 (signed in or not) upgrades via GitHub's official apt repo; skips auth login if already signed in
-    let oldAptGhSigned = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0\nauth gh")
-    let oldAptGhUnsigned = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0")
-    check("setup: apt host with old gh 2.45.0 flags Too old and emits GitHub apt repo upgrade (omitting auth login when signed in): \(oldAptGhSigned.command) | \(oldAptGhUnsigned.command)",
+    // Outdated apt /usr/bin/gh on Ubuntu 24.04 (signed in or not) upgrades via GitHub's official apt repo; skips auth login if already signed in
+    let aptReady = "python3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /usr/bin/gh\nclaude /x/claude"
+    let oldAptGhSigned = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0\nauth gh")
+    let oldAptGhUnsigned = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0")
+    check("setup: apt host with old /usr/bin/gh 2.45.0 flags Too old and emits GitHub apt repo upgrade (omitting auth login when signed in): \(oldAptGhSigned.command) | \(oldAptGhUnsigned.command)",
           oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.ok == false
           && oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
           && oldAptGhSigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && oldAptGhSigned.command.contains("sudo chmod go+r /etc/apt/sources.list.d/github-cli.list")
           && oldAptGhSigned.command.contains("sudo apt-get install -y gh")
           && !oldAptGhSigned.command.contains("auth login")
+          && oldAptGhSigned.manualUpgrades.isEmpty
           && oldAptGhUnsigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
-          && oldAptGhUnsigned.command.hasSuffix("auth login"))
-    // Outdated gh/wt/glab on macOS emit brew upgrade; current glab keeps auth Ready even if gh is old
+          && oldAptGhUnsigned.command.hasSuffix("/usr/bin/gh auth login"))
+    // Apt host with only old glab (< 1.37), shadowed ~/.local/bin/gh, or cargo wt guides manual upgrade instead of dead-ending or looping
+    let oldAptGlabOnly = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\nglab /usr/bin/glab\nver glab 1.36.0\nauth glab\nclaude /x/claude")
+    let oldAptShadowGh = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /h/.local/bin/gh\nver gh 2.45.0\nauth gh\nclaude /x/claude")
+    let oldAptLocalWt = facts("os Linux\napt yes\n\(aptReady)\nver wt 0.34.1\nauth gh")
+    let oldAptCargoWt = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.cargo/bin/wt\ngh /usr/bin/gh\nver wt 0.34.1\nauth gh\nclaude /x/claude")
+    check("setup: apt host handles old glab, shadowed gh, local wt, and cargo wt cleanly without dead-ends or shadow loops: glab=\(oldAptGlabOnly.manualUpgradeNote) shadow=\(oldAptShadowGh.manualUpgradeNote) wt=\(oldAptLocalWt.command)",
+          oldAptGlabOnly.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldAptGlabOnly.command.isEmpty && oldAptGlabOnly.manualUpgrades == ["glab"] && oldAptGlabOnly.manualUpgradeNote.contains("/usr/bin/glab")
+          && oldAptShadowGh.command.isEmpty && oldAptShadowGh.manualUpgrades == ["gh"] && oldAptShadowGh.manualUpgradeNote.contains("/h/.local/bin/gh")
+          && oldAptLocalWt.command.contains("worktrunk-installer.sh") && oldAptLocalWt.manualUpgrades.isEmpty
+          && oldAptCargoWt.command.isEmpty && oldAptCargoWt.manualUpgrades == ["wt"] && oldAptCargoWt.manualUpgradeNote.contains("/h/.cargo/bin/wt"))
+    // Outdated gh/wt/glab on macOS emit brew upgrade only when brew owns them; non-brew tools never emit failing brew upgrade
     let oldMacTools = facts("os Darwin\nbrew /opt/homebrew/bin/brew\n\(ready)\nver gh 2.45.0\nver wt 0.34.0\nauth gh")
     let oldMacGlab = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /opt/homebrew/bin/wt\nglab /opt/homebrew/bin/glab\nver glab 1.36.0\nauth glab\nclaude /x/claude")
-    let oldGhGoodGlab = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0\nglab /usr/bin/glab\nver glab 1.37.0\nauth glab")
-    let numericVer = facts("os Linux\napt yes\n\(ready)\nver gh 2.100.0\nver wt 0.100.0\nauth gh")
-    check("setup: macOS upgrades old tools via brew upgrade, current glab keeps auth Ready, and numeric version comparison handles 2.100 >= 2.48: \(oldMacTools.command) | \(oldMacGlab.command)",
-          oldMacTools.command == "/opt/homebrew/bin/brew upgrade worktrunk gh"
+    let oldMacNoBrewCargoWt = facts("os Darwin\narch arm64\nwt /h/.cargo/bin/wt\nver wt 0.34.0")
+    let oldMacLocalWt = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /opt/homebrew/bin/gh\nver wt 0.34.0\nauth gh\nclaude /x/claude")
+    let oldMacNonBrewGh = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /opt/homebrew/bin/wt\ngh /usr/local/bin/gh\nver gh 2.45.0\nauth gh\nclaude /x/claude")
+    let oldGhGoodGlab = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0\nglab /usr/bin/glab\nver glab 1.37.0\nauth glab")
+    let numericVer = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.100.0\nver wt 0.100.0\nauth gh")
+    check("setup: macOS upgrades only brew-owned tools via brew upgrade, updates ~/.local/bin/wt in place, flags non-brew outdated tools for manual upgrade, and handles 2.100 >= 2.48: \(oldMacTools.command) | \(oldMacNoBrewCargoWt.command)",
+          oldMacTools.command == "/opt/homebrew/bin/brew upgrade worktrunk gh" && oldMacTools.manualUpgrades.isEmpty
           && oldMacGlab.rows.first(where: { $0.id == "auth" })?.ok == false
           && oldMacGlab.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
-          && oldMacGlab.command == "/opt/homebrew/bin/brew upgrade glab"
+          && oldMacGlab.command == "/opt/homebrew/bin/brew upgrade glab" && oldMacGlab.manualUpgrades.isEmpty
+          && !oldMacNoBrewCargoWt.command.contains("brew upgrade") && oldMacNoBrewCargoWt.manualUpgrades == ["wt"] && oldMacNoBrewCargoWt.manualUpgradeNote.contains("/h/.cargo/bin/wt")
+          && oldMacLocalWt.command.contains("worktrunk-installer.sh") && !oldMacLocalWt.command.contains("brew upgrade") && oldMacLocalWt.manualUpgrades.isEmpty
+          && oldMacNonBrewGh.command.isEmpty && oldMacNonBrewGh.manualUpgrades == ["gh"] && oldMacNonBrewGh.manualUpgradeNote.contains("/usr/local/bin/gh")
           && oldGhGoodGlab.rows.first(where: { $0.id == "auth" })?.ok == true
-          && oldGhGoodGlab.command.isEmpty
+          && oldGhGoodGlab.command.isEmpty && oldGhGoodGlab.manualUpgrades.isEmpty
           && numericVer.rows.allSatisfy(\.ok) && numericVer.command.isEmpty)
     // Restore simple stubs for subsequent tests
     tool("\(home)/.local/bin/gh", "exit 0"); tool("\(home)/.local/bin/wt", "exit 0"); tool("\(dir)/first/glab", "exit 1")

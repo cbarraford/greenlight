@@ -50,7 +50,7 @@ struct SetupFacts: Equatable {
         locate() { q=$(command -v "$1") && real "$q" && { printf '%s\\n' "$q"; return; }; for d in \(folders); do real "$d/$1" && { printf '%s\\n' "$d/$1"; return; }; done; return 1; }
         run_lim() {
           _lim=$1; shift
-          "$@" &
+          "$@" 2>&1 &
           _cpid=$!
           (
             _spid=
@@ -68,7 +68,7 @@ struct SetupFacts: Equatable {
           ) >/dev/null 2>/dev/null &
           _wpid=$!
           wait "$_cpid"; _rc=$?
-          kill "$_wpid"; wait "$_wpid"; _wrc=$?
+          kill "$_wpid" 2>/dev/null; wait "$_wpid" 2>/dev/null; _wrc=$?
           [ "$_wrc" -eq 124 ] && return 124
           return "$_rc"
         }
@@ -83,20 +83,25 @@ struct SetupFacts: Equatable {
           p oldpython "$x"
         done
         command -v apt-get >/dev/null && p apt yes
+        _p_wt= _p_gh= _p_glab=
         for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do
           q=$(locate "$n") || continue
           p "$n" "$q"
+          case "$n" in wt) _p_wt=$q;; gh) _p_gh=$q;; glab) _p_glab=$q;; esac
         done
         _slow=" "
         for n in gh glab; do
-          q=$(locate "$n") || continue
+          case "$n" in gh) q=$_p_gh;; glab) q=$_p_glab;; esac
+          [ -n "$q" ] || continue
           run_lim \(lim) "$q" auth status >/dev/null; _rc=$?
           if [ "$_rc" -eq 0 ]; then p auth "$n"; elif [ "$_rc" -eq 124 ]; then p slowauth "$n"; _slow="$_slow$n "; fi
         done
         for n in wt gh glab; do
           case "$_slow" in *" $n "*) continue;; esac
-          q=$(locate "$n") || continue
-          v=$(run_lim \(lim) "$q" --version 2>&1)
+          case "$n" in wt) q=$_p_wt;; gh) q=$_p_gh;; glab) q=$_p_glab;; esac
+          [ -n "$q" ] || continue
+          v=$(run_lim \(lim) "$q" --version)
+          [ "$?" -eq 124 ] && continue
           v=$(printf '%s\\n' "$v" | awk 'match($0, /[0-9]+\\.[0-9]+(\\.[0-9]+)?/) { print substr($0, RSTART, RLENGTH); exit }')
           [ -n "$v" ] && p ver "$n $v"
         done
@@ -153,9 +158,43 @@ struct SetupFacts: Equatable {
         guard at[tool] != nil, let min = Self.minVersions[tool], let raw = versions[tool], let v = Self.parseVersion(raw) else { return false }
         return v < min
     }
-    private func minVersionText(_ tool: String) -> String {
-        guard let min = Self.minVersions[tool] else { return "" }
-        return "\(min.0).\(min.1)"
+    private func oldDetail(_ tool: String) -> String? {
+        guard isOld(tool), let path = at[tool], let raw = versions[tool], let min = Self.minVersions[tool] else { return nil }
+        return "\(tool) \(raw) is older than \(min.0).\(min.1) (\(path))"
+    }
+    private func isBrewOwned(_ tool: String) -> Bool {
+        guard os == "Darwin", let brew = at["brew"], let path = at[tool] else { return false }
+        return (path as NSString).deletingLastPathComponent == (brew as NSString).deletingLastPathComponent
+    }
+    private func isLocalBin(_ tool: String) -> Bool {
+        at[tool]?.hasSuffix("/.local/bin/\(tool)") == true
+    }
+    private func canAutoUpgrade(_ tool: String) -> Bool {
+        switch tool {
+        case "wt": return (os == "Darwin" && isBrewOwned("wt")) || ((os == "Darwin" || apt) && isLocalBin("wt"))
+        case "gh": return (os == "Darwin" && isBrewOwned("gh")) || (os != "Darwin" && apt && at["gh"] == "/usr/bin/gh")
+        case "glab": return os == "Darwin" && isBrewOwned("glab")
+        default: return false
+        }
+    }
+    /// Outdated tools Setup can't upgrade in place on a known package manager (for example glab on apt Linux, or a binary outside Homebrew/apt).
+    var manualUpgrades: [String] {
+        guard os == "Darwin" || apt else { return [] }
+        var out = [String]()
+        if isOld("wt") && !canAutoUpgrade("wt") { out.append("wt") }
+        let hasUsableForge = ["gh", "glab"].contains { at[$0] != nil && !isOld($0) }
+        if !hasUsableForge, !["gh", "glab"].contains(where: { isOld($0) && canAutoUpgrade($0) }) {
+            out += ["gh", "glab"].filter { isOld($0) }
+        }
+        return out
+    }
+    var manualUpgradeNote: String {
+        let items = manualUpgrades.compactMap { tool -> String? in
+            guard let path = at[tool], let min = Self.minVersions[tool] else { return nil }
+            return "\(tool) at \(path) to \(min.0).\(min.1)+"
+        }
+        guard !items.isEmpty else { return "" }
+        return "Update \(items.joined(separator: " and ")) where you installed it (or remove the older copy), then check again."
     }
 
     var installed: Bool { !code.isEmpty && code != "other" }
@@ -180,22 +219,21 @@ struct SetupFacts: Equatable {
     struct Row: Equatable { let id: String, title: String, detail: String, ok: Bool; var lack = "Missing" }
     var rows: [Row] {
         let found = Self.agents.filter { at[$0.key] != nil }.values.sorted()
-        let wtOld = isOld("wt")
-        let wtDetail = wtOld ? "\(at["wt"]!) (\(versions["wt"]!)) is older than \(minVersionText("wt"))" : (at["wt"] ?? "Gives each branch its own folder")
+        let wtOldDetail = oldDetail("wt")
+        let wtDetail = wtOldDetail ?? at["wt"] ?? "Gives each branch its own folder"
         let usableAuth = auth.filter { !isOld($0) }
         let usableSlow = slowAuth.filter { !isOld($0) }
         let usableCli = ["gh", "glab"].first { at[$0] != nil && !isOld($0) }.flatMap { at[$0] }
-        let oldForges = ["gh", "glab"].filter { isOld($0) }
-        let oldForgeDetail = oldForges.map { "\(at[$0]!) (\(versions[$0]!)) is older than \(minVersionText($0))" }.joined(separator: "; ")
+        let oldForgeDetails = ["gh", "glab"].compactMap { oldDetail($0) }
         let authDetail = !usableAuth.isEmpty ? usableAuth.joined(separator: " and ") + (usableAuth.count > 1 ? " are signed in" : " is signed in")
             : !usableSlow.isEmpty ? usableSlow.joined(separator: " and ") + " didn’t answer in time"
-            : usableCli ?? (!oldForges.isEmpty ? oldForgeDetail : "Needs gh or glab, signed in")
-        let authLack = !usableSlow.isEmpty ? "Timed out" : usableCli != nil ? "Not signed in" : !oldForges.isEmpty ? "Too old" : "Missing"
+            : usableCli ?? (!oldForgeDetails.isEmpty ? oldForgeDetails.joined(separator: "; ") : "Needs gh or glab, signed in")
+        let authLack = !usableSlow.isEmpty ? "Timed out" : usableCli != nil ? "Not signed in" : !oldForgeDetails.isEmpty ? "Too old" : "Missing"
         return [
             Row(id: "python", title: "Python 3.12 or later", detail: at["python3"] ?? (oldPython.isEmpty ? "Runs Greenlight’s scripts" : "\(oldPython) is an older version"), ok: at["python3"] != nil),
             Row(id: "tmux", title: "tmux", detail: at["tmux"] ?? "Keeps agents running when Greenlight closes", ok: at["tmux"] != nil),
             Row(id: "git", title: "git", detail: at["git"] ?? "Reads and writes your repositories", ok: at["git"] != nil),
-            Row(id: "wt", title: "Worktrunk", detail: wtDetail, ok: at["wt"] != nil && !wtOld, lack: wtOld ? "Too old" : "Missing"),
+            Row(id: "wt", title: "Worktrunk", detail: wtDetail, ok: at["wt"] != nil && wtOldDetail == nil, lack: wtOldDetail != nil ? "Too old" : "Missing"),
             Row(id: "auth", title: "GitHub or GitLab", detail: authDetail, ok: !usableAuth.isEmpty, lack: authLack),
             Row(id: "agent", title: "A coding agent", detail: found.isEmpty ? "Claude Code, Codex, Gemini or another" : found.joined(separator: ", "), ok: !found.isEmpty),
         ]
@@ -208,33 +246,40 @@ struct SetupFacts: Equatable {
         let missing = { (n: String) in self.at[n] == nil }
         let hasUsableForge = ["gh", "glab"].contains { at[$0] != nil && !isOld($0) }
         let usableAuth = auth.filter { !isOld($0) }
-        let needGh = !hasUsableForge && (missing("glab") || isOld("gh"))
-        let needWt = missing("wt") || isOld("wt")
+        let installingGh = missing("gh") && missing("glab")
+        let autoUpgradeGh = !hasUsableForge && isOld("gh") && canAutoUpgrade("gh")
+        let autoUpgradeGlab = !hasUsableForge && isOld("glab") && canAutoUpgrade("glab")
+        let needGh = installingGh || autoUpgradeGh
         let agent = !at.keys.contains { Self.agents[$0] != nil }
         let defaultBrew = arch == "x86_64" ? "/usr/local/bin/brew" : "/opt/homebrew/bin/brew"
+        let brewBin = ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent
         if os == "Darwin" {
             let installWant = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1)
-                + (missing("gh") && missing("glab") ? ["gh"] : [])
-            let upgradeWant = (isOld("wt") ? ["worktrunk"] : [])
-                + (!hasUsableForge && isOld("gh") ? ["gh"] : [])
-                + (!hasUsableForge && isOld("glab") ? ["glab"] : [])
+                + (installingGh ? ["gh"] : [])
+            let upgradeWant = (isOld("wt") && isBrewOwned("wt") ? ["worktrunk"] : [])
+                + (autoUpgradeGh ? ["gh"] : [])
+                + (autoUpgradeGlab ? ["glab"] : [])
             if !installWant.isEmpty || !upgradeWant.isEmpty {
                 if missing("brew") { steps.append("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"") }
                 let brew = Self.safeToken(at["brew"] ?? defaultBrew)
                 if !installWant.isEmpty { steps.append("\(brew) install " + installWant.joined(separator: " ")) }
                 if !upgradeWant.isEmpty { steps.append("\(brew) upgrade " + upgradeWant.joined(separator: " ")) }
             }
+            if isOld("wt") && !isBrewOwned("wt") && isLocalBin("wt") {
+                steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh")
+            }
         } else if apt {
             let want = [("tmux", "tmux"), ("git", "git")].filter { missing($0.0) }.map(\.1)
             let uv = missing("python3")
+            let needWt = missing("wt") || (isOld("wt") && canAutoUpgrade("wt"))
             if !want.isEmpty || uv || needWt || needGh || agent {
                 steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils" + (want.isEmpty ? "" : " " + want.joined(separator: " "))]
             }
             if needGh {
                 steps += [
                     "sudo mkdir -p -m 755 /etc/apt/keyrings /etc/apt/sources.list.d",
-                    "out=$(mktemp) && curl -fsSL -o \"$out\" https://cli.github.com/packages/githubcli-archive-keyring.gpg && sudo install -m 644 \"$out\" /etc/apt/keyrings/githubcli-archive-keyring.gpg && rm -f \"$out\"",
-                    "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null",
+                    "(out=$(mktemp) || exit 1; trap 'rm -f \"$out\"' EXIT; curl -fsSL -o \"$out\" https://cli.github.com/packages/githubcli-archive-keyring.gpg && sudo install -m 644 \"$out\" /etc/apt/keyrings/githubcli-archive-keyring.gpg)",
+                    "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo chmod go+r /etc/apt/sources.list.d/github-cli.list",
                     "sudo apt-get update",
                     "sudo apt-get install -y gh",
                 ]
@@ -243,14 +288,17 @@ struct SetupFacts: Equatable {
             if needWt { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
         } else { return "" }
         if agent { steps.append("curl -fsSL https://claude.ai/install.sh | bash") }
-        let upgradingSignedIn = (needGh && auth.contains("gh")) || (os == "Darwin" && !hasUsableForge && isOld("glab") && auth.contains("glab"))
-        let needLogin = usableAuth.isEmpty && !allAuthTimedOut && !upgradingSignedIn && (hasUsableForge || needGh || (os == "Darwin" && isOld("glab")))
-        if needLogin {  // last: it asks questions; skip if every usable forge CLI only timed out or is already signed in
-            let cli = ["gh", "glab"].first { at[$0] != nil && !isOld($0) && !slowAuth.contains($0) }.flatMap { at[$0] }
-                ?? (needGh ? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : (apt && isOld("gh") ? "/usr/bin/gh" : (at["gh"] ?? "gh"))) : nil)
-                ?? ["gh", "glab"].first { at[$0] != nil && !slowAuth.contains($0) }.flatMap { at[$0] }
-                ?? at["gh"] ?? at["glab"]
-                ?? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : "gh")
+        let upgradingSignedIn = (autoUpgradeGh && auth.contains("gh")) || (autoUpgradeGlab && auth.contains("glab"))
+        let willHaveForge = hasUsableForge || needGh || autoUpgradeGlab
+        if usableAuth.isEmpty && !allAuthTimedOut && !upgradingSignedIn && willHaveForge {  // last: it asks questions; skip if every usable forge CLI only timed out or is already signed in
+            let cli: String
+            if let usable = ["gh", "glab"].first(where: { at[$0] != nil && !isOld($0) && !slowAuth.contains($0) }).flatMap({ at[$0] }) {
+                cli = usable
+            } else if needGh {
+                cli = at["gh"] ?? (os == "Darwin" ? brewBin + "/gh" : "gh")
+            } else {
+                cli = at["glab"] ?? "glab"
+            }
             steps.append("\(Self.safeToken(cli)) auth login")
         }
         return steps.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " &&\n")
@@ -571,7 +619,10 @@ struct SetupView: View {
                     banner("Something that isn’t Greenlight is at \(hostPaths(for: ui.on).code) on \(here). Setup leaves it alone: move it, then check again.", needs: true)
                 }
                 VStack(spacing: DS.Space.s4) { ForEach(f.rows, id: \.id) { row($0) } }
-                if !f.command.isEmpty { commandBox(f.command) } else if f.unknownManager {
+                if !f.command.isEmpty { commandBox(f.command) }
+                if !f.manualUpgradeNote.isEmpty {
+                    banner(f.manualUpgradeNote, needs: f.command.isEmpty)
+                } else if f.command.isEmpty && f.unknownManager {
                     banner("Greenlight doesn’t know the package manager on \(here). Install what’s missing and sign in to gh or glab, then check again.")
                 }
             } else {

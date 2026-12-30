@@ -393,16 +393,15 @@ private func sshConfigTokens(_ line: Substring) -> [String] {
     return out
 }
 
+private let forgeExactHosts: Set<String> = [
+    "ssh.dev.azure.com", "vs-ssh.visualstudio.com", "source.developers.google.com",
+]
+private let forgeRootDomains = ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "sr.ht"]
+
 private func isForgeHost(_ raw: String) -> Bool {
     var h = raw.lowercased()
     while h.hasSuffix(".") { h.removeLast() }
-    let exact: Set<String> = [
-        "github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "sr.ht",
-        "ssh.dev.azure.com", "vs-ssh.visualstudio.com", "source.developers.google.com",
-    ]
-    if exact.contains(h) { return true }
-    let suffixes = [".github.com", ".gitlab.com", ".bitbucket.org", ".codeberg.org", ".sr.ht"]
-    return suffixes.contains { h.hasSuffix($0) }
+    return forgeExactHosts.contains(h) || forgeRootDomains.contains { h == $0 || h.hasSuffix("." + $0) }
 }
 
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git forge hosts and the -ts (Tailscale) twin of a listed host.
@@ -422,7 +421,8 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
     if let cached, cached.keys.allSatisfy({ stamp($0.key) == $0.value }) {
         return cached.hosts
     }
-    var names = [String](), forgeHosts = Set<String>(), keys = [String: String]()
+    var names = [String](), firstHostName = [String: String](), firstUser = [String: String](), keys = [String: String]()
+    var visiting = Set<String>()
     let baseDir = (configPath as NSString).deletingLastPathComponent
     func trackGlobDirs(_ pattern: String) {
         var dir = (pattern as NSString).deletingLastPathComponent, chain = [String]()
@@ -437,10 +437,12 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
             for m in globMatches(pat) where keys[m] == nil && isDirectory(m) { keys[m] = stamp(m) }
         }
     }
-    func read(_ path: String, depth: Int) {
-        keys[path] = stamp(path)
+    func read(_ path: String, depth: Int, inheritedHosts: [String] = []) {
+        guard visiting.insert(path).inserted else { return }
+        defer { visiting.remove(path) }
+        if keys[path] == nil { keys[path] = stamp(path) }
         guard let text = readRegularFile(path) else { return }
-        var currentHosts = [String]()
+        var currentHosts = inheritedHosts
         for l in text.split(whereSeparator: \.isNewline) {
             let w = sshConfigTokens(l)
             guard let kw = w.first?.lowercased() else { continue }
@@ -449,7 +451,7 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
                     let q = (raw as NSString).expandingTildeInPath
                     let p = q.hasPrefix("/") ? q : baseDir + "/" + q
                     trackGlobDirs(p)
-                    for f in globMatches(p) where keys[f] == nil { read(f, depth: depth + 1) }
+                    for f in globMatches(p) where !visiting.contains(f) { read(f, depth: depth + 1, inheritedHosts: currentHosts) }
                 }
                 continue
             }
@@ -459,25 +461,24 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
             }
             if kw == "host" {
                 currentHosts = []
-                for n in w.dropFirst() where n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil {
+                let patterns = w.dropFirst()
+                let negated = patterns.filter { $0.hasPrefix("!") }.map { String($0.dropFirst()) }
+                for n in patterns where n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil {
+                    if negated.contains(where: { fnmatch($0, n, 0) == 0 }) { continue }
                     currentHosts.append(n)
-                    if isForgeHost(n) {
-                        forgeHosts.insert(n)
-                    } else if !names.contains(n) {
-                        names.append(n)
-                    }
+                    if !isForgeHost(n) && !names.contains(n) { names.append(n) }
                 }
                 continue
             }
-            if kw == "hostname", let target = w.dropFirst().first, isForgeHost(target) {
-                forgeHosts.formUnion(currentHosts)
-            } else if kw == "user", let user = w.dropFirst().first, user == "git" {
-                forgeHosts.formUnion(currentHosts)
+            if kw == "hostname", let target = w.dropFirst().first {
+                for h in currentHosts where firstHostName[h] == nil { firstHostName[h] = target }
+            } else if kw == "user", let user = w.dropFirst().first {
+                for h in currentHosts where firstUser[h] == nil { firstUser[h] = user }
             }
         }
     }
     read(configPath, depth: 0)
-    let kept = names.filter { !forgeHosts.contains($0) }
+    let kept = names.filter { !(firstHostName[$0].map(isForgeHost) == true || firstUser[$0] == "git") }
     let result = kept.filter { !($0.hasSuffix("-ts") && kept.contains(String($0.dropLast(3)))) }
     sshHostsLock.lock()
     sshHostsCache = SshHostsCache(path: configPath, keys: keys, hosts: result, loaded: true)

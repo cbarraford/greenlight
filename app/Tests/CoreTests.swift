@@ -1763,9 +1763,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir); invalidateSshHostsCache() }
         let cfg = dir.appendingPathComponent("config")
+        let forgeOpts = dir.appendingPathComponent("forge-opts")
+        try? "HostName github.com\nUser git\n".write(to: forgeOpts, atomically: true, encoding: .utf8)
         let sample = """
         Host devbox
           HostName 10.0.0.2
+        Match host devbox
+          User git
         Host git gitbox git-dev git-runner gitea
           HostName 10.0.0.10
           User dev
@@ -1785,19 +1789,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           User git
         Host work-gl
           HostName altssh.gitlab.com
+        Host included-gh
+          Include forge-opts
+        Host included-gh-2
+          Include forge-opts
         Host corp-forge
           HostName gitlab.corp.example
           User git
         Host selfhosted-gitlab
           HostName gitlab.corp.example
           User admin
+        Host first-wins
+          User dev
+        Host first-wins
+          User git
+        Host neg-box !neg-*
+          User git
+        Host neg-box
+          User dev
         Host *
           User git
         """
         try? sample.write(to: cfg, atomically: true, encoding: .utf8)
         let got = sshHosts(configPath: cfg.path)
-        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "selfhosted-gitlab"]
-        check("hosts: sshHosts keeps git-prefixed dev hosts while filtering forge domains, HostName forges, and User git blocks: got=\(got)", got == want)
+        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "selfhosted-gitlab", "first-wins", "neg-box"]
+        check("hosts: sshHosts keeps git-prefixed dev hosts while filtering forge domains, HostName forges, User git, conditional Includes, Match, and first-wins/negation: got=\(got)", got == want)
     }
     // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
     do {
