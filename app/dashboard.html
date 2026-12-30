@@ -10989,12 +10989,13 @@ window.mc = {
   suggest(r, ticket, displaced = []){
     const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
     const targeted = !!(r.path || r.host);
+    const matchTarget = (n, path, host) => n === name && (!r.path || path === r.path) && (!r.host || !host || host === r.host);
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
-    const matched = targeted && arr(ui.snap?.pucks).find(x => x.name === name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+    const matched = targeted && arr(ui.snap?.pucks).find(x => matchTarget(x.name, x.path, x._runHost));
     if (targeted && !matched) {
       if (pending && (pending.retry === ticket || displaced.includes(pending.retry))) ui.autorun.delete(name);
       for (const [k, v] of Object.entries(ui.sugByKey || {})) {
-        if (v?.loading && v._name === name && (!r.path || v._path === r.path) && (!r.host || !v._runHost || v._runHost === r.host)) {
+        if (v?.loading && matchTarget(v._name, v._path, v._runHost)) {
           delete ui.sugByKey[k];
           if (ui.sug[name]?._k === k) delete ui.sug[name];
         }

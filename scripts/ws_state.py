@@ -2432,6 +2432,19 @@ def _ping_ts(raw):
     return None
 
 
+def _all_older_than(raw_values, started):
+    """True only when at least one valid positive timestamp is present and none is malformed or >= started."""
+    saw_valid = False
+    for raw in raw_values:
+        if raw is None:
+            continue
+        ts = _ping_ts(raw)
+        if ts is None or ts <= 0 or ts >= started:
+            return False
+        saw_valid = True
+    return saw_valid
+
+
 def _resolve_orphan_drift_pings(op, key, card, open_pings, started, greenlight):
     import decisions
 
@@ -2442,23 +2455,22 @@ def _resolve_orphan_drift_pings(op, key, card, open_pings, started, greenlight):
         candidates = [k for k in open_pings if _ping_for_card(k, "drift", key)]
     if not candidates:
         return
+    candidate_set = set(candidates)
     open_by_key = {
         r.get("key"): r
         for r in decisions.load()
-        if decisions.is_open(r) and r.get("key") in candidates
+        if decisions.is_open(r) and r.get("key") in candidate_set
     }
     for pk in dict.fromkeys(candidates):
         if load(key).get("steward_drift"):
             return
+        raw_ping = open_pings.get(pk) if isinstance(open_pings, dict) else None
         rec = open_by_key.get(pk)
         if rec is not None:
-            rec_ts = _ping_ts(rec.get("last_ts") or rec.get("ts"))
-            if rec_ts is None or rec_ts < started:
+            if _all_older_than((rec.get("last_ts"), rec.get("ts"), raw_ping), started):
                 greenlight.resolve(pk, f"steward {op}", only=rec)
-        else:
-            ts = _ping_ts(open_pings.get(pk)) if isinstance(open_pings, dict) else None
-            if ts is None or ts < started:
-                greenlight.release_closed_key(pk)
+        elif _all_older_than((raw_ping,), started):
+            greenlight.release_closed_key(pk)
 
 
 def resolve_steward_pings(op, key, card, ping_key, started):

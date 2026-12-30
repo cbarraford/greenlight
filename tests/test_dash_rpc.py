@@ -2648,20 +2648,30 @@ def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, 
     still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
     assert still_b is not None and str(p_b) in still_b["prompt"]
 
-    # Verify tree_attempt, _record_run_launch, and _record_fresh_launch forward Repo A's path without evicting Repo B
+    # Verify tree_attempt, _record_run_launch, and _record_fresh_launch each clear Repo A's real cache while leaving Repo B intact
+    real_clear = page_design._clear_suggest_cache
     cleared_calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: cleared_calls.append(a))
-    run_ops.tree_attempt(str(p_a), json.dumps({"step": "mr_open", "kind": "suggest"}))
-    assert cleared_calls[-1] == ("fix-ci", str(p_a))
+
+    def spy_clear(*a):
+        cleared_calls.append(a)
+        real_clear(*a)
+
+    monkeypatch.setattr(dash, "_clear_suggest_cache", spy_clear)
     monkeypatch.setattr(greenlight, "history_file", lambda _n: home / "hist.md")
-    run_ops._record_run_launch(
-        {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", "suggest", "board", False, "repoA:fix-ci", "codex", {"ok": True}, None
-    )
-    assert cleared_calls[-1] == ("fix-ci", str(p_a))
-    run_ops._record_fresh_launch(
-        {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", None, "codex", {"ok": True}, None
-    )
-    assert cleared_calls[-1] == ("fix-ci", str(p_a))
+    for op_call in (
+        lambda: run_ops.tree_attempt(str(p_a), json.dumps({"step": "mr_open", "kind": "suggest"})),
+        lambda: run_ops._record_run_launch(
+            {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", "suggest", "board", False, "repoA:fix-ci", "codex", {"ok": True}, None
+        ),
+        lambda: run_ops._record_fresh_launch(
+            {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", None, "codex", {"ok": True}, None
+        ),
+    ):
+        cleared_calls.clear()
+        op_call()
+        assert cleared_calls == [("fix-ci", str(p_a))]
+        still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
+        assert still_b is not None and str(p_b) in still_b["prompt"]
 
 
 def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_path):
@@ -2724,9 +2734,9 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     assert resolved == [("@drift:repo:active444", None)]
     assert "@drift:repo:same_sec" in open_pings
 
-    # Re-published last_pk in the same second is NOT closed by an idempotent confirm
+    # Re-published last_pk in the same second (even if decision record still shows older ts) is NOT closed
     open_pings["@drift:repo:active444"] = now_int
-    open_records[:] = [{"id": "d-new", "key": "@drift:repo:active444", "ts": now_int, "last_ts": now_int, "asked": 1, "open": True}]
+    open_records[:] = [{"id": "d-new", "key": "@drift:repo:active444", "ts": 100, "last_ts": 100, "asked": 1, "open": True}]
     resolved.clear()
     released.clear()
     admin.steward_op("confirm", "repo", path=str(p_repo))

@@ -370,15 +370,16 @@ def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
     card3, pk3 = ws_state.confirm_drift("ws-idle")
     assert pk3 is None and card3["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
 
-    # Expected drift guard refuses to confirm a replacement drift (including same kind/sha/target with newer ts)
+    # Expected drift guard refuses to confirm replacement drifts (newer ts, different old_value, or different kind)
     stale = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 10}
     recreated = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 25}
     with ws_state.lock():
         c = ws_state.load("ws-idle")
         c["steward_drift"] = recreated
         ws_state.save(c)
-    c_mis, pk_mis = ws_state.confirm_drift("ws-idle", expected=stale)
-    assert pk_mis is None and c_mis["steward_drift"] == recreated
+    assert ws_state.confirm_drift("ws-idle", expected=stale)[1] is None
+    assert ws_state.confirm_drift("ws-idle", expected={**recreated, "old_value": "deadbeef"})[1] is None
+    assert ws_state.confirm_drift("ws-idle", expected={**recreated, "kind": "target_changed", "target": "release"})[1] is None
     c_ok, pk_ok = ws_state.confirm_drift("ws-idle", expected=recreated)
     assert pk_ok == "@drift:ws-idle:old" and c_ok["steward_drift"] is None
 
@@ -424,14 +425,19 @@ def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
     capsys.readouterr()
     assert resolved == [("@drift:repo:p1", old_rec)]
 
-    # Same-second re-published ping (ts == now_int) is NOT closed by idempotent CLI confirm
-    open_pings["@drift:repo:p1"] = now_int
-    open_records[:] = [{"id": "d2", "key": "@drift:repo:p1", "ts": now_int, "last_ts": now_int, "asked": 1, "open": True}]
-    resolved.clear()
-    released.clear()
-    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
-    capsys.readouterr()
-    assert resolved == [] and released == [] and "@drift:repo:p1" in open_pings
+    # Conflicting or malformed timestamps fail closed: refreshed pinged ts, malformed last_ts, or sentinel -1 stay open
+    for bad_ping, bad_rec in (
+        (now_int, {"id": "d2", "key": "@drift:repo:p1", "ts": 10, "last_ts": 10, "asked": 1, "open": True}),
+        (10, {"id": "d3", "key": "@drift:repo:p1", "ts": 10, "last_ts": "bad", "asked": 1, "open": True}),
+        (10, {"id": "d4", "key": "@drift:repo:p1", "ts": -1, "last_ts": None, "asked": 1, "open": True}),
+    ):
+        open_pings["@drift:repo:p1"] = bad_ping
+        open_records[:] = [bad_rec]
+        resolved.clear()
+        released.clear()
+        ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+        capsys.readouterr()
+        assert resolved == [] and released == [] and "@drift:repo:p1" in open_pings
 
     # Older orphan pinged entry with no open decision record uses atomic release_closed_key
     open_pings["@drift:repo:p1"] = 10
@@ -446,6 +452,58 @@ def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
     capsys.readouterr()
     assert resolved == [("@rereview:repo:rr1", None)]
     assert "@rereview:repo:sub:rr2" in open_pings
+
+
+def test_resolve_steward_pings_real_storage_preserves_concurrent_replacement(gl_home, monkeypatch):
+    import decisions
+    import greenlight
+
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    monkeypatch.setattr(decisions, "FILE", gl_home / "decisions.jsonl", raising=False)
+    ws_state.set_steward("repo", True)
+    card = ws_state.load("repo")
+
+    # 1. Real on-disk older drift decision is resolved and removed from pinged.json
+    pk_old = "@drift:repo:old1"
+    old_rec = {"id": "dec-old", "key": pk_old, "ts": 100, "last_ts": 100, "asked": 1, "status": "open", "text": "old drift"}
+    (gl_home / "decisions.jsonl").write_text(json.dumps(old_rec) + "\n")
+    greenlight.pinged({pk_old: 100})
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_old not in greenlight.pinged()
+    assert not any(decisions.is_open(r) and r.get("key") == pk_old for r in decisions.load())
+
+    # 2. Concurrent replacement re-asking pk_race between discovery and real greenlight.resolve(only=rec) stays open under ping.lock
+    pk_race = "@drift:repo:race1"
+    initial = {"id": "dec-1", "key": pk_race, "ts": 100, "last_ts": 100, "asked": 1, "status": "open", "text": "drift 1"}
+    reopened = {"id": "dec-1", "key": pk_race, "ts": 100, "last_ts": 1_700_000_001, "asked": 2, "status": "open", "text": "drift 2"}
+    (gl_home / "decisions.jsonl").write_text(json.dumps(initial) + "\n")
+    greenlight.pinged({pk_race: 100})
+    real_resolve = greenlight.resolve
+
+    def racing_resolve(k, why, only=None, **kw):
+        # Simulate concurrent _act_drift re-asking the same key before ping.lock is acquired
+        (gl_home / "decisions.jsonl").write_text(json.dumps(reopened) + "\n")
+        return real_resolve(k, why, only=only, **kw)
+
+    monkeypatch.setattr(greenlight, "resolve", racing_resolve)
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_race in greenlight.pinged()
+    assert any(decisions.is_open(r) and r.get("key") == pk_race and r.get("asked") == 2 for r in decisions.load())
+
+    # 3. Concurrent open decision created between orphan discovery and real release_closed_key stays open under ping.lock
+    pk_orphan = "@drift:repo:orph1"
+    (gl_home / "decisions.jsonl").write_text("")
+    greenlight.pinged({pk_orphan: 100})
+    real_release = greenlight.release_closed_key
+
+    def racing_release(k):
+        new_rec = {"id": "dec-new", "key": pk_orphan, "ts": 1_700_000_002, "last_ts": 1_700_000_002, "asked": 1, "status": "open", "text": "new"}
+        (gl_home / "decisions.jsonl").write_text(json.dumps(new_rec) + "\n")
+        return real_release(k)
+
+    monkeypatch.setattr(greenlight, "release_closed_key", racing_release)
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_orphan in greenlight.pinged()
 
 
 def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_path):

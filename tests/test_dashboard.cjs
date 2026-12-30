@@ -13555,17 +13555,21 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   const sugAfterVanished = await page.evaluate(() => sugGet(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"))?.prompt);
   assert.equal(sugAfterVanished, "Fix repo A CI", "surviving twin keeps its own prompt");
 
-  // 4c-ii. Transient empty snapshot + late targeted suggest reply clears abandoned loading state so reappearance can retry
+  // 4c-ii. Real UI click -> empty snapshot -> late targeted suggest reply clears abandoned loading so reopening retries
+  const repoAFresh = {...repoA, sig: "sigA2", suggest_key: "keyA2"};
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: 13, scanned: 13, pucks: [repoAFresh, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "initial click starts loading suggest for repoA");
+  await page.click("#pb-back");
   await page.evaluate(s => {
-    const a = ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci");
-    sugSet(a, {loading: true, sig: "keyA"});
-    mc.update({ts: 13, scanned: 13, pucks: []});
-    mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA", sig: "sigA", error: "transient"}, "", []);
+    mc.update({ts: 14, scanned: 14, pucks: []});
+    mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA2", sig: "sigA2", error: "transient"}, "", []);
     window.__posts = [];
     mc.update(s);
-    suggestCon(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"));
-  }, {ts: 14, scanned: 14, pucks: [repoA, repoBIdle]});
-  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "abandoned loading cleared on empty-snapshot reply so reappearance can retry");
+  }, {ts: 15, scanned: 15, pucks: [repoAFresh, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "abandoned loading cleared on empty-snapshot reply so reopening retries via real click");
+  await page.click("#pb-back");
 
   // 4d. Clicking Next step on Repo B's hover card runs Repo B's own prompt and path (not Repo A's)
   await page.evaluate(() => {
