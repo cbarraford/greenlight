@@ -144,17 +144,80 @@ def _fresh(entry, now):
     return isinstance(entry, dict) and 0 <= now - _at(entry) <= PEERS_TTL
 
 
-def _merge_peer(prev, got, now):
+_BOOT_ID: str | None = None
+
+
+def _boot_id():
+    """Stable identifier for the current OS boot (empty if unavailable; only non-empty IDs are cached)."""
+    global _BOOT_ID
+    if _BOOT_ID:
+        return _BOOT_ID
+    boot = ""
+    with contextlib.suppress(OSError):
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if not boot and sys.platform == "darwin":
+        with contextlib.suppress(OSError, AttributeError, ValueError):
+            import ctypes  # noqa: PLC0415
+            fn = ctypes.CDLL(None).sysctlbyname
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            buf = ctypes.create_string_buffer(64)
+            size = ctypes.c_size_t(len(buf))
+            if fn(b"kern.bootsessionuuid", buf, ctypes.byref(size), None, 0) == 0:
+                boot = buf.value.decode("ascii", errors="ignore").strip()
+    if boot:
+        _BOOT_ID = boot
+    return boot
+
+
+def _mono_ns(entry):
+    """Non-negative monotonic nanosecond timestamp from a peer entry, else None."""
+    raw = entry.get("mono_ns") if isinstance(entry, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if 0 <= raw < 10**24 else None
+
+
+def _entry_boot(entry):
+    raw = entry.get("boot") if isinstance(entry, dict) else None
+    return raw.strip() if isinstance(raw, str) and raw.strip() else ""
+
+
+def _stamp(entry, at, mono_ns, boot):
+    out = {"at": at, **entry}
+    if boot:
+        out["boot"] = boot
+        out["mono_ns"] = mono_ns
+    return out
+
+
+def _prefer_prev(prev, got, now, mono_now, boot):
+    """True when `prev` is newer than `got`, using same-boot monotonic ordering with wall-clock fallback."""
+    prev_boot, got_boot = _entry_boot(prev), _entry_boot(got)
+    prev_mono, got_mono = _mono_ns(prev), _mono_ns(got)
+    prev_cur = bool(boot) and prev_boot == boot and prev_mono is not None and prev_mono <= mono_now
+    got_cur = bool(boot) and got_boot == boot and got_mono is not None and got_mono <= mono_now
+    if prev_cur and got_cur and prev_mono is not None and got_mono is not None:
+        return got_mono < prev_mono
+    if got_cur and ("boot" in prev or "mono_ns" in prev):
+        return False
+    if prev_cur and ("boot" in got or "mono_ns" in got):
+        return True
+    prev_at, got_at = _at(prev), _at(got)
+    if prev_at <= 0:
+        return False
+    if (prev_at > now) != (got_at > now):
+        return got_at > now
+    return got_at < prev_at
+
+
+def _merge_peer(prev, got, now, *, mono_now=None, boot=None):
     """Merge a fetched entry with a cached one, preserving newer entries and previously learned hostnames."""
     if not isinstance(prev, dict):
         return got, True
-    prev_at, got_at = _at(prev), _at(got)
-    if prev_at <= 0:
-        keep_prev = False
-    elif (prev_at > now) != (got_at > now):
-        keep_prev = got_at > now
-    else:
-        keep_prev = got_at < prev_at
+    cur_boot = _boot_id() if boot is None else boot
+    cur_mono = time.monotonic_ns() if mono_now is None else mono_now
+    keep_prev = _prefer_prev(prev, got, now, cur_mono, cur_boot)
     winner, fallback = (prev, got) if keep_prev else (got, prev)
     if not winner.get("host"):
         learned = _short(str(fallback.get("host") or ""))
@@ -277,24 +340,26 @@ def fetch(peer):
     """{"at", "rows", "peers"} for one peer, or {"at", "err"}: unreachable (ssh failed), timeout, error (remote command
     failed), or old (its greenlight has no `board --json` yet, or answered something else)."""
     at = time.time()
+    mono_ns = time.monotonic_ns()
+    boot = _boot_id()
     try:
         p = subprocess.run([*SSH, peer, remote("dash.py", ["board", "--all", "--json"])], capture_output=True,
                            timeout=LIST_TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return {"at": at, "err": "timeout"}
+        return _stamp({"err": "timeout"}, at, mono_ns, boot)
     except OSError:
-        return {"at": at, "err": "unreachable"}
+        return _stamp({"err": "unreachable"}, at, mono_ns, boot)
     if p.returncode == 255:
-        return {"at": at, "err": "unreachable"}
+        return _stamp({"err": "unreachable"}, at, mono_ns, boot)
     if p.returncode != 0:
-        return {"at": at, "err": "old" if _is_old_dash_usage(p) else "error"}
+        return _stamp({"err": "old" if _is_old_dash_usage(p) else "error"}, at, mono_ns, boot)
     try:
         # one line of JSON, the last printed: a peer's .bashrc may print its own (even non-UTF-8) before it
         out = p.stdout if isinstance(p.stdout, bytes) else (p.stdout or "")
         sep = b"\n" if isinstance(out, bytes) else "\n"
-        return _parse_board_entry(at, json.loads(out.rstrip().rpartition(sep)[2]))
+        return _stamp(_parse_board_entry(at, json.loads(out.rstrip().rpartition(sep)[2])), at, mono_ns, boot)
     except (ValueError, TypeError):
-        return {"at": at, "err": "old"}
+        return _stamp({"err": "old"}, at, mono_ns, boot)
 
 
 def _late(got):
@@ -440,13 +505,15 @@ def _run_tick_phase(saved_peers, told_set, pending, to_resolve, to_ping, *, reso
 def _commit_boards(ps, got):
     """Lock peers-cache.json, merge fresh fetches without regressing newer entries, persist before pinging, and check timers."""
     with _cache_lock() as locked:
-        now = time.time()
         disk = read_cache()
+        now = time.time()
+        mono_now = time.monotonic_ns()
+        boot = _boot_id()
         disk_peers = disk["peers"]
         merged = dict(disk_peers)
         fresh = {}
         for p, entry in got.items():
-            best, is_fresh = _merge_peer(disk_peers.get(p), entry, now=now)
+            best, is_fresh = _merge_peer(disk_peers.get(p), entry, now=now, mono_now=mono_now, boot=boot)
             merged[p] = best
             if is_fresh:
                 fresh[p] = best

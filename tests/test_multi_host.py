@@ -457,8 +457,13 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
         py_bin.chmod(0o755)
 
 
-def test_clock_rollback_race_both_sides_over_ssh(net):
-    """Cover both sides of clock rollback in one loopback SSH race: future disk loses to healthy refresh, and delayed future fetch loses too."""
+@pytest.mark.parametrize(
+    ("offset", "catchup_sleep"),
+    [(3600.0, 0.0), (3.0, 3.2)],
+    ids=["long-rollback", "short-rollback-catchup"],
+)
+def test_clock_rollback_race_both_sides_over_ssh(net, offset, catchup_sleep):
+    """Cover both sides of clock rollback over loopback SSH, including after wall-clock catch-up."""
     alpha, beta = net["alpha"], net["beta"]
     workspace(beta, "far-fix", step="healthy")
     (beta.state / "automations.json").write_text(json.dumps({"orch": {"schedule": "* * * * *", "enabled": True}}))
@@ -469,13 +474,22 @@ def test_clock_rollback_race_both_sides_over_ssh(net):
     os.utime(beat, (now_beat, now_beat))
 
     # Pre-seed alpha's cache with a future-dated stale entry (Side 1: post-rollback healthy refresh must replace it).
-    (alpha.state / "peers-cache.json").write_text(json.dumps({
-        "peers": {"beta": {
-            "at": time.time() + 3600.0, "host": "beta-box", "peers": ["alpha"], "peer_hosts": ["alpha-box"],
-            "incomplete": False, "rows": [{"name": "far-fix", "step": "future-disk", "full_send": ""}], "tick_age": 10800,
-        }},
-        "told": [],
-    }))
+    # Stamp short-rollback pre-seed with the host's boot/monotonic clock (as peers.py writes pre-rollback) so slow
+    # runners cannot flake if startup exceeds `offset`; keep long-rollback unstamped to cover legacy entries too.
+    import peers as _peers
+    seed_entry: dict[str, object] = {
+        "at": time.time() + offset, "host": "beta-box", "peers": ["alpha"], "peer_hosts": ["alpha-box"],
+        "incomplete": False, "rows": [{"name": "far-fix", "step": "future-disk", "full_send": ""}], "tick_age": 10800,
+    }
+    if catchup_sleep:
+        cur_boot = _peers._boot_id()
+        if not cur_boot:
+            if os.environ.get("CI"):
+                pytest.fail("no OS boot id on this runner")
+            pytest.skip("needs OS boot id")
+        seed_entry["boot"] = cur_boot
+        seed_entry["mono_ns"] = time.monotonic_ns()
+    (alpha.state / "peers-cache.json").write_text(json.dumps({"peers": {"beta": seed_entry}, "told": []}))
 
     alpha_site = alpha.root / "site" / "sitecustomize.py"
     beta_site = beta.root / "site" / "sitecustomize.py"
@@ -485,7 +499,7 @@ def test_clock_rollback_race_both_sides_over_ssh(net):
     orig_py = py_bin.read_text()
     beta_scripts = str(beta.home / ".claude/skills/greenlight/scripts")
 
-    shift_flag = alpha.root / "time_shift_plus_3600"
+    shift_flag = alpha.root / "time_shift_flag"
     delay_flag = beta.root / "delay_once"
     started_flag = beta.root / "delay_started"
     release_flag = beta.root / "delay_release"
@@ -495,7 +509,7 @@ def test_clock_rollback_race_both_sides_over_ssh(net):
             orig_alpha_site
             + "\nimport os as _os, time as _time\n"
             + "_real_time = _time.time\n"
-            + f"_time.time = lambda: _real_time() + (3600.0 if _os.path.exists({str(shift_flag)!r}) else 0.0)\n"
+            + f"_time.time = lambda: _real_time() + ({offset!r} if _os.path.exists({str(shift_flag)!r}) else 0.0)\n"
         )
         beta_site.write_text(
             orig_beta_site
@@ -536,14 +550,19 @@ def test_clock_rollback_race_both_sides_over_ssh(net):
         disk_mid = json.loads((alpha.state / "peers-cache.json").read_text())["peers"]["beta"]
         assert disk_mid["rows"][0]["step"] == "healthy" and disk_mid["tick_age"] < 60
 
+        if catchup_sleep:
+            time.sleep(catchup_sleep)
+
         # Release the pre-rollback delayed SSH reply (Side 2: must not overwrite healthy disk/CLI or ping).
         release_flag.touch()
         out, err = delayed_proc.communicate(timeout=30)
         assert delayed_proc.returncode == 0, err
         delayed_cli = json.loads(out)["beta"]
         assert delayed_cli["rows"][0]["step"] == "healthy" and delayed_cli["tick_age"] < 60
-        disk_after = json.loads((alpha.state / "peers-cache.json").read_text())["peers"]["beta"]
+        disk_raw = json.loads((alpha.state / "peers-cache.json").read_text())
+        disk_after = disk_raw["peers"]["beta"]
         assert disk_after["rows"][0]["step"] == "healthy" and disk_after["tick_age"] < 60
+        assert disk_raw.get("told", []) == []
     finally:
         release_flag.touch()
         if delayed_proc is not None:

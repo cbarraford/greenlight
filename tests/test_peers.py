@@ -1468,3 +1468,122 @@ def test_timer_planning_isolates_malformed_cache_and_recovers_pending_state(net,
     assert len([e for e in new_ev if e.get("key") == "@timer:beta-p" and "text" in e]) == 1
     assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
 
+
+def test_monotonic_merge_survives_short_rollback_catchup(net, gl_home, monkeypatch):
+    """Short clock rollback followed by wall-clock catch-up keeps the newer healthy refresh and emits zero timer alerts."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    monkeypatch.setattr(peers, "_boot_id", lambda: "boot-1")
+
+    healthy = {
+        "at": 1000.2, "boot": "boot-1", "mono_ns": 200, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "healthy", "full_send": ""}], "tick_age": 10,
+    }
+    delayed_pre_rollback = {
+        "at": 1003.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "future-inflight", "full_send": ""}], "tick_age": 10800,
+    }
+    peers._write_cache({"peers": {"buildbox": healthy}, "told": []})
+    before_events = len(greenlight.outbox_events())
+    with (mock.patch.object(peers.time, "time", return_value=1003.5),
+          mock.patch.object(peers.time, "monotonic_ns", return_value=300),
+          mock.patch.object(peers, "fetch", return_value=delayed_pre_rollback)):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "healthy" and res["buildbox"]["tick_age"] == 10
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "healthy"
+    assert peers.read_cache().get("told", []) == []
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Post-rollback refresh (mono_ns=200) beats a pre-rollback disk entry (mono_ns=100) even after catch-up.
+    best, is_fresh = peers._merge_peer(delayed_pre_rollback, healthy, now=1003.5, mono_now=300, boot="boot-1")
+    assert is_fresh and best["rows"][0]["step"] == "healthy"
+
+    # Delayed pre-rollback success still lends its learned host to a newer hostless error after catch-up.
+    newer_err = {"at": 1000.2, "boot": "boot-1", "mono_ns": 200, "err": "timeout"}
+    best, is_fresh = peers._merge_peer(newer_err, delayed_pre_rollback, now=1003.5, mono_now=300, boot="boot-1")
+    assert not is_fresh and best["err"] == "timeout" and best["host"] == "buildbox"
+
+
+def test_monotonic_merge_handles_reboots_corrupt_and_asymmetric_stamps():
+    """Reboots and corrupt stamps yield to valid current-boot entries, while unstamped legacy/mixed entries merge symmetrically."""
+    healthy = {"at": 1000.2, "boot": "boot-1", "mono_ns": 200, "host": "buildbox", "rows": [{"step": "healthy"}]}
+    older = {"at": 1003.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "rows": [{"step": "older"}]}
+
+    # Reboot (different boot id) and corrupt/future monotonic stamps yield to a valid current-boot fetch.
+    for stale_prev in (
+        {**older, "boot": "boot-0", "mono_ns": 999_999_999},
+        {**older, "boot": "boot-1", "mono_ns": 500},
+        {**older, "boot": "boot-1", "mono_ns": -1},
+        {**older, "boot": "boot-1", "mono_ns": True},
+        {**older, "boot": "boot-1", "mono_ns": 10**25},
+        {**older, "boot": "", "mono_ns": 100},
+    ):
+        best, is_fresh = peers._merge_peer(stale_prev, healthy, now=1003.5, mono_now=300, boot="boot-1")
+        assert is_fresh and best["rows"][0]["step"] == "healthy", stale_prev
+
+    # Corrupt/wrong-boot got entry never overwrites a valid current-boot prev entry.
+    for bad_got in (
+        {**older, "boot": "boot-0", "mono_ns": 250},
+        {**older, "boot": "boot-1", "mono_ns": 500},
+        {**older, "boot": "boot-1", "mono_ns": "bad"},
+    ):
+        best, is_fresh = peers._merge_peer(healthy, bad_got, now=1003.5, mono_now=300, boot="boot-1")
+        assert not is_fresh and best["rows"][0]["step"] == "healthy", bad_got
+
+    # Asymmetric stamped vs unstamped entries (e.g., mixed upgrade or transient boot-id miss) preserve wall-clock order symmetrically.
+    newer_unstamped = {"at": 1001.0, "host": "buildbox", "rows": [{"step": "newer-unstamped"}]}
+    older_stamped = {"at": 1000.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "rows": [{"step": "older-stamped"}]}
+    best_a, fresh_a = peers._merge_peer(newer_unstamped, older_stamped, now=1002.0, mono_now=300, boot="boot-1")
+    best_b, fresh_b = peers._merge_peer(older_stamped, newer_unstamped, now=1002.0, mono_now=300, boot="boot-1")
+    assert not fresh_a and best_a["rows"][0]["step"] == "newer-unstamped"
+    assert fresh_b and best_b["rows"][0]["step"] == "newer-unstamped"
+
+    # Future-dated unstamped legacy cache still yields to a non-future stamped fetch.
+    future_unstamped = {"at": 1005.0, "host": "buildbox", "rows": [{"step": "future-legacy"}]}
+    best, is_fresh = peers._merge_peer(future_unstamped, healthy, now=1003.5, mono_now=300, boot="boot-1")
+    assert is_fresh and best["rows"][0]["step"] == "healthy"
+
+    # Unavailable boot id ("") falls back cleanly to wall-clock comparison without treating "" == "" as same boot.
+    best, is_fresh = peers._merge_peer(healthy, older, now=1003.5, mono_now=300, boot="")
+    assert is_fresh and best["rows"][0]["step"] == "older"
+
+
+def test_fetch_stamps_boot_and_mono_ns(net, gl_home, tmp_path, monkeypatch):
+    """Real fetch() stamps boot and mono_ns on success and failure and ignores spoofed remote fields."""
+    monkeypatch.setattr(peers, "_boot_id", lambda: "boot-1")
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "buildbox", "rows": ROWS, "boot": "spoof", "mono_ns": 10**20,
+    }))
+    fetched_ok = peers.fetch("buildbox")
+    assert fetched_ok["boot"] == "boot-1" and isinstance(fetched_ok["mono_ns"], int) and fetched_ok["mono_ns"] < 10**20
+    for failing_peer in ("down", "old"):
+        fetched_err = peers.fetch(failing_peer)
+        assert fetched_err["boot"] == "boot-1" and isinstance(fetched_err["mono_ns"], int)
+
+
+def test_boot_id_darwin_bootsessionuuid_and_no_empty_cache(monkeypatch):
+    """_boot_id() reads macOS kern.bootsessionuuid when /proc boot_id is absent and never caches transient empty results."""
+    import ctypes
+
+    def fake_sysctl(name, buf, size_ptr, newp, newlen):
+        assert name == b"kern.bootsessionuuid"
+        raw = b"11111111-2222-3333-4444-555555555555\x00"
+        ctypes.memmove(buf, raw, len(raw))
+        return 0
+
+    fake_lib = mock.Mock()
+    fake_lib.sysctlbyname = mock.Mock(side_effect=fake_sysctl)
+    monkeypatch.setattr(peers, "_BOOT_ID", None)
+    with (mock.patch.object(peers.Path, "read_text", side_effect=FileNotFoundError),
+          mock.patch.object(peers.sys, "platform", "darwin"),
+          mock.patch.object(ctypes, "CDLL", side_effect=OSError("transient"))):
+        assert peers._boot_id() == ""
+    # Transient failure must not be cached: subsequent call succeeds and caches the UUID.
+    with (mock.patch.object(peers.Path, "read_text", side_effect=FileNotFoundError),
+          mock.patch.object(peers.sys, "platform", "darwin"),
+          mock.patch.object(ctypes, "CDLL", return_value=fake_lib)):
+        assert peers._boot_id() == "11111111-2222-3333-4444-555555555555"
+        assert peers._boot_id() == "11111111-2222-3333-4444-555555555555"
+    assert fake_lib.sysctlbyname.call_count == 1
