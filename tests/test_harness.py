@@ -1979,17 +1979,43 @@ def test_ask_real_agy_oauth_stall_fails_over_within_shared_deadline_and_prunes_m
     assert fallbacks_emitted == [("agy", "claude", None, "auth")], fallbacks_emitted
     assert harness.unavailable("agy") == "auth"
 
-    # Detached descendant inheriting stdout/stderr must NOT cause _run_agy_toolless to hang past deadline
+    # Detached descendant inheriting stdout/stderr (silent OR actively writing) must NOT hang past deadline
     harness.clear_auth_failure("agy")
     agy_bin.write_text(
         "#!/usr/bin/env python3\nimport json, subprocess, sys\n"
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], start_new_session=True)\n"
+        "subprocess.Popen([sys.executable, '-c', 'import sys, time\\nfor _ in range(200): sys.stderr.write(\"tick\\\\n\"); sys.stderr.flush(); time.sleep(0.02)'], start_new_session=True)\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done despite child'}}), flush=True)\n"
     )
     agy_bin.chmod(0o755)
     t1 = time.monotonic()
     assert harness.ask("hi", model="agy", fallbacks=[], timeout=4, deadline=t1 + 4) == "done despite child"
     assert time.monotonic() - t1 < 2.0
+
+    # Closing stdout/stderr before >1s of final teardown must wait for the full configured timeout (not abort at 1s)
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, os, time\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'closed early'}}), flush=True)\n"
+        "os.close(1); os.close(2); time.sleep(1.2)\n"
+    )
+    agy_bin.chmod(0o755)
+    assert harness.ask("hi", model="agy", fallbacks=[], timeout=4) == "closed early"
+
+    # Partial setup failure (e.g. EMFILE on 2nd os.dup) cleans up already-duped fds and terminates the spawned child
+    real_dup = os.dup
+    duped_fds: list[int] = []
+    def failing_dup(fd):
+        if len(duped_fds) == 1:
+            raise OSError("EMFILE")
+        new_fd = real_dup(fd)
+        duped_fds.append(new_fd)
+        return new_fd
+    monkeypatch.setattr(harness.os, "dup", failing_dup)
+    with pytest.raises(OSError, match="EMFILE"):
+        harness._run_agy_toolless([sys.executable, "-c", "import time; time.sleep(10)"], input="hi", timeout=4)
+    monkeypatch.setattr(harness.os, "dup", real_dup)
+    assert len(duped_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(duped_fds[0])  # first dup'd fd must have been closed in finally
 
 
 def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(harness_env, gl_home, monkeypatch):
@@ -2017,25 +2043,54 @@ def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(ha
     called, emitted = [], []
     monkeypatch.setattr(harness, "_emit_fallback", lambda *a: emitted.append(a))
 
-    def timeout_with_prose(cmd, **kw):
-        called.append(cmd[0])
-        if cmd[0] == "codex":
-            out = b'{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429 Too Many Requests; not logged in"}}\n'
-        elif cmd[0] == "claude":
-            out = b'{"type":"result","subtype":"success","is_error":false,"result":"HTTP 429 Too Many Requests; Please run /login"}\n'
-        else:
-            out = b'{"event":"result","result":{"status":"SUCCESS","response":"HTTP 429 Too Many Requests; not logged in"}}\n'
-        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=out, stderr=b"")
-
-    monkeypatch.setattr(harness.subprocess, "run", timeout_with_prose)
-    monkeypatch.setattr(harness, "_run_agy_toolless", timeout_with_prose)
-    for model_id in ("codex:gpt-6-luna", "claude-haiku-5-5", "agy:gemini-4-neon-low"):
+    prose_cases = [
+        ("codex:gpt-6-luna", b'{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429 Too Many Requests; not logged in"}}\n'),
+        ("claude-haiku-5-5", b'{"type":"progress","message":"HTTP 429 Too Many Requests; Please run /login"}\n'),
+        ("claude-haiku-5-5", b'{"type":"result","subtype":"success","is_error":false,"result":"HTTP 429 Too Many Requests; Please run /login"}\n'),
+        ("agy:gemini-4-neon-low", b'{"event":"step_update","step_update":{"content":"HTTP 429 Too Many Requests; not logged in"}}\n'),
+        ("agy:gemini-4-neon-low", b'{"event":"result","result":{"status":"SUCCESS","response":"HTTP 429 Too Many Requests; not logged in"}}\n'),
+    ]
+    for model_id, payload in prose_cases:
         called.clear()
         emitted.clear()
+
+        def timeout_with_prose(cmd, _payload=payload, **kw):
+            called.append(cmd[0])
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=_payload, stderr=b"")
+
+        monkeypatch.setattr(harness.subprocess, "run", timeout_with_prose)
+        monkeypatch.setattr(harness, "_run_agy_toolless", timeout_with_prose)
         assert harness.ask("hi", model=model_id, fallbacks=["claude", "codex"], timeout=8) == ""
         assert len(called) == 1 and emitted == []
         assert harness.is_capped(called[0]) is None
     assert harness.unavailable("agy") is None
+
+    # 2b. TimeoutExpired with explicit error envelopes (claude is_error / agy ERROR) DOES record failure and fall back
+    def timeout_claude_err(cmd, **kw):
+        if cmd[0] == "claude":
+            raise subprocess.TimeoutExpired(
+                cmd, 8, output=b'{"type":"result","is_error":true,"result":"HTTP 429 Too Many Requests"}\n', stderr=b"",
+            )
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("codex backup"), stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", timeout_claude_err)
+    monkeypatch.setattr(harness, "_run_agy_toolless", timeout_claude_err)
+    assert harness.ask("hi", model="claude-haiku-5-5", fallbacks=["codex"], timeout=8) == "codex backup"
+    assert harness.is_capped("claude") == "cooldown"
+    harness.clear_limit("claude")
+
+    def timeout_agy_err(cmd, **kw):
+        if cmd[0] == "agy":
+            raise subprocess.TimeoutExpired(
+                cmd, 8, output=b'{"event":"result","result":{"status":"ERROR","response":"You have exhausted your daily quota"}}\n', stderr=b"",
+            )
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("codex backup"), stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", timeout_agy_err)
+    monkeypatch.setattr(harness, "_run_agy_toolless", timeout_agy_err)
+    assert harness.ask("hi", model="agy:gemini-4-neon-low", fallbacks=["codex"], timeout=8) == "codex backup"
+    assert harness.is_capped("agy") == "cooldown"
+    harness.clear_limit("agy")
 
     # 3. Exhausted deadline on TimeoutExpired must NOT emit a phantom fallback event
     emitted.clear()

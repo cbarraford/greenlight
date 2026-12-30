@@ -1605,32 +1605,18 @@ def test_agy_sign_in_menu_waits_on_the_user():
     second = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in AGY_SIGN_IN]
     unindented = [x.lstrip() if x.startswith(" ") and not x.startswith("  ") else x for x in AGY_SIGN_IN]
     with_history = ["$ agy", "Checking credentials...", *AGY_SIGN_IN]
-    narrow_20_google = [
+    narrow_20 = [
         " Welcome to the",
         " Antigravity CLI.",
         " You are currently",
         " not signed in.",
         "",
         " Select login method:",
-        " > 1. Continue with",
-        "   Google",
-        "   2. Use enterprise",
-        "   SSO",
     ]
-    narrow_20_sso = [
-        " Welcome to the",
-        " Antigravity CLI.",
-        " You are currently",
-        " not signed in.",
-        "",
-        " Select login method:",
-        "   1. Continue with",
-        "   Google",
-        " > 2. Use enterprise",
-        "   SSO",
-    ]
+    narrow_20_google = [*narrow_20, " > 1. Continue with", "   Google", "   2. Use enterprise", "   SSO"]
+    narrow_20_sso = [*narrow_20, "   1. Continue with", "   Google", " > 2. Use enterprise", "   SSO"]
     ask = {"agent": "agy", "kind": "trust", "text": ade_common.AGY_SETUP_TEXT, "cmd": ""}
-    for screen in (AGY_SIGN_IN, read, second, unindented, AGY_SIGN_IN_NARROW_30X12, narrow_20_google, narrow_20_sso, with_history):
+    for screen in (AGY_SIGN_IN, read, second, unindented, AGY_SIGN_IN_NARROW_30X12, narrow_20, narrow_20_google, narrow_20_sso, with_history):
         assert ade_common.prompt_ask(screen) == ask
         assert ade_common.draft(screen) == ""
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"

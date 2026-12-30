@@ -1242,38 +1242,66 @@ def _agy_timeout_err(
     )
 
 
+def _open_agy_pipes(
+    p: subprocess.Popen[bytes], fds: list[int], sel: selectors.BaseSelector, in_data: memoryview,
+) -> None:
+    """Transfer pipe ownership from `p` to non-blocking raw fds tracked in `fds` for safe cleanup on failure."""
+    streams = (p.stdin, p.stdout, p.stderr)
+    for i, s in enumerate(streams):
+        assert s is not None
+        fds[i] = os.dup(s.fileno())
+        os.set_blocking(fds[i], False)
+    for s in streams:
+        assert s is not None
+        s.close()
+    if in_data:
+        sel.register(fds[0], selectors.EVENT_WRITE, "in")
+    else:
+        _close_fds(sel, fds[0])
+        fds[0] = -1
+    sel.register(fds[1], selectors.EVENT_READ, "out")
+    sel.register(fds[2], selectors.EVENT_READ, "err")
+
+
+def _cleanup_agy_pipes(
+    p: subprocess.Popen[bytes], fds: list[int], sel: selectors.BaseSelector | None,
+) -> None:
+    _kill_pgrp(p)
+    if sel is not None:
+        _close_fds(sel, *fds)
+        sel.close()
+    else:
+        for fd in fds:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+    for s in (p.stdin, p.stdout, p.stderr):
+        if s is not None and not s.closed:
+            with contextlib.suppress(OSError, ValueError):
+                s.close()
+
+
 def _run_agy_toolless(
     cmd: list[str], *, input: str = "", timeout: float | None = None, cwd: str | None = None,  # noqa: A002
     env: Mapping[str, str] | None = None, **_kw: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Run toolless `agy` with non-blocking stderr OAuth-stall detection so expired tokens fail over before `deadline`."""
+    in_data = memoryview((input or "").encode("utf-8", "replace"))
     p = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         cwd=cwd, env=env, start_new_session=True,
     )
-    assert p.stdin is not None and p.stdout is not None and p.stderr is not None
-    # Transfer ownership out of BufferedReader/BufferedWriter so close() never blocks if a descendant retains a pipe.
-    fds = [os.dup(p.stdin.fileno()), os.dup(p.stdout.fileno()), os.dup(p.stderr.fileno())]
-    for s in (p.stdin, p.stdout, p.stderr):
-        s.close()
-    for fd in fds:
-        os.set_blocking(fd, False)
-    sel = selectors.DefaultSelector()
-    in_data = memoryview((input or "").encode("utf-8"))
-    in_pos = [0]
-    if in_data:
-        sel.register(fds[0], selectors.EVENT_WRITE, "in")
-    else:
-        os.close(fds[0])
-        fds[0] = -1
-    sel.register(fds[1], selectors.EVENT_READ, "out")
-    sel.register(fds[2], selectors.EVENT_READ, "err")
+    fds = [-1, -1, -1]
+    sel: selectors.BaseSelector | None = None
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     state: list[Any] = ["", False]  # [rolling_tail, aborted]
+    in_pos = [0]
     end = None if timeout is None else time.monotonic() + timeout
     exited_at: float | None = None
     try:
+        sel = selectors.DefaultSelector()
+        _open_agy_pipes(p, fds, sel, in_data)
         while sel.get_map():
             now = time.monotonic()
             if end is not None and now >= end:
@@ -1284,10 +1312,12 @@ def _run_agy_toolless(
             had_io = _step_agy_pipes(sel, p, fds, in_data, in_pos, out_chunks, err_chunks, state, wait)
             if exited_at is None and p.poll() is not None:
                 exited_at = time.monotonic()
-            elif exited_at is not None and not had_io and time.monotonic() - exited_at >= 0.15:
-                break  # parent exited and pipes are idle; don't let a detached descendant hang past deadline
+            elif exited_at is not None:
+                drained = time.monotonic() - exited_at
+                if (not had_io and drained >= 0.15) or drained >= 0.5:
+                    break  # parent exited; bound post-exit drain even if a detached descendant keeps writing
         if p.poll() is None:
-            wait_left = 1.0 if end is None else max(0.05, min(1.0, end - time.monotonic()))
+            wait_left = None if end is None else max(0.0, end - time.monotonic())
             try:
                 p.wait(timeout=wait_left)
             except subprocess.TimeoutExpired:
@@ -1299,9 +1329,7 @@ def _run_agy_toolless(
             stderr=b"".join(err_chunks).decode("utf-8", "replace"),
         )
     finally:
-        _kill_pgrp(p)
-        _close_fds(sel, *fds)
-        sel.close()
+        _cleanup_agy_pipes(p, fds, sel)
 
 
 def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
