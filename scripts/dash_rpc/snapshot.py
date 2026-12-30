@@ -1196,7 +1196,8 @@ def usage_now(since: Any = 0, *, source: DashDataSource | None = None) -> list[A
 
     global _last_usage
     try:
-        _last_usage = usage.current(since=since if isinstance(since, int | float) else 0)
+        with usage.nonblocking():
+            _last_usage = usage.current(since=since if isinstance(since, int | float) else 0)
         return _last_usage
     except Exception as e:
         resolve("oops", oops, source=source)(["usage"], e)

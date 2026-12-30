@@ -823,9 +823,11 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
 def _cli_core(a: list[str]) -> bool:
     if a[:1] == ["snapshot"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.snapshot import snapshot as _snapshot  # noqa: PLC0415
 
-        print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
     elif a[:1] == ["stream"]:
         from dash_rpc.stream import _stream as _stream_fn  # noqa: PLC0415
 
@@ -835,9 +837,11 @@ def _cli_core(a: list[str]) -> bool:
             every = 10.0
         _resolve("_stream", _stream_fn)(every, with_trees="--trees" in a)
     elif a[:1] == ["trees"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.trees import trees_payload as _trees_payload  # noqa: PLC0415
 
-        print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
         from dash_rpc.admin import stats as _stats  # noqa: PLC0415
 

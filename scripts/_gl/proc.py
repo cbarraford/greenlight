@@ -19,6 +19,7 @@ from typing import Any
 
 from . import config_store, paths
 from . import forge_limit
+from . import glab_http
 from .telemetry_gen import ERROR_CLASSES
 
 TRANSIENT_RE = re.compile(
@@ -291,20 +292,34 @@ def run_with_retries(
         span_d.pop("rc", None)
         span_d.pop("msg_class", None)
         span_d.pop("http_status", None)
+        span_d.pop("via", None)
         try:
             with acquire_slot(tool, wait=slot_wait):
                 _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
-                argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
-                p = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    cwd=cwd,
-                    pass_fds=tuple(pass_fds or ()),
-                )
+                p = None
+                attempted_http = tool == "glab" and cwd is None and not pass_fds
+                try_t0 = time.monotonic() if attempted_http else 0.0
+                if attempted_http:
+                    p = glab_http.try_request(cmd, timeout=timeout, resolve_argv=resolve_argv)
+                if p is not None:
+                    span_d["via"] = "http"
+                else:
+                    rem_timeout = timeout
+                    if attempted_http and timeout is not None:
+                        rem_timeout = timeout - (time.monotonic() - try_t0)
+                        if rem_timeout <= 0:
+                            raise subprocess.TimeoutExpired(list(cmd), timeout)
+                    argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
+                    p = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=rem_timeout,
+                        cwd=cwd,
+                        pass_fds=tuple(pass_fds or ()),
+                    )
         except SlotBusy as e:
             busy += 1
             span_d["slot_busy"] = busy
