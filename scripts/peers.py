@@ -14,6 +14,7 @@ answer is listed as unreachable, never silently dropped. Nothing here records a 
 import concurrent.futures
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -113,26 +114,37 @@ def _write_cache(c):
 
 @contextlib.contextmanager
 def _cache_lock():
-    """Exclusive lock around peers-cache.json read-merge-ping-write; degrades cleanly on unwritable home."""
+    """Exclusive lock around peers-cache.json read-merge-ping-write; yields False if locking failed."""
     with contextlib.ExitStack() as stack:
+        locked = False
         with contextlib.suppress(OSError):
             stack.enter_context(state_io.file_lock(_cache_path().with_suffix(".lock"), mode=0o600))
-        yield
+            locked = True
+        yield locked
 
 
 def _at(entry):
     """Finite float timestamp from a peer cache entry, else 0.0."""
+    raw = entry.get("at") if isinstance(entry, dict) else None
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
     try:
-        val = float(entry.get("at") or 0)
-        return val if val == val and abs(val) != float("inf") else 0.0
-    except (TypeError, ValueError, AttributeError):
+        val = float(raw)
+        return val if math.isfinite(val) else 0.0
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
-def _merge_peer(prev, got):
+def _merge_peer(prev, got, now=None):
     """Merge a fetched entry with a cached one, preserving newer entries and previously learned hostnames."""
     if isinstance(prev, dict):
-        if _at(got) < _at(prev):
+        now = time.time() if now is None else now
+        prev_at, got_at = _at(prev), _at(got)
+        if got_at < prev_at <= now:
+            if not prev.get("host"):
+                learned = _short(str(got.get("host") or ""))
+                if learned:
+                    prev = {**prev, "host": learned}
             return prev, False
         if not got.get("host"):
             learned = _short(str(prev.get("host") or ""))
@@ -279,13 +291,9 @@ def _told_by_another(peer, got, known):
                for q, g in known.items())
 
 
-def _check_ticks(fresh, known, told=None):
+def _check_ticks(fresh, known, told):
     """One ping for each peer just listed whose automations are on but haven't ticked for LATE_TICK, closed once it ticks again.
-    -> the peers told about, kept beside the listings: whatever you answer, the next scan doesn't ask again. A failed listing
-    says nothing about the timer."""
-    if told is None:
-        was = read_cache().get("told")
-        told = {p for p in was if isinstance(p, str)} if isinstance(was, list) else set()
+    Mutates `told` in place so callers persist partial progress if a later ping fails. A failed listing says nothing about the timer."""
     for p, got in fresh.items():
         if "tick_age" not in got or (p in told) == _late(got):
             continue
@@ -297,7 +305,6 @@ def _check_ticks(fresh, known, told=None):
                        "moves there until its timer runs again. On it, `diag.py doctor` says what's wrong and `auto.py install` "
                        "starts the timer.\nOptions: look into it | ignore", key=f"@timer:{p}", kind="automation-failed", dedupe=False)
             told.add(p)
-    return sorted(told)
 
 
 def _gl():
@@ -307,16 +314,19 @@ def _gl():
 
 def _commit_boards(ps, got):
     """Lock peers-cache.json, merge fresh fetches without regressing newer entries, check peer timers, and save."""
-    with _cache_lock():
+    with _cache_lock() as locked:
+        now = time.time()
         disk = read_cache()
         disk_peers = disk["peers"]
         merged = dict(disk_peers)
         fresh = {}
         for p, entry in got.items():
-            best, is_fresh = _merge_peer(disk_peers.get(p), entry)
+            best, is_fresh = _merge_peer(disk_peers.get(p), entry, now=now)
             merged[p] = best
             if is_fresh:
                 fresh[p] = best
+        if not locked:
+            return merged
         was = disk.get("told")
         told_set = {p for p in was if isinstance(p, str)} if isinstance(was, list) else set()
         if fresh:
@@ -337,7 +347,7 @@ def boards(refresh=False):
     ps = peers()
     cache = read_cache()["peers"]
     now = time.time()
-    stale = [p for p in ps if refresh or not isinstance(cache.get(p), dict) or now - _at(cache[p]) > PEERS_TTL]
+    stale = [p for p in ps if refresh or not isinstance(cache.get(p), dict) or not 0 <= now - _at(cache[p]) <= PEERS_TTL]
     if stale:
         import diag  # noqa: PLC0415 - here: dash.board imports this module on every board
         with diag.span("peers", op="boards") as sp, concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -426,8 +436,8 @@ def _valid_driver_row(row):
 
 
 def driver(url, since=None, *, refresh=False, project="", ref="", boards_map=None):
-    """Which peer keeps this host off a Full send PR: (peer, "drives"), (peer, "unreachable") or (peer, "old") when one can't say,
-    or None when the PR is this host's. since: when this host took it (None: it's only about to).
+    """Which peer keeps this host off a Full send PR: (peer, "drives"), or (peer, "unreachable" | "old" | "error" | "incomplete")
+    when one can't say, or None when the PR is this host's. since: when this host took it (None: it's only about to).
     A peer that can't see this host never knows to yield, so this one does. Between two that list each other the earlier handoff wins."""
     unknown = None
     # A listing is up to PEERS_TTL old, so a handoff within it can overlap one tick; the push gate asks afresh.
@@ -466,7 +476,8 @@ def refresh_later():
     """A stale or missing listing refreshed in the background (dash.board never waits on ssh); one at a time."""
     ps = peers()
     cache = read_cache()["peers"]
-    if not ps or all(isinstance(cache.get(p), dict) and time.time() - _at(cache[p]) <= PEERS_TTL for p in ps):
+    now = time.time()
+    if not ps or all(isinstance(cache.get(p), dict) and 0 <= now - _at(cache[p]) <= PEERS_TTL for p in ps):
         return
     mark = home() / "peers-refresh.mark"
     try:
@@ -506,7 +517,8 @@ def board_lines(only=None):
             lines.append(f"({p}: not listed yet; `python3 {Path(__file__).resolve()} boards` lists its workspaces)")
             continue
         if err := got.get("err"):
-            lines.append(f"({p} {_ERR_REASON.get(err, 'unreachable')}: its workspaces aren't listed)")
+            reason = _ERR_REASON.get(err, "unreachable") if isinstance(err, str) else "unreachable"
+            lines.append(f"({p} {reason}: its workspaces aren't listed)")
             continue
         for r in got.get("rows") or []:
             if scope is not None and not window_scope.in_window(r, scope):

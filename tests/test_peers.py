@@ -965,7 +965,7 @@ def test_ssh_options_include_server_alive_keepalives(monkeypatch):
     assert f"ServerAliveInterval={interval}" in launched[0] and f"ServerAliveCountMax={count_max}" in launched[0]
 
 
-def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, gl_home, tmp_path, monkeypatch):
+def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, gl_home, monkeypatch):
     """Concurrent boards() calls lock cache updates, never let older fetches overwrite newer ones, and emit one timer ping."""
     import threading
     import greenlight
@@ -973,7 +973,7 @@ def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, 
     (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
     monkeypatch.setattr(greenlight, "STATE", gl_home)
     # 1. Older fetch must never overwrite a newer cached board or emit stale timer pings.
-    newer_at = time.time() + 10.0
+    newer_at = time.time()
     older_at = newer_at - 5.0
     peers._write_cache({"peers": {"buildbox": {
         "at": newer_at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
@@ -990,7 +990,22 @@ def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, 
     assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "newer-step"
     assert len(greenlight.outbox_events()) == before_events
 
-    # 2. Concurrent overlapping refreshes of a late peer emit exactly one @timer ping.
+    # 2. Reverse-order concurrent refreshes: a newer failed fetch without host still learns host from an older success.
+    failed_at = time.time()
+    peers._write_cache({"peers": {"buildbox": {"at": failed_at, "err": "timeout"}}, "told": []})
+    older_ok = {
+        "at": failed_at - 5.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=older_ok):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["err"] == "timeout"
+    assert res["buildbox"]["host"] == "alpha-box"
+    assert peers.peer_hosts() == ["alpha-box"]
+    assert len(greenlight.outbox_events()) == before_events
+
+    # 3. Concurrent overlapping refreshes of a late peer emit exactly one @timer ping.
     peers._write_cache({"peers": {}, "told": []})
     barrier = threading.Barrier(3, timeout=10)
 
@@ -1010,6 +1025,67 @@ def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, 
             assert not t.is_alive()
     new_pings = [e for e in greenlight.outbox_events()[before_events:] if e.get("key") == "@timer:buildbox"]
     assert len(new_pings) == 1
+
+
+def test_clock_rollback_and_malformed_cache_do_not_block_refresh_or_crash(net, gl_home, monkeypatch):
+    """Future-dated cache entries recover on clock rollback, lock failure avoids unlocked writes, and bad cache values don't crash."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+
+    # 1. Clock rollback: a future-dated cached board cannot block boards(refresh=False), boards(refresh=True), or refresh_later().
+    future_entry = {
+        "at": time.time() + 3600.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [],
+    }
+    peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
+    spawned = []
+    with mock.patch.object(peers.subprocess, "Popen", side_effect=lambda cmd, **kw: spawned.append(cmd) or mock.Mock()):
+        peers.refresh_later()
+    assert len(spawned) == 1
+
+    monkeypatch.setattr(peers, "refresh_later", lambda: None)
+    live_err = {"at": time.time(), "err": "error"}
+    with mock.patch.object(peers, "fetch", return_value=live_err):
+        res = peers.boards(refresh=False)
+    assert res["buildbox"]["err"] == "error"
+    assert res["buildbox"]["host"] == "alpha-box"
+    assert peers.read_cache()["peers"]["buildbox"]["err"] == "error"
+    assert peers.driver(URL, 100, refresh=False) == ("buildbox", "error")
+    # Forced refresh (e.g. Full send push gate) also replaces a future-dated cache entry.
+    peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
+    with mock.patch.object(peers, "fetch", return_value={"at": time.time(), "err": "error"}):
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "error")
+
+    # 2. Lock failure degrades without performing unlocked cache writes or timer pings.
+    disk_before = {"peers": {"buildbox": {
+        "at": time.time() - 500.0, "host": "alpha-box", "peers": [], "peer_hosts": [], "rows": [],
+    }}, "told": []}
+    peers._write_cache(disk_before)
+    before_events = len(greenlight.outbox_events())
+    late_ok = {
+        "at": time.time(), "host": "", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [], "tick_age": 10800,
+    }
+    with (mock.patch.object(peers.state_io, "file_lock", side_effect=OSError("lock denied")),
+          mock.patch.object(peers, "fetch", return_value=late_ok)):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["tick_age"] == 10800
+    assert res["buildbox"]["host"] == "alpha-box"
+    assert peers.read_cache() == disk_before
+    assert len(greenlight.outbox_events()) == before_events
+
+    # 3. Malformed local cache values (unhashable err, oversized/nonfinite/bool timestamps) never crash.
+    for bad_at in (10**400, float("nan"), float("inf"), True, "bad", None):
+        assert peers._at({"at": bad_at}) == 0.0
+    (gl_home / "peers-cache.json").write_text(json.dumps({
+        "peers": {"buildbox": {"at": 10**400, "err": ["bad"]}},
+    }))
+    assert peers.board_lines() == ["(buildbox unreachable: its workspaces aren't listed)"]
+    recovered = {"at": time.time(), "host": "alpha-box", "peers": [], "peer_hosts": [], "incomplete": False, "rows": []}
+    with mock.patch.object(peers, "fetch", return_value=recovered):
+        assert peers.boards(refresh=True)["buildbox"]["host"] == "alpha-box"
 
 
 def test_fetch_distinguishes_remote_error_from_old_greenlight(net, gl_home, monkeypatch):

@@ -5,8 +5,10 @@ the host that asked (#780).
 Each host is a throwaway sshd on 127.0.0.1 (ssh_loopback.py) running this checkout's scripts in a home of its own. The app's
 side of the same (its SshMux, SSHExecutor and Core) is `--sshtest`, app/Tests/SshTests.swift.
 """
+import contextlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -331,17 +333,33 @@ def test_concurrent_boards_send_one_timer_ping(net):
     beat.touch()
     old = time.time() - 10800
     os.utime(beat, (old, old))
-    # Ensure beta reports real tick_age (not capped by short uptime).
+    # Ensure beta reports real tick_age (not capped by short runner uptime or recent Mac wake).
+    site_py = beta.root / "site" / "sitecustomize.py"
+    orig_site = site_py.read_text()
+    beta_scripts = str(beta.home / ".claude/skills/greenlight/scripts")
     cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py boards --refresh --json"
-    procs = [
-        subprocess.Popen([str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL)
-        for _ in range(3)
-    ]
-    for p in procs:
-        out, err = p.communicate(timeout=30)
-        assert p.returncode == 0, err
-        assert json.loads(out)["beta"]["tick_age"] >= 7200
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        site_py.write_text(
+            orig_site
+            + f"\nimport sys\nsys.path.insert(0, {beta_scripts!r})\nimport diag\ndiag._awake_secs = lambda: 1e9\n"
+        )
+        procs = [
+            subprocess.Popen([str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL)
+            for _ in range(3)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=30)
+            assert p.returncode == 0, err
+            assert json.loads(out)["beta"]["tick_age"] >= 7200
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                with contextlib.suppress(subprocess.SubprocessError):
+                    p.communicate(timeout=5)
+        site_py.write_text(orig_site)
     outbox = alpha.state / "outbox.jsonl"
     events = [json.loads(ln) for ln in outbox.read_text().splitlines() if ln.strip()] if outbox.exists() else []
     timer_pings = [e for e in events if e.get("key") == "@timer:beta" and e.get("kind") == "automation-failed"]
@@ -383,19 +401,21 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
     orig_py = py_bin.read_text()
     run_mark = beta.home / "run_started"
     poke_mark = beta.home / "poke_started"
-    py_bin.write_text(
-        "#!/bin/sh\n"
-        f"case \"$*\" in *cleanup.py*) touch {poke_mark} ;; *) touch {run_mark} ;; esac\n"
-        "sleep 120\n"
-    )
-    py_bin.chmod(0o755)
-    run_cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py run beta -- dash.py board"
-    run_proc = subprocess.Popen(
-        [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": run_cmd},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL,
-    )
-    poke_pid = None
+    run_proc: subprocess.Popen[str] | None = None
+    poke_pid: int | None = None
+    poke_exited = False
     try:
+        py_bin.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in *cleanup.py*) touch {shlex.quote(str(poke_mark))} ;; *) touch {shlex.quote(str(run_mark))} ;; esac\n'
+            "sleep 120\n"
+        )
+        py_bin.chmod(0o755)
+        run_cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py run beta -- dash.py board"
+        run_proc = subprocess.Popen(
+            [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": run_cmd},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL,
+        )
         poke_pid = int(alpha.py(
             "import peers, subprocess\n"
             "real_popen = subprocess.Popen; pids = []\n"
@@ -407,21 +427,26 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
         ssh_loopback._wait("poke_cleanup to start on beta", poke_mark.exists, 15)
         beta.freeze()
         # Both must disconnect via SSH keepalives well below RUN_TIMEOUT (600s) and never orphan.
-        run_proc.wait(timeout=40)
+        run_proc.communicate(timeout=40)
         assert run_proc.returncode == 255
         ssh_loopback._wait(
             "poke_cleanup ssh to exit",
             lambda: subprocess.run(["ps", "-p", str(poke_pid)], capture_output=True).returncode != 0,
             40,
         )
+        poke_exited = True
     finally:
         beta.thaw()
-        if run_proc.poll() is None:
-            run_proc.kill()
-            run_proc.wait(5)
-        if poke_pid is not None:
-            with subprocess.Popen(["kill", "-9", str(poke_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as kp:
-                kp.wait(5)
+        if run_proc is not None:
+            if run_proc.poll() is None:
+                run_proc.kill()
+            with contextlib.suppress(subprocess.SubprocessError):
+                run_proc.communicate(timeout=5)
+        if poke_pid is not None and not poke_exited:
+            ps = subprocess.run(["ps", "-p", str(poke_pid), "-o", "command="], capture_output=True, text=True)
+            if ps.returncode == 0 and "cleanup.py" in ps.stdout:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(poke_pid, signal.SIGKILL)
         py_bin.write_text(orig_py)
         py_bin.chmod(0o755)
 
