@@ -28,6 +28,7 @@ Google's API answers only the client a token belongs to, by User-Agent: each req
 """
 import contextlib
 import contextvars
+import functools
 import hashlib
 import http.client
 import json
@@ -44,7 +45,6 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -116,16 +116,20 @@ def __getattr__(name: str) -> Any:
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
 PLAN_CACHE_TTL = 12 * 3600
-_NONBLOCKING: contextvars.ContextVar[bool] = contextvars.ContextVar("usage_nonblocking", default=False)
+_NONBLOCKING: contextvars.ContextVar[str] = contextvars.ContextVar("usage_nonblocking", default="")
 _BG_LOCK = threading.Lock()
 _BG_IN_FLIGHT = False
 _BG_THREAD: threading.Thread | None = None
+_BG_PROC: subprocess.Popen[bytes] | None = None
 
 
 @contextlib.contextmanager
-def nonblocking():
-    """Run usage.current() in non-blocking stale-while-revalidate mode within this scope."""
-    tok = _NONBLOCKING.set(True)
+def nonblocking(detached: bool | None = None):
+    """Run usage.current() in non-blocking stale-while-revalidate mode within this scope.
+    When `detached=True`, short-lived CLIs spawn a detached `usage.py --bg` process so refresh finishes after exit.
+    When `detached=None`, preserves an outer nonblocking mode or defaults to an in-process daemon thread."""
+    mode = ("detached" if detached else "thread") if detached is not None else (_NONBLOCKING.get() or "thread")
+    tok = _NONBLOCKING.set(mode)
     try:
         yield
     finally:
@@ -133,13 +137,44 @@ def nonblocking():
 
 
 def wait_background(timeout: float = 5.0) -> bool:
-    """Wait for any in-flight background usage refresh thread to finish. Returns True if none is running."""
+    """Wait for any in-flight background usage refresh thread or detached process. Returns True if none is running."""
     with _BG_LOCK:
         th = _BG_THREAD
+        proc = _BG_PROC
+    done = True
     if th is not None and th.is_alive():
         th.join(timeout=timeout)
-        return not th.is_alive()
-    return True
+        done = done and not th.is_alive()
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            done = False
+    return done
+
+
+def _parallel_run(calls: list[Callable[[], Any]]) -> list[Any]:
+    """Run callables concurrently on daemon threads so interpreter exit never stalls on ThreadPoolExecutor atexit."""
+    if len(calls) <= 1:
+        return [fn() for fn in calls]
+    results: list[Any] = [None] * len(calls)
+    errors: list[BaseException | None] = [None] * len(calls)
+
+    def _worker(idx: int, fn: Callable[[], Any]) -> None:
+        try:
+            results[idx] = fn()
+        except BaseException as exc:  # noqa: BLE001 - propagate exact failure to caller
+            errors[idx] = exc
+
+    threads = [threading.Thread(target=_worker, args=(i, fn), daemon=True) for i, fn in enumerate(calls)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    for err in errors:
+        if err is not None:
+            raise err
+    return results
 
 
 def _provider_wait(provider: str, default: int = RATE_WAIT) -> int:
@@ -870,10 +905,10 @@ def agy(cached=None):
     plan_info = _cached_plan(cached, fp, now)
     if not all_covered:
         if plan_info is None:
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                f_q = ex.submit(_google_try, lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
-                f_p = ex.submit(_agy_load_plan, hdr, fp, now)
-                (quota, e2), plan_info = f_q.result(), f_p.result()
+            (quota, e2), plan_info = _parallel_run([
+                lambda: _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {})),
+                lambda: _agy_load_plan(hdr, fp, now),
+            ])
         else:
             quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
         if quota is None and not has_gemini_summary:  # without Gemini summary windows or per-model pools, fail and keep the last reading
@@ -1123,9 +1158,50 @@ def refresh(entries, names, since=0, force=False):
                 return fetch(a, cached=entries.get(a))
             return fetch(a)
 
-        with ThreadPoolExecutor(max_workers=len(live)) as ex:
-            for a, new in zip(live, ex.map(_run_one, live), strict=True):
-                entries[a] = merge(entries.get(a), new)
+        fetched = _parallel_run([functools.partial(_run_one, a) for a in live])
+        for a, new in zip(live, fetched, strict=True):
+            entries[a] = merge(entries.get(a), new)
+    return True
+
+
+def _lock_busy() -> bool:
+    """Non-blocking probe: True when another process currently holds usage.lock."""
+    try:
+        with _lock() as mine:
+            return not mine
+    except OSError:
+        return False
+
+
+def _trigger_detached_refresh(since: float, force: bool) -> bool:
+    """Spawn a detached `usage.py --bg` refresh when no other refresh holds usage.lock."""
+    global _BG_PROC
+    with _BG_LOCK:
+        if _BG_PROC is not None and _BG_PROC.poll() is None:
+            return False
+        _BG_PROC = None
+    if _lock_busy():
+        return False
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--bg"]
+    if since:
+        cmd += ["--since", str(since)]
+    if force:
+        cmd.append("--force")
+    env = {**os.environ, "GREENLIGHT_HOME": str(_state())}
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError:
+        return False
+    with _BG_LOCK:
+        _BG_PROC = proc
     return True
 
 
@@ -1170,13 +1246,17 @@ def current(agents=None, refresh_ok=True, since=0, force=False, blocking=None):
     subs_mod = _subscriptions()
     names = _configured_names(agents)
     keys = [subs_mod.key(name, sub["id"]) for name in names for sub in subs_mod.for_harness(name)]
-    is_blocking = (True if force else not _NONBLOCKING.get()) if blocking is None else bool(blocking)
+    mode = _NONBLOCKING.get()
+    is_blocking = (True if force else not mode) if blocking is None else bool(blocking)
     entries = None
     if refresh_ok and not is_blocking:
         entries = _load()
         now = int(time.time())
         if force or any(due(entries.get(a), since or 0, now) for a in keys):
-            _trigger_bg_refresh(keys, since or 0, force)
+            if mode == "detached" and agents is None and fetch is _FETCH_FN:
+                _trigger_detached_refresh(since or 0, force)
+            else:
+                _trigger_bg_refresh(keys, since or 0, force)
         return _format_entries(entries, names)
     if refresh_ok:
         try:
@@ -1320,7 +1400,22 @@ def _finish_codex_reset(base, canon, sub, idem, kind, payload):
     return _uncertain("Codex returned an unrecognized response")
 
 
+def _parse_cli_since(args: list[str]) -> float:
+    if "--since" in args:
+        i = args.index("--since")
+        if i + 1 < len(args):
+            with contextlib.suppress(ValueError):
+                return float(args[i + 1])
+    return 0
+
+
 if __name__ == "__main__":
     _diag().install("usage")
     _args = sys.argv[1:]
-    print(json.dumps(current(force="--force" in _args or "--refresh" in _args, blocking=True), indent=1))
+    _res = current(
+        since=_parse_cli_since(_args),
+        force="--force" in _args or "--refresh" in _args,
+        blocking=True,
+    )
+    if "--bg" not in _args:
+        print(json.dumps(_res, indent=1))
