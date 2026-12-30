@@ -443,12 +443,12 @@ class SessionTrustTests(unittest.TestCase):
         self.assertEqual(harness.trust("codex", child), [])
 
     def test_author_fork_adoption_under_config_lock_leaves_no_trusted_descendant(self) -> None:
-        # The verifier's repro: real git and adopt.create with a local origin. Worktrunk's `git worktree add -b` from a
-        # remote branch makes the branch, then can't write its upstream under a held .git/config.lock, and fails
+        # Real git and adopt.create with a local upstream origin exposing refs/pull/1/head for an authored fork PR:
+        # if .git/config.lock is held before or during Worktrunk's create, no unflagged branch or trusted descendant remains
         origin = self.tmp / "origin.git"
         _git(self.tmp, "init", "-q", "--bare", str(origin))
         _git(self.repo, "remote", "set-url", "origin", str(origin))
-        _git(self.repo, "push", "-q", "origin", "main", "main:feature-from-fork")
+        _git(self.repo, "push", "-q", "origin", "main", "main:refs/pull/1/head")
         fork = {"role": "author", "iid": 1, "title": "Fork", "source_branch": "feature-from-fork",
                 "repo": {"id": str(self.repo), "path": str(self.repo)}, "forge": "github", "fork": True}
         lock = self.repo / ".git" / "config.lock"
@@ -467,10 +467,16 @@ class SessionTrustTests(unittest.TestCase):
         self.assertEqual(_git(self.repo, "branch", "--list", "feature-from-fork"), "")
         self.assertNotIn("feature-from-fork", _git(self.repo, "worktree", "list"))
 
-        # 2. The lock arrives after the flag, inside Worktrunk: the branch it leaves behind is already flagged
+        # 2. The lock arrives after the flag, inside Worktrunk: a partial create that leaves the branch behind keeps its flag
         locking_wt = self.home / "locking-wt"
-        locking_wt.write_text(f"#!/bin/sh\n[ \"$3\" = switch ] && : > '{lock}'\n"  # git's default autoSetupMerge, whatever ~/.gitconfig says
-                              f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.autoSetupMerge GIT_CONFIG_VALUE_0=true exec '{self.fake_wt}' \"$@\"\n")
+        locking_wt.write_text(
+            f"#!/bin/sh\nif [ \"$3\" = switch ]; then\n"
+            f"  : > '{lock}'\n"
+            f"  git -C \"$2\" branch feature-from-fork '{self.sha}'\n"
+            f"  git -C \"$2\" config branch.feature-from-fork.description partial\n"
+            f"  exit 1\nfi\n"
+            f"exec '{self.fake_wt}' \"$@\"\n"
+        )
         locking_wt.chmod(0o755)
         with mock.patch.dict(os.environ, {"WORKTRUNK_BIN": str(locking_wt)}), self.assertRaises(RuntimeError):
             adopt.create(fork)
