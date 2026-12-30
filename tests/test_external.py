@@ -517,7 +517,7 @@ def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):
     assert fast_calls == ["/srv/w/x"]
 
 
-def test_parse_procargs2_preserves_spaced_executable():
+def test_parse_procargs2_and_fmt_etime():
     import struct
 
     sup = "/opt/Application Support/x/claude"
@@ -525,7 +525,147 @@ def test_parse_procargs2_preserves_spaced_executable():
     exec_path, argv = external._parse_procargs2(raw)
     assert exec_path == sup and argv == [sup, "--resume"]
     assert external.agent_of(argv) == "claude"
+    # Edge cases: short, invalid argc, missing NUL, trailing arg without NUL, truncated before argc
     assert external._parse_procargs2(b"") == ("", [])
+    assert external._parse_procargs2(struct.pack("=i", 0) + b"/bin/x\x00") == ("", [])
+    assert external._parse_procargs2(struct.pack("=i", 5000) + b"/bin/x\x00") == ("", [])
+    assert external._parse_procargs2(struct.pack("=i", 1) + b"/bin/x") == ("", [])
+    assert external._parse_procargs2(struct.pack("=i", 2) + b"/bin/x\x00\x00x\x00tail") == ("/bin/x", ["x", "tail"])
+    assert external._parse_procargs2(struct.pack("=i", 3) + b"/bin/x\x00\x00x\x00") == ("/bin/x", ["x"])
+    # _fmt_etime round-trips with etime_secs
+    assert external._fmt_etime(-5) == "00:00:00"
+    assert external._fmt_etime(3723) == "01:02:03" and external.etime_secs(external._fmt_etime(3723)) == 3723
+    assert external._fmt_etime(172805) == "2-00:00:05" and external.etime_secs(external._fmt_etime(172805)) == 172805
+
+
+def test_mac_native_helpers_cross_platform(monkeypatch):
+    """Exercise _init_mac_native, _mac_all_pids, _read_mac_native, _cwds_mac_native, and fallbacks on any OS."""
+    import ctypes
+    import struct
+    from _gl import proc as gl_proc
+
+    class FakeBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("pbi_ppid", ctypes.c_uint32),
+            ("pbi_uid", ctypes.c_uint32),
+            ("pbi_comm", ctypes.c_char * 16),
+            ("pbi_name", ctypes.c_char * 32),
+            ("e_tdev", ctypes.c_uint32),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+        ]
+
+    me = os.getuid()
+    sup = "/opt/Application Support/x/claude"
+    arg_blob = struct.pack("=i", 2) + sup.encode() + b"\x00\x00" + sup.encode() + b"\x00--resume\x00"
+    dev_rdev = os.makedev(16, 4)
+
+    class FakeLib:
+        def __init__(self, pids, *, fail_pidinfo=False, retry_list=False, argmax=524288):
+            self._pids = pids
+            self._fail_pidinfo = fail_pidinfo
+            self._retry_list = retry_list
+            self._list_calls = 0
+            self._argmax = argmax
+            self.proc_listallpids = lambda buf, size: self._listallpids(buf, size)
+            self.sysctl = lambda mib, miblen, oldp, oldlenp, _newp, _newlen: self._sysctl(mib, miblen, oldp, oldlenp)
+
+        def _listallpids(self, buf, size):
+            if buf is None:
+                return len(self._pids)
+            self._list_calls += 1
+            cap = size // ctypes.sizeof(ctypes.c_int)
+            if self._retry_list and self._list_calls == 1:
+                return cap  # force buffer growth retry
+            for idx, pid in enumerate(self._pids[:cap]):
+                buf[idx] = pid
+            return min(len(self._pids), cap)
+
+        def _sysctl(self, mib, miblen, oldp, oldlenp):
+            if miblen == 2 and mib[1] == external._KERN_ARGMAX:
+                val = ctypes.c_int(self._argmax)
+                ctypes.memmove(oldp, ctypes.byref(val), ctypes.sizeof(val))
+                return 0
+            if miblen == 3 and mib[2] == 101:
+                ctypes.memmove(oldp, arg_blob, len(arg_blob))
+                oldlenp._obj.value = len(arg_blob)
+                return 0
+            return -1
+
+        def proc_pidinfo(self, pid, flavor, _arg, buf, size):
+            if self._fail_pidinfo:
+                raise OSError("boom")
+            if flavor == external._PROC_PIDVNODEPATHINFO:
+                if pid == 101:
+                    path_b = b"/srv/w/app\x00"
+                    ctypes.memmove(ctypes.addressof(buf) + external._VNODE_CWD_OFF, path_b, len(path_b))
+                    return external._VNODE_PATH_SIZE
+                return 0
+            rows = {
+                101: (1, me, b"claude", b"claude", dev_rdev, 996277),
+                102: (101, me, b"zsh", b"", external._NODEV, 999900),
+                103: (1, me + 1, b"rootd", b"rootd", external._NODEV, 0),
+            }
+            if pid not in rows:
+                return 0
+            ppid, uid, comm, name, tdev, start = rows[pid]
+            rec = FakeBsdInfo(pbi_ppid=ppid, pbi_uid=uid, pbi_comm=comm, pbi_name=name, e_tdev=tdev, pbi_start_tvsec=start)
+            ctypes.memmove(buf, ctypes.byref(rec), size)
+            return size
+
+    # 1) _init_mac_native returns None off Darwin, and caches on Darwin
+    monkeypatch.setattr(external, "_MAC_NATIVE", None)
+    monkeypatch.setattr(external.sys, "platform", "linux")
+    assert external._init_mac_native() is None
+
+    fake_lib = FakeLib([101, 102, 103, 999, 0], retry_list=True)
+    monkeypatch.setattr(external.sys, "platform", "darwin")
+    monkeypatch.setattr(gl_proc, "_init_darwin_proc", lambda: (fake_lib, FakeBsdInfo))
+    init1 = external._init_mac_native()
+    assert init1 is not None and init1[3] == 524288
+    assert external._init_mac_native() is init1  # cached
+
+    # 2) _mac_all_pids handles empty, retry growth, capped-both-passes, and negative got
+    assert external._mac_all_pids(FakeLib([])) == []
+    assert external._mac_all_pids(fake_lib) == [101, 102, 103, 999]
+    neg_lib = FakeLib([101])
+    neg_lib.proc_listallpids = lambda buf, size: 1 if buf is None else -1
+    assert external._mac_all_pids(neg_lib) == []
+    full_lib = FakeLib([101, 102])
+    full_lib.proc_listallpids = lambda buf, size: 2 if buf is None else (
+        buf.__setitem__(0, 101) or (size // ctypes.sizeof(ctypes.c_int))
+    )
+    assert external._mac_all_pids(full_lib) == [101]
+
+    # 3) _read_mac_native builds procs, kids, pairs (own argv via sysctl, fallback to pbi_comm, other uid, skipped missing pid)
+    monkeypatch.setattr(external.time, "time", lambda: 1000000)
+    monkeypatch.setattr(external, "_tty_names", lambda: {dev_rdev: "/dev/ttys004"})
+    res = external._read_mac_native()
+    assert res is not None
+    procs, kids, pairs = res
+    assert procs[101] == {"ppid": 1, "argv": [sup, "--resume"], "start": 996277, "other": False, "tty": "/dev/ttys004"}
+    assert procs[102] == {"ppid": 101, "argv": ["zsh"], "start": 999900, "other": False, "tty": None}
+    assert procs[103] == {"ppid": 1, "argv": ["rootd"], "start": None, "other": True, "tty": None}
+    assert 999 not in procs and (102, 101) in pairs and any(p == 102 for p, _, _ in kids[101])
+    assert external._read_ps_mac()[0] == procs
+
+    # 4) _cwds_mac_native + _cwds_mac partial lsof fallback (only live missing pids go to lsof)
+    assert external._cwds_mac_native([101, 102]) == {101: "/srv/w/app"}
+    lsof_asked: list[list[int]] = []
+    monkeypatch.setattr(external, "_cwds_mac_lsof", lambda pids: lsof_asked.append(list(pids)) or {p: "/srv/w/b" for p in pids})
+    monkeypatch.setattr(external, "_alive", lambda pid: pid == 102)
+    assert external._cwds_mac([101]) == {101: "/srv/w/app"} and lsof_asked == []
+    assert external._cwds_mac([101, 102, 103]) == {101: "/srv/w/app", 102: "/srv/w/b"} and lsof_asked == [[102]]
+
+    # 5) Error and empty-pid fallbacks return None cleanly
+    monkeypatch.setattr(external, "_MAC_NATIVE", (FakeLib([], fail_pidinfo=True), FakeBsdInfo, 3, 65536))
+    assert external._read_mac_native() is None
+    assert external._cwds_mac_native([101]) is None
+    monkeypatch.setattr(external, "_MAC_NATIVE", (FakeLib([101], fail_pidinfo=True), FakeBsdInfo, 3, 65536))
+    assert external._read_mac_native() is None
+    assert external._cwds_mac_native([101]) is None
+    monkeypatch.setattr(external, "_MAC_NATIVE", None)
+    monkeypatch.setattr(external.sys, "platform", "linux")
+    assert external._read_mac_native() is None and external._cwds_mac_native([101]) is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc + sysctl")
