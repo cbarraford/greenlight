@@ -56,7 +56,7 @@ import uuid
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
@@ -74,7 +74,10 @@ from gl_core import (  # noqa: E402
     verify_store as _verify_store,
 )
 
-_SELF = sys.modules[__name__]
+if TYPE_CHECKING:
+    import greenlight as _SELF  # mypy checks this module against each capability Protocol it's passed as
+else:
+    _SELF = sys.modules[__name__]
 
 _LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
