@@ -203,6 +203,7 @@ class PaneProc:
         self.master_fd = master_fd
         self.proc = proc
         self.write_buf = bytearray()
+        self.paused = False  # the app has enough of this pane's output for now (op "pause")
 
     def resize(self, cols: int, rows: int) -> None:
         if self.master_fd >= 0:
@@ -795,7 +796,7 @@ class TermBridge:
     def _update_pane_events(self, pane: PaneProc) -> None:
         if pane.master_fd < 0 or self.panes.get(pane.pane_id) is not pane:
             return
-        events = (0 if self._paused_read else selectors.EVENT_READ) | (selectors.EVENT_WRITE if pane.write_buf else 0)
+        events = (0 if self._paused_read or pane.paused else selectors.EVENT_READ) | (selectors.EVENT_WRITE if pane.write_buf else 0)
         with contextlib.suppress(KeyError, ValueError):
             try:
                 self.sel.get_key(pane.master_fd)
@@ -1095,6 +1096,12 @@ class TermBridge:
             self.pool.set_size(cols, rows)
             pane.resize(cols, rows)
 
+    def _handle_pause(self, msg: dict[str, Any]) -> None:
+        pane = self.panes.get(str(msg.get("id") or ""))
+        if pane:
+            pane.paused = msg.get("on") is True
+            self._update_pane_events(pane)
+
     def _handle_close(self, msg: dict[str, Any]) -> None:
         pane_id = valid_pane_id(msg.get("id"))
         if pane_id:
@@ -1130,6 +1137,24 @@ class TermBridge:
         if fresh_mark:
             self.fresh_mark = fresh_mark
 
+    def _handle_turn(self, msg: dict[str, Any]) -> None:
+        req_id = sanitize_text(msg.get("id"))
+        session = valid_session(msg.get("session"))
+        if not req_id:
+            return
+        if not session:
+            self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
+        elif getattr(self, "_bg_thread", None) is not None:
+            self._bg_jobs.put(("turn", (req_id, session)))
+        else:
+            self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
+
+    def _handle_metrics(self) -> None:
+        if getattr(self, "_bg_thread", None) is not None:
+            self._bg_jobs.put(("metrics", None))
+        else:
+            self.send({"e": "metrics", "metrics": host_metrics.collect()})
+
     def _handle_message(self, msg: dict[str, Any]) -> None:
         op = msg.get("op")
         if op == "open":
@@ -1138,29 +1163,20 @@ class TermBridge:
             self._handle_in(msg)
         elif op == "size":
             self._handle_size(msg)
+        elif op == "pause":
+            self._handle_pause(msg)
         elif op == "close":
             self._handle_close(msg)
         elif op == "warm":
             self.pool.warm(self._pane_dir(msg))
         elif op == "turn":
-            req_id = sanitize_text(msg.get("id"))
-            session = valid_session(msg.get("session"))
-            if req_id:
-                if not session:
-                    self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
-                elif getattr(self, "_bg_thread", None) is not None:
-                    self._bg_jobs.put(("turn", (req_id, session)))
-                else:
-                    self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
+            self._handle_turn(msg)
         elif op == "kill":
             self._handle_kill(msg)
         elif op == "config":
             self._handle_config(msg)
         elif op == "metrics":
-            if getattr(self, "_bg_thread", None) is not None:
-                self._bg_jobs.put(("metrics", None))
-            else:
-                self.send({"e": "metrics", "metrics": host_metrics.collect()})
+            self._handle_metrics()
         elif op == "ping":
             self.pool.wait_pending_kills(timeout=2.0)
             self.send({"e": "pong"})

@@ -329,7 +329,7 @@ def wait_state(
         return "audit", "Checking published changes · Awaiting the audit"
     if a.get("do") == "ci_hold":
         return "ci", "CI outage · " + str(a["why"])
-    if (r.get("agent") or {}).get("state") == "working":
+    if (r.get("agent") or {}).get("state") == "working" and not r.get("_watchdog"):
         return "working", ""
     return _wait_state_tail(r, a, nxt, mr, agent_waits=agent_waits)
 

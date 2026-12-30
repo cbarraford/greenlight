@@ -935,6 +935,45 @@ def test_a_failed_usage_read_keeps_the_last_meters(monkeypatch):
     assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
 
 
+def test_usage_now_runs_nonblocking(monkeypatch):
+    import usage
+    from dash_rpc import snapshot as snap_mod
+
+    seen: list[object] = []
+
+    def fake_current(since=0):
+        seen.append(usage._NONBLOCKING.get())
+        return [{"id": "claude"}]
+
+    monkeypatch.setattr(snap_mod, "_last_usage", [])
+    monkeypatch.setattr(usage, "current", fake_current)
+    src = DashDataSource(oops=lambda *a: None)
+    assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+    assert seen and bool(seen[0]), f"usage_now should call usage.current inside usage.nonblocking(), got {seen!r}"
+
+
+def test_cli_snapshot_and_trees_use_detached_nonblocking(monkeypatch, capsys):
+    import usage
+
+    seen: dict[str, object] = {}
+
+    def fake_snapshot():
+        seen["snapshot"] = usage._NONBLOCKING.get()
+        return {"ts": 1, "pucks": [], "trees": [], "usage": []}
+
+    def fake_trees():
+        seen["trees"] = usage._NONBLOCKING.get()
+        return {"trees": [], "usage": []}
+
+    monkeypatch.setattr(dash, "snapshot", fake_snapshot)
+    monkeypatch.setattr(dash, "trees_payload", fake_trees)
+    assert dash._cli_core(["snapshot"]) is True
+    assert json.loads(capsys.readouterr().out)["ts"] == 1
+    assert dash._cli_core(["trees"]) is True
+    assert json.loads(capsys.readouterr().out)["trees"] == []
+    assert seen == {"snapshot": "detached", "trees": "detached"}
+
+
 def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
     from dash_rpc import trees as trees_mod
 
