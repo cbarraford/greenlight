@@ -1841,6 +1841,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let id = "\(wid):\(tid)"
         if !termBridge.pause(id: id, on) { ptys[id]?.pause(on) }
     }
+    /// --uitest stands in for "in front, on a lit screen, visible"; a test turns this on to run the checks as the app ships them.
+    var watchAsShipped = false
+    /// What must all hold before a page's silence counts as a hang.
+    func termWatchGuards(_ web: WKWebView) -> (active: Bool, screenOn: Bool, visible: Bool) {
+        let test = uitest && !watchAsShipped
+        return (test || NSApp?.isActive == true, test || dashStream.isScreenOn, test || dashStream.isWebVisible(web, testMode: false))
+    }
     func checkTermPageHangs(
         ticks: Int = 4,
         every: TimeInterval = 5,
@@ -1851,14 +1858,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         killPid: ((pid_t) -> Int32)? = nil,
         reload: ((WKWebView) -> Void)? = nil
     ) {
-        let isActive = active ?? (uitest || NSApp.isActive)  // --uitest never takes the front
-        let isOn = screenOn ?? (uitest || dashStream.isScreenOn)
-        let watching: [WKWebView]
-        if isActive && isOn {
-            let visible = isVisible ?? { [weak self] web in uitest || (self?.dashStream.isWebVisible(web) ?? false) }
-            watching = termWebs.filter(visible)
-        } else {
-            watching = []
+        let watching = termWebs.filter { web in
+            let now = termWatchGuards(web)
+            return (active ?? now.active) && (screenOn ?? now.screenOn) && (isVisible?(web) ?? now.visible)
         }
         for web in termFeedBatcher.silent(ticks: ticks, watching: watching) {
             Diag.event("page_hang", ["page": Diag.page(web.url), "secs": every * Double(ticks)])
