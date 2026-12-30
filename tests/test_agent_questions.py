@@ -1118,3 +1118,180 @@ def test_agy_explicit_sid_reads_transcript_when_workspace_uris_empty(gl_home, mo
     tr.write_text(json.dumps(planner) + "\n" + json.dumps({"type": "GENERIC", "content": "A1: Fail fast"}) + "\n")
     assert dash.pending_questions(str(ws), "agy", sid) is None
     assert reads == [tr]
+
+
+def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch):
+    """When agent_type and sid are known, pending_questions reads the target transcript directly
+    instead of scanning all three harnesses' transcript stores."""
+    import sqlite3
+    import time
+    import agent_sessions
+
+    claude_dir = gl_home / "claude"
+    codex_dir = gl_home / "codex"
+    agy_dir = gl_home / "agy"
+    ws = gl_home / "ws"
+    for d in (claude_dir, codex_dir, agy_dir, ws):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+
+    # Populate Claude project dir with unrelated sessions + 1 target session
+    c_sid = "11111111-2222-3333-4444-555555555555"
+    c_proj = claude_dir / "projects" / ade_common.project_folder(str(ws))
+    c_proj.mkdir(parents=True)
+    for i in range(30):
+        (c_proj / f"00000000-0000-0000-0000-{i:012d}.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}) + "\n"
+        )
+    c_q = [{"question": "Ship Claude?", "options": [{"label": "Yes"}]}]
+    c_file = c_proj / f"{c_sid}.jsonl"
+    c_file.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": c_q}}
+    ]}}) + "\n")
+
+    # Populate Codex with 40 unrelated rollouts + 1 target rollout
+    x_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    day = codex_dir / "sessions" / time.strftime("%Y/%m/%d", time.gmtime())
+    day.mkdir(parents=True)
+    for i in range(40):
+        u_sid = f"c0de0000-0000-0000-0000-{i:012d}"
+        (day / f"rollout-2026-12-30T10-00-00-{u_sid}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"cwd": f"/other/ws/{i}", "source": "cli", "id": u_sid}}) + "\n"
+        )
+    x_q = [{"question": "Ship Codex?", "options": [{"label": "Yes"}]}]
+    (day / f"rollout-2026-12-30T11-00-00-{x_sid}.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"cwd": str(ws), "source": "cli", "id": x_sid}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": {
+            "type": "function_call", "name": "request_user_input", "call_id": "c1",
+            "arguments": json.dumps({"questions": x_q}),
+        }}) + "\n"
+    )
+
+    # Populate agy SQLite DB + 1 target transcript
+    a_sid = "99999999-8888-7777-6666-555555555555"
+    db_path = agy_dir / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("create table conversation_summaries (conversation_id text, workspace_uris text)")
+        for i in range(20):
+            db.execute("insert into conversation_summaries values (?, ?)", (f"a9000000-0000-0000-0000-{i:012d}", json.dumps([f"file:///other/{i}"])))
+        db.execute("insert into conversation_summaries values (?, ?)", (a_sid, json.dumps([ws.as_uri()])))
+    a_q = [{"question": "Ship Agy?", "options": ["Yes", "No"]}]
+    a_file = agy_dir / "brain" / a_sid / ".system_generated" / "logs" / "transcript.jsonl"
+    a_file.parent.mkdir(parents=True)
+    a_file.write_text(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+        {"name": "ask_question", "args": {"questions": json.dumps(a_q)}}
+    ]}) + "\n")
+
+    def measure(fn):
+        agent_sessions.clear_caches()
+        opens, sqls = [], []
+        orig_open = Path.open
+        orig_connect = sqlite3.connect
+
+        def counted_open(self, *a, **kw):
+            opens.append(self)
+            return orig_open(self, *a, **kw)
+
+        def counted_connect(*a, **kw):
+            sqls.append(a[0] if a else "")
+            return orig_connect(*a, **kw)
+
+        monkeypatch.setattr(Path, "open", counted_open)
+        monkeypatch.setattr(sqlite3, "connect", counted_connect)
+        try:
+            res = fn()
+        finally:
+            monkeypatch.setattr(Path, "open", orig_open)
+            monkeypatch.setattr(sqlite3, "connect", orig_connect)
+        return res, opens, sqls
+
+    # 1. Direct Claude lookup: 1 file open, 0 SQLite, no claude_transcripts directory glob
+    with mock.patch.object(ade_common, "claude_transcripts", side_effect=AssertionError("should not glob")):
+        got, opens, sqls = measure(lambda: dash.pending_questions(str(ws), "claude", c_sid))
+    assert got == c_q
+    assert len(opens) == 1 and opens[0] == c_file
+    assert sqls == []
+
+    # 2. Direct agy lookup: 1 file open, 0 SQLite
+    got, opens, sqls = measure(lambda: dash.pending_questions(str(ws), "agy", a_sid))
+    assert got == a_q
+    assert len(opens) == 1 and opens[0] == a_file
+    assert sqls == []
+
+    # 3. Direct Codex lookup: bounded opens (only the 1 matching rollout, not 40 unrelated ones), 0 SQLite
+    got, opens, sqls = measure(lambda: dash.pending_questions(str(ws), "codex", x_sid))
+    assert got == x_q
+    assert len(opens) <= 2
+    assert sqls == []
+
+    # 4. Harness-scoped Claude lookup (no sid): never opens 40 Codex rollouts or agy SQLite
+    got, opens, sqls = measure(lambda: dash.pending_questions(str(ws), "claude"))
+    assert got == c_q
+    assert len(opens) <= 5
+    assert sqls == []
+
+    # 5. Direct Claude lookup when question was already answered returns None in 1 open (no fallback scan)
+    c_file.write_text(
+        c_file.read_text()
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "q1"}]}}) + "\n"
+    )
+    got, opens, sqls = measure(lambda: dash.pending_questions(str(ws), "claude", c_sid))
+    assert got is None
+    assert len(opens) == 1 and sqls == []
+
+
+def test_pending_questions_direct_lookup_fallback_and_safety(gl_home, monkeypatch):
+    """When the direct session file doesn't exist, pending_questions falls back cleanly without
+    scanning unrelated harnesses, and rejects path-traversal session IDs."""
+    import sqlite3
+    import time
+
+    claude_dir = gl_home / "claude"
+    codex_dir = gl_home / "codex"
+    agy_dir = gl_home / "agy"
+    ws = gl_home / "ws"
+    for d in (claude_dir, codex_dir, agy_dir, ws):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+
+    # Fallback when direct Claude file is absent but transcript_files provides a match
+    custom_q = [{"question": "Fallback question?", "options": []}]
+    custom_file = gl_home / "fallback-sid.jsonl"
+    custom_file.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": custom_q}}
+    ]}}) + "\n")
+    with mock.patch.object(dash, "transcript_files", return_value=[(custom_file, "claude")]):
+        assert dash.pending_questions(str(ws), "claude", "fallback-sid") == custom_q
+
+    # Fallback when direct Claude file is absent on real disk returns None without touching agy SQLite
+    db_path = agy_dir / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("create table conversation_summaries (conversation_id text, workspace_uris text)")
+    with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("should not open agy db")):
+        assert dash.pending_questions(str(ws), "claude", "missing-sid-123") is None
+
+    # Fallback for Codex rollout whose filename does not include its payload session id
+    day = codex_dir / "sessions" / time.strftime("%Y/%m/%d", time.gmtime())
+    day.mkdir(parents=True)
+    non_matching_q = [{"question": "Custom rollout name?", "options": []}]
+    (day / "rollout-custom-name.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"cwd": str(ws), "source": "cli", "id": "payload-only-sid"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": {
+            "type": "function_call", "name": "request_user_input", "call_id": "c1",
+            "arguments": json.dumps({"questions": non_matching_q}),
+        }}) + "\n"
+    )
+    with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("should not open agy db")):
+        assert dash.pending_questions(str(ws), "codex", "payload-only-sid") == non_matching_q
+
+    # Path-traversal session IDs for Claude never escape the project directory
+    escaped = claude_dir / "projects" / "escape.jsonl"
+    escaped.parent.mkdir(parents=True, exist_ok=True)
+    escaped.write_text(custom_file.read_text())
+    for bad in ("../escape", "bad/id"):
+        assert dash.pending_questions(str(ws), "claude", bad) is None
+
