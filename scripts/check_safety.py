@@ -391,8 +391,8 @@ PROCESS_POOL = "must not use `ProcessPoolExecutor`"
 PURE_CORE_PACKAGES: tuple[str, ...] = ("_gl", "gl_core", "orch")
 # The packages' imperative shell: everything else in them is pure core, so a new module is checked unless it's added here.
 EFFECT_MODULES: frozenset[str] = frozenset({
-    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.proc", "_gl.quick_http",
-    "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
+    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.glab_http", "_gl.proc",
+    "_gl.quick_http", "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
     "gl_core.forge", "gl_core.verify_store",
     "orch.phases",
 })
