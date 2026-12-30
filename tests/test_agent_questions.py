@@ -1219,10 +1219,13 @@ def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch)
     c_sid = "11111111-2222-3333-4444-555555555555"
     c_proj = claude_dir / "projects" / ade_common.project_folder(str(ws))
     c_proj.mkdir(parents=True)
+    old_ts = time.time() - 60
     for i in range(30):
-        (c_proj / f"00000000-0000-0000-0000-{i:012d}.jsonl").write_text(
+        u_file = c_proj / f"00000000-0000-0000-0000-{i:012d}.jsonl"
+        u_file.write_text(
             json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}) + "\n"
         )
+        os.utime(u_file, (old_ts, old_ts))
     c_q = [{"question": "Ship Claude?", "options": [{"label": "Yes"}]}]
     c_file = c_proj / f"{c_sid}.jsonl"
     c_file.write_text(json.dumps({"type": "assistant", "message": {"content": [
