@@ -299,9 +299,20 @@ def git_roots(path):
 
 def git_info(path):
     """The Orca worktree fields that come from git."""
-    common, repo = git_roots(path)
+    if not path:
+        return {"path": path, "branch": "", "isMainWorktree": False, "repoId": "", "repo": "", "projectId": ""}
+    raw = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    lines = raw.splitlines()
+    if len(lines) == 2:
+        common, gdir = lines
+        repo = str(Path(common).parent) if common.endswith("/.git") else common
+    elif raw:
+        common, repo = git_roots(path)
+        gdir = git(path, "rev-parse", "--path-format=absolute", "--git-dir") if common else ""
+    else:
+        common = gdir = repo = ""
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
-            "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
+            "isMainWorktree": bool(common) and gdir == common,
             "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 

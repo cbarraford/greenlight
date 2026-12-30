@@ -235,8 +235,12 @@ def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_pa
     assert any(os.path.realpath(x) == os.path.realpath(str(wt)) for x in busy)
     assert shells == set()
 
-    # Verify ade_common.git_info is not called twice for the same path in worktrees()
+    # Verify worktrees() reuses per-repo porcelain listing (0 git_info calls) and never calls git_info twice on fallback
     monkeypatch.undo()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(ade_basement, "saved", lambda: [str(repo)])
     monkeypatch.setattr(ade_basement, "panes", lambda: [
         {"handle": "%1", "session": "mc-11111111", "cwd": str(wt), "at": int(time.time()),
@@ -251,6 +255,12 @@ def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_pa
         return real_git_info(p)
 
     monkeypatch.setattr(ade_basement, "git_info", _track_git_info)
+    wts = ade_basement.worktrees()
+    assert len(wts) == 2
+    assert seen_git_info == []
+
+    # When fallback is forced (per-worktree config), git_info is still called once (never twice) per path
+    _git(repo, "config", "extensions.worktreeConfig", "true")
     wts = ade_basement.worktrees()
     assert len(wts) == 2
     assert seen_git_info.count(os.path.realpath(str(wt))) == 1
@@ -343,15 +353,21 @@ def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, t
     monkeypatch.delenv("GIT_CONFIG")
     broken = repo.parent / "broken.gitconfig"
     broken.write_text("[\n")
-    list_paths = ab._repo_worktree_paths
+    list_repo = ab._display_listing
+    hook_calls = 0
 
     def break_config_after_discovery(path):
-        paths = list_paths(path)
+        nonlocal hook_calls
+        hook_calls += 1
+        result = list_repo(path)
         _git(repo, "config", "includeIf.onbranch:main.path", str(broken))
-        return paths
+        return result
 
-    monkeypatch.setattr(ab, "_repo_worktree_paths", break_config_after_discovery)
+    monkeypatch.setattr(ab, "_display_listing", break_config_after_discovery)
     assert greenlight._scan_inputs(str(target))[1] == full
+    assert hook_calls == 1
+    assert ab.git(str(repo), "config", "--includes", "--name-only", "--list") == ""
+    assert not ab._shared_remote_config(str(repo))
 
 
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):
@@ -874,3 +890,399 @@ def test_lifecycle_cache_sees_trust_revoke_and_origin_change(gl_home, tmp_path, 
         greenlight.REPO_MAIN.pop(proj, None)
         greenlight.REPO_IDS.clear()
         greenlight.clear_caches()
+
+
+def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, monkeypatch):
+    """Full greenlight._scan_inputs() reuses per-repo worktree listings and shares one tmux observation + batched env lookup."""
+    import secrets
+    import shutil
+
+    import ade_basement as ab
+    import ade_common
+    import greenlight
+
+    if not shutil.which("tmux"):
+        return
+
+    (gl_home / "imported.json").write_text("{}")
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo1 = _init_repo(tmp_path / "repo1").resolve()
+    _git(repo1, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    wts1 = [repo1]
+    for i in range(1, 9):
+        w = (tmp_path / f"wt-{i:02d}").resolve()
+        _git(repo1, "worktree", "add", "-qb", f"feat/w-{i:02d}", str(w))
+        wts1.append(w)
+    detached = (tmp_path / "wt-detached").resolve()
+    _git(repo1, "worktree", "add", "-q", "--detach", str(detached))
+    wts1.append(detached)
+    _git(repo1, "worktree", "add", "-qb", "agent-hidden", str(repo1 / ".claude/worktrees/agent-1"))
+
+    # Second repo with no remotes at all
+    repo2 = _init_repo(tmp_path / "repo2-noremote").resolve()
+    wt2 = (tmp_path / "wt2-a").resolve()
+    _git(repo2, "worktree", "add", "-qb", "feat/noremote", str(wt2))
+    all_wts = [*wts1, repo2, wt2]
+
+    sock = f"gl-scan-perf-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo1), str(repo2)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    try:
+        # Start realistic mc-<8hex> sessions covering subscription, unset-dir default login, cross-harness mismatch, and plain
+        for idx, w in enumerate(all_wts):
+            sess = f"mc-{idx + 1:08x}"
+            cmd = ["tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", sess, "-c", str(w)]
+            if idx == 0:
+                cmd += ["-e", "GREENLIGHT_SUBSCRIPTION=work", "-e", "CLAUDE_CONFIG_DIR=/tmp/c-work",
+                        "sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
+            elif idx == 1:
+                cmd += ["-e", "GREENLIGHT_SUBSCRIPTION=work",
+                        "sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
+            elif idx == 2:
+                # Launched as codex under personal, now running Claude -> must NOT report personal subscription for claude
+                cmd += ["-e", "GREENLIGHT_SUBSCRIPTION=personal", "-e", "CODEX_HOME=/tmp/cx-personal",
+                        "sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
+            elif idx == 3:
+                cmd += ["sh", "-c", "exec sleep 120"]
+            else:
+                cmd += ["sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
+            subprocess.run(cmd, check=True, capture_output=True)
+        # Session 1 uses default-dir login via -r CLAUDE_CONFIG_DIR (removed in session env)
+        subprocess.run(["tmux", "-f", "/dev/null", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-00000002", "CLAUDE_CONFIG_DIR"],
+                       check=True, capture_output=True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ready = sum(1 for p in ab.panes() if "Claude Code" in (p.get("title") or ""))
+            if ready == len(all_wts) - 1:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("timed out waiting for tmux pane titles")
+
+        calls: list[list[str]] = []
+        orig_run = subprocess.run
+
+        def track_run(cmd, *a, **kw):
+            argv = list(cmd) if isinstance(cmd, list | tuple) else [str(cmd)]
+            calls.append(argv)
+            return orig_run(cmd, *a, **kw)
+
+        with mock.patch.object(subprocess, "run", side_effect=track_run):
+            wts, projects, terms_by_wt = greenlight._scan_inputs()
+
+        # 1. Exact git metadata equivalence with ade_common.git_info
+        by_path = {w["path"]: w for w in wts}
+        assert set(by_path) == {str(p) for p in all_wts}
+        for p in all_wts:
+            expected = ade_common.git_info(str(p))
+            got = {k: by_path[str(p)][k] for k in expected}
+            assert got == expected, f"mismatch for {p}: {got} != {expected}"
+        assert projects == {str(repo1): ("github", "acme/widgets")}
+
+        # 2. Exact terminal + subscription equivalence
+        by_sess = {t["session"]: t for ts in terms_by_wt.values() for t in ts}
+        assert len(by_sess) == len(all_wts)
+        assert by_sess["mc-00000001"].get("subscription") == "work"
+        assert by_sess["mc-00000002"].get("subscription") == "work"
+        assert by_sess["mc-00000003"].get("subscription") is None
+        assert by_sess["mc-00000004"].get("subscription") is None
+        for idx in range(4, len(all_wts)):
+            assert by_sess[f"mc-{idx + 1:08x}"].get("subscription") is None
+
+        # 3. Bounded subprocess counts (no per-worktree git_info storm, no 2nd list-panes, no serial show-environment)
+        git_calls = [c for c in calls if Path(str(c[0])).name == "git"]
+        tmux_calls = [c for c in calls if Path(str(c[0])).name == "tmux"]
+        list_panes_calls = [c for c in tmux_calls if "list-panes" in c]
+        non_capture_tmux = [c for c in tmux_calls if "capture-pane" not in c]
+        assert len(git_calls) <= 10, f"too many git calls ({len(git_calls)}): {git_calls}"
+        assert len(list_panes_calls) == 1, f"expected 1 tmux list-panes, got {len(list_panes_calls)}"
+        assert len(non_capture_tmux) <= 2, f"expected <=2 non-capture tmux calls, got {len(non_capture_tmux)}: {non_capture_tmux}"
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+def test_full_scan_edge_cases_match_git_info(gl_home, tmp_path, monkeypatch):
+    """Edge cases (unborn branch, bare repo + linked worktree, fork gh-resolved + submodule, worktreeConfig) match git_info."""
+    import ade_basement as ab
+    import ade_common
+
+    (gl_home / "imported.json").write_text("{}")
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    # 1. Unborn branch (fresh git init with no commits)
+    unborn = (tmp_path / "unborn").resolve()
+    unborn.mkdir()
+    _git(unborn, "init", "-q", "-b", "main")
+    _git(unborn, "remote", "add", "upstream", "https://github.com/acme/unborn.git")
+
+    # 2. Bare repo with linked worktree
+    bare = (tmp_path / "bare-host" / ".bare").resolve()
+    bare.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True, capture_output=True)
+    seed = _init_repo(tmp_path / "seed").resolve()
+    _git(seed, "push", "-q", str(bare), "main:main")
+    bare_wt = (tmp_path / "bare-host" / "wt-main").resolve()
+    _git(bare, "worktree", "add", "-q", str(bare_wt), "main")
+    _git(bare, "remote", "add", "origin", "https://github.com/acme/bareproj.git")
+
+    # 3. Repo with fork gh-resolved=base + submodule + linked worktree
+    fork = _init_repo(tmp_path / "fork").resolve()
+    _git(fork, "remote", "add", "origin", "https://github.com/me/app.git")
+    _git(fork, "remote", "add", "upstream", "https://github.com/org/app.git")
+    _git(fork, "config", "remote.upstream.gh-resolved", "base")
+    sub_src = _init_repo(tmp_path / "sub-src").resolve()
+    _git(fork, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "submod")
+    _git(fork, "commit", "-q", "-m", "add sub")
+    fork_wt = (tmp_path / "fork-wt").resolve()
+    _git(fork, "worktree", "add", "-qb", "feat/fork", str(fork_wt))
+
+    # 4. Repo with extensions.worktreeConfig=true and per-worktree remote override
+    wtc = _init_repo(tmp_path / "wtc").resolve()
+    _git(wtc, "remote", "add", "origin", "https://github.com/acme/main-wtc.git")
+    _git(wtc, "config", "core.repositoryformatversion", "1")
+    _git(wtc, "config", "extensions.worktreeConfig", "true")
+    wtc_linked = (tmp_path / "wtc-linked").resolve()
+    _git(wtc, "worktree", "add", "-qb", "feat/wtc", str(wtc_linked))
+    _git(wtc_linked, "config", "--worktree",
+         "url.https://github.com/acme/override-wtc.git.insteadOf", "https://github.com/acme/main-wtc.git")
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(unborn), str(bare), str(fork), str(wtc)])
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-11111111", "cwd": str(fork / "submod"), "at": int(time.time()),
+         "cmd": "zsh", "pid": 1, "title": "zsh"},
+    ])
+    wts = ab.worktrees()
+    by_path = {w["path"]: w for w in wts}
+    submod_git = fork / ".git" / "modules" / "submod"
+    for check in (unborn, bare, bare_wt, fork, fork_wt, submod_git, wtc, wtc_linked):
+        expected = ade_common.git_info(str(check))
+        got = {k: by_path[str(check)][k] for k in expected}
+        assert got == expected, f"edge-case mismatch for {check}: {got} != {expected}"
+    assert by_path[str(wtc_linked)]["projectId"] == "git:github.com/acme/override-wtc"
+    assert by_path[str(wtc)]["projectId"] == "git:github.com/acme/main-wtc"
+    assert by_path[str(fork_wt)]["projectId"] == "git:github.com/org/app"
+
+
+def test_scoped_scan_and_terminals_skip_unrelated_repo_remotes(gl_home, tmp_path, monkeypatch):
+    """Scoped scans and terminals(paths=None) defer remote resolution so unrelated malformed repos never crash or waste git calls."""
+    import ade_basement as ab
+
+    (gl_home / "imported.json").write_text("{}")
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", list)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    good = _init_repo(tmp_path / "good").resolve()
+    _git(good, "remote", "add", "origin", "https://github.com/acme/good.git")
+    good_wt = (tmp_path / "good-wt").resolve()
+    _git(good, "worktree", "add", "-qb", "feat/good", str(good_wt))
+
+    broken = _init_repo(tmp_path / "broken").resolve()
+    _git(broken, "remote", "add", "origin", "https://[broken/repo.git")
+    broken_wt = (tmp_path / "broken-wt").resolve()
+    _git(broken, "worktree", "add", "-qb", "feat/broken", str(broken_wt))
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(good), str(broken)])
+
+    git_calls: list[tuple[str, tuple[str, ...]]] = []
+    real_git = ab.git
+
+    def track_git(repo, *args):
+        git_calls.append((str(repo), args))
+        return real_git(repo, *args)
+
+    with (
+        mock.patch.object(ab, "git", side_effect=track_git),
+        mock.patch.object(ab, "_shared_remote_config", wraps=ab._shared_remote_config) as m_shared,
+    ):
+        wts, terms = ab.scan_worktrees(str(good_wt))
+    assert terms == []
+    assert {w["path"]: w["projectId"] for w in wts} == {
+        str(good): "git:github.com/acme/good",
+        str(good_wt): "git:github.com/acme/good",
+    }
+    assert m_shared.call_count == 1
+    assert not any(
+        repo == str(broken) and args and args[0] in ("config", "remote")
+        for repo, args in git_calls
+    ), f"unrelated repo touched config/remote: {git_calls}"
+
+    # terminals(paths=None) also skips all config/remote calls on saved repos
+    git_calls.clear()
+    with mock.patch.object(ab, "git", side_effect=track_git):
+        assert ab.terminals() == []
+    assert not any(args and args[0] in ("config", "remote") for _, args in git_calls)
+
+
+def test_batch_session_subscriptions_fallback_and_edge_cases(gl_home, tmp_path, monkeypatch):
+    """Batched session subscription lookup resists multiline/marker spoofing, falls back cleanly, and skips non-directory harnesses."""
+    import secrets
+    import shutil
+
+    import ade_basement as ab
+
+    # Non-directory harnesses (agy, None) and non-launched sessions make zero tmux calls
+    with mock.patch.object(ab, "tmux", side_effect=AssertionError("must not call tmux")) as m_tmux:
+        res = ab._batch_session_subscriptions([("mc-11111111", "agy"), ("mc-11111111", None), ("tab-1", "claude")])
+        assert res == {("mc-11111111", "agy"): None, ("mc-11111111", None): None, ("tab-1", "claude"): None}
+        assert ab.session_subscription("mc-11111111", "agy") is None
+        m_tmux.assert_not_called()
+
+    # Fallback when tmux batch raises or returns unrecognized/malformed output
+    with (
+        mock.patch.object(ab, "tmux", side_effect=ab.TargetGone("no such session")),
+        mock.patch.object(ab, "session_subscription", side_effect=lambda s, k: "work" if s == "mc-aaaaaaaa" else None),
+    ):
+        res = ab._batch_session_subscriptions([("mc-aaaaaaaa", "claude"), ("mc-bbbbbbbb", "codex")])
+        assert res == {("mc-aaaaaaaa", "claude"): "work", ("mc-bbbbbbbb", "codex"): None}
+    with (
+        mock.patch.object(ab, "tmux", return_value="GREENLIGHT_SUBSCRIPTION=work\n"),
+        mock.patch.object(ab, "session_subscription", return_value="fallback") as m_sub,
+    ):
+        assert ab._batch_session_subscriptions([("mc-aaaaaaaa", "claude")]) == {("mc-aaaaaaaa", "claude"): "fallback"}
+        m_sub.assert_called_once_with("mc-aaaaaaaa", "claude")
+
+    # Malformed shell-escaped blocks fail closed to None
+    for bad, stop in (
+        ("unset ;\n", None),
+        ("unset FOO;extra\n", None),
+        ("BAD_NO_QUOTES=1;\n", None),
+        ('UNTERM="abc', None),
+        ('A="1"; export B;\n', None),
+        ('A="1"; export A;extra\n', None),
+        ('A="1"; export A;\n', "__NEXT__"),
+    ):
+        assert ab._parse_shell_env_block(bad, 0, stop)[0] is None
+    assert ab._parse_shell_env_block('A="1"; export A;', 0, None)[0] == {"A": "1"}
+
+    if not shutil.which("tmux"):
+        return
+
+    sock = f"gl-subbatch-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    try:
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-11111111",
+            "-e", "GREENLIGHT_SUBSCRIPTION=work",
+            "-e", 'CLAUDE_CONFIG_DIR=/tmp/c "1" \\tail\\',
+            "-e", 'ZZ_MULTI=ok\nGREENLIGHT_SUBSCRIPTION="spoof"; export GREENLIGHT_SUBSCRIPTION;\nunset CLAUDE_CONFIG_DIR;\nend',
+            "-e", "ZZ_UNI=ok\u2028GREENLIGHT_SUBSCRIPTION=uni",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-22222222",
+            "-e", "GREENLIGHT_SUBSCRIPTION=personal",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        subprocess.run(["tmux", "-f", "/dev/null", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-22222222", "CODEX_HOME"],
+                       check=True, capture_output=True)
+        # Session with NO subscription, only adversarial multiline / Unicode-linebreak / quote-escaping env vars
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-33333333",
+            "-e", 'UNRELATED=hi\nGREENLIGHT_SUBSCRIPTION=spoof\nCLAUDE_CONFIG_DIR=/tmp/spoof\nGREENLIGHT_SUBSCRIPTION="spoof"; export GREENLIGHT_SUBSCRIPTION;\nCLAUDE_CONFIG_DIR="/tmp/spoof"; export CLAUDE_CONFIG_DIR;\nend',
+            "-e", "UNI=hi\u2028GREENLIGHT_SUBSCRIPTION=spoof\u2028CLAUDE_CONFIG_DIR=/tmp/spoof",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        # Session with CR inside GREENLIGHT_SUBSCRIPTION (tmux escapes \r as literal backslash+r; must NOT unescape to valid "foorbar")
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-44444444",
+            "-e", "GREENLIGHT_SUBSCRIPTION=foo\rbar",
+            "-e", "CLAUDE_CONFIG_DIR=/tmp/c4",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+
+        # Live batch succeeds in one call, resists all multiline/Unicode/CR spoofing, and honors -r CODEX_HOME
+        with (
+            mock.patch.object(ab, "tmux", wraps=ab.tmux) as m_tmux,
+            mock.patch.object(ab, "session_subscription", wraps=ab.session_subscription) as m_sub,
+        ):
+            res = ab._batch_session_subscriptions([
+                ("mc-11111111", "claude"), ("mc-11111111", "codex"),
+                ("mc-22222222", "codex"), ("mc-33333333", "claude"), ("mc-44444444", "claude"),
+            ])
+        assert m_tmux.call_count == 1
+        m_sub.assert_not_called()
+        assert res == {
+            ("mc-11111111", "claude"): "work",
+            ("mc-11111111", "codex"): None,
+            ("mc-22222222", "codex"): "personal",
+            ("mc-33333333", "claude"): None,
+            ("mc-44444444", "claude"): None,
+        }
+        # Include a vanished session alongside a live session: batch fails and falls back per-session cleanly
+        res = ab._batch_session_subscriptions([("mc-11111111", "claude"), ("mc-deadbeef", "claude")])
+        assert res == {("mc-11111111", "claude"): "work", ("mc-deadbeef", "claude"): None}
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+def test_git_info_combines_rev_parse_and_handles_edge_cases(tmp_path, monkeypatch):
+    """ade_common.git_info combines --git-common-dir and --git-dir into one rev-parse call and handles non-git/empty paths."""
+    import ade_common
+
+    repo = _init_repo(tmp_path / "r").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    wt = (tmp_path / "wt").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat/a", str(wt))
+    nongit = (tmp_path / "plain").resolve()
+    nongit.mkdir()
+
+    assert ade_common.git_info("") == {
+        "path": "", "branch": "", "isMainWorktree": False, "repoId": "", "repo": "", "projectId": "",
+    }
+
+    with mock.patch.object(ade_common, "git", wraps=ade_common.git) as g:
+        info = ade_common.git_info(str(wt))
+        assert info == {
+            "path": str(wt), "branch": "refs/heads/feat/a", "isMainWorktree": False,
+            "repoId": str(repo), "repo": "r", "projectId": "git:github.com/acme/widgets",
+        }
+        assert g.call_count == 3, f"expected 3 git calls, got {g.call_count}: {g.call_args_list}"
+
+    with mock.patch.object(ade_common, "git", wraps=ade_common.git) as g:
+        assert ade_common.git_info(str(nongit))["repoId"] == ""
+        assert g.call_count == 1
+
+    # Fallback when rev-parse output does not split into 2 lines (e.g. mocked single-value git)
+    real_git = ade_common.git
+
+    def weird_revparse(p, *args):
+        if args == ("rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"):
+            return "a\nb\nc"
+        return real_git(p, *args)
+
+    with mock.patch.object(ade_common, "git", side_effect=weird_revparse):
+        assert ade_common.git_info(str(wt))["branch"] == "refs/heads/feat/a"
+
+    # Full _scan_inputs() falls back to ade_basement.terminals() when an orca fake omits "terminals"
+    import ade_basement as ab
+    import greenlight
+
+    fake_wt = {"id": str(wt), "worktreeId": str(wt), "path": str(wt), "repoId": str(repo),
+               "projectId": "git:github.com/acme/widgets", "branch": "refs/heads/feat/a"}
+    with (
+        mock.patch.object(greenlight, "orca", return_value={"worktrees": [fake_wt]}),
+        mock.patch.object(ab, "terminals", return_value=[{"worktreeId": str(wt), "handle": "%7"}]) as m_terms,
+    ):
+        wts_fb, _, terms_fb = greenlight._scan_inputs()
+        assert len(wts_fb) == 1 and terms_fb[str(wt)][0]["handle"] == "%7"
+        m_terms.assert_called_once_with(paths=[str(wt)])
