@@ -612,10 +612,17 @@ def block_of(r, roster):
 WAS = ("pile", "by", "holder", "do", "why", "suggestion", "blocker", "stage", "stage_name", "sub", "sub_name", "at")
 
 
-def now(life, agent_state, logged_out=False, block=None, asking=None):
+def stall_advice(agent_state):
+    """What to do about an agent the watchdog holds as stalled: it still runs, or greenlight ended its session."""
+    if agent_state == "working":
+        return "Look at the agent, then stop it or tell it what to do."
+    return "Greenlight ended the stalled agent. Look at what it left before you start another."
+
+
+def now(life, agent_state, logged_out=False, block=None, asking=None, stalled=False):
     """`life` with what's true right now applied: a waiting agent makes it yours (asking: the prompt it's stopped on,
     ade_common.prompt_ask's), a working one means it's in hand, and an MR the roster says I'm blocking (block:
-    blocking.py's entry for it) is mine whatever the threads' last authors say."""
+    blocking.py's entry for it) is mine whatever the threads' last authors say. A stalled agent is mine too, whoever's step it is."""
     life = {k: v for k, v in life.items() if k != "_was"} | life.get("_was", {})  # undo an earlier now()
     was = {k: life.get(k) for k in WAS}
     if agent_state == "waiting":
@@ -638,6 +645,9 @@ def now(life, agent_state, logged_out=False, block=None, asking=None):
                        "do": f"Someone is waiting on you here: {what}. " + ("Review it, then approve or leave threads." if block.get("reason") == "approval"
                                                                            else "Reply in the thread." if block.get("reason") == "discussion" else "Clear it."),
                        "suggestion": {"label": BLOCK_MOVES.get(block.get("reason"), "See what's waiting on you"), "kind": "you"}}
+    elif stalled:
+        life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent stalled", "do": stall_advice(agent_state),
+                       "suggestion": {"label": "Look at your agent", "kind": "you"}}
     elif life["by"] == "agent" and logged_out:
         life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent is logged out",
                        "do": "Your agent is logged out, so the work has stopped. Log it back in and Greenlight starts it again.",
