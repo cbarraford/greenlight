@@ -25,13 +25,14 @@ AGY_PROMPTS: tuple[tuple[str, str, str], ...] = (
 
 # Antigravity's own sign-in menu (1.6.5/1.6.6). Enter picks "Continue with Google", which opens a browser.
 AGY_SETUP_TEXT = "Antigravity isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
-_AGY_SETUP_BANNER_RE = re.compile(r"^ ?Welcome to the Antigravity\b")
+_AGY_SETUP_BANNER_RE = re.compile(r"^ ?Welcome to the\b")
 _AGY_SETUP_BODY_RE = re.compile(
     r"Welcome to the Antigravity CLI\.\s+You are currently not signed in\."
     r".*(?:Select login method:|Continue with Google|Use enterprise SSO)",
     re.I,
 )
-_AGY_SETUP_OPTION_RE = re.compile(r"^\s*>\s*\d+\.\s+\S")
+_AGY_SETUP_OPTION_RE = re.compile(r"^\s*>\s*\d+\.\s+(?:Continue with Google|Use enterprise SSO)\b", re.I)
+_AGY_PROMPT_RES = tuple(re.compile(pat, re.I) for _, _, pat in AGY_PROMPTS)
 
 AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")
 AGY_OPTION_RE = re.compile(r"([> ]) (\d+)\.(?: \[([ x])\])?(?: (.*))?")
@@ -45,7 +46,7 @@ _AGY_CMD_HEAD_RE = re.compile(r"\s*(?:Command|Requesting permission for:?)\s*", 
 def agy_setup(lines: Sequence[object]) -> bool:
     """Whether the screen is Antigravity's sign-in menu: its welcome banner at the left edge (0–1 space, so indented
     quotes in replies or tool output don't match), the signed-out + login-method text (allowing narrow-pane wraps),
-    and no composer prompt, horizontal rule, box border, status bar, or agent output beneath it."""
+    and no composer prompt, horizontal rule, box border, status bar, later agy prompt, or agent output beneath it."""
     rows = [t for x in lines if (t := plain(str(x)).rstrip())]
     top = max((i for i, x in enumerate(rows) if _AGY_SETUP_BANNER_RE.match(x)), default=-1)
     if top < 0:
@@ -54,9 +55,10 @@ def agy_setup(lines: Sequence[object]) -> bool:
     if any(
         STATUS_BAR_RE.match(x)
         or RULE_RE.fullmatch(x)
-        or x[0] in "❯›⏺●•─╭│┃▄▀└⎿"
+        or x[0] in "⏺●•└⎿"
         or x.lstrip()[:1] in "❯›─╭│┃▄▀"
         or (x.lstrip().startswith(">") and not _AGY_SETUP_OPTION_RE.match(x))
+        or any(rx.search(x) for rx in _AGY_PROMPT_RES)
         for x in under
     ):
         return False

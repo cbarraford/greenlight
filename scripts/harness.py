@@ -31,15 +31,19 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection, Mapping, Sequence
+import zlib
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+_SUBPROCESS_RUN = subprocess.run
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import attach
@@ -56,6 +60,7 @@ from _gl.state_io import write_private_atomic as _write_private_atomic
 CONFIG = _gl_config_store.shared_config()
 DEFAULT_AGENTS = _gl_config_store.DEFAULT_AGENTS
 from harness_limits import (
+    AGY_OAUTH_WAIT_RE as AGY_OAUTH_WAIT_RE,
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
     REASON_RES as REASON_RES,
     USAGE_STALE as USAGE_STALE,
@@ -613,16 +618,22 @@ def claude_enterprise_auth(env=None, *, include_oauth_token: bool = True) -> boo
 def agy_home(env=None) -> Path:
     """Directory holding Antigravity CLI state and OAuth credentials."""
     src = os.environ if env is None else env
-    return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
+    if explicit := src.get("AGY_HOME"):
+        return Path(explicit)
+    home = Path(src["HOME"]) if src.get("HOME") else Path.home()
+    return home / ".gemini" / "antigravity-cli"
 
 
 def _agy_token_sig(env: Mapping[str, str] | None = None) -> tuple[int, ...] | None:
-    """Stat signature of Antigravity's OAuth token file (None when absent or unreadable)."""
+    """Age-independent fingerprint of Antigravity's OAuth token file (None when absent or unreadable)."""
     path = agy_home(env) / "antigravity-oauth-token"
     try:
-        return diag.stat_key(path, path.stat())
+        st = path.stat()
+        with open(path, "rb") as fh:
+            crc = zlib.crc32(fh.read(65536))
     except OSError:
         return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size, crc)
 
 
 def _agy_auth_unavailable(env: Mapping[str, str] | None = None) -> str | None:
@@ -633,11 +644,17 @@ def _agy_auth_unavailable(env: Mapping[str, str] | None = None) -> str | None:
     return "auth" if harness_limits.has_auth_outage("agy", token_sig=_agy_token_sig(env)) else None
 
 
-def note_auth_failure(keyed: str, env: Mapping[str, str] | None = None) -> None:
+def note_auth_failure(
+    keyed: str, env: Mapping[str, str] | None = None, *, token_sig: Sequence[int] | None = None,
+) -> None:
     """Record a runtime auth outage for a headless provider whose credential file cannot detect expiry offline."""
     name, _ = subscriptions.split(keyed)
-    if canonical(name) == "agy":
-        harness_limits.record_auth_outage("agy", token_sig=_agy_token_sig(env))
+    if canonical(name) != "agy":
+        return
+    current = _agy_token_sig(env)
+    if token_sig is not None and current != tuple(token_sig):
+        return  # credentials already rotated while this attempt was in flight: never poison the refreshed token
+    harness_limits.record_auth_outage("agy", token_sig=current)
 
 
 def clear_auth_failure(keyed: str, *, started: float | None = None) -> None:
@@ -961,12 +978,14 @@ def order_by_availability(
 
 def eligible(
     chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
+    check: Callable[[str], str | None] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Filter a launch plan without losing model pins or probing a harness twice.
     `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
     `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    checks = {h: _local_check(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
+    probe = check if check is not None else (_local_check if local else None)
+    checks = {h: probe(h) if probe is not None else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
         h, model, _ = entry
@@ -988,11 +1007,27 @@ def _local_check(keyed: str) -> str | None:
 
 def subscription_eligible(
     chain: Sequence[Candidate], *, record: bool = False, local: bool = True,
+    check: Callable[[str], str | None] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """eligible() over each provider's subscriptions, in order, before the next routed provider."""
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
-    return eligible(expanded, record=record, local=local)
+    return eligible(expanded, record=record, local=local, check=check)
+
+
+def skip_reason(skips: Sequence[str], keyed: str, model: str | None = None) -> str | None:
+    """Return the skip reason recorded for `(keyed, model)` in `eligible()`'s skip list, or None."""
+    target = f"{keyed}:{model}" if model else keyed
+    for skip in skips:
+        who, sep, reason = skip.rstrip(")").rpartition(" (")
+        if sep and who == target:
+            return reason
+    return None
+
+
+def all_quota_skips(skips: Sequence[str]) -> bool:
+    """True when every skip reason in `skips` is a quota cap or cooldown (not auth or missing)."""
+    return bool(skips) and all(s.endswith(("(cooldown)", "(usage_cap)")) for s in skips)
 
 
 def none_ready(skips: Sequence[str]) -> str:
@@ -1024,8 +1059,10 @@ def _headless_check(keyed: str, env: Mapping[str, str] | None = None) -> str | N
     name, _ = subscriptions.split(keyed)
     if canonical(name) not in _HEADLESS_PREFLIGHT:
         return None
-    if env is not None and env.get("AGY_HOME") != os.environ.get("AGY_HOME"):
-        return "missing" if not installed("agy") else _agy_auth_unavailable(env)
+    if _agy_auth_unavailable(env) is None:
+        return None
+    if env is not None and (env.get("AGY_HOME") != os.environ.get("AGY_HOME") or env.get("HOME") != os.environ.get("HOME")):
+        return "auth" if installed("agy") else "missing"
     return _local_check(keyed)
 
 
@@ -1033,21 +1070,7 @@ def headless_eligible(
     chain: Sequence[Candidate], *, record: bool = False, env: Mapping[str, str] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Expand subscriptions, skip known caps, and preflight fast-checked providers (e.g. signed-out agy)."""
-    expanded = [(subscriptions.key(h, sub["id"]), model, effort)
-                for h, model, effort in chain for sub in subscriptions.for_harness(h)]
-    ready, skipped = order_by_availability(expanded)
-    checks = {h: _headless_check(h, env=env) for h in dict.fromkeys(entry[0] for entry in ready)}
-    reasons: list[str] = []
-    for entry in expanded:
-        h, model, _ = entry
-        if why := skipped.get(entry) or checks.get(h):
-            base = canonical(subscriptions.split(h)[0])
-            diag.event("candidate_skip", harness=base if base in H else "unknown", reason=why)
-            reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
-    launch = [entry for entry in ready if not checks[entry[0]]]
-    if record and launch and expanded and launch[0] != expanded[0] and (why := skipped.get(expanded[0]) or checks.get(expanded[0][0])):
-        _emit_fallback(subscriptions.split(expanded[0][0])[0], subscriptions.split(launch[0][0])[0], launch[0][1], why)
-    return launch, reasons
+    return subscription_eligible(chain, record=record, check=lambda h: _headless_check(h, env=env))
 
 
 def subscription_fallbacks(chain):
@@ -1108,6 +1131,8 @@ def failure_text(h, p, timed=False):
     if h == "agy" and (result := _agy_result(p.stdout or "")) is not None:
         details = "\n".join(str(result[k]) for k in ("response", "error", "message", "status") if result.get(k))
         return f"{p.stderr or ''}\n{details}"
+    if h == "agy" and timed:  # no result event: non-JSON CLI lines only, never partial JSON model prose
+        return "\n".join([p.stderr or "", *diagnostic_lines(p.stdout)])
     return f"{p.stderr or ''}\n{p.stdout or ''}"
 
 
@@ -1148,11 +1173,92 @@ def restricted_workspace(prefix, env=None):
         yield empty, child
 
 
+def _drain_stream(stream: Any, chunks: list[str]) -> None:
+    if stream is None:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        while chunk := stream.read(4096):
+            chunks.append(chunk)
+
+
+def _drain_agy_oauth_stderr(p: subprocess.Popen[str], chunks: list[str]) -> None:
+    """Read toolless `agy` stderr line-by-line and abort the process group immediately on a browser OAuth prompt."""
+    if p.stderr is None:
+        return
+    tail = ""
+    aborted = False
+    with contextlib.suppress(OSError, ValueError):
+        while chunk := p.stderr.readline(4096):
+            chunks.append(chunk)
+            if not aborted:
+                window = tail + chunk
+                if AGY_OAUTH_WAIT_RE.search(window):
+                    aborted = True
+                    if p.poll() is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(p.pid, signal.SIGKILL)
+                tail = window[-256:]
+
+
+def _write_stdin(stream: Any, text: str) -> None:
+    if stream is None:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        stream.write(text)
+        stream.close()
+
+
+def _run_agy_toolless(
+    cmd: list[str], text: str, timeout: float, cwd: str, env: Mapping[str, str] | None,
+) -> subprocess.CompletedProcess[str]:
+    """Run toolless `agy` with live stderr OAuth-stall detection so an expired token fails over before `deadline`."""
+    p = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace", cwd=cwd, env=env, start_new_session=True,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    threads = [
+        threading.Thread(target=_write_stdin, args=(p.stdin, text), daemon=True),
+        threading.Thread(target=_drain_stream, args=(p.stdout, out_chunks), daemon=True),
+        threading.Thread(target=_drain_agy_oauth_stderr, args=(p, err_chunks), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            p.wait(timeout=1.0)
+        for t in threads[1:]:
+            t.join(timeout=0.5)
+        raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out_chunks), stderr="".join(err_chunks)) from None
+    finally:
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                p.wait(timeout=1.0)
+        for t in threads[1:]:
+            t.join(timeout=0.5)
+        for s in (p.stdin, p.stdout, p.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                if s is not None:
+                    s.close()
+    return subprocess.CompletedProcess(cmd, p.returncode, stdout="".join(out_chunks), stderr="".join(err_chunks))
+
+
 def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
     """One toolless run. Claude's JSON result distinguishes its reply from a provider error."""
     t0 = time.monotonic()
-    p = subprocess.run(timed_argv(h, cmd), input=text, capture_output=True, text=True,
-                       timeout=timeout, cwd=cwd, **({"env": env} if env is not None else {}))
+    argv_cmd = timed_argv(h, cmd)
+    if h == "agy" and subprocess.run is _SUBPROCESS_RUN:
+        p = _run_agy_toolless(argv_cmd, text, timeout, cwd, env)
+    else:
+        p = subprocess.run(argv_cmd, input=text, capture_output=True, text=True,
+                           timeout=timeout, cwd=cwd, **({"env": env} if env is not None else {}))
     if timing is not None:
         record_timing(timing, h, p.stdout, time.monotonic() - t0)
     return p
@@ -1166,20 +1272,21 @@ def complete_text_result(reply):
             and isinstance(reply.get("result"), str))
 
 
-def _timeout_text(exc: subprocess.TimeoutExpired) -> str:
-    """Decode captured stderr/stdout from a TimeoutExpired exception (bytes or str)."""
-    parts: list[str] = []
-    for raw in (exc.stderr, exc.stdout):
-        if isinstance(raw, bytes):
-            parts.append(raw.decode("utf-8", "replace"))
-        elif isinstance(raw, str):
-            parts.append(raw)
-    return "\n".join(parts)
+def _timeout_text(h: str, exc: subprocess.TimeoutExpired) -> str:
+    """Extract trusted CLI diagnostics from TimeoutExpired without reading model prose as provider errors."""
+    def _decode(raw: Any) -> str:
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw if isinstance(raw, str) else ""
+
+    err_str, out_str = _decode(exc.stderr), _decode(exc.stdout)
+    if h in ("claude", "codex", "agy"):
+        return failure_text(h, subprocess.CompletedProcess(exc.cmd, -1, stdout=out_str, stderr=err_str), timed=True)
+    return err_str
 
 
 def _apply_ask_failure(
     why: str | None, keyed: str, h: str, model: str | None, text: str,
     ordered: list[Candidate], idx: int, timing: dict[str, Any] | None, run_env: Mapping[str, str],
+    *, token_sig: Sequence[int] | None = None, deadline: float | None = None,
 ) -> bool:
     """Record rate-limit/auth failure state and return True when ask() should continue to the next candidate."""
     if why == "rate_limit":
@@ -1187,9 +1294,11 @@ def _apply_ask_failure(
         ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
         if idx + 1 == len(ordered) and timing is not None:
             timing["quota_wait"] = True
-    elif why == "auth" and h == "agy":
-        note_auth_failure(keyed, env=run_env)
-    if why and idx + 1 < len(ordered):
+    elif why == "auth":
+        note_auth_failure(keyed, env=run_env, token_sig=token_sig)
+        if h == "agy":
+            ordered[idx + 1:] = [c for c in ordered[idx + 1:] if canonical(subscriptions.split(c[0])[0]) != "agy"]
+    if why and idx + 1 < len(ordered) and (deadline is None or deadline > time.monotonic()):
         _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
         return True
     return False
@@ -1205,7 +1314,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     # cwd is retained for caller compatibility. Never load the caller's project.
     candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
     ordered, skips = headless_eligible(candidates, record=True, env=env)
-    if candidates and not ordered and timing is not None and all(s.endswith(("(cooldown)", "(usage_cap)")) for s in skips):
+    if candidates and not ordered and timing is not None and all_quota_skips(skips):
         timing["quota_wait"] = True
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
@@ -1221,6 +1330,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         if remaining <= 0:
             return ""
         run_env = subscriptions.child_env(os.environ if env is None else env, h, sub)
+        agy_sig = _agy_token_sig(run_env) if h == "agy" else None
         try:
             if timing is not None:
                 timing["sub_h"] = diag.h(sub)
@@ -1229,8 +1339,9 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         except subprocess.TimeoutExpired as exc:
             if timing is not None:
                 timing.pop("harness", None)
-            timeout_out = _timeout_text(exc)
-            if _apply_ask_failure(fallback_reason(timeout_out), keyed, h, m, timeout_out, ordered, idx, timing, run_env):
+            timeout_out = _timeout_text(h, exc)
+            if _apply_ask_failure(fallback_reason(timeout_out), keyed, h, m, timeout_out, ordered, idx, timing, run_env,
+                                  token_sig=agy_sig, deadline=deadline):
                 continue
             return ""
         except OSError as exc:
@@ -1253,12 +1364,12 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             return ""
         if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
             clear_limit(keyed, m, started=started)
-            if h == "agy":
-                clear_auth_failure(keyed, started=started)
+            clear_auth_failure(keyed, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
         why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
-        if _apply_ask_failure(why, keyed, h, m, combined, ordered, idx, timing, run_env):
+        if _apply_ask_failure(why, keyed, h, m, combined, ordered, idx, timing, run_env,
+                              token_sig=agy_sig, deadline=deadline):
             continue
         return ""
     return ""

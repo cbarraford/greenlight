@@ -6052,16 +6052,43 @@ def test_chat_skips_signed_out_agy_and_aborts_expired_agy_oauth_stall(gl_home, t
     chat.turn("hello", "agy", None, fallbacks=[])
     assert events[-1]["ok"] is False and "not signed in" in events[-1]["text"], events
 
-    # 2. Expired agy token on disk: stalls on OAuth prompt -> Chief aborts quickly (<5s) and falls back to codex
+    # 2. Expired agy token on disk: stalls on OAuth prompt -> Chief aborts quickly (<5s) and falls back to codex,
+    # pruning any second agy model in the fallback chain without spawning agy twice.
     (agy_dir / "antigravity-oauth-token").write_text(
         json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
     )
+    spawn_log = tmp_path / "agy-spawns"
+    agy_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo spawn >> '{spawn_log}'\n"
+        "echo 'Authentication required. Please visit the URL to log in:' >&2\n"
+        "echo 'https://accounts.example.invalid/oauth' >&2\n"
+        "echo 'Waiting for authentication (timeout 60s)...' >&2\n"
+        "sleep 30\n"
+    )
+    agy_bin.chmod(0o755)
     events.clear()
     t0 = time.monotonic()
-    chat.turn("hello", "agy", None, fallbacks=["codex"])
+    chat.turn("hello", "agy:gemini-4-neon-high", None, fallbacks=["agy:gemini-3.8-flash-medium", "codex"])
     elapsed = time.monotonic() - t0
     assert elapsed < 5.0, f"expected fast OAuth-stall abort, took {elapsed:.2f}s"
     assert events[-1]["ok"] is True and events[-1]["text"] == "codex reply", events
+    assert len(spawn_log.read_text().splitlines()) == 1, "sibling agy model should be pruned after auth failure"
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+    assert chat.harness.unavailable("agy") == "auth"
+
+    # 3. Default warm Chief mode (GREENLIGHT_WARM_CHIEF=1): aborts expired agy OAuth stall quickly in warm worker
+    # without falling through to a second cold Popen spawn.
+    chat.harness.clear_auth_failure("agy")
+    spawn_log.unlink()
+    events.clear()
+    with _warm_mode(tmp_path, monkeypatch, True):
+        t0 = time.monotonic()
+        chat.turn("hello warm", "agy", None, fallbacks=["codex"])
+        elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"expected fast warm OAuth-stall abort, took {elapsed:.2f}s"
+    assert events[-1]["ok"] is True and events[-1]["text"] == "codex reply", events
+    assert len(spawn_log.read_text().splitlines()) == 1, "warm OAuth abort must not re-spawn agy via cold Popen"
     assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
     assert chat.harness.unavailable("agy") == "auth"
 

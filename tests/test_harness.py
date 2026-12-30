@@ -4,6 +4,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -760,7 +761,7 @@ def test_example_config_starts_with_installed_agent(tmp_path):
     assert res == {"agent": "codex", "agents": ["codex", "claude", "agy"], "placement_agent": "codex"}
 
 
-def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):
+def test_ask_never_reads_model_prose_or_events_as_provider_errors(signed_in_agents, harness_env, gl_home, monkeypatch):
     """A tool-free run discarded for a tool step, and a Claude progress event, hold no provider: only output that is no
     reply at all gets the quota and sign-in handling."""
     monkeypatch.setattr(harness, "installed", lambda n: True)
@@ -768,8 +769,9 @@ def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, g
     prose = "I could not read it.\nYou've hit your weekly limit, resets in 3 days\nerror: authentication failed or timed out"
     outs = {"agy": tool_step + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": prose}}),
             "claude": json.dumps({"type": "progress", "message": "HTTP 429 Too Many Requests"}) + "\n"}
-    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
-    assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy")
+    ran = []
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: ran.append(cmd[0]) or harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
+    assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy") and "agy" in ran
     assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
     # progress events quoting a 429 at a failed exit, and a codex event cut short after a 429 in its text: model text
     progress = '{"type":"progress","message":"HTTP 429 Too Many Requests"}\n' * 2
@@ -1888,3 +1890,154 @@ def test_ask_expired_agy_oauth_timeout_falls_back_and_records_outage(harness_env
     monkeypatch.setattr(harness.subprocess, "run", slow_timeout)
     assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8) == ""
     assert called == ["agy"] and reasons == [] and harness.unavailable("agy") is None
+
+
+def test_agy_outage_survives_2s_mtime_boundary_and_clear_auth_failure(harness_env, gl_home, monkeypatch):
+    """Age-independent token fingerprints keep an outage live past 2s, and clear_auth_failure respects `started`."""
+    agy_dir = gl_home / "agy-age"
+    agy_dir.mkdir()
+    tok = agy_dir / "antigravity-oauth-token"
+    tok.write_text(json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setattr(harness, "installed", lambda n: n in ("agy", "claude"))
+
+    harness.note_auth_failure("agy")
+    assert harness.unavailable("agy") == "auth"
+    # Backdate time past diag.stat_key()'s 2s freshness boundary without modifying the file
+    sig_before = harness._agy_token_sig()
+    real_time_ns = time.time_ns
+    monkeypatch.setattr(harness.diag.time, "time_ns", lambda: real_time_ns() + 10_000_000_000)
+    assert harness._agy_token_sig() == sig_before
+    assert harness.unavailable("agy") == "auth"
+
+    # clear_auth_failure preserves a newer outage when started < recorded_at, and clears when started >= recorded_at
+    harness.clear_auth_failure("agy", started=time.time() - 60)
+    assert harness.unavailable("agy") == "auth"
+    harness.clear_auth_failure("agy", started=time.time() + 1)
+    assert harness.unavailable("agy") is None
+
+    # End-to-end: a successful ask() clears a pre-existing auth outage
+    harness.note_auth_failure("agy")
+    assert harness.unavailable("agy") == "auth"
+    tok.write_text(json.dumps({"token": {"access_token": "fresh", "refresh_token": "good"}}))
+    monkeypatch.setattr(
+        harness.subprocess, "run",
+        lambda cmd, **kw: harness.subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), stderr="",
+        ),
+    )
+    assert harness.ask("hi", model="agy", fallbacks=[], timeout=8) == "ok"
+    assert not harness.harness_limits._load_auth()
+
+
+def test_ask_real_agy_oauth_stall_fails_over_within_shared_deadline_and_prunes_models(harness_env, gl_home, tmp_path, monkeypatch):
+    """Real sleeping agy OAuth stall aborts fast within a shared deadline, skips sibling agy models, and runs fallback."""
+    agy_bin = tmp_path / "agy"
+    claude_bin = tmp_path / "claude"
+    agy_bin.write_text(
+        "#!/bin/sh\n"
+        "echo 'Authentication required. Please visit the URL to log in:' >&2\n"
+        "echo 'https://accounts.example.invalid/oauth' >&2\n"
+        "echo 'Waiting for authentication (timeout 60s)...' >&2\n"
+        "sleep 30\n"
+    )
+    agy_bin.chmod(0o755)
+    claude_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'claude saved within deadline'}))\n"
+    )
+    claude_bin.chmod(0o755)
+    agy_dir = gl_home / "agy-real"
+    agy_dir.mkdir()
+    (agy_dir / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": "exp", "refresh_token": "bad"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {
+        "agy": {"bin": str(agy_bin)},
+        "claude": {"bin": str(claude_bin)},
+    })
+    monkeypatch.setattr(harness, "binary", lambda n: str(agy_bin) if n == "agy" else str(claude_bin))
+    monkeypatch.setattr(harness, "installed", lambda n: n in ("agy", "claude"))
+    fallbacks_emitted = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: fallbacks_emitted.append(a))
+
+    t0 = time.monotonic()
+    ans = harness.ask(
+        "hi", model="agy:gemini-4-neon-high",
+        fallbacks=["agy:gemini-3.8-flash-medium", "claude"],
+        timeout=4, deadline=t0 + 4, slot="brief",
+    )
+    elapsed = time.monotonic() - t0
+    assert ans == "claude saved within deadline"
+    assert elapsed < 3.0, f"expected fast OAuth abort within deadline, took {elapsed:.2f}s"
+    assert fallbacks_emitted == [("agy", "claude", None, "auth")], fallbacks_emitted
+    assert harness.unavailable("agy") == "auth"
+
+
+def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(harness_env, gl_home, monkeypatch):
+    """Mid-call token refresh is never poisoned by a stale failure; timed-out JSON model prose never triggers cooldown/auth."""
+    agy_dir = gl_home / "agy-rotate"
+    agy_dir.mkdir()
+    tok = agy_dir / "antigravity-oauth-token"
+    tok.write_text(json.dumps({"token": {"access_token": "old", "refresh_token": "old"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setattr(harness, "installed", lambda n: n in ("agy", "claude", "codex"))
+
+    # 1. User re-signs in while agy attempt is still running -> stale failure must NOT mark fresh token outaged
+    def rotate_then_fail(cmd, **kw):
+        if cmd[0] == "agy":
+            tok.write_text(json.dumps({"token": {"access_token": "fresh-login", "refresh_token": "fresh-refresh"}}))
+            return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Authentication required. Please visit the URL to log in:\n")
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout="claude ok", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", rotate_then_fail)
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8) == "claude ok"
+    assert harness.unavailable("agy") is None
+
+    # 2. TimeoutExpired with JSON model prose quoting 429 / auth strings must NOT trigger cooldown, auth outage, or fallback
+    called, emitted = [], []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: emitted.append(a))
+
+    def timeout_with_prose(cmd, **kw):
+        called.append(cmd[0])
+        if cmd[0] == "codex":
+            out = b'{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429 Too Many Requests; not logged in"}}\n'
+        elif cmd[0] == "claude":
+            out = b'{"type":"progress","message":"HTTP 429 Too Many Requests; Please run /login"}\n'
+        else:
+            out = b'{"event":"step_update","step_update":{"content":"HTTP 429 Too Many Requests; not logged in"}}\n'
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=out, stderr=b"")
+
+    monkeypatch.setattr(harness.subprocess, "run", timeout_with_prose)
+    for model_id in ("codex:gpt-6-luna", "claude-haiku-5-5", "agy:gemini-4-neon-low"):
+        called.clear()
+        emitted.clear()
+        assert harness.ask("hi", model=model_id, fallbacks=["claude", "codex"], timeout=8) == ""
+        assert len(called) == 1 and emitted == []
+        assert harness.is_capped(called[0]) is None
+    assert harness.unavailable("agy") is None
+
+    # 3. Exhausted deadline on TimeoutExpired must NOT emit a phantom fallback event
+    emitted.clear()
+
+    def timeout_at_deadline(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 1, output=b"", stderr=b"Authentication required. Please visit the URL to log in:\n")
+
+    monkeypatch.setattr(harness.subprocess, "run", timeout_at_deadline)
+    past = time.monotonic() + 0.05
+    # Give remaining > 0 only on the pre-call check, then exhausted on _apply_ask_failure
+    calls_mono = iter([past - 1.0, past + 1.0, past + 1.0])
+    monkeypatch.setattr(harness.time, "monotonic", lambda: next(calls_mono, past + 1.0))
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8, deadline=past) == ""
+    assert emitted == []
+
+
+def test_agy_home_respects_custom_home_env(tmp_path, monkeypatch):
+    """agy_home(env) honors an overridden HOME when AGY_HOME is unset."""
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    child_home = tmp_path / "child-home"
+    tok_dir = child_home / ".gemini" / "antigravity-cli"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": "a", "refresh_token": "r"}}))
+    assert harness.agy_home({"HOME": str(child_home)}) == tok_dir
+    assert harness._agy_auth_unavailable({"HOME": str(child_home)}) is None
+    assert harness._agy_auth_unavailable({"HOME": str(tmp_path / "empty-home")}) == "auth"

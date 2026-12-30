@@ -940,7 +940,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(signed_in_agents, decide_env, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
@@ -1300,6 +1300,10 @@ def test_tool_free_decisions_and_quota_chain(decide_env, monkeypatch, primary, b
     """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses, with the production
     tool controls (no synthetic switch): each CLI checks the flags it gets and answers in its real output format."""
     home = decide_env.home
+    agy_home = home / "agy-home"
+    agy_home.mkdir()
+    (agy_home / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": "tok", "refresh_token": "ref"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_home))
     for name in (primary, backup):
         exe = home / name
         exe.write_text("""#!/usr/bin/env python3
@@ -1418,6 +1422,8 @@ else:
     for mode, capped in (("plain429", True), ("plainauth", False), ("mixed429", True)):
         harness.clear_limit(primary)
         harness.clear_limit(backup)
+        harness.clear_auth_failure(primary)
+        harness.clear_auth_failure(backup)
         calls = (home / "calls").read_text().splitlines()
         assert {r["provider"] for r in ask(mode, f"{mode} every writer").values()} == {"local"}, mode
         assert (home / "calls").read_text().splitlines() == [*calls, f"{mode} {primary}", f"{mode} {backup}"], mode

@@ -1538,15 +1538,21 @@ def _start_stderr_drain(p, stderr_buf, *, abort_on_auth=None):
             return
         total = 0
         aborted = False
+        tail = ""
         read = p.stderr.readline if abort_on_auth is not None else p.stderr.read
         try:
             while chunk := read(4096):
                 if total < 65536:
                     stderr_buf.append(chunk[:65536 - total])
                     total += len(chunk)
-                if abort_on_auth is not None and not aborted and harness.harness_limits.AGY_OAUTH_WAIT_RE.search("".join(stderr_buf)):
-                    aborted = True
-                    abort_on_auth()
+                if abort_on_auth is not None and not aborted:
+                    window = tail + chunk
+                    if m := harness.AGY_OAUTH_WAIT_RE.search(window):
+                        aborted = True
+                        if total >= 65536:
+                            stderr_buf.append(f"\n{m.group(0)}")
+                        abort_on_auth()
+                    tail = window[-256:]
         except (OSError, ValueError):
             pass
 
@@ -1597,6 +1603,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
     wp = _cc_warm.start_warm_turn(
         DIR, os.path.realpath(__file__), engine, cmd, text,
         sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"), emit_pid=True,
+        abort_stderr_pattern=harness.AGY_OAUTH_WAIT_RE.pattern if engine == "agy" else None,
     )
     if wp is None:
         return None
@@ -1640,6 +1647,10 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
                 return sid, "Stopped"
             if not (stderr_buf and stderr_buf[-1] in ("busy", "request_too_large")):
                 _cc_warm.reset(DIR)
+                if stderr_buf and harness.fallback_reason("".join(stderr_buf)):
+                    if wp.returncode is None:
+                        wp.returncode = 1
+                    return _finalize_run(wp, sid, state, engine, norm, defer_done, stderr_buf)
             return None  # warm child failed before output: fall back cleanly to cold Popen
         if wp.returncode is None:
             wp.returncode = 0 if state["done"] else 1
@@ -1672,8 +1683,9 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
             os.killpg(p.pid, signal.SIGTERM)
 
     def _abort_auth():
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(p.pid, signal.SIGKILL)  # distinct from SIGTERM (`chat.py stop`) so _finalize_run falls back
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(p.pid, signal.SIGKILL)  # distinct from SIGTERM (`chat.py stop`) so _finalize_run falls back
 
     err_thread = _start_stderr_drain(p, stderr_buf, abort_on_auth=_abort_auth if engine == "agy" else None)
 
@@ -2166,6 +2178,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("approval_login", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
+            TURN.pop("skip_reasons", None)
             pending_denials = TURN.pop("pending_denials", None)
             _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason,
                                     text=text)
@@ -2808,15 +2821,6 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     return result
 
 
-def _skip_reason_for(skips, keyed, model):
-    target = f"{keyed}:{model}" if model else keyed
-    for skip in skips:
-        who, sep, reason = skip.rstrip(")").rpartition(" (")
-        if sep and who == target:
-            return reason
-    return None
-
-
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
     if phone_origin.here() and primary_engine not in phone_origin.ENGINES:
@@ -2835,13 +2839,15 @@ def _chat_candidates(model, effort, compact):
     if phone_origin.here():
         chain = [c for c in chain if c[0] in phone_origin.ENGINES] or [("claude", None, effort)]
     ordered, skips = harness.headless_eligible(chain, record=True)
-    if not ordered:
+    if ordered:
+        TURN.pop("skip_reasons", None)
+    else:
         TURN["skip_reasons"] = skips
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
     proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
         to = subscriptions.split(ordered[0][0])[0]
-        why = _skip_reason_for(skips, first, chain[0][1]) or harness.is_capped(first, chain[0][1]) or "unavailable"
+        why = harness.skip_reason(skips, first, chain[0][1]) or harness.is_capped(first, chain[0][1]) or "unavailable"
         emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
@@ -2911,6 +2917,7 @@ def _run_chat_candidates(ordered, proactive, request):
                     t=time.monotonic())
         _require_reservation(request.reservation)
         started = time.time()
+        agy_sig = harness._agy_token_sig(TURN.get("run_env")) if engine == "agy" else None
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
                    "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
         result = _run_chat_attempt(engine, model, effort, session(engine), request, handoff)
@@ -2918,8 +2925,7 @@ def _run_chat_candidates(ordered, proactive, request):
             _tidy_image_attempt(result)
         if not result.err:
             harness.clear_limit(keyed, model, started=started)
-            if engine == "agy":
-                harness.clear_auth_failure(keyed, started=started)
+            harness.clear_auth_failure(keyed, started=started)
             return result
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
@@ -2930,8 +2936,10 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
-        elif why == "auth" and engine == "agy":
-            harness.note_auth_failure(keyed, env=TURN.get("run_env"))
+        elif why == "auth":
+            harness.note_auth_failure(keyed, env=TURN.get("run_env"), token_sig=agy_sig)
+            if engine == "agy":
+                ordered[idx + 1:] = [c for c in ordered[idx + 1:] if harness.canonical(subscriptions.split(c[0])[0]) != "agy"]
         if result.norm.images:
             _clean_image_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
@@ -3284,7 +3292,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         return _turn_failure(str(exc))
     if not ordered:
         skips = TURN.pop("skip_reasons", ())
-        if skips and not all(s.endswith(("(cooldown)", "(usage_cap)")) for s in skips):
+        if skips and not harness.all_quota_skips(skips):
             return _turn_failure(harness.none_ready(skips))
         return _turn_failure("All configured chat models are at their usage limits.")
     keyed, model, _ = ordered[0]

@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -193,15 +194,30 @@ class _WarmWorker:
                         s.close()
         self._clear_request()
 
-    def _drain_stderr(self, p: subprocess.Popen[str], buf: list[str]) -> None:
+    def _drain_stderr(
+        self, p: subprocess.Popen[str], buf: list[str], abort_re: re.Pattern[str] | None = None,
+    ) -> None:
         if not p.stderr:
             return
         total = 0
+        aborted = False
+        tail = ""
+        read = p.stderr.readline if abort_re is not None else p.stderr.read
         try:
-            while chunk := p.stderr.read(4096):
+            while chunk := read(4096):
                 if total < 16384:
                     buf.append(chunk[:16384 - total])
                     total += len(chunk)
+                if abort_re is not None and not aborted:
+                    window = tail + chunk
+                    if m := abort_re.search(window):
+                        aborted = True
+                        if total >= 16384:
+                            buf.append(f"\n{m.group(0)}")
+                        if p.poll() is None:
+                            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                                os.killpg(p.pid, signal.SIGKILL)
+                    tail = window[-256:]
         except (OSError, ValueError):
             pass
 
@@ -270,8 +286,12 @@ class _WarmWorker:
             )
         except OSError:
             return False
+        abort_re: re.Pattern[str] | None = None
+        if isinstance(raw_re := req.get("abort_stderr_re"), str) and raw_re:
+            with contextlib.suppress(re.error):
+                abort_re = re.compile(raw_re, re.I)
         buf: list[str] = []
-        t = threading.Thread(target=self._drain_stderr, args=(p, buf), daemon=True)
+        t = threading.Thread(target=self._drain_stderr, args=(p, buf, abort_re), daemon=True)
         t.start()
         self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = (
             p, key, engine, want_sid if isinstance(want_sid, str) else None, buf, t,
@@ -447,9 +467,18 @@ class _WarmWorker:
             self._write_request(str(req.get("request") or ""))
             if req.get("emit_pid"):
                 conn.sendall((json.dumps({"_warm_pid": p.pid}) + "\n").encode("utf-8"))
+        except OSError:
+            self.kill_child()
+            return
+        try:
             p.stdin.write(payload)
             p.stdin.flush()
         except OSError:
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+            if self.stderr_tail:
+                self._finish_eof(conn, p)
+                return
             self.kill_child()
             with contextlib.suppress(OSError):
                 conn.sendall(b'{"_warm_err":"stdin_closed"}\n')
@@ -660,6 +689,7 @@ def start_warm_turn(
     sid: str | None = None,
     env: dict[str, str] | None = None,
     emit_pid: bool = False,
+    abort_stderr_pattern: str | None = None,
 ) -> WarmStreamProc | None:
     """Submit a turn to the warm worker; returns None to fall back to cold Popen."""
     if engine not in WARM_ENGINES or not enabled():
@@ -682,6 +712,7 @@ def start_warm_turn(
         "payload": payload,
         "request": request_text,
         "emit_pid": emit_pid,
+        **({"abort_stderr_re": abort_stderr_pattern} if abort_stderr_pattern else {}),
     }
     try:
         s.settimeout(None)
