@@ -75,6 +75,12 @@ def test_plan_lint_steps_scopes_to_changed_file_categories(fast_repo: Path) -> N
     cd_step = next(s for s in py_steps if s.name == "check-diff")
     assert "--skip-mypy" in cd_step.cmd
 
+    # --files still runs mypy-fast (passing --files to mypy_ratchet.py) unless --no-mypy
+    explicit_steps = fast_check.plan_lint_steps(fast_repo, ["scripts/mod.py"], explicit_files=True)
+    mypy_step = next(s for s in explicit_steps if s.name == "mypy-fast")
+    assert "--files" in mypy_step.cmd and "scripts/mod.py" in mypy_step.cmd
+    assert "check-diff" not in [s.name for s in explicit_steps]
+
     # --no-mypy skips mypy-fast and passes --skip-mypy to check-diff
     no_mypy_steps = fast_check.plan_lint_steps(fast_repo, ["scripts/mod.py"], skip_mypy=True)
     assert "mypy-fast" not in [s.name for s in no_mypy_steps]
@@ -167,6 +173,17 @@ def test_fast_check_fails_fast_on_safety_violation_and_runs_js_when_html_changes
     assert fast_check.main(["--root", str(fast_repo), "--files", "app/stage.html"]) == 1
 
 
+def test_fast_check_real_delegated_scripts_smoke(capsys) -> None:
+    """Exercise fast_check's planned lint commands against the real repo scripts (not stubs)."""
+    assert fast_check.main(["--root", str(ROOT), "--lint-only", "--files", "scripts/fast_check.py", "--no-mypy"]) == 0
+    py_out = capsys.readouterr().out
+    assert "ok  ruff" in py_out and "ok  safety" in py_out
+
+    assert fast_check.main(["--root", str(ROOT), "--lint-only", "--files", "app/stage.html"]) == 0
+    html_out = capsys.readouterr().out
+    assert "ok  js-lint" in html_out and "ok  tokens" in html_out and "ok  icons" in html_out and "ok  safety" in html_out
+
+
 def test_makefile_fast_inner_loop_targets_and_base_forwarding(tmp_path: Path) -> None:
     repo = tmp_path / "mk"
     repo.mkdir()
@@ -192,6 +209,11 @@ def test_makefile_fast_inner_loop_targets_and_base_forwarding(tmp_path: Path) ->
 
     assert "PY scripts/fast_check.py --lint-only" in run_make("lint-fast")
     assert "PY scripts/fast_check.py --lint-only --base HEAD~1" in run_make("lint-fast", "BASE=HEAD~1")
+    # Valid git refs with shell metacharacters stay safely single-quoted and never execute commands
+    meta_out = run_make("test-py-affected", "BASE=topic;echo INJECTED")
+    assert "PY scripts/run_py_tests.py --affected --base topic;echo INJECTED" in meta_out
+    assert "\nINJECTED" not in meta_out
+    assert "PY scripts/fast_check.py --lint-only --base feat(1)" in run_make("lint-fast", "BASE=feat(1)")
     assert "PY scripts/run_py_tests.py --affected" in run_make("test-py-affected")
     assert "PY scripts/run_js_tests.py --affected" in run_make("test-js-affected")
     ta = run_make("test-affected", "BASE=HEAD~2")

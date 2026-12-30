@@ -117,6 +117,8 @@ def sample_repo(tmp_path: Path) -> Path:
     _write(repo, "tests/test_kokoro.py", "from pathlib import Path\ndef test_ok():\n    p = Path('app') / 'kokoro.py'\n    assert p\n")
     _write(repo, "tests/test_orphan_named.py", "def test_ok():\n    assert True\n")
     _write(repo, "tests/test_check_safety.py", "def test_ok():\n    assert True\n")
+    _write(repo, "tests/test_asks.py", "def test_ok():\n    assert True\n")
+    _write(repo, "tests/test_contracts.py", "def test_ok():\n    assert True\n")
     _write(repo, "tests/test_web_build.py", "def test_ok():\n    assert True\n")
     _write(repo, "tests/test_js_lint.py", "def test_ok():\n    assert True\n")
     _write(repo, "tests/test_tokens.py", "def test_ok():\n    assert True\n")
@@ -233,11 +235,9 @@ def test_lazy_dynamic_cyclic_helper_and_test_to_test_imports(sample_repo: Path) 
     sel_default = affected_tests.select_affected_tests(sample_repo, changed=["scripts/lazy_target.py"], use_cache=False)
     assert list(sel_default.tests) == ["tests/test_lazy_inside.py"]
 
-    # Opt-in include_lazy_scripts=True traverses script-level lazy imports too.
-    sel_lazy = affected_tests.select_affected_tests(
-        sample_repo, changed=["scripts/lazy_target.py"], use_cache=False, include_lazy_scripts=True
-    )
-    assert set(sel_lazy.tests) == {"tests/test_lazy.py", "tests/test_lazy_inside.py"}
+    # build_reverse_graph(include_lazy_scripts=True) sees script-level lazy imports (used by direct_importers).
+    rev_lazy, _, _, _ = affected_tests.build_reverse_graph(sample_repo, use_cache=False, include_lazy_scripts=True)
+    assert "scripts/lazy_user.py" in rev_lazy["scripts/lazy_target.py"]
 
     assert list(affected_tests.select_affected_tests(sample_repo, changed=["scripts/dyn_target.py"], use_cache=False).tests) == [
         "tests/test_dyn.py"
@@ -263,16 +263,20 @@ def test_deleted_module_syntax_error_named_counterpart_and_non_script_rules(samp
     _write(sample_repo, "scripts/lazy_target.py", "def broken(:\n")
     sel_syn = affected_tests.select_affected_tests(sample_repo, changed=["scripts/lazy_target.py"], use_cache=False)
     assert "tests/test_lazy_inside.py" in sel_syn.tests
+    _write(sample_repo, "scripts/lazy_target.py", "V = 1\n")
 
     sel_named = affected_tests.select_affected_tests(
         sample_repo, changed=["scripts/orphan_named.py"], tested_by={"orphan_named": ("test_orphan_named.py",)}, use_cache=False
     )
     assert sel_named.tests == {"tests/test_orphan_named.py": "named counterpart for scripts/orphan_named.py"}
 
-    # Non-script file rules
-    assert "tests/test_check_safety.py" in affected_tests.select_affected_tests(
-        sample_repo, changed=["app/stage.html"], use_cache=False
-    ).tests
+    # Non-script file rules (including per-page HTML contract suites)
+    assert {"tests/test_check_safety.py", "tests/test_js_lint.py"} <= set(
+        affected_tests.select_affected_tests(sample_repo, changed=["app/stage.html"], use_cache=False).tests
+    )
+    assert {"tests/test_asks.py", "tests/test_contracts.py", "tests/test_check_safety.py"} <= set(
+        affected_tests.select_affected_tests(sample_repo, changed=["app/dashboard.html"], use_cache=False).tests
+    )
     assert set(affected_tests.select_affected_tests(sample_repo, changed=["app/web/shared/dom.js"], use_cache=False).tests) == {
         "tests/test_js_lint.py",
         "tests/test_web_build.py",
@@ -285,10 +289,30 @@ def test_deleted_module_syntax_error_named_counterpart_and_non_script_rules(samp
         sample_repo, changed=["Makefile"], use_cache=False
     ).tests
 
+    # Unparseable unchanged file triggers fallback and is never cached as empty edges
+    _write(sample_repo, "scripts/d.py", "def broken(:\n")
+    sel_unparsed = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
+    assert sel_unparsed.fallback and "scripts/d.py" in sel_unparsed.fallback_reason
+    cpath = affected_tests._cache_path(sample_repo)
+    cached_files = affected_tests._load_cache(cpath)
+    assert "scripts/d.py" not in cached_files
+    with contextlib.suppress(OSError):
+        cpath.unlink()
+
     sel_doc = affected_tests.select_affected_tests(sample_repo, changed=["README.md"], use_cache=False)
     assert not sel_doc.fallback and sel_doc.tests == {}
     sel_empty = affected_tests.select_affected_tests(sample_repo, changed=[], use_cache=False)
     assert not sel_empty.fallback and sel_empty.tests == {}
+
+
+def test_real_repo_mapping_tables_reference_existing_suites() -> None:
+    real_tests = {p.name for p in (ROOT / "tests").glob("test_*.py")}
+    for key, suites in affected_tests.TESTED_BY.items():
+        for suite in suites:
+            assert suite in real_tests, f"TESTED_BY[{key!r}] names missing suite {suite}"
+    for pat, suites in affected_tests.PY_FILE_RULES:
+        for suite in suites:
+            assert suite in real_tests, f"PY_FILE_RULES[{pat!r}] names missing suite {suite}"
 
 
 def test_cli_subprocess_references_and_docstring_exclusion(sample_repo: Path) -> None:
@@ -353,6 +377,19 @@ def test_select_affected_js_tests_pages_shared_modules_helpers_and_fallback(samp
     sel_fb = affected_tests.select_affected_js_tests(sample_repo, changed=["scripts/run_js_tests.py"])
     assert sel_fb.fallback and "run_js_tests.py" in sel_fb.fallback_reason
 
+    # Helper that loads stage.html on behalf of a test file
+    _write(sample_repo, "tests/helpers/stage_loader.cjs", "module.exports = 'stage.html';\n")
+    _write(sample_repo, "tests/test_via_helper.cjs", "const s = require('./helpers/stage_loader.cjs');\n")
+    sel_via = affected_tests.select_affected_js_tests(sample_repo, changed=["app/stage.html"])
+    assert "tests/test_via_helper.cjs" in sel_via.tests
+    sel_sub_helper = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/helpers/stage_loader.cjs"])
+    assert sel_sub_helper.tests == {"tests/test_via_helper.cjs": "requires tests/helpers/stage_loader.cjs"}
+
+    # Deleting a required JS helper STILL selects every consumer suite
+    (sample_repo / "tests/js_sub_helper.cjs").unlink()
+    sel_del = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/js_sub_helper.cjs"])
+    assert sel_del.tests == {"tests/test_terminal.cjs": "requires tests/js_sub_helper.cjs"}
+
 
 # ---- fallback triggers & cache safety
 
@@ -371,7 +408,11 @@ def test_tests_dir_outside_root_falls_back_cleanly(sample_repo: Path, tmp_path: 
 
 
 def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> None:
+    import os
+    import time
+
     cpath = affected_tests._cache_path(sample_repo)
+    assert f"py{sys.version_info[0]}{sys.version_info[1]}" in cpath.name
     with contextlib.suppress(OSError):
         cpath.unlink()
     try:
@@ -384,9 +425,33 @@ def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> N
         sel3 = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
         assert "tests/test_orphan_named.py" in sel3.tests
 
+        # Malformed list element (unhashable dict) matching file mtime/size is reparsed instead of crashing
+        st = (sample_repo / "scripts/b.py").stat()
+        cpath.write_text(
+            json.dumps({"v": affected_tests.CACHE_VERSION, "files": {"scripts/b.py": [st.st_mtime_ns, st.st_size, [{}], [{}], []]}}),
+            encoding="utf-8",
+        )
+        sel_bad_elem = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
+        assert "tests/test_d.py" in sel_bad_elem.tests
+
+        # Corrupt JSON is ignored gracefully
         cpath.write_text("{not-valid-json", encoding="utf-8")
         sel4 = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
         assert "tests/test_orphan_named.py" in sel4.tests
+
+        # Symlink at cache path is refused
+        cpath.unlink()
+        decoy = sample_repo / "decoy.json"
+        decoy.write_text(json.dumps({"v": affected_tests.CACHE_VERSION, "files": {"x": []}}), encoding="utf-8")
+        cpath.symlink_to(decoy)
+        assert affected_tests._load_cache(cpath) == {}
+        cpath.unlink()
+
+        # Planted FIFO at cache path does not hang (O_NONBLOCK + S_ISREG check)
+        os.mkfifo(cpath)
+        t0 = time.monotonic()
+        assert affected_tests._load_cache(cpath) == {}
+        assert time.monotonic() - t0 < 2.0
     finally:
         with contextlib.suppress(OSError):
             cpath.unlink()
@@ -398,6 +463,11 @@ def test_affected_tests_cli_json_and_explain(sample_repo: Path, capsys) -> None:
     data = json.loads(capsys.readouterr().out)
     assert "tests/test_check_safety.py" in data["py"]["tests"]
     assert set(data["js"]["tests"]) == {"tests/test_stage.cjs", "tests/test_layout.cjs"}
+
+    # --kind filters JSON output as well as plain output
+    assert affected_tests.main(["--root", str(sample_repo), "--files", "app/stage.html", "--kind", "py", "--json"]) == 0
+    py_only = json.loads(capsys.readouterr().out)
+    assert "py" in py_only and "js" not in py_only
 
     rc2 = affected_tests.main(["--root", str(sample_repo), "--files", "app/stage.html", "--kind", "js", "--explain"])
     assert rc2 == 0
@@ -446,7 +516,13 @@ def test_run_py_tests_affected_files_list_and_execution(sample_repo: Path, monke
     with pytest.raises(SystemExit, match="2"):
         run_py_tests.main(["--changed", "--affected", "--tests-dir", tests_dir])
     with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--changed", "--base", "HEAD~1", "--tests-dir", tests_dir])
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--changed", "--list", "--tests-dir", tests_dir])
+    with pytest.raises(SystemExit, match="2"):
         run_py_tests.main(["--files", "scripts/a.py", "--tests-dir", tests_dir])
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--base", "main", "--tests-dir", tests_dir])
 
 
 def test_run_py_tests_affected_fallback_and_unqueued_lock(sample_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -459,10 +535,22 @@ def test_run_py_tests_affected_fallback_and_unqueued_lock(sample_repo: Path, tmp
     lock_file = tmp_path / "run.lock"
     monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(lock_file))
     monkeypatch.setenv("GREENLIGHT_TEST_LOCK_SLOTS", "1")
+    real_try = run_py_tests._try_acquire_any_slot
     with lock_file.open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         monkeypatch.setattr(run_py_tests, "_try_acquire_any_slot", lambda *_a, **_k: pytest.fail("queued"))
         assert run_py_tests.main(["--affected", "--jobs", "1", "--tests-dir", tests_dir]) == 0
+
+    # --affected --include-ui MUST retain host_test_lock (never bypass serialization for UI suites)
+    lock_attempts: list[int] = []
+
+    def spy_try(*a, **k):
+        lock_attempts.append(1)
+        return real_try(*a, **k)
+
+    monkeypatch.setattr(run_py_tests, "_try_acquire_any_slot", spy_try)
+    assert run_py_tests.main(["--affected", "--include-ui", "--files", "scripts/harnesses/codex.py", "--jobs", "1", "--tests-dir", tests_dir]) == 0
+    assert lock_attempts == [1]
 
     monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
     _write(sample_repo, "pyproject.toml", "[tool.mypy]\npython_version = '3.12'\n# edit\n")
@@ -540,9 +628,11 @@ def test_run_js_tests_affected_files_list_and_sharding(sample_repo: Path, tmp_pa
     assert "falling back to full page suite" in fb_cap.err
     assert "test_standalone.cjs|-" in log.read_text(encoding="utf-8")
 
-    # --files without --affected errors
+    # --files / --base without --affected errors
     with pytest.raises(SystemExit, match="2"):
         run_js_tests.main(["--files", "app/stage.html", "--tests-dir", tests_dir])
+    with pytest.raises(SystemExit, match="2"):
+        run_js_tests.main(["--base", "main", "--tests-dir", tests_dir])
 
 
 # ---- mypy_ratchet.py --changed & direct_importers
@@ -583,9 +673,19 @@ def test_mypy_ratchet_changed_checks_changed_and_direct_importers_and_falls_back
     rc, out, err = run_ratchet("--changed")
     assert rc == 1 and "scripts/caller.py" in err and "scripts/unrelated_broken.py" not in err
 
-    _write(repo, "scripts/caller.py", "import lib\ndef use() -> str:\n    return lib.val()\n")
+    _write(repo, "scripts/caller.py", "import lib\ndef use() -> str:\n    return lib.val()  # updated\n")
     rc, out, err = run_ratchet("--changed")
     assert rc == 0 and "mypy --changed passed (0 errors in 2 file(s))" in out
+
+    # Explicit --files mode checks target + direct importer without git diff
+    rc, out, err = run_ratchet("--changed", "--files", "scripts/lib.py")
+    assert rc == 0 and "mypy --changed passed (0 errors in 2 file(s))" in out
+
+    # --base or --files without --changed errors
+    with pytest.raises(SystemExit, match="2"):
+        mypy_ratchet.main(["--base", "main"], root=repo)
+    with pytest.raises(SystemExit, match="2"):
+        mypy_ratchet.main(["--files", "scripts/lib.py"], root=repo)
 
     _write(repo, "pyproject.toml", "[tool.mypy]\npython_version = '3.12'\ncheck_untyped_defs = true\n# bump\n")
     rc, out, err = run_ratchet("--changed")

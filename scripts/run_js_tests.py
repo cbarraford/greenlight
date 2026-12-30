@@ -51,24 +51,16 @@ def run(jobs_n, node, tests_dir, env=None, label="make test-js", selected=None):
 
 
 def _print_affected_js(sel: affected_tests.AffectedSelection, tests_dir: str) -> int:
-    if sel.fallback:
-        print(f"affected: fallback to full page suite ({sel.fallback_reason})")
-        suites = sorted(Path(tests_dir).glob("test_*.cjs"))
-        for p in suites:
-            print(f"{_rel(p)}  <- fallback (full suite)")
-        print(f"total: {len(suites)} page test file(s) (full suite)")
-        return 0
-    base_label = sel.base_ref or ("files" if sel.changed else "none")
-    print(f"affected: {len(sel.tests)} page test file(s) selected (base: {base_label}, changed: {len(sel.changed)} file(s))")
-    for rel, why in sel.tests.items():
-        print(f"{rel}  <- {why}")
+    all_suites = [_rel(p) for p in sorted(Path(tests_dir).glob("test_*.cjs"))]
+    for line in affected_tests.format_selection_lines(sel, all_suites, unit="page test file(s)", suite_label="full page suite"):
+        print(line)
     return 0
 
 
 def _resolve_js_selection(args, ap, engine: str):
     """Return `(selected_names_or_None, early_rc_or_None)`."""
-    if args.files and not args.affected:
-        ap.error("--files requires --affected")
+    if (args.files or args.base) and not args.affected:
+        ap.error("--base and --files require --affected")
     if args.affected:
         sel = affected_tests.select_affected_js_tests(
             ROOT, base=args.base, tests_dir=Path(args.tests_dir), changed=args.files
@@ -78,11 +70,10 @@ def _resolve_js_selection(args, ap, engine: str):
         if sel.fallback:
             print(f"note: --affected falling back to full page suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
             return None, None
-        base_label = sel.base_ref or ("files" if args.files else "none")
         if not sel.tests:
-            print(f"ok  0 affected page test file(s) on {engine} (base: {base_label}, changed: {len(sel.changed)} file(s))")
+            print(f"ok  0 affected page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
             return set(), 0
-        print(f"affected: running {len(sel.tests)} page test file(s) on {engine} (base: {base_label}, changed: {len(sel.changed)} file(s))", flush=True)
+        print(f"affected: running {len(sel.tests)} page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))", flush=True)
         return {Path(rel).name for rel in sel.tests}, None
     if args.list:
         suites = sorted(Path(args.tests_dir).glob("test_*.cjs"))

@@ -11,11 +11,12 @@ Single source of truth used by `scripts/run_py_tests.py --affected`, `scripts/ru
     (following top-level script-to-script imports by default so cycle-breaking lazy imports don't
     explode leaf edits to the whole suite, while honoring all imports inside `tests/`), conservative
     CLI subprocess script references in `tests/` (excluding docstrings), named counterparts (`TESTED_BY`),
-    and non-script file rules (`PY_FILE_RULES`). Falls back cleanly on shared runner/config edits or
-    git uncertainty, and exposes `direct_importers()` for incremental mypy.
-  - JavaScript: maps changed `tests/test_*.cjs`, local `require("./...")` helpers (`tests/js_harness.cjs`),
-    `app/*.html` pages, `app/vendor/*`, `brand/DESIGN.md`, `brand/icons/*`, and `web_build.BLOCKS`
-    shared modules (`app/web/shared/*`, `app/diff.js`) to the `.cjs` page suites that cover them.
+    and non-script file rules (`PY_FILE_RULES`). Falls back cleanly on shared runner/config edits,
+    unparseable unchanged files, or git uncertainty, and exposes `direct_importers()` for incremental mypy.
+  - JavaScript: maps changed `tests/test_*.cjs`, local `require("./...")` helpers (including deleted or
+    renamed helpers and helpers loading HTML pages), `app/*.html` pages, `app/vendor/*`, `brand/DESIGN.md`,
+    `brand/icons/*`, and `web_build.BLOCKS` shared modules (`app/web/shared/*`, `app/diff.js`) to the `.cjs`
+    page suites that cover them.
 """
 from __future__ import annotations
 
@@ -59,6 +60,12 @@ TEST_FALLBACK_FILES: frozenset[str] = frozenset({
     "tests/conftest.py",
 })
 
+# Shared JS runner files that invalidate selective JS page test runs.
+JS_FALLBACK_FILES: frozenset[str] = frozenset({
+    "scripts/run_js_tests.py",
+    "scripts/affected_tests.py",
+})
+
 # Shared mypy config / runner files that invalidate selective typechecks.
 MYPY_FALLBACK_FILES: frozenset[str] = frozenset({
     "pyproject.toml",
@@ -87,6 +94,9 @@ PY_FILE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("app/kokoro.py", ("test_kokoro.py",)),
     ("app/update.sh", ("test_app_update.py",)),
     ("app/build.sh", ("test_shell_scripts.py",)),
+    ("app/sdk.sh", ("test_shell_scripts.py", "test_make_typecheck.py")),
+    ("app/release.sh", ("test_shell_scripts.py", "test_release_tool.py")),
+    ("app/bundle.sh", ("test_release_tool.py",)),
     ("scripts/*.sh", ("test_shell_scripts.py",)),
     (".githooks/pre-commit", ("test_shell_scripts.py",)),
     (".githooks/pre-push", ("test_local_verify_gates.py",)),
@@ -98,8 +108,35 @@ PY_FILE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("contracts/telemetry.json", ("test_contracts.py", "test_contracts_gen.py", "test_diag.py")),
     ("brand/DESIGN.md", ("test_tokens.py", "test_check_safety.py")),
     ("brand/icons/*", ("test_icons.py",)),
-    ("brand/icons/*/*", ("test_icons.py",)),
-    ("app/*.html", ("test_check_safety.py",)),
+    (
+        "app/dashboard.html",
+        (
+            "test_asks.py",
+            "test_check_safety.py",
+            "test_contracts.py",
+            "test_js_lint.py",
+            "test_phone_loft.py",
+            "test_phone_runway.py",
+            "test_revive.py",
+            "test_security.py",
+            "test_tryout.py",
+            "test_usage.py",
+            "test_waiting_on_contract.py",
+        ),
+    ),
+    (
+        "app/terminal.html",
+        (
+            "test_check_safety.py",
+            "test_contracts.py",
+            "test_js_lint.py",
+            "test_security.py",
+            "test_tmux_scroll.py",
+            "test_usage.py",
+        ),
+    ),
+    ("app/stage.html", ("test_check_safety.py", "test_js_lint.py", "test_security.py")),
+    ("app/*.html", ("test_check_safety.py", "test_js_lint.py")),
     ("app/Sources/*.swift", ("test_check_safety.py",)),
     ("ios/*/*.swift", ("test_check_safety.py",)),
     ("app/web/shared/*", ("test_web_build.py", "test_js_lint.py")),
@@ -122,6 +159,17 @@ class AffectedSelection:
     fallback_reason: str
     base_ref: str | None
     changed: tuple[str, ...]
+
+    @property
+    def base_label(self) -> str:
+        return self.base_ref or ("files" if self.changed else "none")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "tests": self.tests,
+            "fallback": self.fallback,
+            "fallback_reason": self.fallback_reason,
+        }
 
 
 def is_ui_suite(name: str) -> bool:
@@ -212,6 +260,40 @@ def changed_files(root: Path = ROOT, base: str | None = None) -> tuple[list[str]
     return normalize_paths(raw, root_path), resolved, ""
 
 
+def _resolve_selection_inputs(
+    root: Path,
+    *,
+    base: str | None,
+    tests_dir: Path | None,
+    changed: list[str] | None,
+    fallback_files: frozenset[str],
+    fallback_label: str,
+) -> tuple[Path, Path, list[str], str | None, AffectedSelection | None]:
+    """Shared input validation, changed-file resolution, and trigger-based fallback check."""
+    r_res = Path(root).resolve()
+    tdir = (tests_dir or (r_res / "tests")).resolve()
+    if not tdir.is_relative_to(r_res):
+        early = AffectedSelection({}, True, f"tests directory {tdir} is outside repo root", None, ())
+        return r_res, tdir, [], None, early
+
+    if changed is None:
+        files, resolved_base, err = changed_files(r_res, base=base)
+        if files is None:
+            early = AffectedSelection({}, True, f"cannot determine git diff ({err})", resolved_base, ())
+            return r_res, tdir, [], resolved_base, early
+    else:
+        files = normalize_paths(changed, r_res)
+        resolved_base = base
+
+    triggers = [f for f in files if f in fallback_files]
+    if triggers:
+        early = AffectedSelection({}, True, f"{fallback_label}: {', '.join(triggers)}", resolved_base, tuple(files))
+        return r_res, tdir, files, resolved_base, early
+    if not files:
+        return r_res, tdir, [], resolved_base, AffectedSelection({}, False, "", resolved_base, ())
+    return r_res, tdir, files, resolved_base, None
+
+
 def _discover_py_files(root: Path, tests_dir: Path | None = None, include_tests: bool = True) -> list[str]:
     found: list[str] = []
     scripts_dir = root / "scripts"
@@ -265,18 +347,14 @@ def _extract_cli_tokens(text: str, out: set[str]) -> None:
         norm = s.lstrip("./")
         if norm and not norm.endswith("__init__.py"):
             out.add(norm)
-            base = norm.rsplit("/", 1)[-1]
-            if base != "__init__.py":
-                out.add(base)
+            out.add(norm.rsplit("/", 1)[-1])
         return
     for pattern in (_CMD_REL_PY_RE, _CMD_PYTHON_PY_RE):
         for match in pattern.finditer(s):
             tok = match.group(1).lstrip("./")
             if tok and not tok.endswith("__init__.py"):
                 out.add(tok)
-                base = tok.rsplit("/", 1)[-1]
-                if base != "__init__.py":
-                    out.add(base)
+                out.add(tok.rsplit("/", 1)[-1])
 
 
 def _extract_import_from(node: ast.ImportFrom, pkg: tuple[str, ...], imports: set[str]) -> None:
@@ -339,13 +417,13 @@ def _scan_cli_node(node: ast.AST, docs: set[int], cli_refs: set[str]) -> None:
         _extract_cli_tokens(node.value, cli_refs)
 
 
-def extract_file_refs(path: Path, rel: str) -> tuple[list[str], list[str], list[str]]:
-    """Return `(top_imports, all_imports, cli_py_candidates)` parsed from `path`'s AST."""
+def extract_file_refs(path: Path, rel: str) -> tuple[list[str], list[str], list[str]] | None:
+    """Return `(top_imports, all_imports, cli_py_candidates)` parsed from `path`'s AST, or None on parse/read failure."""
     try:
         src = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(src, filename=rel)
     except (OSError, SyntaxError, ValueError):
-        return [], [], []
+        return None
     pkg = _package_parts(rel)
     top_imports: set[str] = set()
     _collect_top_level_imports(tree.body, pkg, top_imports)
@@ -368,12 +446,14 @@ def extract_file_refs(path: Path, rel: str) -> tuple[list[str], list[str], list[
 
 def _cache_path(root: Path) -> Path:
     digest = hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"gl-py-graph-{os.getuid()}-{digest}.json"
+    pyver = f"py{sys.version_info[0]}{sys.version_info[1]}"
+    return Path(tempfile.gettempdir()) / f"gl-py-graph-{os.getuid()}-{pyver}-{digest}.json"
 
 
 def _load_cache(path: Path) -> dict[str, list[object]]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, flags)
     except OSError:
         return {}
     try:
@@ -406,6 +486,10 @@ def _save_cache(path: Path, entries: dict[str, list[object]]) -> None:
                 tmp_path.unlink()
 
 
+def _is_str_list(obj: object) -> bool:
+    return isinstance(obj, list) and all(isinstance(x, str) for x in obj)
+
+
 def _index_symbols(
     all_paths: Iterable[str],
     tests_prefix: str,
@@ -430,10 +514,11 @@ def _parse_files_cached(
     files: list[str],
     *,
     use_cache: bool,
-) -> dict[str, tuple[list[str], list[str], list[str]]]:
+) -> tuple[dict[str, tuple[list[str], list[str], list[str]]], list[str]]:
     cpath = _cache_path(root)
     cached = _load_cache(cpath) if use_cache else {}
     parsed: dict[str, tuple[list[str], list[str], list[str]]] = {}
+    unparsed: list[str] = []
     new_cache: dict[str, list[object]] = dict(cached)
     dirty = False
     for rel in files:
@@ -448,19 +533,23 @@ def _parse_files_cached(
             and len(entry) == 5
             and entry[0] == st.st_mtime_ns
             and entry[1] == st.st_size
-            and isinstance(entry[2], list)
-            and isinstance(entry[3], list)
-            and isinstance(entry[4], list)
+            and _is_str_list(entry[2])
+            and _is_str_list(entry[3])
+            and _is_str_list(entry[4])
         ):
-            parsed[rel] = (entry[2], entry[3], entry[4])
+            parsed[rel] = (entry[2], entry[3], entry[4])  # type: ignore[assignment]
             continue
-        top_imps, all_imps, clis = extract_file_refs(fpath, rel)
+        refs = extract_file_refs(fpath, rel)
+        if refs is None:
+            unparsed.append(rel)
+            continue
+        top_imps, all_imps, clis = refs
         parsed[rel] = (top_imps, all_imps, clis)
         new_cache[rel] = [st.st_mtime_ns, st.st_size, top_imps, all_imps, clis]
         dirty = True
     if use_cache and dirty:
         _save_cache(cpath, new_cache)
-    return parsed
+    return parsed, unparsed
 
 
 def build_reverse_graph(
@@ -471,8 +560,8 @@ def build_reverse_graph(
     extra_paths: Iterable[str] = (),
     use_cache: bool = True,
     include_lazy_scripts: bool = False,
-) -> tuple[dict[str, set[str]], dict[str, set[str]], list[str]]:
-    """Return `(rev_imports, rev_cli, discovered_files)` across scripts/, app/*.py, and tests/.
+) -> tuple[dict[str, set[str]], dict[str, set[str]], list[str], list[str]]:
+    """Return `(rev_imports, rev_cli, discovered_files, unparsed_files)` across scripts/, app/*.py, and tests/.
 
     Tests always use all imports (top-level + inside test functions). Scripts use top-level imports
     by default (`include_lazy_scripts=False`) so cycle-breaking lazy imports don't collapse leaf
@@ -484,7 +573,7 @@ def build_reverse_graph(
     files = _discover_py_files(r_res, tests_dir=tdir, include_tests=include_tests)
     symbol_paths = list(dict.fromkeys([*files, *(p for p in extra_paths if p.endswith(".py"))]))
     mod_to_paths, cli_to_paths = _index_symbols(symbol_paths, tests_prefix)
-    parsed = _parse_files_cached(r_res, files, use_cache=use_cache)
+    parsed, unparsed = _parse_files_cached(r_res, files, use_cache=use_cache)
 
     rev_imports: dict[str, set[str]] = defaultdict(set)
     rev_cli: dict[str, set[str]] = defaultdict(set)
@@ -500,7 +589,7 @@ def build_reverse_graph(
                 for target in cli_to_paths.get(cand, ()):
                     if target != rel:
                         rev_cli[target].add(rel)
-    return rev_imports, rev_cli, files
+    return rev_imports, rev_cli, files, unparsed
 
 
 def direct_importers(root: Path, changed_py: Iterable[str], *, use_cache: bool = True) -> set[str]:
@@ -508,7 +597,7 @@ def direct_importers(root: Path, changed_py: Iterable[str], *, use_cache: bool =
     changed_list = normalize_paths([p for p in changed_py if p.endswith(".py")], root)
     if not changed_list:
         return set()
-    rev_imports, _, _ = build_reverse_graph(
+    rev_imports, _, _, _ = build_reverse_graph(
         root,
         include_tests=False,
         extra_paths=changed_list,
@@ -603,33 +692,18 @@ def select_affected_tests(
     changed: list[str] | None = None,
     use_cache: bool = True,
     direct: bool = False,
-    include_lazy_scripts: bool = False,
 ) -> AffectedSelection:
     """Select Python test suites affected by git changes (or explicit `changed` paths), or signal fallback."""
-    r_res = Path(root).resolve()
-    tdir = (tests_dir or (r_res / "tests")).resolve()
-    if not tdir.is_relative_to(r_res):
-        return AffectedSelection({}, True, f"tests directory {tdir} is outside repo root", None, ())
-
-    if changed is None:
-        files, resolved_base, err = changed_files(r_res, base=base)
-        if files is None:
-            return AffectedSelection({}, True, f"cannot determine git diff ({err})", resolved_base, ())
-    else:
-        files = normalize_paths(changed, r_res)
-        resolved_base = base
-
-    triggers = [f for f in files if f in TEST_FALLBACK_FILES]
-    if triggers:
-        return AffectedSelection(
-            {},
-            True,
-            f"shared runner/config file changed: {', '.join(triggers)}",
-            resolved_base,
-            tuple(files),
-        )
-    if not files:
-        return AffectedSelection({}, False, "", resolved_base, ())
+    r_res, tdir, files, resolved_base, early = _resolve_selection_inputs(
+        root,
+        base=base,
+        tests_dir=tests_dir,
+        changed=changed,
+        fallback_files=TEST_FALLBACK_FILES,
+        fallback_label="shared runner/config file changed",
+    )
+    if early is not None:
+        return early
 
     existing_tests = {
         p.name: p.relative_to(r_res).as_posix()
@@ -639,14 +713,24 @@ def select_affected_tests(
     selected: dict[str, str] = {}
     py_changed = [f for f in files if f.endswith(".py")]
     if py_changed:
-        rev_imports, rev_cli, _ = build_reverse_graph(
+        rev_imports, rev_cli, _, unparsed = build_reverse_graph(
             r_res,
             tests_dir=tdir,
             include_tests=True,
             extra_paths=py_changed,
             use_cache=use_cache,
-            include_lazy_scripts=include_lazy_scripts,
         )
+        changed_set = set(py_changed)
+        unchanged_unparsed = [f for f in unparsed if f not in changed_set]
+        if unchanged_unparsed:
+            preview = ", ".join(unchanged_unparsed[:3])
+            return AffectedSelection(
+                {},
+                True,
+                f"unparseable unchanged file(s): {preview}",
+                resolved_base,
+                tuple(files),
+            )
         selected = _walk_affected(py_changed, set(existing_tests.values()), rev_imports, rev_cli, direct=direct)
         tb = TESTED_BY if tested_by is None else tested_by
         for rel, why in _named_counterparts(py_changed, existing_tests, tb).items():
@@ -668,13 +752,20 @@ def _web_shared_to_pages() -> dict[str, tuple[str, ...]]:
     return {k: tuple(v) for k, v in out.items()}
 
 
-def _resolve_js_requires(path: Path, root: Path, seen: set[Path] | None = None) -> set[str]:
-    """Recursively collect repo-relative paths of local `require("./...")` JS helpers."""
+def _rel_if_inside(path: Path, root_res: Path) -> str:
+    return path.relative_to(root_res).as_posix() if path.is_relative_to(root_res) else path.as_posix()
+
+
+def _resolve_js_requires(path: Path, root: Path, seen: set[Path] | None = None) -> tuple[set[str], list[Path]]:
+    """Recursively collect repo-relative paths of local `require("./...")` JS helpers (including missing/deleted ones)
+    and existing helper paths so page/asset references inside helpers are scanned too.
+    """
     visited = set() if seen is None else seen
     if path in visited or not path.is_file():
-        return set()
+        return set(), []
     visited.add(path)
     out: set[str] = set()
+    existing_helpers: list[Path] = []
     text = path.read_text(encoding="utf-8", errors="replace")
     root_res = root.resolve()
     for req in _REQUIRE_RE.findall(text):
@@ -682,13 +773,18 @@ def _resolve_js_requires(path: Path, root: Path, seen: set[Path] | None = None) 
             continue
         base_path = (path.parent / req).resolve()
         candidates = [base_path] if base_path.suffix else [base_path, base_path.with_suffix(".cjs"), base_path.with_suffix(".js")]
-        for cand in candidates:
-            if cand.is_file():
-                rel = cand.relative_to(root_res).as_posix() if cand.is_relative_to(root_res) else cand.as_posix()
-                out.add(rel)
-                out.update(_resolve_js_requires(cand, root_res, visited))
-                break
-    return out
+        matched = next((c for c in candidates if c.is_file()), None)
+        if matched is not None:
+            out.add(_rel_if_inside(matched, root_res))
+            existing_helpers.append(matched)
+            sub_rels, sub_paths = _resolve_js_requires(matched, root_res, visited)
+            out.update(sub_rels)
+            existing_helpers.extend(sub_paths)
+        else:
+            # Record missing/deleted candidate paths so deleting or renaming a required helper selects its consumers.
+            for cand in candidates:
+                out.add(_rel_if_inside(cand, root_res))
+    return out, existing_helpers
 
 
 def _add_web_asset_pages(
@@ -723,12 +819,12 @@ def _classify_js_inputs(
         p = Path(rel)
         if rel in available_by_rel:
             selected[rel] = "changed directly"
-        elif p.parent == Path("tests") and p.suffix in (".cjs", ".js", ".mjs"):
-            changed_helpers.add(rel)
         elif p.parent == Path("app") and p.suffix == ".html":
             changed_pages[p.name] = f"changed {rel}"
         elif rel in shared_map or rel.startswith(("app/web/", "app/vendor/")):
             _add_web_asset_pages(rel, p, shared_map, changed_pages, changed_assets)
+        elif p.suffix in (".cjs", ".js", ".mjs"):
+            changed_helpers.add(rel)
         elif layout_rel and (rel == "brand/DESIGN.md" or rel.startswith("brand/icons/")):
             selected.setdefault(layout_rel, f"changed {rel}")
     return selected, changed_pages, changed_assets, changed_helpers
@@ -745,15 +841,18 @@ def _match_js_suites(
     asset_set = set(changed_assets)
     for tf in all_tests:
         rel = tf.relative_to(r_res).as_posix()
-        text = tf.read_text(encoding="utf-8", errors="replace")
-        for html_stem in sorted(set(_HTML_REF_RE.findall(text))):
+        req_rels, helper_paths = _resolve_js_requires(tf, r_res)
+        texts = [tf.read_text(encoding="utf-8", errors="replace")]
+        texts.extend(hp.read_text(encoding="utf-8", errors="replace") for hp in helper_paths)
+        combined = "\n".join(texts)
+        for html_stem in sorted(set(_HTML_REF_RE.findall(combined))):
             page_name = f"{html_stem}.html"
             if page_name in changed_pages:
                 selected.setdefault(rel, f"loads app/{page_name} ({changed_pages[page_name]})")
-        for app_ref in sorted(set(_APP_REF_RE.findall(text)) & asset_set):
+        for app_ref in sorted(set(_APP_REF_RE.findall(combined)) & asset_set):
             selected.setdefault(rel, f"references {app_ref}")
         if changed_helpers:
-            for req_rel in sorted(_resolve_js_requires(tf, r_res) & changed_helpers):
+            for req_rel in sorted(req_rels & changed_helpers):
                 selected.setdefault(rel, f"requires {req_rel}")
 
 
@@ -765,24 +864,16 @@ def select_affected_js_tests(
     changed: list[str] | None = None,
 ) -> AffectedSelection:
     """Select JavaScript page test suites (`tests/test_*.cjs`) affected by changes."""
-    r_res = Path(root).resolve()
-    tdir = (tests_dir or (r_res / "tests")).resolve()
-    if not tdir.is_relative_to(r_res):
-        return AffectedSelection({}, True, f"tests directory {tdir} is outside repo root", None, ())
-
-    if changed is None:
-        files, resolved_base, err = changed_files(r_res, base=base)
-        if files is None:
-            return AffectedSelection({}, True, f"cannot determine git diff ({err})", resolved_base, ())
-    else:
-        files = normalize_paths(changed, r_res)
-        resolved_base = base
-
-    triggers = [f for f in files if f in ("scripts/run_js_tests.py", "scripts/affected_tests.py")]
-    if triggers:
-        return AffectedSelection({}, True, f"shared JS runner changed: {', '.join(triggers)}", resolved_base, tuple(files))
-    if not files:
-        return AffectedSelection({}, False, "", resolved_base, ())
+    r_res, tdir, files, resolved_base, early = _resolve_selection_inputs(
+        root,
+        base=base,
+        tests_dir=tests_dir,
+        changed=changed,
+        fallback_files=JS_FALLBACK_FILES,
+        fallback_label="shared JS runner changed",
+    )
+    if early is not None:
+        return early
 
     all_tests = sorted(tdir.glob("test_*.cjs")) if tdir.is_dir() else []
     available_by_rel = {p.relative_to(r_res).as_posix(): p.name for p in all_tests}
@@ -794,6 +885,24 @@ def select_affected_js_tests(
     return AffectedSelection(dict(sorted(selected.items())), False, "", resolved_base, tuple(files))
 
 
+def format_selection_lines(
+    sel: AffectedSelection,
+    all_suites: list[str],
+    *,
+    unit: str = "suite(s)",
+    suite_label: str = "full suite",
+) -> list[str]:
+    """Shared dry-run formatter for `run_py_tests.py --list` and `run_js_tests.py --list`."""
+    if sel.fallback:
+        lines = [f"affected: fallback to {suite_label} ({sel.fallback_reason})"]
+        lines.extend(f"{rel}  <- fallback ({suite_label})" for rel in all_suites)
+        lines.append(f"total: {len(all_suites)} {unit} ({suite_label})")
+        return lines
+    lines = [f"affected: {len(sel.tests)} {unit} selected (base: {sel.base_label}, changed: {len(sel.changed)} file(s))"]
+    lines.extend(f"{rel}  <- {why}" for rel, why in sel.tests.items())
+    return lines
+
+
 def plan(
     root: Path = ROOT,
     *,
@@ -801,28 +910,21 @@ def plan(
     files: list[str] | None = None,
     direct: bool = False,
     include_ui: bool = False,
-    py_tests_dir: Path | None = None,
-    js_tests_dir: Path | None = None,
+    kind: str = "all",
 ) -> dict[str, Any]:
     """Compute unified affected Python and JS test selections for CLI/tooling consumers."""
-    py_sel = select_affected_tests(
-        root, base=base, tests_dir=py_tests_dir, include_ui=include_ui, changed=files, direct=direct
-    )
-    js_sel = select_affected_js_tests(root, base=base, tests_dir=js_tests_dir, changed=files)
-    return {
-        "base_ref": py_sel.base_ref or js_sel.base_ref,
-        "changed": list(py_sel.changed or js_sel.changed),
-        "py": {
-            "tests": py_sel.tests,
-            "fallback": py_sel.fallback,
-            "fallback_reason": py_sel.fallback_reason,
-        },
-        "js": {
-            "tests": js_sel.tests,
-            "fallback": js_sel.fallback,
-            "fallback_reason": js_sel.fallback_reason,
-        },
+    py_sel = select_affected_tests(root, base=base, include_ui=include_ui, changed=files, direct=direct) if kind in ("all", "py") else None
+    js_sel = select_affected_js_tests(root, base=base, changed=files) if kind in ("all", "js") else None
+    first = py_sel or js_sel
+    out: dict[str, Any] = {
+        "base_ref": first.base_ref if first else None,
+        "changed": list(first.changed) if first else [],
     }
+    if py_sel is not None:
+        out["py"] = py_sel.as_dict()
+    if js_sel is not None:
+        out["js"] = js_sel.as_dict()
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -838,10 +940,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     with diag.span("affected_tests", op=args.kind) as sp:
-        res = plan(Path(args.root), base=args.base, files=args.files, direct=args.direct, include_ui=args.include_ui)
+        res = plan(Path(args.root), base=args.base, files=args.files, direct=args.direct, include_ui=args.include_ui, kind=args.kind)
         sp["changed_n"] = len(res["changed"])
-        sp["py_n"] = len(res["py"]["tests"])
-        sp["js_n"] = len(res["js"]["tests"])
+        sp["py_n"] = len(res.get("py", {}).get("tests", ()))
+        sp["js_n"] = len(res.get("js", {}).get("tests", ()))
 
     if args.as_json:
         print(json.dumps(res, indent=2))

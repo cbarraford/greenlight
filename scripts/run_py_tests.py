@@ -627,18 +627,15 @@ def _emit_coverage(xml_path, env, json_path=None, fail_under=None, min_file=None
     return errs
 
 
+AFFECTED_UNQUEUED_MAX = 25  # small inner-loop slices skip host_test_lock; UI and large hub slices serialize
+
+
 def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
-    if selection.fallback:
-        print(f"affected: fallback to full suite ({selection.fallback_reason})")
-        suites = [p for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
-        for p in suites:
-            print(f"{_rel(p)}  <- fallback (full suite)")
-        print(f"total: {len(suites)} suite(s) (full suite)")
-        return 0
-    base_label = selection.base_ref or ("files" if selection.changed else "none")
-    print(f"affected: {len(selection.tests)} suite(s) selected (base: {base_label}, changed: {len(selection.changed)} file(s))")
-    for rel, why in selection.tests.items():
-        print(f"{rel}  <- {why}")
+    import affected_tests  # noqa: PLC0415
+
+    all_suites = [_rel(p) for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
+    for line in affected_tests.format_selection_lines(selection, all_suites):
+        print(line)
     return 0
 
 
@@ -654,28 +651,30 @@ def _print_suite_list(tests_dir: str, include_ui: bool, selected: set[str] | Non
     return 0
 
 
-def _resolve_run_mode(args, ap):
-    """Return `(files, selected, unqueued_mode, dry_run_rc)` for `--changed`, `--affected`, or full run."""
-    want_affected = args.affected or args.list_affected
+def _validate_run_args(args, ap) -> bool:
+    """Validate CLI mode flags; return True when running in affected/list-affected mode."""
+    want_affected = bool(args.affected or args.list_affected)
     if args.changed and want_affected:
         ap.error("--changed cannot be combined with --affected or --list-affected")
     if args.changed and args.include_ui:
         ap.error("--changed never runs the UI suites: it doesn't queue for the host")
-    if (args.files or args.direct) and not want_affected:
-        ap.error("--files and --direct require --affected or --list-affected")
+    if args.changed and (args.base or args.list):
+        ap.error("--changed cannot be combined with --base or --list")
+    if (args.files or args.direct or args.base) and not want_affected:
+        ap.error("--base, --files, and --direct require --affected or --list-affected")
+    return want_affected
+
+
+def _resolve_run_mode(args, ap):
+    """Return `(files, selected, unqueued_mode, dry_run_rc)` for `--changed`, `--affected`, or full run."""
+    want_affected = _validate_run_args(args, ap)
     if args.changed:
         import local_gates  # noqa: PLC0415
-        files = local_gates.touched(ROOT, args.base or os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
+        files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
         if files is None:
             ap.error("cannot determine changed files")
-        selected = _focused_tests(files)
-        if args.list:
-            return files, selected, "focused", _print_suite_list(args.tests_dir, args.include_ui, selected)
-        return files, selected, "focused", None
+        return files, _focused_tests(files), "focused", None
     if want_affected:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
         import affected_tests  # noqa: PLC0415
         sel = affected_tests.select_affected_tests(
             ROOT,
@@ -690,12 +689,12 @@ def _resolve_run_mode(args, ap):
         if sel.fallback:
             print(f"note: --affected falling back to full suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
             return [], None, None, None
-        base_label = sel.base_ref or ("files" if args.files else "none")
         if not sel.tests:
-            print(f"ok  0 affected Python test suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))")
+            print(f"ok  0 affected Python test suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
             return [], set(), "affected", 0
-        print(f"affected: running {len(sel.tests)} suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))", flush=True)
-        return [], {Path(rel).name for rel in sel.tests}, "affected", None
+        print(f"affected: running {len(sel.tests)} suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))", flush=True)
+        unqueued = None if (args.include_ui or len(sel.tests) > AFFECTED_UNQUEUED_MAX) else "affected"
+        return [], {Path(rel).name for rel in sel.tests}, unqueued, None
     if args.list:
         return [], None, None, _print_suite_list(args.tests_dir, args.include_ui, None)
     return [], None, None, None
@@ -707,7 +706,7 @@ def main(argv=None):
     ap.add_argument("--affected", action="store_true", help="Only suites affected by git changes via AST reverse-import graph (falls back to full suite on config/runner/git uncertainty)")
     ap.add_argument("--list", action="store_true", help="Dry-run: print selected suites (and reasons with --affected) without running them")
     ap.add_argument("--list-affected", action="store_true", help="Dry-run: print suites selected by --affected and why, without running them")
-    ap.add_argument("--base", default=None, help="Base git ref for --affected / --changed (default: origin/main or main)")
+    ap.add_argument("--base", default=None, help="Base git ref for --affected / --list-affected (default: origin/main or main)")
     ap.add_argument("--files", nargs="+", default=None, help="Explicit changed paths for --affected (skips git diff)")
     ap.add_argument("--direct", action="store_true", help="With --affected, only direct importers and named counterparts (no transitive script hops)")
     ap.add_argument("-x", "--failfast", action="store_true", help="Stop each pytest worker on its first failure")

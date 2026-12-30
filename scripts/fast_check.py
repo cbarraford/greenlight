@@ -29,12 +29,20 @@ if str(HERE) not in sys.path:
 import affected_tests  # noqa: E402
 import check_safety  # noqa: E402
 import diag  # noqa: E402
+import web_build  # noqa: E402
 
 ROOT = HERE.parent
 
-_WEB_BUILD_TRIGGERS = ("app/web/*", "app/web/*/*", "app/diff.js", "app/dashboard.html", "app/terminal.html", "scripts/web_build.py")
+_WEB_BUILD_TRIGGERS: tuple[str, ...] = tuple(
+    dict.fromkeys([
+        "app/web/*",
+        "scripts/web_build.py",
+        *(spec.source for spec in web_build.BLOCKS),
+        *(page for spec in web_build.BLOCKS for page in spec.pages),
+    ])
+)
 _TOKEN_TRIGGERS = ("brand/DESIGN.md", "scripts/tokens.py", "app/*.html", "app/Sources/Tokens.swift")
-_ICON_TRIGGERS = ("brand/icons/*", "brand/icons/*/*", "scripts/icons.py", "app/*.html", "app/Sources/Icons.swift")
+_ICON_TRIGGERS = ("brand/icons/*", "scripts/icons.py", "app/*.html", "app/Sources/Icons.swift")
 _CONTRACT_TRIGGERS = (
     "contracts/*",
     "scripts/contracts.py",
@@ -102,7 +110,7 @@ def _plan_python_steps(
         or f in affected_tests.MYPY_FALLBACK_FILES
         for f in files
     )
-    run_mypy_fast = not skip_mypy and not explicit_files and has_mypy_input
+    run_mypy_fast = not skip_mypy and has_mypy_input
     if not explicit_files and (py_targets or any(_is_shell_target(f) for f in files)):
         cmd = [sys.executable, str(root / "scripts/check_diff_quality.py"), "--path", str(root)]
         if base:
@@ -112,7 +120,9 @@ def _plan_python_steps(
         steps.append(CheckStep("check-diff", tuple(cmd)))
     if run_mypy_fast:
         cmd = [sys.executable, str(root / "scripts/mypy_ratchet.py"), "--changed"]
-        if base:
+        if explicit_files:
+            cmd.extend(["--files", *files])
+        elif base:
             cmd.extend(["--base", base])
         steps.append(CheckStep("mypy-fast", tuple(cmd)))
 
@@ -134,13 +144,7 @@ def _plan_safety_step(root: Path, files: list[str], steps: list[CheckStep]) -> N
         steps.append(CheckStep("safety", safety_kinds=tuple(kinds)))
 
 
-def _plan_web_and_codegen_steps(
-    root: Path,
-    files: list[str],
-    *,
-    explicit_files: bool,
-    steps: list[CheckStep],
-) -> None:
+def _plan_web_and_codegen_steps(root: Path, files: list[str], steps: list[CheckStep]) -> None:
     js_targets = _existing(root, [f for f in files if _is_js_lint_target(f)])
     if "scripts/js_lint.py" in files:
         steps.append(CheckStep("js-lint", (sys.executable, str(root / "scripts/js_lint.py"), "--root", str(root))))
@@ -175,7 +179,7 @@ def plan_lint_steps(
     steps: list[CheckStep] = []
     _plan_python_steps(root, files, base=base, explicit_files=explicit_files, skip_mypy=skip_mypy, steps=steps)
     _plan_safety_step(root, files, steps)
-    _plan_web_and_codegen_steps(root, files, explicit_files=explicit_files, steps=steps)
+    _plan_web_and_codegen_steps(root, files, steps)
     return steps
 
 
@@ -225,12 +229,19 @@ def run_lint_steps(steps: list[CheckStep], root: Path, *, max_workers: int = 4) 
     return [results[i] for i in range(len(steps))]
 
 
-def _test_cmd(root: Path, script_name: str, args: argparse.Namespace, *, is_py: bool) -> list[str]:
+def _test_cmd(
+    root: Path,
+    script_name: str,
+    args: argparse.Namespace,
+    files: list[str],
+    *,
+    is_py: bool,
+) -> list[str]:
     cmd = [sys.executable, str(root / "scripts" / script_name), "--affected"]
-    if args.base:
+    if files:
+        cmd.extend(["--files", *files])
+    elif args.base:
         cmd.extend(["--base", args.base])
-    if args.files:
-        cmd.extend(["--files", *args.files])
     if args.jobs is not None:
         cmd.extend(["--jobs", str(args.jobs)])
     if is_py:
@@ -254,12 +265,8 @@ def _serialize_plan(
         "lint_steps": [
             {"name": s.name, "cmd": list(s.cmd), "safety_kinds": list(s.safety_kinds)} for s in steps
         ],
-        "py_tests": None
-        if py_sel is None
-        else {"tests": py_sel.tests, "fallback": py_sel.fallback, "fallback_reason": py_sel.fallback_reason},
-        "js_tests": None
-        if js_sel is None
-        else {"tests": js_sel.tests, "fallback": js_sel.fallback, "fallback_reason": js_sel.fallback_reason},
+        "py_tests": None if py_sel is None else py_sel.as_dict(),
+        "js_tests": None if js_sel is None else js_sel.as_dict(),
     }
 
 
@@ -287,12 +294,13 @@ def _print_dry_run(payload: dict[str, Any], as_json: bool) -> int:
 def _run_test_phase(
     root: Path,
     args: argparse.Namespace,
+    files: list[str],
     py_sel: affected_tests.AffectedSelection,
     js_sel: affected_tests.AffectedSelection | None,
 ) -> int:
     if py_sel.fallback or py_sel.tests:
         t_py = time.monotonic()
-        rc = subprocess.run(_test_cmd(root, "run_py_tests.py", args, is_py=True), cwd=root, check=False).returncode
+        rc = subprocess.run(_test_cmd(root, "run_py_tests.py", args, files, is_py=True), cwd=root, check=False).returncode
         if rc != 0:
             return rc
         print(f"ok  test-py-affected ({time.monotonic() - t_py:.1f}s)", flush=True)
@@ -302,7 +310,7 @@ def _run_test_phase(
         return 0
     if js_sel.fallback or js_sel.tests:
         t_js = time.monotonic()
-        rc = subprocess.run(_test_cmd(root, "run_js_tests.py", args, is_py=False), cwd=root, check=False).returncode
+        rc = subprocess.run(_test_cmd(root, "run_js_tests.py", args, files, is_py=False), cwd=root, check=False).returncode
         if rc != 0:
             return rc
         print(f"ok  test-js-affected ({time.monotonic() - t_js:.1f}s)", flush=True)
@@ -342,12 +350,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAST CHECK FAIL: cannot determine changed files ({err})", file=sys.stderr)
         return 2
 
-    steps = plan_lint_steps(root, files, base=args.base, explicit_files=explicit, skip_mypy=args.no_mypy)
+    steps = plan_lint_steps(root, files, base=base_ref, explicit_files=explicit, skip_mypy=args.no_mypy)
     py_sel = None if args.lint_only else affected_tests.select_affected_tests(
-        root, base=args.base, changed=files if explicit else None, direct=args.direct
+        root, base=base_ref, changed=files, direct=args.direct
     )
     js_sel = None if (args.lint_only or args.no_js) else affected_tests.select_affected_js_tests(
-        root, base=args.base, changed=files if explicit else None
+        root, base=base_ref, changed=files
     )
     if args.dry_run or args.as_json:
         return _print_dry_run(_serialize_plan(base_ref, files, steps, py_sel, js_sel), args.as_json)
@@ -369,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ok  {name} ({secs:.1f}s)", flush=True)
         if failed:
             return 1
-        if py_sel is not None and (test_rc := _run_test_phase(root, args, py_sel, js_sel)) != 0:
+        if py_sel is not None and (test_rc := _run_test_phase(root, args, files, py_sel, js_sel)) != 0:
             return test_rc
     print(f"ok  fast-check passed in {time.monotonic() - t_all:.1f}s")
     return 0

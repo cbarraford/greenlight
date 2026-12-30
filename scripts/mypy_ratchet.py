@@ -46,15 +46,22 @@ def _is_mypy_target(rel: str) -> bool:
     return rel.endswith(".py") and (rel.startswith("scripts/") or rel == "app/kokoro.py")
 
 
-def select_changed_targets(root: Path, base: str | None = None) -> tuple[tuple[str, ...], str | None]:
+def select_changed_targets(
+    root: Path,
+    base: str | None = None,
+    files: list[str] | None = None,
+) -> tuple[tuple[str, ...], str | None]:
     """Return `(targets, fallback_note)` for `--changed` incremental mypy."""
-    files, _, err = affected_tests.changed_files(root, base=base)
     if files is None:
-        return TARGETS, f"cannot determine changed files ({err}); falling back to full mypy check"
-    triggers = [f for f in files if f in affected_tests.MYPY_FALLBACK_FILES]
+        resolved_files, _, err = affected_tests.changed_files(root, base=base)
+        if resolved_files is None:
+            return TARGETS, f"cannot determine changed files ({err}); falling back to full mypy check"
+    else:
+        resolved_files = affected_tests.normalize_paths(files, root)
+    triggers = [f for f in resolved_files if f in affected_tests.MYPY_FALLBACK_FILES]
     if triggers:
         return TARGETS, f"shared mypy config/runner changed ({', '.join(triggers)}); falling back to full mypy check"
-    changed_py = [f for f in files if _is_mypy_target(f)]
+    changed_py = [f for f in resolved_files if _is_mypy_target(f)]
     if not changed_py:
         return (), None
     importers = affected_tests.direct_importers(root, changed_py)
@@ -72,12 +79,16 @@ def main(argv=None, root=ROOT):
         help="Check only changed Python targets and their direct importers (falls back to full check on config/git uncertainty)",
     )
     ap.add_argument("--base", default=None, help="Base git ref for --changed (default: origin/main or main)")
+    ap.add_argument("--files", nargs="+", default=None, help="Explicit changed paths for --changed (skips git diff)")
     args = ap.parse_args([] if argv is None else argv)
+
+    if (args.base or args.files) and not args.changed:
+        ap.error("--base and --files require --changed")
 
     targets: tuple[str, ...] = TARGETS
     incremental = False
     if args.changed:
-        targets, note = select_changed_targets(Path(root), base=args.base)
+        targets, note = select_changed_targets(Path(root), base=args.base, files=args.files)
         if note:
             print(f"note: {note}", file=sys.stderr)
         if not targets:
