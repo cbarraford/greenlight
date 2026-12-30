@@ -424,7 +424,9 @@ def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
 
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
-    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
+    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt;
+    dash-prefixed prompts attach with =form to avoid option parsing while other prompts stay separate so yargs preserves outer quotes,
+    and agy gets a leading space because its post-parse guard rejects any dash-prefixed value matching a flag name even with =).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
@@ -432,9 +434,12 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
     base = [binary(name), *flags]
     if not prompt:
         return base
-    flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
+    flag = {"opencode": ("--prompt", "--prompt"), "gemini": ("-i", "--prompt-interactive"), "agy": ("-i", "--prompt-interactive")}.get(name)
     if flag:
-        return [*base, *flag, prompt]
+        plain_flag, eq_flag = flag
+        if prompt.startswith("-"):
+            return [*base, f"{eq_flag}={' ' if name == 'agy' else ''}{prompt}"]
+        return [*base, plain_flag, prompt]
     return [*base, "--", prompt]
 
 
@@ -666,9 +671,10 @@ def clear_auth_failure(keyed: str, *, started: float | None = None) -> None:
 LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
-def unavailable(name: str, sub: str = "default") -> str | None:
+def unavailable(name: str, sub: str = "default", *, headless: bool = False) -> str | None:
     """Local preflight, independent of model quota. Never start a paid turn to probe login.
-    `sub`: a configured subscription, checked in its own credential directory."""
+    `sub`: a configured subscription, checked in its own credential directory.
+    `headless`: True for `codex exec`, which accepts `CODEX_API_KEY` (interactive Codex TUI ignores it)."""
     name = canonical(name)
     if name not in H or not installed(name):
         return "missing"
@@ -679,7 +685,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     if name == "claude":
         if not (claude_enterprise_auth() or _probe_login(name, env)):
             return "auth"
-    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+    elif name == "codex" and not (headless and os.environ.get("CODEX_API_KEY", "").strip()):
         # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
         home = (os.environ if env is None else env).get("CODEX_HOME")
         auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")
@@ -977,13 +983,15 @@ def order_by_availability(
 
 def eligible(
     chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
-    check: Callable[[str], str | None] | None = None,
+    headless: bool = False, check: Callable[[str], str | None] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Filter a launch plan without losing model pins or probing a harness twice.
     `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
     `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    probe = check if check is not None else (_local_check if local else None)
+    probe: Callable[[str], str | None] | None = (
+        check if check is not None else ((lambda h: _local_check(h, headless=headless)) if local else None)
+    )
     checks = {h: probe(h) if probe is not None else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
@@ -998,20 +1006,22 @@ def eligible(
     return launch, reasons
 
 
-def _local_check(keyed: str) -> str | None:
+def _local_check(keyed: str, *, headless: bool = False) -> str | None:
     """unavailable() for a plain harness name or a `harness#subscription` key."""
     name, sub = subscriptions.split(keyed)
+    if headless:
+        return unavailable(name, headless=True) if sub == "default" else unavailable(name, sub, headless=True)
     return unavailable(name) if sub == "default" else unavailable(name, sub)
 
 
 def subscription_eligible(
-    chain: Sequence[Candidate], *, record: bool = False, local: bool = True,
+    chain: Sequence[Candidate], *, record: bool = False, local: bool = True, headless: bool = False,
     check: Callable[[str], str | None] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """eligible() over each provider's subscriptions, in order, before the next routed provider."""
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
-    return eligible(expanded, record=record, local=local, check=check)
+    return eligible(expanded, record=record, local=local, headless=headless, check=check)
 
 
 def skip_reason(skips: Sequence[str], keyed: str, model: str | None = None) -> str | None:
