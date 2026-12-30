@@ -580,12 +580,20 @@ def check_state_machine[S: StateMachine](
     trials: int = 20,
     max_steps: int = 16,
     max_shrink_steps: int = 250,
+    explicit: Sequence[Sequence[Step]] = (),
 ) -> StateMachineReport:
-    """Run seeded random traces over a finite-state machine, shrinking any failure."""
+    """Run every `explicit` trace, then `trials` seeded random ones, shrinking any failure."""
     rng = random.Random(seed)
     rule_map = {r.name: r for r in rules}
-    for trial in range(trials):
-        trace, err = _run_random_trial(machine_factory, rules, rng, max_steps)
+    total = len(explicit) + max(0, trials)
+    for trial in range(total):
+        if trial < len(explicit):
+            trace = tuple(explicit[trial])
+            valid, err = _run_sequence(machine_factory, rule_map, trace)
+            if not valid:
+                raise ValueError(f"explicit trace {trial} for {name!r} is invalid (guard violated or unknown rule)")
+        else:
+            trace, err = _run_random_trial(machine_factory, rules, rng, max_steps)
         if err is not None:
             minimal, min_err, shrink_steps = _shrink_sequence(
                 trace, err, machine_factory, rule_map, max_shrink_steps,
@@ -607,4 +615,4 @@ def check_state_machine[S: StateMachine](
                     replay_token=token,
                 ),
             )
-    return StateMachineReport(name=name, seed=seed, trials_run=trials, passed=True)
+    return StateMachineReport(name=name, seed=seed, trials_run=total, passed=True)

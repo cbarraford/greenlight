@@ -171,6 +171,24 @@ def test_propcheck_state_machine_shrinks_failing_action_sequence() -> None:
     bad_guard = pc.replay_state_machine(_ToyMachine, rules, [pc.Step("disarm", None)])
     assert bad_guard is not None and "invalid trace" in bad_guard
 
+    # Explicit traces run before random ones on every seed, shrink on failure, and reject invalid guards
+    explicit_ok = pc.check_state_machine(
+        "toy_fsm_ok", _ToyMachine, rules, seed=0, trials=0, explicit=[(pc.Step("arm", None), pc.Step("disarm", None))],
+    )
+    assert explicit_ok.passed and explicit_ok.trials_run == 1
+    explicit_fail = pc.check_state_machine(
+        "toy_fsm_fail",
+        _ToyMachine,
+        rules,
+        seed=0,
+        trials=0,
+        explicit=[(pc.Step("noop", 3), pc.Step("arm", None), pc.Step("trigger", 12))],
+    )
+    assert not explicit_fail.passed and explicit_fail.failure is not None
+    assert explicit_fail.failure.minimal_steps == (pc.Step("arm", None), pc.Step("trigger", 5))
+    with pytest.raises(ValueError, match="invalid"):
+        pc.check_state_machine("toy_fsm_bad", _ToyMachine, rules, seed=0, trials=0, explicit=[(pc.Step("disarm", None),)])
+
 
 # ---------------------------------------------------------------------------
 # 2. Greenlight evaluator, orchestrator FSM, and diag privacy invariant suites
@@ -270,23 +288,70 @@ _MERGE_GUARDS = {
 }
 
 
-@pytest.mark.parametrize("guard", _MERGE_GUARDS)
-def test_removing_any_one_merge_guard_is_caught(monkeypatch: pytest.MonkeyPatch, guard: str) -> None:
-    path, (code, without) = Path(evaluator.__file__), _MERGE_GUARDS[guard]
+def _module_without_guard(mod: types.ModuleType, guard: str, code: str, without: str) -> types.ModuleType:
+    assert mod.__file__ is not None
+    path = Path(mod.__file__)
     src = path.read_text(encoding="utf-8")
     assert src.count(code) == 1, f"the guard moved: point {guard!r} at its new code"
-    broken = types.ModuleType("gl_core.broken_evaluator")
-    broken.__package__ = "gl_core"
+    broken = types.ModuleType(f"{mod.__package__ or 'broken'}.broken_{path.stem}")
+    broken.__package__ = mod.__package__
     exec(compile(src.replace(code, without), str(path), "exec"), broken.__dict__)  # noqa: S102 - our own source, one guard out
-    monkeypatch.setattr(prop_suites, "evaluator", broken)
+    return broken
+
+
+@pytest.mark.parametrize("guard", _MERGE_GUARDS)
+def test_removing_any_one_merge_guard_is_caught(monkeypatch: pytest.MonkeyPatch, guard: str) -> None:
+    code, without = _MERGE_GUARDS[guard]
+    monkeypatch.setattr(prop_suites, "evaluator", _module_without_guard(evaluator, guard, code, without))
     for seed in range(fuzz_backend.SMOKE_SEEDS):
         rep = prop_suites.check_evaluator_invariants(seed=seed, scale="fast")[0]
         assert rep.failure is not None and rep.failure.error.startswith("AssertionError"), (seed, rep.failure)
 
 
 def test_orchestrator_fullsend_parking_state_machine_invariants() -> None:
-    rep = prop_suites.check_orchestrator_state_machine(seed=100, scale="fast")
-    assert rep.passed, f"{rep.name} failed: {rep.failure}"
+    for seed, scale in ((0, "fast"), (52, "deep")):  # seed=52/deep = fuzz_backend --seed 52 (pending 135s on held merge)
+        rep = prop_suites.run_property_suites(seed=seed, scale=scale, suites=["orchestrator"])[0]
+        assert rep.passed, f"{rep.name} (seed={seed}, scale={scale}) failed: {rep.failure}"
+
+
+_PENDING_GUARDS = {
+    "expired pending human_only false": ('"human_only": True,', '"human_only": False,', "old pending not human_only"),
+    "expired pending human_only dropped": ('"human_only": True,', "", "old pending not human_only"),
+    "fresh pending skip window": ('if ts - pending.get("ts", 0) < 120:', 'if ts - pending.get("ts", 0) < 100:', "fresh pending launch not skipped"),
+}
+
+
+@pytest.mark.parametrize("guard", _PENDING_GUARDS)
+def test_removing_pending_launch_guard_is_caught_on_every_smoke_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    guard: str,
+) -> None:
+    from orch import planner
+
+    code, without, expected_err = _PENDING_GUARDS[guard]
+    monkeypatch.setattr(orchestrate, "_orch_planner", _module_without_guard(planner, guard, code, without))
+    for seed in range(fuzz_backend.SMOKE_SEEDS):
+        rep = prop_suites.run_property_suites(seed=seed, scale="fast", suites=["orchestrator"])[0]
+        assert rep.failure is not None and "AssertionError:" in rep.failure.error and expected_err in rep.failure.error, (
+            seed,
+            rep.failure,
+        )
+
+
+def test_removing_recent_dispatch_cooldown_is_caught_on_every_smoke_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_plan_agent = orchestrate._plan_agent
+
+    def _no_cooldown(r: Any, card: Any, *args: Any, **kwargs: Any) -> Any:
+        aged = {**card, "dispatches": [{**d, "ts": 0} if not d.get("pending") else d for d in card.get("dispatches") or []]}
+        return orig_plan_agent(r, aged, *args, **kwargs)
+
+    monkeypatch.setattr(orchestrate, "_plan_agent", _no_cooldown)
+    for seed in range(fuzz_backend.SMOKE_SEEDS):
+        rep = prop_suites.run_property_suites(seed=seed, scale="fast", suites=["orchestrator"])[0]
+        assert rep.failure is not None and "AssertionError:" in rep.failure.error and "cooldown violated" in rep.failure.error, (
+            seed,
+            rep.failure,
+        )
 
 
 def test_diag_privacy_and_redaction_invariants(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

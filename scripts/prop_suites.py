@@ -658,7 +658,7 @@ class _OrchestratorModel:
         self.prev_entries: list[dict[str, Any]] = []
         self.pending_ts: int | None = None
         self.latest_same_sig_ts: int | None = None
-        self.retained_dispatches: list[tuple[str, bool]] = []
+        self.retained_dispatches: list[tuple[str, bool, int | None]] = []
 
     def goal_text(self) -> str:
         parts = ["Merge #42: core feature"]
@@ -750,7 +750,7 @@ class _OrchestratorModel:
                 st = str(d.get("step") or "")
                 actual_by_step[st] = actual_by_step.get(st, 0) + 1
         expected_by_step: dict[str, int] = {}
-        for st, is_pending in self.retained_dispatches:
+        for st, is_pending, _same_ts in self.retained_dispatches:
             if not is_pending:
                 expected_by_step[st] = expected_by_step.get(st, 0) + 1
         assert actual_by_step == expected_by_step, f"completed step mismatch: {actual_by_step} vs {expected_by_step}"
@@ -854,11 +854,11 @@ def _rule_record_dispatch(m: _OrchestratorModel, arg: dict[str, Any]) -> None:
             c.setdefault("forks", {})[sig_val] = {"choice": orchestrate.FORK[-1], "provider": "rule", "ts": m.now}
         ws_state.save(c)
     is_pending = bool(arg["pending"])
-    m.retained_dispatches = [(step, is_pending), *m.retained_dispatches][: ws_state.CAPS["dispatches"]]
+    same_sig_ts = m.now if (not is_pending and arg["same_sig"] and m.next_owner == "agent") else None
+    m.retained_dispatches = [(step, is_pending, same_sig_ts), *m.retained_dispatches][: ws_state.CAPS["dispatches"]]
     if is_pending:
         m.pending_ts = m.now
-    elif arg["same_sig"] and m.next_owner == "agent":
-        m.latest_same_sig_ts = m.now
+    m.latest_same_sig_ts = next((ts for _st, _pend, ts in m.retained_dispatches if ts is not None), None)
 
 
 def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
@@ -869,7 +869,7 @@ def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
     c = ws_state.reset_attempts(m.card, step=step)
     non_pending = [d for d in c.get("dispatches") or [] if not d.get("pending")]
     if step is None:
-        m.retained_dispatches = [(st, pend) for st, pend in m.retained_dispatches if pend]
+        m.retained_dispatches = [(st, pend, ts) for st, pend, ts in m.retained_dispatches if pend]
         m.latest_same_sig_ts = None
         assert c.get("forks") == {} and non_pending == []
         return
@@ -879,9 +879,8 @@ def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
         for k, v in (before.get("forks") or {}).items()
         if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step
     }
-    m.retained_dispatches = [(st, pend) for st, pend in m.retained_dispatches if pend or st != step]
-    if step == m.next_step:
-        m.latest_same_sig_ts = None
+    m.retained_dispatches = [(st, pend, ts) for st, pend, ts in m.retained_dispatches if pend or st != step]
+    m.latest_same_sig_ts = next((ts for _st, _pend, ts in m.retained_dispatches if ts is not None), None)
     assert c.get("dispatches") == keep_dispatches, f"scoped reset altered unrelated dispatches: {c.get('dispatches')} != {keep_dispatches}"
     assert c.get("forks") == keep_forks, f"scoped reset altered unrelated forks: {c.get('forks')} != {keep_forks}"
 
@@ -892,6 +891,7 @@ def _rule_mutate_mr(m: _OrchestratorModel, arg: dict[str, Any]) -> None:
     if arg["bump_sha"]:
         m.sha_seq += 1
         m.mr_sha = f"aaaa{m.sha_seq:04d}"
+        m.retained_dispatches = [(st, pend, None) for st, pend, _ts in m.retained_dispatches]
         m.latest_same_sig_ts = None
 
 
@@ -908,18 +908,21 @@ def _rule_plan_scan(m: _OrchestratorModel, mode: str) -> None:
     if mode in ("stale_forge", "inconclusive", "card_error", "rebase", "stale_gen"):
         assert len(acts) == 1 and acts[0]["do"] == "skip", f"{mode} was not skipped: {acts}"
         return
+    if m.pending_ts is not None and m.wid == m.card_owner_wid:
+        if m.now - m.pending_ts < 120:
+            assert acts and acts[0]["do"] == "skip", f"fresh pending launch not skipped: {acts}"
+        else:
+            assert acts and acts[0]["do"] == "fork" and acts[0]["verdict"].get("human_only") is True, (
+                f"old pending not human_only: {acts}"
+            )
+        return
     if m.held and m.next_owner == "greenlight":
         assert acts and acts[0]["do"] == "skip", f"held MR merge was not skipped: {acts}"
         return
     if m.next_owner != "agent" or m.wid != m.card_owner_wid:
         return
-    if m.pending_ts is not None:
-        if m.now - m.pending_ts < 120:
-            assert acts and acts[0]["do"] == "skip", f"fresh pending launch not skipped: {acts}"
-        else:
-            assert acts and acts[0]["do"] == "fork" and acts[0]["verdict"]["human_only"], f"old pending not human_only: {acts}"
-    elif m.latest_same_sig_ts is not None and m.now - m.latest_same_sig_ts < 120:
-        assert not acts or acts[0]["do"] != "dispatch", f"cooldown violated by dispatch: {acts}"
+    if m.latest_same_sig_ts is not None and m.now - m.latest_same_sig_ts < 120:
+        assert acts and acts[0]["do"] == "skip", f"cooldown violated: {acts}"
 
 
 def _rule_prune_scan(m: _OrchestratorModel, mode: str) -> None:
@@ -981,6 +984,54 @@ def _make_orch_rules(clock: list[int]) -> list[pc.Rule[_OrchestratorModel]]:
         pc.Rule("prune_scan", pc.sampled_from(("clean", "stale_forge", "inconclusive", "rebase")), _rule_prune_scan),
         pc.Rule("stale_remove_if_same", pc.just(None), _rule_stale_remove, guard=lambda m: bool(m.prev_entries)),
     ]
+
+
+def _orchestrator_explicit_traces() -> tuple[tuple[pc.Step, ...], ...]:
+    """Deterministic temporal & held-merge traces run on every seed (105s/120s pending, seed-52, held merge, cooldown)."""
+    return (
+        (
+            pc.Step("record_dispatch", {"pending": True, "same_sig": True}),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 15),
+            pc.Step("plan_scan", "normal"),
+        ),
+        (
+            pc.Step("record_dispatch", {"pending": True, "same_sig": True}),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 15),
+            pc.Step("advance_clock", 15),
+            pc.Step("plan_scan", "normal"),
+        ),
+        (
+            pc.Step("record_dispatch", {"pending": True, "same_sig": False}),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 45),
+            pc.Step("mutate_mr", {"state": "opened", "owner": "greenlight", "bump_sha": False}),
+            pc.Step("toggle_hold", True),
+            pc.Step("plan_scan", "normal"),
+        ),
+        (
+            pc.Step("record_dispatch", {"pending": True, "same_sig": False}),
+            pc.Step("advance_clock", 45),
+            pc.Step("mutate_mr", {"state": "opened", "owner": "greenlight", "bump_sha": False}),
+            pc.Step("plan_scan", "normal"),
+        ),
+        (
+            pc.Step("mutate_mr", {"state": "opened", "owner": "greenlight", "bump_sha": False}),
+            pc.Step("toggle_hold", True),
+            pc.Step("plan_scan", "normal"),
+        ),
+        (
+            pc.Step("record_dispatch", {"pending": False, "same_sig": True}),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 45),
+            pc.Step("advance_clock", 15),
+            pc.Step("plan_scan", "normal"),
+        ),
+    )
 
 
 @contextlib.contextmanager
@@ -1053,7 +1104,13 @@ def check_orchestrator_state_machine(*, seed: int = 0, scale: str = "fast") -> p
                 return _OrchestratorModel(sub)
 
             return pc.check_state_machine(
-                "orchestrator_fullsend_fsm", _factory, rules, seed=seed, trials=trials, max_steps=max_steps,
+                "orchestrator_fullsend_fsm",
+                _factory,
+                rules,
+                seed=seed,
+                trials=trials,
+                max_steps=max_steps,
+                explicit=_orchestrator_explicit_traces(),
             )
         finally:
             (
