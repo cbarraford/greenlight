@@ -544,6 +544,45 @@ def test_snapshot_scope_bounds_failed_ps_and_retries_next_scope(monkeypatch, exc
         external.clear_ps_cache()
 
 
+def test_darwin_native_fallback_failure_cached_in_snapshot_scope_and_strict_unknown(monkeypatch):
+    """On Darwin, _read_mac_native() -> None falling back to a failing ps is bounded per snapshot_scope and fails strict agents()."""
+    external.clear_ps_cache()
+    saved_cache = dict(external._CACHE)
+    external._CACHE.update(at=0.0, val=None, failed=0.0)
+    native_calls = 0
+    ps_calls = 0
+
+    def fake_native():
+        nonlocal native_calls
+        native_calls += 1
+        return None
+
+    def fake_ps(_fields):
+        nonlocal ps_calls
+        ps_calls += 1
+        raise OSError("ps exited 1")
+
+    monkeypatch.setattr(external.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(external, "_read_mac_native", fake_native)
+    monkeypatch.setattr(external, "_ps", fake_ps)
+    monkeypatch.setattr(external, "_tty_names", dict)
+    monkeypatch.setattr(external, "tmux_roots", lambda fresh=False: {})
+    try:
+        with external.snapshot_scope():
+            with pytest.raises(OSError, match="ps exited 1") as e1:
+                external.ps_kids()
+            with pytest.raises(OSError, match="ps exited 1") as e2:
+                external.ps_pairs()
+            with pytest.raises(external.Unknown):
+                external.agents(fresh=True, strict=True)
+            assert e1.value is not e2.value
+            assert native_calls == 1
+            assert 1 <= ps_calls <= 2
+    finally:
+        external._CACHE.update(saved_cache)
+        external.clear_ps_cache()
+
+
 def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):
     """dash.outside_agent uses fast ade_basement.worktree_paths() instead of full ade_basement.worktrees() scan."""
     import dash
