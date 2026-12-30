@@ -855,3 +855,171 @@ def test_pane_runs_commands_when_login_shell_is_non_posix(tmp_path, monkeypatch)
     finally:
         _tmux_out(sock, "kill-server")
 
+
+def test_gemini_node_panes_list_and_wait():
+    """Gemini CLI under `node` reports agent='gemini' and waiting/done/working states; plain `node` stays non-agent."""
+    trust_screen = "\n".join([
+        " ╭──────────────────────────────────────────────────────────────────────────╮",
+        " │ Do you trust the files in this folder?                                   │",
+        " │ ● 1. Trust folder (repo)                                                 │",
+        " │   2. Don't trust                                                         │",
+        " ╰──────────────────────────────────────────────────────────────────────────╯",
+    ])
+    signin_screen = "\n".join([
+        "╭────────────────────────────────────────────────────────────────────────────╮",
+        "│ ? Get started                                                              │",
+        "│ How would you like to authenticate for this project?                       │",
+        "│ ● 1. Sign in with Google                                                   │",
+        "│   2. Use Gemini API Key                                                    │",
+        "│ (Use Enter to select)                                                      │",
+        "│ Terms of Services and Privacy Notice for Gemini CLI                        │",
+        "│ https://geminicli.com/docs/resources/tos-privacy/                          │",
+        "╰────────────────────────────────────────────────────────────────────────────╯",
+    ])
+    idle_screen = "╭──────────────────────────────╮\n│ > Type your message          │\n╰──────────────────────────────╯\n"
+
+    with tempfile.TemporaryDirectory(prefix="gl-pane-gemini-") as td:
+        home = Path(td)
+        fake_panes = [
+            {"handle": "%1", "session": "mc-gtrust", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000000", "cmd": "node"},
+            {"handle": "%2", "session": "mc-gauth", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000001", "cmd": "node"},
+            {"handle": "%3", "session": "mc-gidle", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000002", "cmd": "node"},
+            {"handle": "%4", "session": "mc-gwork", "cwd": "/w/repo", "title": "✦  Working… (repo)", "at": "1700000003", "cmd": "node"},
+            {"handle": "%5", "session": "mc-vite", "cwd": "/w/repo", "title": "vite", "at": "1700000004", "cmd": "node"},
+            {"handle": "%6", "session": "mc-gexited", "cwd": "/w/repo", "title": "✦  Working… (repo)", "at": "1700000005", "cmd": "zsh"},
+            {"handle": "%7", "session": "mc-glyph", "cwd": "/w/repo", "title": "◇ Dashboard", "at": "1700000006", "cmd": "node"},
+        ]
+        screens = {"%1": trust_screen, "%2": signin_screen, "%3": idle_screen, "%4": ""}
+
+        def fake_tmux(*args: str) -> str:
+            if args[:1] == ("capture-pane",):
+                return screens.get(args[-1], "")
+            return ""
+
+        with (
+            mock.patch.object(ade_basement, "panes", return_value=fake_panes),
+            mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        ):
+            by_sess = {r["session"]: (r["agent"], r["state"]) for r in pane.list_panes(home=home)}
+            assert by_sess == {
+                "mc-gtrust": ("gemini", "waiting"),
+                "mc-gauth": ("gemini", "waiting"),
+                "mc-gidle": ("gemini", "done"),
+                "mc-gwork": ("gemini", "working"),
+                "mc-vite": ("", "working"),
+                "mc-gexited": ("", "shell"),
+                "mc-glyph": ("", "working"),
+            }
+            wtrust = pane.wait_pane("mc-gtrust", want="waiting", timeout=0.3, interval=0.05, home=home)
+            assert wtrust["matched"] is True and wtrust["state"] == "waiting"
+            wauth = pane.wait_pane("mc-gauth", want="blocked", timeout=0.3, interval=0.05, home=home)
+            assert wauth["matched"] is True and wauth["state"] == "waiting"
+            widle = pane.wait_pane("mc-gidle", want="done", timeout=0.3, interval=0.05, home=home)
+            assert widle["matched"] is True and widle["state"] == "done"
+            wexited = pane.wait_pane("mc-gexited", want="idle", timeout=0.3, interval=0.05, home=home)
+            assert wexited["matched"] is True and wexited["state"] == "idle"
+
+
+def test_gemini_short_pane_trust_and_warned_signin_stay_waiting():
+    """Short/clipped Gemini 0.74.1 trust and color-warned sign-in screens stay waiting across resize in pane ls/wait."""
+    trust_80x12_noalt = "\n".join([
+        " │ These configurations could execute code on your behalf or change the       │",
+        " │ ... last 2 lines hidden (Ctrl+O to show) ...                               │",
+        " │                                                                            │",
+        " │ ● 1. Trust folder (repo)                                                   │",
+        " │   2. Trust parent folder (parent)                                          │",
+        " │   3. Don't trust                                                           │",
+        " │                                                                            │",
+        " ╰────────────────────────────────────────────────────────────────────────────╯",
+        "   Press Ctrl+O to show more lines",
+    ])
+    trust_26x12_noalt = "\n".join([
+        " │ load its local       │",
+        " │ ... last 11 lines h… │",
+        " │                      │",
+        " │ ● 1. Trust folder (… │",
+        " │   2. Trust parent f… │",
+        " │   3. Don't trust     │",
+        " │                      │",
+        " ╰──────────────────────╯",
+        "   Press Ctrl+O to sho…",
+    ])
+    trust_26x12_alt = "\n".join([
+        " ╭──────────────────────╮",
+        " │ Do you trust the     │",
+        " │ files in this        │",
+        " │ folder?              │",
+        " │                      │",
+        " │ Trusting a folder   █│",
+        " │ allows Gemini CLI    │",
+        " │                      │",
+        " │ ● 1. Trust folder (… │",
+    ])
+    trust_80x25 = "\n".join([
+        " ╭────────────────────────────────────────────────────────────────────────────╮",
+        " │ Do you trust the files in this folder?                                     │",
+        " │ ● 1. Trust folder (repo)                                                   │",
+        " │   2. Trust parent folder (parent)                                          │",
+        " │   3. Don't trust                                                           │",
+        " ╰────────────────────────────────────────────────────────────────────────────╯",
+    ])
+    signin_26x12_warned = "\n".join([
+        "",
+        "⚠  Warning: True color",
+        "   (24-bit) support not",
+        "   detected. Using a",
+        "   terminal with true",
+        "   color enabled will",
+        "   result in a better",
+        "   visual experience.",
+        "",
+        "",
+        "╭────────────────────────╮",
+        "│                        │",
+    ])
+    idle_26x12_warned = "\n".join(signin_26x12_warned.splitlines()[:-2])
+
+    with tempfile.TemporaryDirectory(prefix="gl-pane-gemini-short-") as td:
+        home = Path(td)
+        fake_panes = [
+            {"handle": "%1", "session": "mc-t80", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000000", "cmd": "node"},
+            {"handle": "%2", "session": "mc-t26", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000001", "cmd": "node"},
+            {"handle": "%3", "session": "mc-t26a", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000002", "cmd": "node"},
+            {"handle": "%4", "session": "mc-sw26", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000003", "cmd": "node"},
+            {"handle": "%5", "session": "mc-iw26", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000004", "cmd": "node"},
+        ]
+        screens = {
+            "%1": trust_80x12_noalt,
+            "%2": trust_26x12_noalt,
+            "%3": trust_26x12_alt,
+            "%4": signin_26x12_warned,
+            "%5": idle_26x12_warned,
+        }
+
+        def fake_tmux(*args: str) -> str:
+            if args[:1] == ("capture-pane",):
+                return screens.get(args[-1], "")
+            return ""
+
+        with (
+            mock.patch.object(ade_basement, "panes", return_value=fake_panes),
+            mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        ):
+            by_sess = {r["session"]: (r["agent"], r["state"]) for r in pane.list_panes(home=home)}
+            assert by_sess == {
+                "mc-t80": ("gemini", "waiting"),
+                "mc-t26": ("gemini", "waiting"),
+                "mc-t26a": ("gemini", "waiting"),
+                "mc-sw26": ("gemini", "waiting"),
+                "mc-iw26": ("gemini", "done"),
+            }
+            for sess in ("mc-t80", "mc-t26", "mc-t26a", "mc-sw26"):
+                ww = pane.wait_pane(sess, want="waiting", timeout=0.6, interval=0.05, home=home)
+                assert ww["matched"] is True and ww["state"] == "waiting", sess
+                wd = pane.wait_pane(sess, want="done", timeout=0.55, interval=0.1, home=home)
+                assert wd["matched"] is False and wd["state"] == "waiting", sess
+            # Simulate resize 80x12 -> 80x25 -> 80x12 without answering: never flips to done.
+            screens["%1"] = trust_80x25
+            assert ade_basement.pane_states(fake_panes)["mc-t80"]["state"] == "waiting"
+            screens["%1"] = trust_80x12_noalt
+            assert ade_basement.pane_states(fake_panes)["mc-t80"]["state"] == "waiting"

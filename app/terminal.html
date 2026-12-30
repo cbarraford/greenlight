@@ -304,7 +304,7 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 .cmcur{position:absolute;pointer-events:none;z-index:3;background:color-mix(in srgb,var(--focus) 38%,transparent);box-shadow:inset 0 0 0 1px var(--focus)}
 #lnkDest{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px;color:var(--dim);font:400 var(--fs-cap)/14px var(--mono)} #lnkDest:empty{display:none}
 .split{display:flex;flex:1 1 0;min-width:0;min-height:0} .split.col{flex-direction:column}
-.pane{position:relative;display:flex;flex-direction:column;flex:1 1 0;min-width:0;min-height:0;overflow:hidden}
+.pane{container-type:inline-size;position:relative;display:flex;flex-direction:column;flex:1 1 0;min-width:0;min-height:0;overflow:hidden}
 .ph{display:none;align-items:center;gap:8px;height:24px;flex-shrink:0;padding:0 4px 0 12px;background:var(--strip);box-shadow:inset 0 -1px 0 var(--hair);color:var(--faint);font:500 var(--fs-lbl)/16px var(--font);-webkit-user-select:none;user-select:none}
 .multi .ph{display:flex}
 /* a tab dragged off the strip onto a pane: the place it will take (§10.6); a pane dragged by its header to the strip: it dims, a bar marks its place among the tabs */
@@ -313,6 +313,12 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 #tabs.pdrop::after{content:"";position:absolute;top:8px;left:-3px;width:2px;height:28px;border-radius:var(--r-full);background:var(--focus);translate:var(--drop-x) 0}
 .ph .pn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ph .ib{width:24px;height:24px;visibility:hidden}
+/* Keep the title and bell above the three 24px actions when one row won't fit. */
+@container (max-width:152px){
+  .multi .ph{display:grid;grid-template-columns:24px minmax(0,1fr) 24px;grid-template-rows:24px 24px;justify-items:center;gap:0;padding:0;height:48px}
+  .ph .pn{justify-self:stretch}
+  .ph .ib{grid-row:2}
+}
 .multi .pane.on::after{content:"";position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 0 1px var(--focus)}  /* one pane: no frame, it is always the focused one */
 .pane.on .ph{color:var(--fg)}
 .pane.on .ph .ib,.pane:hover .ph .ib,.ph:focus-within .ib{visibility:visible}
@@ -1808,20 +1814,49 @@ function logicalLine(t, absRow){
   for (let y = y0; y <= y1; y++) { starts.push(text.length); text += row(y)?.translateToString(y === y1) || "" }
   return {y0, y1, text, starts};
 }
-function parseFileTarget(raw){
-  if (!raw) return null;
+const FILE_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?$/;
+function parseFileTarget(raw, fromText = false){
+  if (!raw || typeof raw !== "string") return null;
   let path = raw, line = null, col = null;
   if (/^file:\/\//i.test(path)) {
-    try {
-      const u = new URL(path);
-      if (u.hostname && u.hostname.toLowerCase() !== "localhost") return null;
-      path = decodeURIComponent(u.pathname);
-    } catch { return null }
+    if (path.includes("\\")) return null;
+    const fm = path.match(/^file:\/\/([^/?#]*)(\/[^?#]*)(?:([?#].*))?$/i);
+    if (!fm) return null;
+    const host = fm[1];
+    let rawPath = fm[2];
+    const tail = fm[3] || "";
+    if (rawPath.startsWith("//")) return null;
+    if (host) {
+      const h = host.endsWith(".") ? host.slice(0, -1) : host;
+      if (!FILE_HOST_RE.test(h) || h.includes("..")) return null;
+    }
+    try { new URL(path) } catch { return null }
+    if (fromText && (!tail || /^[.,;!?]+$/.test(tail))) {
+      const slash = rawPath.lastIndexOf("/"), last = rawPath.slice(slash + 1);
+      const base = last.replace(/[.,;!?]+$/, ""), punct = last.slice(base.length);
+      let dec;
+      try { dec = decodeURIComponent(base) } catch { return null }
+      if (dec === ".." || (dec === "." && punct.startsWith(".")) || (!dec && punct.startsWith(".."))) return null;
+      rawPath = rawPath.slice(0, slash + 1) + base;
+    }
+    const lm = rawPath.match(/^(\/.+?):(\d+)(?::(\d+))?$/);
+    if (lm) { rawPath = lm[1]; line = +lm[2]; col = lm[3] ? +lm[3] : null }
+    const parts = [];
+    for (const seg of rawPath.slice(1).split("/")) {
+      let dec;
+      try { dec = decodeURIComponent(seg) } catch { return null }
+      if (dec === ".." || dec.includes("/") || dec.includes("\\") || /[\x00-\x1f\x7f]/.test(dec)) return null;
+      parts.push(dec);
+    }
+    path = "/" + parts.join("/");
+    const uri = "file://" + host + "/" + parts.map(encodeURIComponent).join("/");
+    return {path, line, col, uri};
   }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?::\d+)?$)/.test(path)) return null;
   const m = path.match(/^(.*?):(\d+)(?::(\d+))?$/);
   if (m) { path = m[1]; line = +m[2]; col = m[3] ? +m[3] : null }
   path = path.replace(/[.,;!?)\]]+$/, "");
-  if (!path || path.split("/").includes("..")) return null;
+  if (!path || /[\x00-\x1f\x7f]/.test(path) || path.split("/").includes("..")) return null;
   return {path, line, col};
 }
 function cellLinkAt(p, e){
@@ -1837,7 +1872,9 @@ function cellLinkAt(p, e){
     for (const {label, uri, x0, x1} of rowLinks) {
       if (col < x0 || col > x1 || !line ||
           line.translateToString(false, x0, x1 + 1) !== label) continue;
-      const file = /^file:\/\//i.test(uri) ? parseFileTarget(uri) : null;
+      const isFile = /^file:\/\//i.test(uri);
+      const file = isFile ? parseFileTarget(uri) : null;
+      if (isFile && !file) continue;
       return {kind: file ? "file" : "url", url: uri, label, file, x0, x1, vy};
     }
   }
@@ -1845,7 +1882,7 @@ function cellLinkAt(p, e){
     const prev = m.index > 0 ? ln.text.slice(Math.max(0, m.index - 3), m.index) : "";
     if (prev.endsWith("://") || /[\w@:-]$/.test(prev)) continue;  // avoid matching inside wrapped https://... URLs or user@host
     if (m.index <= at && at < m.index + m[0].length) {
-      const ft = parseFileTarget(m[0]);
+      const ft = parseFileTarget(m[0], true);
       if (ft) return {kind: "file", url: m[0], label: m[0], file: ft, x0: Math.max(0, col - (at - m.index)), x1: Math.min(t.cols - 1, col + (m.index + m[0].length - at - 1)), vy};
     }
   }
@@ -1853,7 +1890,7 @@ function cellLinkAt(p, e){
 }
 function openResolvedLink(p, link){
   if (link.kind === "url") return post({cmd: "url", url: link.url, ws: p.tab.ws});
-  if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
+  if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.uri || link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
 }
 let lnkT;
 function linkHover(p, e){
@@ -5709,11 +5746,27 @@ addEventListener("keydown", e => {
   e.preventDefault(); e.stopPropagation();
 }, true);
 // ⌘V: ghostty-web's container pastes raw, its textarea bracketed; one bracketed paste, so a shell or Claude Code takes it as one block
+const BRACKETED_PASTE_RE = /(?:\x1b\[|\x9b)20[01]~/;
+function stripBracketedPaste(s){
+  const str = String(s);
+  if (!BRACKETED_PASTE_RE.test(str)) return str;  // fast path: zero allocation when no marker is present
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    out.push(ch);
+    if (ch !== "~") continue;
+    const n = out.length;
+    if (n < 5 || out[n - 4] !== "2" || out[n - 3] !== "0" || (out[n - 2] !== "0" && out[n - 2] !== "1")) continue;
+    if (out[n - 5] === "\x9b") out.length = n - 5;
+    else if (n >= 6 && out[n - 5] === "[" && out[n - 6] === "\x1b") out.length = n - 6;
+  }
+  return out.join("");
+}
 addEventListener("paste", e => {
   const s = e.clipboardData?.getData("text/plain"), img = [...e.clipboardData?.files || []].filter(f => f.type.startsWith("image/"));
   if (cur && !s && img.length && e.target.closest?.(".t")) { e.preventDefault(); e.stopImmediatePropagation(); return img.slice(0, 5).forEach(f => sendFile(cur.focus, f, pastedName(f))) }  // a screenshot: saved where the shell runs, its path pasted
   if (!cur || !s || !e.target.closest?.(".t")) return;
-  const safePaste = s.replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r");
+  const safePaste = stripBracketedPaste(s).replace(/\r?\n/g, "\r");
   e.preventDefault(); e.stopImmediatePropagation(); cur.focus.t.scrollToBottom(); cur.focus.t.paste(safePaste);  // newlines as ↵, like xterm.js and Ghostty
 }, true);
 function paneToward(d){  // ⌘⌥← / →: the nearest pane that side
@@ -6010,7 +6063,7 @@ const openAgent = ws => wsTabs(ws).flatMap(paneOf).find(p => isAgent(p) && !p.de
 function toAgent(ws, text){
   const p = openAgent(ws);
   if (!p) { post({cmd: "copy", text}); return toast(`No ${agentLabel(defAgent)} open in ${wsName(ws)}: copied it instead`) }
-  const clean = String(text).replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+  const clean = stripBracketedPaste(text).replace(/\r?\n/g, "\r").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
   show(p.tab); focusPane(p); p.t.scrollToBottom(); p.t.paste(clean);
 }
 // a branch name from the goal: its first five words, lowercase, dashed
@@ -7079,7 +7132,7 @@ window.term = {
   usageResetResult: r => { if (r && Array.isArray(r.usage)) basementFoot(r.usage); umResetResult(r) },
   turn: o => turnRead(o),
   history: (id, text) => showHistory(id, text),
-  filed: (id, path) => { const p = panes.get(id); if (!p) return; if (!path) return toast("Couldn't copy the file over"); p.t.paste(shq(path) + " ");
+  filed: (id, path) => { const p = panes.get(id); if (!p) return; if (!path) return toast("Couldn't copy the file over"); p.t.paste(stripBracketedPaste(shq(path)) + " ");
     const tag = path.match(/-pasted-(\w+)\.\w+$/)?.[1];
     toast(`${tag && pasteTags.delete(tag) ? "Screenshot" : "File"} sent to ${hostOf(p.tab.ws) === "local" ? "this Mac" : hostOf(p.tab.ws)}`, {sub: path, act: ["Copy path", () => post({cmd: "copy", text: path})]}) },
   tunnel: (key, st) => { tun.set(key, st); const c = $("card"), pr = !c.hidden && c.querySelector(".ports"); if (pr && facts.get(cardWs)) portsFill(pr, cardWs, facts.get(cardWs)) },

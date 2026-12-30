@@ -21,6 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property, wraps
 from pathlib import Path
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import state_io, tmux_screen
@@ -37,6 +38,7 @@ import bins
 import diag
 import worktrunk
 from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, codex_setup, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from harnesses.claude import claude_setup, claude_theme_footer
 
 from _gl import paths as _paths
 from _gl import repo_config as _repo_config
@@ -164,7 +166,6 @@ def _tmux_env():
 
 def tmux(*args):
     exe = tmux_bin()
-    override = bins.configured("tmux")
     if args and args[0] == "new-session":
         import tmux_server
 
@@ -178,7 +179,7 @@ def tmux(*args):
         # -u: in a C locale tmux prints SEP as "_", and every session would be missing
         p = subprocess.run([exe, "-u", "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
-        if override:
+        if bins.configured("tmux"):
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
         if args and args[0] in READS:
             return ""
@@ -196,6 +197,172 @@ def tmux(*args):
             raise TargetGone(msg)
         raise RuntimeError(msg)
     return p.stdout
+
+
+_TMUX_FN = tmux
+_TMUX_BATCH_MAX = 64
+_SCOPED_SCREENS: contextvars.ContextVar[dict[str, list[str]] | None] = contextvars.ContextVar("_gl_tmux_screens", default=None)
+_SCOPED_ENVS: contextvars.ContextVar[dict[str, dict[str, str]] | None] = contextvars.ContextVar("_gl_tmux_envs", default=None)
+
+
+@contextlib.contextmanager
+def _tmux_scan_scope(screens=None, envs=None):
+    t_scr = _SCOPED_SCREENS.set(screens) if screens is not None else None
+    t_env = _SCOPED_ENVS.set(envs) if envs is not None else None
+    try:
+        yield
+    finally:
+        if t_env is not None:
+            _SCOPED_ENVS.reset(t_env)
+        if t_scr is not None:
+            _SCOPED_SCREENS.reset(t_scr)
+
+
+def _parse_tmux_batch(stdout, chunk, prefix, suffix):
+    lines = stdout.removesuffix("\n").split("\n") if stdout else []
+    out: dict[str, list[str]] = {}
+    expected = 0
+    cur: int | None = None
+    buf: list[str] = []
+    last_idx = len(lines) - 1
+    for line_idx, line in enumerate(lines):
+        if line.startswith(prefix) and line.endswith(suffix):
+            tag = line[len(prefix):-len(suffix)]
+            if expected < len(chunk) and tag == str(expected):
+                if cur is not None:
+                    out[chunk[cur]] = buf
+                cur, buf = expected, []
+                expected += 1
+            elif expected == len(chunk) and tag == "END" and line_idx == last_idx:
+                if cur is not None:
+                    out[chunk[cur]] = buf
+                return out
+            else:
+                return {}
+        elif cur is not None:
+            buf.append(line)
+        else:
+            return {}
+    return {}
+
+
+def _tmux_batch_chunk(chunk, make_cmd):
+    """Run one tmux command per item in a single `;`-separated invocation -> {item: output_lines}."""
+    nonce = secrets.token_hex(8)
+    prefix, suffix = f"__GL_BATCH_{nonce}:", "__"
+    cmd: list[str] = []
+    for idx, item in enumerate(chunk):
+        if idx:
+            cmd.append(";")
+        cmd.extend(("display-message", "-p", f"{prefix}{idx}{suffix}", ";", *make_cmd(item)))
+    cmd.extend((";", "display-message", "-p", f"{prefix}END{suffix}"))
+    parsed = _parse_tmux_batch(tmux(*cmd), chunk, prefix, suffix)
+    if len(parsed) != len(chunk):
+        raise RuntimeError("tmux batch output incomplete")
+    return parsed
+
+
+def _parse_session_env(lines):
+    env = {line[1:]: "" for line in lines if line.startswith("-")}
+    env.update(line.split("=", 1) for line in lines if "=" in line)
+    return env
+
+
+def _parse_sh_quoted(text, start, name):
+    """Parse `"..." ; export <name>;` starting after `name=` in `tmux show-environment -s` output."""
+    n = len(text)
+    if start >= n or text[start] != '"':
+        raise ValueError("malformed assignment")
+    j = start + 1
+    chars: list[str] = []
+    while j < n and text[j] != '"':
+        if text[j] == "\\" and j + 1 < n:
+            nxt = text[j + 1]
+            chars.append(nxt if nxt in ('"', "\\", "`", "$") else f"\\{nxt}")
+            j += 2
+        else:
+            chars.append(text[j])
+            j += 1
+    trailer = f'"; export {name};'
+    if not text.startswith(trailer, j):
+        raise ValueError("malformed export trailer")
+    end = j + len(trailer)
+    if end < n and text[end] != "\n":
+        raise ValueError("trailing export text")
+    return "".join(chars), end
+
+
+def _parse_sh_session_env(text):
+    """Parse `tmux show-environment -s` output into {var: value} (`unset VAR;` -> ""). Raises ValueError on malformed syntax."""
+    env: dict[str, str] = {}
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i] == "\n":
+            i += 1
+        if i >= n:
+            break
+        if text.startswith("unset ", i):
+            end = text.find(";", i)
+            name = text[i + 6:end] if end >= 0 else ""
+            if not name or "\n" in name or "=" in name or (end + 1 < n and text[end + 1] != "\n"):
+                raise ValueError("malformed unset")
+            env[name] = ""
+            i = end + 1
+            continue
+        eq = text.find("=", i)
+        name = text[i:eq] if eq > i else ""
+        if not name or "\n" in name:
+            raise ValueError("malformed var name")
+        env[name], i = _parse_sh_quoted(text, eq + 1, name)
+    return env
+
+
+def _scoped_env(session):
+    if tmux is _TMUX_FN and (cached := _SCOPED_ENVS.get()) is not None:
+        return cached.get(session)
+    return None
+
+
+def _batch_session_envs(sessions, *, fatal=None):
+    if not sessions or tmux is not _TMUX_FN:
+        return {}
+    unique = list(dict.fromkeys(sessions))
+    out: dict[str, dict[str, str]] = {}
+    for i in range(0, len(unique), _TMUX_BATCH_MAX):
+        chunk = unique[i:i + _TMUX_BATCH_MAX]
+        try:
+            raw = _tmux_batch_chunk(chunk, lambda s: ("show-environment", "-s", "-t", f"={s}"))
+        except subprocess.TimeoutExpired:
+            if fatal is not None:
+                fatal.update(unique[i:])
+            break
+        except RuntimeError as exc:
+            if any(g in str(exc).lower() for g in _NO_SERVER_MSGS):
+                if fatal is not None:
+                    fatal.update(unique[i:])
+                break
+            continue
+        for s, lines in raw.items():
+            with contextlib.suppress(ValueError):
+                out[s] = _parse_sh_session_env("\n".join(lines))
+    return out
+
+
+def _batch_screens(handles):
+    if not handles or tmux is not _TMUX_FN or screen is not _SCREEN_FN:
+        return {}
+    unique = list(dict.fromkeys(handles))
+    out: dict[str, list[str]] = {}
+    for i in range(0, len(unique), _TMUX_BATCH_MAX):
+        chunk = unique[i:i + _TMUX_BATCH_MAX]
+        try:
+            out.update(_tmux_batch_chunk(chunk, lambda h: ("capture-pane", "-p", "-t", h)))
+        except subprocess.TimeoutExpired:
+            break
+        except RuntimeError as exc:
+            if any(g in str(exc).lower() for g in _NO_SERVER_MSGS):
+                break
+    return out
 
 
 # A pane tmux is still starting has no current folder yet, or the tmux server's own (it runs as "tmux" until its exec, after
@@ -372,6 +539,18 @@ def _claude_shells(lines, live_shells=None):
     return bg_shells(lines, live_shells=live_shells() if live_shells else None)
 
 
+def _gemini_title_state(title, seen):
+    """Gemini CLI encodes Action Required (✋) and Working (✦/⏲) in its pane title."""
+    if seen in ("rate_limited", "logged_out"):
+        return None
+    g = (title or "")[:1]
+    if g == "✋":
+        return "waiting"
+    if g in ("✦", "⏲"):
+        return "working"
+    return None
+
+
 def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     """Return (state, shells) for an agent pane; shells is True when an ended turn still has live background shells/tasks."""
     kind = agent_type(title, cmd)
@@ -394,6 +573,8 @@ def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "waiting_for_user":
         return "waiting", False
+    if kind == "gemini" and (gst := _gemini_title_state(title, seen)):
+        return gst, False
     if seen == "working":
         return "working", False
     if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):
@@ -412,6 +593,8 @@ def state(title, tail=None, cmd="", _ask_checked=False):
 
 def screen(handle):
     """Keep the blank row separating Codex's input from its footer. None if the pane vanished before capture."""
+    if tmux is _TMUX_FN and (cached := _SCOPED_SCREENS.get()) is not None and handle in cached:
+        return list(cached[handle])
     try:
         out = tmux("capture-pane", "-p", "-t", handle)
     except RuntimeError as e:
@@ -419,6 +602,9 @@ def screen(handle):
             return None
         raise
     return out.splitlines()
+
+
+_SCREEN_FN = screen
 
 
 def prompt_gone(handle, kind):
@@ -887,13 +1073,15 @@ def _shared_remote_config(repo):
                 and git(repo, "config", "--local", "--no-includes", "--bool", "extensions.worktreeConfig") != "false")
 
 
-def _display_listing(repo):
+def _worktree_listing(repo, *, only_main=False):
     """Git already gives branch and checkout identity in one call per repository.
 
     Only standard local checkouts use this shortcut. Anything ambiguous (bare repos,
     prunable/moved checkouts, crossed pointers, or GIT_DIR overrides) falls back to
     git_info below. Remote/projectId resolution is deferred to _attach_project_ids so
     display listings, terminals(), and scoped scans never touch unrelated repos' remotes.
+    When `only_main` is True, only the main checkout's info is populated so scoped scans
+    keep O(1) filesystem I/O without validating every sibling's Git pointers.
     """
     raw = git(repo, "worktree", "list", "--porcelain", "-z")
     if not raw.endswith("\0"):  # older Git or a failed read
@@ -909,7 +1097,8 @@ def _display_listing(repo):
         return visible, {}
     infos = {}
     rname = _repo_config.repo_name(main)
-    for path, fields in zip(paths, entries, strict=True):
+    candidates = ((paths[0], entries[0]),) if only_main else zip(paths, entries, strict=True)
+    for path, fields in candidates:
         if agent_worktree(path) or any(f.startswith(("prunable", "bare")) for f in fields):
             continue
         branch = next((f[7:] for f in fields if f.startswith("branch refs/heads/")), "")
@@ -919,6 +1108,10 @@ def _display_listing(repo):
             continue
         infos[path] = {"path": path, "branch": branch, "repoId": main, "repo": rname, "isMainWorktree": path == main}
     return visible, infos
+
+
+def _display_listing(repo):
+    return _worktree_listing(repo)
 
 
 def _git_pointer(path: Path) -> str:
@@ -1072,48 +1265,190 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
     return ags, live_mine
 
 
-def _scan_paths(paths, cwd_infos, target, *, shared_cache=None):
-    if target is None:
-        return paths
-    matches = [p for p in paths if os.path.realpath(p) == target]
-    if len(matches) != 1:
-        return paths  # names, subdirectories and ambiguous paths still use the full resolver
-    path = matches[0]
-    info = cwd_infos.get(path) or git_info(path)
-    cwd_infos[path] = info
-    root = info.get("repoId")
+class _WorktreeScan(NamedTuple):
+    worktrees: list[dict[str, Any]]
+    paths: list[str]
+    remaining: list[dict[str, Any]]
+    pane_states: dict[str, Any] | None
+    scoped_target: str | None
+    terminals: list[dict[str, Any]] | None = None
+
+
+def _can_scope_repo(root, paths, *, shared_cache=None):
+    """Whether a repo's worktrees share one effective remote/projectId (safe to scan only [root, target])."""
     if not root or root not in paths:
-        return paths
+        return False
     shared = _shared_remote_config(root)
     if shared_cache is not None:
         shared_cache[root] = shared
-    if not shared:
-        return paths
-    return [p for p in paths if p in (root, path)]
+    return shared
 
 
-def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle):
-    """Attach live session IDs/cwds to worktree agent rows from _note_live."""
-    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
-        for p, _ in owned_panes:
-            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
-                p["updating"] = True
-        live = _note_live(start, remaining, pm, recs) or {}
-        for row in out:
-            for ag in row["agents"]:
-                rec = live.get(ag.get("session"), {})
-                if rec.get("sid") and rec["harness"] == ag["agentType"]:
-                    ag["sessionId"] = rec["sid"]
-                    ag["sessionCwd"] = rec["cwd"]
+def _git_ceilings() -> set[str]:
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    out: set[str] = set()
+    for entry in raw.split(os.pathsep):
+        if entry:
+            norm = os.path.normpath(entry)
+            out.add(norm)
+            out.add(os.path.realpath(norm))
+    return out
 
 
-def _group_owned_panes(ps, pm, scope):
+def _is_git_dir(gitdir: Path) -> bool:
+    try:
+        return (gitdir / "HEAD").is_file() and ((gitdir / "objects").is_dir() or (gitdir / "commondir").is_file())
+    except (OSError, ValueError):
+        return False
+
+
+def _is_git_worktree_root(path: str) -> bool:
+    dotgit = Path(path) / ".git"
+    try:
+        if dotgit.is_dir():
+            return _is_git_dir(dotgit)
+        line = _git_pointer(dotgit)
+    except (OSError, ValueError):
+        return False
+    if not line.startswith("gitdir:"):
+        return False
+    raw_target = line[7:].strip()
+    if not raw_target:
+        return False
+    target_dir = Path(raw_target)
+    if not target_dir.is_absolute():
+        target_dir = Path(path) / target_dir
+    return _is_git_dir(target_dir)
+
+
+def _nearest_existing_dir(path: str, ceilings: set[str] | None = None) -> str:
+    cur = os.path.normpath(path)
+    while cur and not os.path.isdir(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur or (ceilings and (parent in ceilings or os.path.realpath(parent) in ceilings)):
+            return ""
+        cur = parent
+    return cur
+
+
+def _nested_pane_paths(repo_paths, scope, ps, root):
+    """Discover unrelated nested git repos inside `scope` (from `saved()` and live panes) so target never hijacks them."""
+    pm = _path_map(repo_paths)
+    seen_repos: set[str] = {os.path.realpath(root)}
+    extra: list[str] = []
+
+    def _add_nested(candidate: str) -> None:
+        if not candidate:
+            return
+        real_repo = os.path.realpath(candidate)
+        if real_repo not in seen_repos:
+            seen_repos.add(real_repo)
+            extra.extend(_repo_worktree_paths(candidate))
+
+    def _strictly_in_scope(path: str) -> str | None:
+        owner = _owner_of(path, pm)
+        if owner not in scope:
+            return None
+        if os.path.normpath(path) == os.path.normpath(owner) or os.path.realpath(path) == os.path.realpath(owner):
+            return None
+        return owner
+
+    for reg in saved():
+        if reg and _strictly_in_scope(reg):
+            _add_nested(reg)
+
+    checked: set[str] = set()
+    for p in ps:
+        cwd = (p.get("cwd") or "").removesuffix(" (deleted)")
+        if not cwd or cwd in checked:
+            continue
+        checked.add(cwd)
+        owner = _strictly_in_scope(cwd)
+        if owner is None:
+            continue
+        probe = cwd if os.path.isdir(cwd) else _nearest_existing_dir(cwd)
+        if not probe or _strictly_in_scope(probe) != owner:
+            continue
+        _, pane_repo = ade_common.git_roots(probe)
+        if pane_repo:
+            _add_nested(pane_repo)
+    return list(dict.fromkeys([*repo_paths, *extra])) if extra else repo_paths
+
+
+def _scoped_repo_paths(target, ps, *, shared_cache=None):
+    """Resolve a single target worktree without scanning the fleet; None falls back to `_collect_repo_paths`."""
+    if isinstance(target, os.PathLike):
+        target = os.fspath(target)
+    if not isinstance(target, str) or not target or (target != "." and os.sep not in target and not (os.altsep and os.altsep in target)):
+        return None
+    if not os.path.isdir(target):
+        return None
+    real_target = os.path.realpath(target)
+    info = git_info(real_target)
+    root = info.get("repoId")
+    if not root:
+        return None
+    repo_paths, repo_infos = _worktree_listing(root, only_main=True)
+    matches = [p for p in repo_paths if os.path.realpath(p) == real_target]
+    if len(matches) != 1:
+        return None
+    path = matches[0]
+    shared = _can_scope_repo(root, repo_paths, shared_cache=shared_cache)
+    scan_paths = [p for p in repo_paths if p in (root, path)] if shared else repo_paths
+    cwd_infos = (
+        {**{p: dict(repo_infos[p]) for p in scan_paths if p in repo_infos}, path: {**info, "path": path}}
+        if shared
+        else {path: {**info, "path": path}}
+    )
+    paths = _nested_pane_paths(repo_paths, set(scan_paths), ps, root)
+    return paths, cwd_infos, scan_paths, path
+
+
+def _cwd_in_other_worktree(cwd, cache, ceilings):
+    """Whether an unowned pane's cwd sits inside another repo's non-agent worktree (0 subprocesses in common case)."""
+    clean = (cwd or "").removesuffix(" (deleted)")
+    if not clean or tmux_screen.is_trashed_cwd(clean) or agent_worktree(clean):
+        return False
+    if clean in cache:
+        return cache[clean]
+    ok = False
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        probe = _nearest_existing_dir(clean)
+        if probe:
+            top = git(probe, "rev-parse", "--show-toplevel")
+            ok = bool(top) and not agent_worktree(top)
+    elif ".git" not in Path(clean).parts:
+        probe = _nearest_existing_dir(clean, ceilings)
+        cur = os.path.realpath(probe) if probe else ""
+        if cur and ".git" not in Path(cur).parts:
+            while cur:
+                if _is_git_worktree_root(cur):
+                    ok = not agent_worktree(cur)
+                    break
+                parent = os.path.dirname(cur)
+                if parent == cur or parent in ceilings:
+                    break
+                cur = parent
+    cache[clean] = ok
+    return ok
+
+
+def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False, all_owned_out=None):
     owned: dict[str, list] = {}
     owned_panes: list[tuple[dict, str]] = []
     skipped_keys: set[str] = set()
+    other_cache: dict[str, bool] = {}
+    ceilings = _git_ceilings() if scoped else set()
     for p in ps:
-        if (owner := _owner_of(p["cwd"], pm)) is None:
+        owner = _owner_of(p["cwd"], pm)
+        if owner is None:
+            if scoped:
+                key = f"{p.get('session')}:{p['handle']}"
+                if key in clock_keys and _cwd_in_other_worktree(p["cwd"], other_cache, ceilings):
+                    skipped_keys.add(key)
             continue
+        if all_owned_out is not None:
+            all_owned_out.append((p, owner))
         if owner in scope:
             owned.setdefault(owner, []).append(p)
             owned_panes.append((p, owner))
@@ -1122,39 +1457,166 @@ def _group_owned_panes(ps, pm, scope):
     return owned, owned_panes, skipped_keys
 
 
-def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms):
+class _LiveScope(NamedTuple):
+    panes: list[dict[str, Any]]
+    pm: _WorktreePaths
+    scope: set[str] | None
+    all_panes: list[dict[str, Any]] | None
+    revive_before: dict[str, Any] | object | None
+    clear_rebuild: bool = False
+    pending_token: str | object | None = None
+
+
+def _attach_live_sessions(
+    out,
+    start,
+    live_scope: _LiveScope,
+    recs,
+    owned_panes,
+    status_by_handle,
+):
+    """Attach live session IDs/cwds to worktree agent rows via _note_live (scoped merge when `live_scope.scope` is set)."""
+    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
+        for p, _ in owned_panes:
+            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
+                p["updating"] = True
+        if live_scope.scope is not None:
+            live = _note_live(
+                start,
+                live_scope.panes,
+                live_scope.pm,
+                recs,
+                scope=live_scope.scope,
+                all_panes=live_scope.all_panes,
+                revive_before=live_scope.revive_before,
+                clear_rebuild=live_scope.clear_rebuild,
+                pending_token_before=live_scope.pending_token,
+            ) or {}
+        elif live_scope.pending_token is not None:
+            live = _note_live(start, live_scope.panes, live_scope.pm, recs, pending_token_before=live_scope.pending_token) or {}
+        else:
+            live = _note_live(start, live_scope.panes, live_scope.pm, recs) or {}
+        for row in out:
+            for ag in row["agents"]:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
+
+
+def _target_keys(worktree: str | None) -> set[str] | None:
+    if worktree is None:
+        return None
+    norm_w = os.path.normpath(worktree)
+    return {worktree, norm_w, os.path.realpath(norm_w)}
+
+
+def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, all_owned, recs, now_ms):
+    scoped_screens: dict[str, list[str]] | None = None
+    scoped_envs: dict[str, dict[str, str]] | None = None
     if len(missing_git) + len(owned_panes) == 0:
-        return external.by_worktree_safe(paths), cwd_infos, {}
+        ext = external.by_worktree_safe(paths)
+        _, env_sessions = _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms)
+        if env_sessions:
+            scoped_envs = _batch_session_envs(env_sessions)
+        return ext, cwd_infos, {}, scoped_screens, scoped_envs
     with ThreadPoolExecutor(max_workers=8) as ex:
         ext_fut = ex.submit(contextvars.copy_context().run, external.by_worktree_safe, paths)
         git_futs = {p: ex.submit(git_info, p) for p in missing_git}
-        pane_futs = {
-            p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, owner, recs, now_ms)
-            for p, owner in owned_panes
-        }
-        ext = ext_fut.result()
-        infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
-        status_by_handle = {h: f.result() for h, f in pane_futs.items()}
-    return ext, infos, status_by_handle
+        screen_handles, env_sessions = _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms)
+        scr_fut = ex.submit(_batch_screens, screen_handles) if screen_handles else None
+        env_fut = ex.submit(_batch_session_envs, env_sessions) if env_sessions else None
+        if scr_fut is not None:
+            scoped_screens = scr_fut.result()
+        if env_fut is not None:
+            scoped_envs = env_fut.result()
+        with _tmux_scan_scope(scoped_screens, scoped_envs):
+            pane_futs = {
+                p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, owner, recs, now_ms)
+                for p, owner in owned_panes
+            }
+            ext = ext_fut.result()
+            infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
+            status_by_handle = {h: f.result() for h, f in pane_futs.items()}
+    return ext, infos, status_by_handle, scoped_screens, scoped_envs
+
+
+def _extend_revive_pm(
+    extra_panes: list[dict[str, Any]],
+    paths: list[str],
+    pm: _WorktreePaths,
+) -> _WorktreePaths:
+    extra_paths = _extra_revive_paths(extra_panes, paths, pm)
+    return pm if extra_paths is paths else _path_map(extra_paths)
+
+
+def _resolve_live_scope(
+    scoped: bool,
+    paths: list[str],
+    pm: _WorktreePaths,
+    scope: set[str],
+    live_panes: list[dict[str, Any]],
+    remaining: list[dict[str, Any]],
+    *,
+    server_changed: bool,
+    pending: tuple[bool, dict[str, str], str | object | None],
+    revive_before: dict[str, Any] | object | None,
+) -> _LiveScope:
+    """Expand scoped live tracking to rebuild siblings after a server change or while revived siblings are still booting."""
+    pending_rebuild, pending_sessions, pending_token = pending
+    if not scoped:
+        return _LiveScope(remaining, pm, None, None, None, True, pending_token)
+    if server_changed or pending_rebuild:
+        live_pm = _extend_revive_pm(remaining, paths, pm)
+        return _LiveScope(remaining, live_pm, scope, remaining, revive_before, True, pending_token)
+    if pending_sessions:
+        have = {p["handle"] for p in live_panes}
+        pending_panes = [p for p in remaining if p.get("session") in pending_sessions and p["handle"] not in have]
+        if pending_panes:
+            live_pm = _extend_revive_pm(pending_panes, paths, pm)
+            return _LiveScope([*live_panes, *pending_panes], live_pm, scope, remaining, revive_before, False, pending_token)
+    return _LiveScope(live_panes, pm, scope, remaining, revive_before, False, pending_token)
 
 
 def _worktrees(target=None, *, display=False, with_pane_states=False, with_terminals=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
+    want_scoped = target is not None and not display
+    prev_server, prev_agents = _read_revive_snapshot() if want_scoped else (None, None)
     try:
         start = revive()  # first: an agent a dead server took is back before this scan decides anything
     except OSError:  # a read-only or full GREENLIGHT_HOME: a listing never fails over it
         start = None
     before, run_before = _load_starts(), _load_run_starts()
+    pending = _load_revive_pending(start) if start is not None else (False, {}, None)
+    if want_scoped:
+        if start is None:
+            revive_before: dict[str, Any] | object | None = None
+        elif prev_server == start:
+            revive_before = prev_agents
+        else:
+            revive_before = _load_revive_agents(start)
+    else:
+        revive_before = None
     ps, g = panes(), goals()
-    paths, cwd_infos = _collect_repo_paths(ps, display=display)
-    pm = _path_map(paths)
     shared_cache: dict[str, bool] = {}
-    scan_paths = _scan_paths(paths, cwd_infos, target, shared_cache=shared_cache)
+    scoped_res = _scoped_repo_paths(target, ps, shared_cache=shared_cache) if want_scoped else None
+    if scoped_res is not None:
+        paths, cwd_infos, scan_paths, scoped_target = scoped_res
+    else:
+        paths, cwd_infos = _collect_repo_paths(ps, display=display)
+        scan_paths = paths
+        scoped_target = None
     if not display:
         _attach_project_ids(scan_paths, cwd_infos, shared_cache)
-    owned, owned_panes, skipped_keys = _group_owned_panes(ps, pm, set(scan_paths))
+    scoped = scoped_target is not None
+    scope = set(scan_paths)
+    pm = _path_map(paths)
+    all_owned: list[tuple[dict, str]] = []
+    owned, owned_panes, skipped_keys = _partition_panes(
+        ps, pm, scope, set(before) | set(run_before), scoped=scoped, all_owned_out=all_owned,
+    )
     if skipped_keys:
         # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
         before = {k: v for k, v in before.items() if k not in skipped_keys}
@@ -1168,33 +1630,39 @@ def _worktrees(target=None, *, display=False, with_pane_states=False, with_termi
     osc_states = osc.load_all_states(_home())
     missing_git = [p for p in scan_paths if p not in cwd_infos]
     with external.snapshot_scope(), _kids_scope():
-        ext, infos, status_by_handle = _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms)
+        ext, infos, status_by_handle, scoped_screens, scoped_envs = _fetch_worktree_inputs(
+            paths, cwd_infos, missing_git, owned_panes, all_owned, recs, now_ms,
+        )
         kept: dict = {}
         working: dict = {}
         seen_runs: dict = {}
         gone_handles: set = set()
         out = []
-        for path in scan_paths:
-            ags, live_mine = _build_worktree_agents(
-                path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
-                before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
+        with _tmux_scan_scope(scoped_screens, scoped_envs):
+            for path in scan_paths:
+                ags, live_mine = _build_worktree_agents(
+                    path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
+                    before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
+                )
+                out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
+                            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+                            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
+            _sync_starts(before, working)
+            _sync_run_starts(run_before, seen_runs, now_ms)
+            remaining = [p for p in ps if p["handle"] not in gone_handles]
+            live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
+            server_changed = start is not None and prev_server is not _REVIVE_UNAVAILABLE and prev_server != start
+            live_scope = _resolve_live_scope(
+                scoped, paths, pm, scope, live_panes, remaining,
+                server_changed=server_changed, pending=pending, revive_before=revive_before,
             )
-            out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
-                        "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-                        "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
-        _sync_starts(before, working)
-        _sync_run_starts(run_before, seen_runs, now_ms)
-        remaining = [p for p in ps if p["handle"] not in gone_handles]
-        _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
-        for row in out:
-            _attach_agy_said(row)
-            _attach_own_said(row)
-        if with_pane_states:
-            pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
-            return out, paths, remaining, pstates
-        if with_terminals:
-            return out, paths, remaining, _terminals_from(remaining, pm, recs, now_ms)
-        return out, paths, remaining
+            _attach_live_sessions(out, start, live_scope, recs, owned_panes, status_by_handle)
+            for row in out:
+                _attach_agy_said(row)
+                _attach_own_said(row)
+            pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle) if with_pane_states else None
+            terms = _terminals_from(remaining, pm, recs, now_ms, target_keys=_target_keys(scoped_target)) if with_terminals else None
+            return _WorktreeScan(out, paths, remaining, pstates, scoped_target, terms)
 
 
 def _attach_agy_said(row):
@@ -1257,20 +1725,20 @@ def worktree_paths(path=None):
 
 def display_listing():
     """Dashboard inputs from the same observation. Actions still use the full worktree contract."""
-    rows, _, listing, pstates = _worktrees(display=True, with_pane_states=True)
-    return {"worktrees": rows, "panes": listing, "pane_states": pstates}
+    scan = _worktrees(display=True, with_pane_states=True)
+    return {"worktrees": scan.worktrees, "panes": scan.remaining, "pane_states": scan.pane_states}
 
 
 def scan_listing():
     """Full scan inputs from one observation: live worktrees and their terminals."""
-    rows, _, _, terms = _worktrees(with_terminals=True)
-    return {"worktrees": rows, "terminals": terms}
+    scan = _worktrees(with_terminals=True)
+    return {"worktrees": scan.worktrees, "terminals": scan.terminals or []}
 
 
 def scan_worktrees(target):
-    """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
-    wts, _, _, terms = _worktrees(target, with_terminals=True)
-    return wts, terms
+    """Scan one worktree and its main checkout, scoping repo discovery and terminals to target when matched."""
+    scan = _worktrees(target, with_terminals=True)
+    return scan.worktrees, scan.terminals or []
 
 
 @_scoped_scan
@@ -1338,10 +1806,17 @@ def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
     capture = ("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}")
     lines = tmux(*capture).splitlines()
+    trimmed = False
     if not join and any(plain(x).strip().startswith("Welcome to Codex,") for x in lines):
         # one tmux sequence: nothing is typed or resized between the rows and the height
         *lines, height = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{pane_height}").splitlines()
         if codex_setup(shown := lines[-int(height):]):  # its menu has the whole screen: what's above is from before Codex started
+            lines, trimmed = shown, True
+    if not join and not trimmed and claude_theme_footer(lines) and not claude_setup(lines):
+        # On alternate screen (e.g. tput smcup), -S -60 prepends primary scrollback that may hold earlier prompts.
+        *lines, meta = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{alternate_on}:#{pane_height}").splitlines()
+        alt, _, height = meta.partition(":")
+        if alt == "1" and height.isdigit() and int(height) > 0 and claude_setup(shown := lines[-int(height):]):
             lines = shown
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
@@ -1373,13 +1848,13 @@ def send(handle, text, enter):
         tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
         return
     if text:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
-        buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
+        buf, exe = f"gl-{secrets.token_hex(4)}", tmux_bin()
         try:
             try:
                 subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
                                input=text, capture_output=True, text=True, timeout=20, check=True)
             except FileNotFoundError:
-                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
+                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if bins.configured("tmux")
                        else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
                 raise RuntimeError(msg) from None
             except OSError as e:
@@ -1462,8 +1937,8 @@ def _pane_kind(p, owner=None, recs=None, now_ms=None):
     return _pane_rec_kind(p, rec, now_ms) or _pane_child_agent(p, rec)
 
 
-def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
-    """Identify (kind, state, prompt, shells, gone) for a Basement tmux pane; gone is True when the pane closed mid-read."""
+def _classify_pane(p, owner=None, recs=None, now_ms=None):
+    """Return (kind, rec, fresh_rec, starting_rec, needs_tail) for a Basement tmux pane."""
     title, cmd = p["title"], p.get("cmd", "")
     direct = agent_type(title, cmd)
     rec = _pane_rec(p, owner, recs)
@@ -1471,10 +1946,20 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     child = None if direct else _pane_child_agent(p, rec)
     kind = direct or child or _pane_rec_kind(p, rec, now_ms)
     if not kind:
+        return None, rec, fresh_rec, False, False
+    starting_rec = not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ())
+    needs_tail = not starting_rec and (kind != "claude" or not ("⠀" <= title[:1] <= "⣿"))
+    return kind, rec, fresh_rec, starting_rec, needs_tail
+
+
+def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
+    """Identify (kind, state, prompt, shells, gone) for a Basement tmux pane; gone is True when the pane closed mid-read."""
+    title = p["title"]
+    kind, rec, fresh_rec, starting_rec, needs_tail = _classify_pane(p, owner, recs, now_ms)
+    if not kind:
         return None, None, None, False, False
-    if not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
+    if starting_rec:
         return kind, "working", None, False, False
-    needs_tail = kind != "claude" or not ("⠀" <= title[:1] <= "⣿")
     tail = screen(p["handle"]) if needs_tail else None
     if needs_tail and tail is None:
         return None, None, None, False, True
@@ -1514,6 +1999,43 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
     harnesses; prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None; shells: its turn ended and
     only its own background shells keep it working (quiet, so cleanup's busy-terminal check misses it)."""
     return _pane_agent_status(p, owner, recs, now_ms)[:4]
+
+
+_PANE_AGENT_STATUS_FN = _pane_agent_status
+
+
+def _needs_session_env(session, kind):
+    if kind not in subscriptions.DIRECTORY:
+        return False
+    if LAUNCHED_RE.fullmatch(session):
+        return True
+    with contextlib.suppress(subscriptions.ConfigError):
+        return len(subscriptions.directories(kind)) >= 2
+    return False
+
+
+def _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms):
+    if tmux is not _TMUX_FN:
+        return [], []
+    can_batch_screens = _pane_agent_status is _PANE_AGENT_STATUS_FN and screen is _SCREEN_FN
+    handles: list[str] = []
+    classified: dict[str, str | None] = {}
+    if can_batch_screens:
+        for p, owner in owned_panes:
+            kind, _, _, _, needs_tail = _classify_pane(p, owner, recs, now_ms)
+            classified[p["handle"]] = kind
+            if needs_tail:
+                handles.append(p["handle"])
+    sessions: list[str] = []
+    for p, owner in all_owned:
+        s = p.get("session") or ""
+        if not last_agent.SESSION_RE.fullmatch(s):
+            continue
+        handle = p["handle"]
+        kind = classified[handle] if handle in classified else _pane_kind(p, owner, recs, now_ms)
+        if kind and _needs_session_env(s, kind):
+            sessions.append(s)
+    return handles, list(dict.fromkeys(sessions))
 
 
 _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as `zsh -c source ~/.claude/shell-snapshots/snapshot-… && eval '…'`
@@ -1928,6 +2450,8 @@ def _claude_records(root):
 def _session_var(session, var, strict):
     """A tmux session's own environment variable: None when unset (or, unless strict, when tmux didn't answer); "" when the
     session removes it ("-VAR", _spawn's unset_env: a login at the CLI's own default directory)."""
+    if (env := _scoped_env(session)) is not None:
+        return env.get(var)
     try:
         line = tmux("show-environment", "-t", session, var).strip()
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -2046,7 +2570,7 @@ def _fetch_session_env_chunk(chunk):
 
 
 def _batch_session_subscriptions(pairs):
-    """Resolve {(session, kind): subscription_or_None} via batched tmux show-environment with per-session fallback."""
+    """Resolve {(session, kind): subscription_or_None} via scoped/batched tmux show-environment with per-session fallback."""
     out: dict[tuple[str, str | None], str | None] = {}
     candidates: list[tuple[str, str]] = []
     for pair in dict.fromkeys(pairs):
@@ -2057,10 +2581,15 @@ def _batch_session_subscriptions(pairs):
             out[pair] = None
     if not candidates:
         return out
-    sessions = list(dict.fromkeys(s for s, _ in candidates))
     envs: dict[str, dict[str, str]] = {}
-    for i in range(0, len(sessions), 64):
-        envs.update(_fetch_session_env_chunk(sessions[i:i + 64]))
+    uncached: list[str] = []
+    for session in dict.fromkeys(s for s, _ in candidates):
+        if (cached := _scoped_env(session)) is not None:
+            envs[session] = cached
+        else:
+            uncached.append(session)
+    for i in range(0, len(uncached), 64):
+        envs.update(_fetch_session_env_chunk(uncached[i:i + 64]))
     for session, kind in candidates:
         out[session, kind] = _sub_from_env(envs[session], kind) if session in envs else session_subscription(session, kind)
     return out
@@ -2073,9 +2602,8 @@ def session_home(session, name):
     if not session or name not in subscriptions.DIRECTORY or len(logins := subscriptions.directories(name)) < 2:
         return None
     # "-VAR": removed for the session (_spawn's unset_env), a login at the CLI's own default directory: the same as empty
-    lines = tmux("show-environment", "-t", session).splitlines()
-    env = {line[1:]: "" for line in lines if line.startswith("-")}
-    env.update(line.split("=", 1) for line in lines if "=" in line)
+    if (env := _scoped_env(session)) is None:
+        env = _parse_session_env(tmux("show-environment", "-t", session).splitlines())
     if LAUNCHED_RE.fullmatch(session) and subscriptions.DIRECTORY[name][1] in env:  # launched as this harness: the marker names no harness
         with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
             if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
@@ -2232,23 +2760,35 @@ def _retain_sids(agents, previous):
 @_scoped_kids
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
-    out, roots = {}, {}
+    out, roots, candidates = {}, {}, []
     for p in ps:
         s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
-        try:
-            subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
-            sub = session_subscription(s, kind, strict=True)
-            if not sub and (home := session_home(s, kind)):
-                sub = subscriptions.legacy_subscription(kind, home)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            out[s] = {"path": owner, "harness": kind, "unreadable": True}
-            continue
-        if kind in ("codex", "agy") and str(p.get("pid")).isdigit():
-            roots[s] = int(p["pid"])
-        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}  # cwd: where its session is kept
+        subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
+        candidates.append((p, s, owner, kind))
+    batch_envs = None
+    fatal_sessions: set[str] = set()
+    if _SCOPED_ENVS.get() is None and candidates:
+        need = [s for _, s, _, kind in candidates if _needs_session_env(s, kind)]
+        if need:
+            batch_envs = _batch_session_envs(need, fatal=fatal_sessions)
+    with _tmux_scan_scope(envs=batch_envs):
+        for p, s, owner, kind in candidates:
+            if s in fatal_sessions:
+                out[s] = {"path": owner, "harness": kind, "unreadable": True}
+                continue
+            try:
+                sub = session_subscription(s, kind, strict=True)
+                if not sub and (home := session_home(s, kind)):
+                    sub = subscriptions.legacy_subscription(kind, home)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                out[s] = {"path": owner, "harness": kind, "unreadable": True}
+                continue
+            if kind in ("codex", "agy") and str(p.get("pid")).isdigit():
+                roots[s] = int(p["pid"])
+            out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}  # cwd: where its session is kept
     claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude" and not a.get("unreadable")}
     if claude:
         sids = _claude_sids(claude)
@@ -2264,32 +2804,381 @@ def _live(ps, pm, recs):
     return out
 
 
-def _note_live(start, ps, pm, recs):
+def _merge_previous_live(agents, previous):
+    for session, info in list(agents.items()):
+        if info.get("unreadable"):
+            old = previous.get(session)
+            if isinstance(old, dict) and old.get("path") == info["path"] and old.get("harness") == info["harness"]:
+                agents[session] = old
+            else:
+                del agents[session]
+    _retain_sids(agents, previous)
+
+
+_REVIVE_UNAVAILABLE = object()
+
+
+def _revive_pending_file() -> Path:
+    return _home() / f".revive-pending.{TMUX_SOCKET}.json"
+
+
+def _read_revive_snapshot() -> tuple[int | object | None, dict[str, Any] | object]:
+    """Read (server, agents) from revive.<socket>.json once; returns (_REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE) on error."""
+    try:
+        raw = json.loads(_revive_file().read_text())
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, ValueError):
+        return _REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE
+    if not isinstance(raw, dict):
+        return _REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE
+    srv = raw.get("server")
+    server = srv if isinstance(srv, int) and not isinstance(srv, bool) else None
+    agents = raw.get("agents")
+    return server, (dict(agents) if isinstance(agents, dict) else _REVIVE_UNAVAILABLE)
+
+
+def _read_revive_pending(start: int | None) -> tuple[bool, dict[str, str], str] | object | None:
+    """Read validated (rebuild, {session: path}, token) for `start` from .revive-pending.<socket>.json.
+    Returns None if absent/corrupt/superseded by another server, or _REVIVE_UNAVAILABLE on transient OSError."""
+    if start is None:
+        return None
+    try:
+        raw = json.loads(_revive_pending_file().read_text())
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REVIVE_UNAVAILABLE
+    except ValueError:
+        return None
+    if not isinstance(raw, dict) or raw.get("server") != start:
+        return None
+    raw_sess = raw.get("sessions")
+    sessions = (
+        {s: p for s, p in raw_sess.items() if isinstance(s, str) and isinstance(p, str) and p}
+        if isinstance(raw_sess, dict)
+        else {}
+    )
+    tok = raw.get("token")
+    return bool(raw.get("rebuild")), sessions, (tok if isinstance(tok, str) else "")
+
+
+def _load_revive_pending(start: int | None) -> tuple[bool, dict[str, str], str | object | None]:
+    """Return (needs_full_rebuild, {session: path}, token) for agents revived on `start` before panes()."""
+    parsed = _read_revive_pending(start)
+    if parsed is _REVIVE_UNAVAILABLE:
+        return False, {}, _REVIVE_UNAVAILABLE
+    if isinstance(parsed, tuple):
+        return parsed
+    return False, {}, None
+
+
+def _save_revive_pending(start: int, sessions: dict[str, str], *, rebuild: bool, token: str | None = None) -> None:
+    """Persist pending post-revive rebuild state (best-effort, caller holds _revive_lock)."""
+    pf = _revive_pending_file()
+    with contextlib.suppress(OSError):
+        if not rebuild and not sessions:
+            pf.unlink(missing_ok=True)
+            return
+        tok = f"{os.getpid()}:{time.time_ns()}" if token is None else token
+        _write_json_0600(pf, {"server": start, "rebuild": rebuild, "sessions": sessions, "token": tok})
+
+
+def _prune_revive_pending(
+    start: int,
+    recorded: dict[str, Any],
+    panes_list: list[dict[str, Any]] | None,
+    *,
+    clear_rebuild: bool,
+    pending_token_before: str | object | None = None,
+) -> None:
+    """Drop pending revived sessions once recorded, closed, or superseded by another server (caller holds _revive_lock)."""
+    pf = _revive_pending_file()
+    if not pf.exists():
+        return
+    parsed = _read_revive_pending(start)
+    if parsed is _REVIVE_UNAVAILABLE:
+        return  # transient read error: never delete pending state we could not read
+    if not isinstance(parsed, tuple):
+        with contextlib.suppress(OSError):
+            pf.unlink(missing_ok=True)
+        return
+    was_rebuild, sessions, disk_token = parsed
+    if pending_token_before is _REVIVE_UNAVAILABLE or disk_token != pending_token_before:
+        return  # created or replaced after our panes() snapshot: never prune unseen revived sessions
+    rebuild = False if clear_rebuild else was_rebuild
+    live_sessions = (
+        {p["session"] for p in panes_list if isinstance(p.get("session"), str)}
+        if panes_list is not None
+        else None
+    )
+    remaining_sess = {
+        s: p for s, p in sessions.items()
+        if s not in recorded and (live_sessions is None or s in live_sessions)
+    }
+    _save_revive_pending(start, remaining_sess, rebuild=rebuild, token=disk_token)
+
+
+def _extra_revive_paths(
+    extra_panes: list[dict[str, Any]],
+    base_paths: list[str],
+    base_pm: _WorktreePaths,
+) -> list[str]:
+    """Resolve worktree paths for out-of-scope agent panes not already owned (or inside a nested repo) in `base_pm`."""
+    all_cmds = set().union(*last_agent.CMDS.values())
+    ceilings = _git_ceilings()
+    seen_cwds: set[str] = set()
+    seen_repos: set[str] = set()
+    extra: list[str] = []
+    for p in extra_panes:
+        s = p.get("session") or ""
+        if not last_agent.SESSION_RE.fullmatch(s) or last_agent.cmd(p) not in all_cmds:
+            continue
+        cwd = (p.get("cwd") or "").removesuffix(" (deleted)")
+        if not cwd or cwd in seen_cwds:
+            continue
+        seen_cwds.add(cwd)
+        owner = _owner_of(cwd, base_pm)
+        if owner is not None and not _has_nested_worktree_between(cwd, os.path.realpath(owner), ceilings):
+            continue
+        probe = cwd if os.path.isdir(cwd) else _nearest_existing_dir(cwd, ceilings)
+        if not probe:
+            continue
+        _, pane_repo = ade_common.git_roots(probe)
+        if not pane_repo:
+            continue
+        real_repo = os.path.realpath(pane_repo)
+        if real_repo not in seen_repos:
+            seen_repos.add(real_repo)
+            extra.extend(_repo_worktree_paths(pane_repo))
+    return list(dict.fromkeys([*base_paths, *extra])) if extra else base_paths
+
+
+def _load_revive_agents(start: int | None) -> dict[str, Any] | object | None:
+    """Snapshot recorded agents in revive.<socket>.json before panes(), for concurrent-write preservation."""
+    if start is None:
+        return None
+    try:
+        raw = json.loads(_revive_file().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return _REVIVE_UNAVAILABLE
+    if not isinstance(raw, dict):
+        return _REVIVE_UNAVAILABLE
+    if raw.get("server") != start:
+        return {}
+    agents = raw.get("agents")
+    return dict(agents) if isinstance(agents, dict) else _REVIVE_UNAVAILABLE
+
+
+def _in_revive_scope(entry: Any, scope_keys: set[str]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    path = entry.get("path")
+    return isinstance(path, str) and (path in scope_keys or os.path.realpath(path) in scope_keys)
+
+
+def _has_nested_worktree_between(cwd: str, real_path: str, ceilings: set[str]) -> bool:
+    """Whether `cwd` sits inside a non-agent git worktree strictly beneath `real_path` (0 subprocesses in common case)."""
+    clean = (cwd or "").removesuffix(" (deleted)")
+    if not clean:
+        return False
+    prefix = real_path if real_path == os.sep else real_path + os.sep
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        probe = _nearest_existing_dir(clean)
+        if probe:
+            cand = git(probe, "rev-parse", "--show-toplevel") if os.environ.get("GIT_WORK_TREE") else ""
+            if not cand:
+                _, cand = ade_common.git_roots(probe)
+            if cand and not agent_worktree(cand):
+                real_cand = os.path.realpath(cand)
+                if real_cand != real_path and real_cand.startswith(prefix):
+                    return True
+    probe = _nearest_existing_dir(clean, ceilings)
+    cur = os.path.realpath(probe) if probe else ""
+    while cur and cur != real_path and cur.startswith(prefix):
+        if _is_git_worktree_root(cur) and not agent_worktree(cur):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur or parent in ceilings:
+            break
+        cur = parent
+    return False
+
+
+def _is_shared_cmd(cmd: str) -> bool:
+    """Whether `cmd` is a generic runtime or shared across harnesses and therefore needs positive harness evidence."""
+    if cmd in external.LAUNCHERS:
+        return True
+    return sum(cmd in cmds for cmds in last_agent.CMDS.values()) > 1
+
+
+def _pane_has_agent(
+    p: dict[str, Any],
+    kind: str,
+    kids: dict[int, list[tuple[int, str, str]]],
+    by_pid: dict[int, str],
+) -> bool:
+    """Positive process-tree evidence that pane `p` runs harness `kind` (via external.agent_of)."""
+    pid_s = str(p.get("pid") or "")
+    if not pid_s.isdigit():
+        return False
+    root = int(pid_s)
+    root_args = by_pid.get(root)
+    if root_args and external.agent_of(root_args.split()) == kind:
+        return True
+    wrappers = (*external.LAUNCHERS, "npx", "pnpm", "yarn")
+    todo, seen = [root], {root}
+    while todo:
+        cur = todo.pop()
+        for child, _, args in kids.get(cur, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            argv = args.split()
+            if not argv:
+                continue
+            if external.agent_of(argv) == kind:
+                return True
+            if len(seen) < 32 and (osc.is_bare_shell(argv[0]) or os.path.basename(argv[0]).lower() in wrappers):
+                todo.append(child)
+    return False
+
+
+def _lazy_kids(cache: dict[str, Any]) -> tuple[dict[int, list[tuple[int, str, str]]], dict[int, str]] | None:
+    """Read _kids() at most once per scoped merge; returns None on transient ps failure."""
+    if not cache:
+        try:
+            kids = _kids()
+            by_pid = {pid: args for children in kids.values() for pid, _, args in children}
+            cache["val"] = (kids, by_pid)
+        except (OSError, subprocess.SubprocessError):
+            cache["val"] = None
+    return cache["val"]
+
+
+def _revive_entry_live(
+    session: str,
+    entry: Any,
+    by_session: dict[str, list[dict[str, Any]]],
+    pm: _WorktreePaths,
+    ceilings: set[str],
+    kids_cache: dict[str, Any] | None = None,
+) -> bool:
+    """Whether an out-of-scope revive entry still has a matching live agent pane in the fleet snapshot."""
+    if not isinstance(session, str) or not last_agent.SESSION_RE.fullmatch(session) or not isinstance(entry, dict):
+        return False
+    path, kind = entry.get("path"), entry.get("harness")
+    if not isinstance(path, str) or not path or not isinstance(kind, str) or kind not in last_agent.CMDS:
+        return False
+    sess_panes = by_session.get(session)
+    if not sess_panes:
+        return False
+    allowed_cmds = last_agent.CMDS[kind]
+    entry_pm = _path_map([path])
+    real_path = os.path.realpath(path)
+    for p in sess_panes:
+        cmd = last_agent.cmd(p)
+        if cmd not in allowed_cmds:
+            continue
+        detected = agent_type(p.get("title", ""), p.get("cmd", ""))
+        if detected and detected != kind and cmd in last_agent.CMDS.get(detected, ()):
+            continue
+        cwd = p.get("cwd", "")
+        if not _owner_of(cwd, entry_pm):
+            continue
+        owner = _owner_of(cwd, pm)
+        if owner is not None and _owner_of(owner, entry_pm) and os.path.realpath(owner) != real_path:
+            continue
+        if _has_nested_worktree_between(cwd, real_path, ceilings):
+            continue
+        if _is_shared_cmd(cmd) and detected != kind:
+            snap = _lazy_kids(kids_cache if kids_cache is not None else {})
+            if snap is not None and not _pane_has_agent(p, kind, snap[0], snap[1]):
+                continue
+        return True
+    return False
+
+
+def _merge_scoped_revive(
+    agents: dict[str, Any],
+    previous: dict[str, Any],
+    scope_keys: set[str],
+    pm: _WorktreePaths,
+    all_panes: list[dict[str, Any]] | None,
+    revive_before: dict[str, Any] | object | None,
+) -> dict[str, Any]:
+    """Merge freshly scanned scoped agents with still-live (or concurrently added/replaced) out-of-scope entries."""
+    by_session: dict[str, list[dict[str, Any]]] | None = None
+    if all_panes is not None:
+        by_session = {}
+        for p in all_panes:
+            sess = p.get("session")
+            if isinstance(sess, str) and sess:
+                by_session.setdefault(sess, []).append(p)
+    ceilings = _git_ceilings() if by_session is not None else set()
+    kids_cache: dict[str, Any] = {}
+    concurrent: set[str] = set()
+    merged: dict[str, Any] = {}
+    for s, a in previous.items():
+        if _in_revive_scope(a, scope_keys):
+            continue
+        if isinstance(revive_before, dict) and revive_before.get(s) != a:
+            concurrent.add(s)
+            merged[s] = a
+        elif by_session is None or revive_before is _REVIVE_UNAVAILABLE or _revive_entry_live(s, a, by_session, pm, ceilings, kids_cache):
+            merged[s] = a
+    merged.update({s: a for s, a in agents.items() if s not in concurrent})
+    return merged
+
+
+def _note_live(
+    start,
+    ps,
+    pm,
+    recs,
+    *,
+    scope=None,
+    all_panes=None,
+    revive_before=None,
+    clear_rebuild=False,
+    pending_token_before=None,
+):
     """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
-    listed the old server's panes and finished after the new one started), or once this server is gone."""
+    listed the old server's panes and finished after the new one started), or once this server is gone.
+    When `scope` is set, update entries under `scope` and retain only out-of-scope entries still live in `all_panes`."""
     if start is None:
         return
     agents = _live(ps, pm, recs)
+    scope_keys = set(scope) | {os.path.realpath(p) for p in scope} if scope is not None else None
     with _revive_lock():
         cur = _load_json_dict(_revive_file())
         previous = cur.get("agents") if cur.get("server") == start else {}
         previous = previous if isinstance(previous, dict) else {}
-        for session, info in list(agents.items()):
-            if info.get("unreadable"):
-                old = previous.get(session)
-                if isinstance(old, dict) and old.get("path") == info["path"] and old.get("harness") == info["harness"]:
-                    agents[session] = old
-                else:
-                    del agents[session]
-        _retain_sids(agents, previous)
-        new = {"server": start, "agents": agents}
-        if cur == new:
+        _merge_previous_live(agents, previous)
+        if scope_keys is not None:
+            merged = _merge_scoped_revive(agents, previous, scope_keys, pm, all_panes, revive_before)
+        else:
+            merged = agents
+        new = {"server": start, "agents": merged}
+        has_pending = _revive_pending_file().exists()
+        if cur == new and not has_pending:
             return agents
         # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
         # clock that went back across a reboot would stop this server's agents from ever being recorded
         if _server_start() != start:
             return
-        _write_json_0600(_revive_file(), new)
+        if cur != new:
+            _write_json_0600(_revive_file(), new)
+        if has_pending:
+            _prune_revive_pending(
+                start,
+                merged,
+                all_panes if scope_keys is not None else ps,
+                clear_rebuild=clear_rebuild or scope_keys is None,
+                pending_token_before=pending_token_before,
+            )
     return agents
 
 
@@ -2392,6 +3281,7 @@ def revive():
             return start
         _write_json_0600(_revive_file(), {"server": start, "agents": {}})  # once: before anything can fail and be retried each scan
         ps = panes()
+        revived: dict[str, str] = {}
         for s, a in _revive_order(rec["agents"]):
             if a is None:
                 diag.event("revive", did="dup", harness=rec["agents"][s].get("harness"))
@@ -2400,9 +3290,13 @@ def revive():
                 did = _revive_one(s, a, ps) if last_agent.SESSION_RE.fullmatch(s) and isinstance(a, dict) else "gone"
             except Exception:  # noqa: BLE001 - one agent's failure never stops the others or the scan
                 did = "fail"
+            if did in ("start", "respawn") and isinstance(a, dict) and isinstance(a.get("path"), str):
+                revived[s] = a["path"]
             diag.event("revive", did=did, harness=a.get("harness") if isinstance(a, dict) else None)
         start = _server_start()  # again: the first _spawn may have started the server, a new start
         _write_json_0600(_revive_file(), {"server": start, "agents": {}})
+        if start is not None:
+            _save_revive_pending(start, revived, rebuild=True)
     return start
 
 
@@ -2430,19 +3324,19 @@ def _terminals_from(ps, pm, recs, now_ms, *, target_keys=None):
 
 
 @_scoped_kids
-def terminals(paths=None, *, worktree=None):
-    ps = panes()
+def terminals(paths=None, *, worktree=None, ps=None):
+    ps = panes() if ps is None else ps
     target_keys: set[str] | None = None
     if worktree is not None:
-        repo_id = git_info(worktree).get("repoId")
-        if repo_id:
-            paths = _repo_worktree_paths(repo_id)
-            if worktree not in paths:
-                paths = [*paths, worktree]
-        elif paths is None:
-            paths, _ = _collect_repo_paths(ps)
-        norm_w = os.path.normpath(worktree)
-        target_keys = {worktree, norm_w, os.path.realpath(norm_w)}
+        if paths is None:
+            repo_id = git_info(worktree).get("repoId")
+            if repo_id:
+                paths = _repo_worktree_paths(repo_id)
+                if worktree not in paths:
+                    paths = [*paths, worktree]
+            else:
+                paths, _ = _collect_repo_paths(ps)
+        target_keys = _target_keys(worktree)
     elif paths is None:
         paths, _ = _collect_repo_paths(ps)
     return _terminals_from(ps, _path_map(paths), _load_recs(), int(time.time() * 1000), target_keys=target_keys)
