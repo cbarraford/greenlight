@@ -1193,10 +1193,17 @@ def _try_acquire_slot(
     with contextlib.ExitStack() as stack:
         t0, acquired = time.monotonic(), True
         try:
-            stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
-            if reserve_heavy and (cap := getattr(_waited, "heavy_slots", 0)):
+            cap = getattr(_waited, "heavy_slots", 0) if reserve_heavy else 0
+            heavy = Path(REMOTE_GUI_DIR).expanduser().with_name("heavy")
+            # Acquire heavy before cpu/ios so a queued job never holds its pool slot while blocked on heavy.
+            # Lock order DAG: flat < gui < heavy < {cpu, ios} (deadlock-free with _ci_ui's gui < heavy).
+            heavy_first = bool(cap) and slot_dir.name in ("cpu", "ios")
+            if heavy_first:
+                stack.enter_context(_gui_slot(heavy, "", wait_secs, cancel_event=cancel_event, slots=cap))
+            left = max(0.0, wait_secs - (time.monotonic() - t0)) if heavy_first else wait_secs
+            stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=left, label=label, cancel_event=cancel_event))
+            if cap and not heavy_first:
                 left = max(0.0, wait_secs - (time.monotonic() - t0))
-                heavy = Path(REMOTE_GUI_DIR).expanduser().with_name("heavy")
                 stack.enter_context(_gui_slot(heavy, "", left, cancel_event=cancel_event, slots=cap))
         except TimeoutError as e:
             if not (_cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios")):  # after other pools: keep what they passed
@@ -1883,11 +1890,12 @@ def _host_ram(info: dict[str, Any]) -> float:
 
 def _probe_host_slot(
     host: str, remote_root: str, pool: str = "", max_slots: int = DEFAULT_MAX_SLOTS,
-    needs_window_flag: bool = False,
+    needs_window_flag: bool = False, *, heavy_slots: int = 0,
 ) -> dict[str, Any]:
     """Quick reachability + eligibility + slot-availability probe for multi-host pool selection."""
     h = validate_host(host)
     cap = max(1, int(max_slots))
+    hcap = max(0, int(heavy_slots))
     if tryout_worker.is_worker_host(h):
         wid = tryout_worker.worker_id_of(h)
         st = tryout_worker.server_read_status(tryout_root(), wid)
@@ -1905,18 +1913,21 @@ def _probe_host_slot(
         gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
         live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
         active_n = sum(pool not in ("cpu", "ios", "gui") or p in ("", pool) for p in live.values())
-        return {
-            "host": "local", "reachable": True, "eligible": True, "busy": active_n >= cap,
-            "any_busy": bool(live), "ram_gb": tryout_worker.local_ram_gb(),
-        }
+        heavy = gui.with_name("heavy")
+        eff_hcap = hcap or _small_mac_slots()
+        heavy_live = sum(not _reclaim_if_dead(d) for d in sorted(heavy.glob("slot-*.lock"))) if heavy.is_dir() else 0
+        heavy_busy = eff_hcap > 0 and heavy_live >= eff_hcap
+        return {"host": "local", "reachable": True, "eligible": True,
+                "busy": active_n >= cap or heavy_busy, "any_busy": bool(live) or heavy_live > 0,
+                "ram_gb": tryout_worker.local_ram_gb()}
     dirs_expr = {"cpu": "(locks, locks/'cpu')", "ios": "(locks, locks/'ios')", "gui": "(locks, gui)"}.get(
         pool, "(locks, locks/'cpu', locks/'ios', gui)")
     body = (
         "import json,os,shutil,subprocess,sys,time; from pathlib import Path;"
-        f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; total=0; now=time.time()\n"
-        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser()\n"
+        f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; total=0; hlive=0; now=time.time()\n"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser(); heavy=gui.with_name('heavy')\n"
         f"want=set({dirs_expr})\n"
-        "for base in (locks, locks/'cpu', locks/'ios', gui):\n"
+        "for base in (locks, locks/'cpu', locks/'ios', gui, heavy):\n"
         " for d in sorted(base.glob('slot-*.lock')) if base.is_dir() else []:\n"
         "  meta=d/'meta.json'; inc=0\n"
         "  try:\n"
@@ -1935,14 +1946,15 @@ def _probe_host_slot(
         "   inc=1\n"
         "  if inc:\n"
         "   total+=1\n"
-        "   if base in want: live+=1\n"
-        "ram=None\n"
+        "   if base==heavy: hlive+=1\n"
+        "   elif base in want: live+=1\n"
+        f"hcap={hcap}; mem=0\n"
         "if sys.platform=='darwin':\n"
-        " try:\n"
-        "  p=subprocess.run(['sysctl','-n','hw.memsize'],capture_output=True,text=True,timeout=3)\n"
-        "  if p.returncode==0 and p.stdout.strip().isdigit(): ram=round(int(p.stdout.strip())/(1<<30),2)\n"
+        " try: mem=int(subprocess.check_output(['sysctl','-n','hw.memsize'],timeout=3))\n"
         " except Exception: pass\n"
-        f"print(json.dumps({{'ok':True,'busy':live>={cap},'any_busy':total>0,'active':live,'ram_gb':ram}}))"
+        "hcap=hcap or int(0<mem<=8*(1<<30))\n"
+        f"busy=live>={cap} or (hcap>0 and hlive>=hcap)\n"
+        "print(json.dumps({'ok':True,'busy':busy,'any_busy':total>0,'active':live,'heavy':hlive,'ram_gb':round(mem/(1<<30),2) or None}))"
     )
     res = _remote_inline_py(h, body, timeout=8)
     ok = bool(res.get("ok"))
@@ -1973,6 +1985,14 @@ def _windowless_hosts(cfg: dict[str, Any]) -> list[str]:
     return _normalize_candidates([n for x in names if (n := str(x).strip())])
 
 
+def _probe_host_for_cfg(h: str, remote_root: str, pool: str, cfg: dict[str, Any], needs_window: bool) -> dict[str, Any]:
+    hs = host_heavy_slots(cfg, h)
+    cap = host_max_slots(cfg, h, pool)
+    if hs:
+        return _probe_host_slot(h, remote_root, pool, cap, needs_window, heavy_slots=hs)
+    return _probe_host_slot(h, remote_root, pool, cap, needs_window)
+
+
 def select_remote_host(
     hosts: list[str], cfg: dict[str, Any], pool: str = "",
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
@@ -1980,7 +2000,8 @@ def select_remote_host(
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
     candidates = _normalize_candidates(hosts, exclude=exclude) or ["local"]  # held to the rule below like any other
-    if needs_window and (no_desktop := _windowless_hosts(cfg)):
+    no_desktop = set(_windowless_hosts(cfg))
+    if needs_window and no_desktop:
         candidates = [h for h in candidates if h not in no_desktop]
         if not candidates:
             return ""  # not "local": a failover would run the app here
@@ -1989,12 +2010,22 @@ def select_remote_host(
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     probes: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
-        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, host_max_slots(cfg, h, pool), needs_window): h for h in candidates}
+        futs = {ex.submit(_probe_host_for_cfg, h, remote_root, pool, cfg, needs_window): h for h in candidates}
         for fut in as_completed(futs):
             probes[futs[fut]] = fut.result()
 
     def _eligible(info: dict[str, Any]) -> bool:
         return bool(info.get("reachable")) and info.get("eligible", True) is not False
+
+    # Keep desktop Macs free for GUI/screenshot runs by preferring windowless-only hosts for windowless jobs.
+    order = (
+        sorted(
+            candidates,
+            key=lambda h: not (h in no_desktop or (tryout_worker.is_worker_host(h) and (probes.get(h) or {}).get("windowed_ok") is False)),
+        )
+        if not needs_window
+        else candidates
+    )
 
     avoid_set = set(_normalize_candidates(list(avoid))) if avoid else set()
     tiers = (
@@ -2006,10 +2037,10 @@ def select_remote_host(
         lambda _h, i: _eligible(i),
     )
     for pred in tiers:
-        matches = [h for h in candidates if pred(h, probes.get(h) or {})]
-        if matches:
+        matches = [h for h in order if pred(h, probes.get(h) or {})]
+        if matches:  # ios: the most memory wins, and equal or unknown memory keeps `order`
             return max(matches, key=lambda h: _host_ram(probes.get(h) or {})) if pool == "ios" else matches[0]
-    for h in candidates:
+    for h in order:
         if not tryout_worker.is_worker_host(h):
             return h
     return ""
@@ -2201,7 +2232,7 @@ def _select_windowless_split_host(
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     free: list[tuple[str, dict[str, Any]]] = []
     for h in others:
-        info = _probe_host_slot(h, remote_root, pool, host_max_slots(cfg, h, pool), False)
+        info = _probe_host_for_cfg(h, remote_root, pool, cfg, False)
         if info.get("reachable") and info.get("eligible", True) and not info.get("busy"):
             if pool != "ios":
                 return h
@@ -2311,7 +2342,9 @@ def _execute_pending_gates(
     # Unset lets each pool use its own default. Explicit zero keeps the old fallback.
     cfg_wait = max(1, int(cfg["slot_wait_secs"] or DEFAULT_SLOT_WAIT_SECS)) if "slot_wait_secs" in cfg else None
     eff_budget = _finite_budget(budget_secs)
-    slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
+    has_gui = want_screenshots or want_fuzz or bool(GUI_REMOTE_GATES.intersection(pending))
+    wait_cap = cfg_wait or (GUI_WAIT_SECS if has_gui else DEFAULT_SLOT_WAIT_SECS)
+    slot_wait = min(wait_cap, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
     ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(gate_secs(cfg, g) for g in pending)
     if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):

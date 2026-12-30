@@ -2283,3 +2283,122 @@ def test_timeout_keeps_early_assertion_outside_retained_tail(isolated_env, tmp_p
     cmd = [sys.executable, "-c", "import time; print('FAILED test_one'); print('x'*70000, flush=True); time.sleep(10)"]
     gate = tryout._run_gate_cmd(tmp_path, "lint", cmd, timeout=5, cancel_event=threading.Event())
     assert gate["timed_out"] and gate["test_failed"] and not vg.infrastructure_reason(gate)
+
+
+def test_budgeted_prebake_slot_wait_scales_above_15s_and_respects_caps(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+
+    def wait_for(gates, cfg, budget, *, shots=False):
+        with mock.patch.object(tryout, "_run_remote_tryout") as remote:
+            tryout._execute_pending_gates("mini", tmp_path, tmp_path, gates, "full", "remote",
+                                           cfg, gates, False, shots, True, budget_secs=budget)
+        return remote.call_args.kwargs["slot_wait_secs"]
+
+    # Large prebake budgets get a real queue wait instead of clamping to 15s.
+    assert wait_for(["test-ui"], {}, 2800) == 700
+    assert wait_for(["typecheck"], {}, 2800, shots=True) == 700
+    assert wait_for(["test-ui"], {}, 10000) == tryout.GUI_WAIT_SECS
+    assert wait_for(["typecheck"], {}, 2800) == tryout.DEFAULT_SLOT_WAIT_SECS
+    assert wait_for(["typecheck"], {"slot_wait_secs": 45}, 2800) == 45
+    assert wait_for(["test-ui"], {}, 40) == 10
+
+
+def test_probe_sees_heavy_lock_and_cpu_waiter_does_not_hold_cpu_slot(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(tryout, "REMOTE_GUI_DIR", str(tmp_path / "locks/gui"))
+    heavy_dir = tmp_path / "locks/heavy"
+    cpu_dir = tmp_path / "locks/cpu"
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    with here, tryout.acquire_slot(heavy_dir, wait_secs=1, label="gui-job"):
+        # Remote probe with explicit heavy_slots=1 sees heavy lock and reports cpu/ios busy.
+        assert tryout._probe_host_slot("mini", str(tmp_path), "cpu", 1, heavy_slots=1)["busy"] is True
+        assert tryout._probe_host_slot("mini", str(tmp_path), "ios", 1, heavy_slots=1)["busy"] is True
+        # Local probe with heavy_slots=1 also sees heavy lock.
+        assert tryout._probe_host_slot("local", str(tmp_path), "cpu", 1, heavy_slots=1)["busy"] is True
+        # select_remote_host routes cpu away from heavy-locked mini to idle spare.
+        cfg = {"max_slots": 1, "heavy_slots": {"mini": 1}, "remote_root": str(tmp_path)}
+        with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+             mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a, **kw: (
+                 {"host": h, "reachable": True, "eligible": True, "busy": True, "any_busy": True}
+                 if h == "mini" and kw.get("heavy_slots") == 1
+                 else {"host": h, "reachable": True, "eligible": True, "busy": False, "any_busy": False}
+             )):
+            assert tryout.select_remote_host(["mini", "spare"], cfg, pool="cpu") == "spare"
+
+        # A cpu waiter blocked on heavy must NOT hold cpu/slot-1.lock while queued.
+        err: list[BaseException] = []
+        started = threading.Event()
+
+        def wait_cpu() -> None:
+            tryout._waited.heavy_slots = 1
+            started.set()
+            try:
+                with tryout._try_acquire_slot(cpu_dir, max_slots=1, wait_secs=1, label="cpu-job", deadline=None):
+                    pass
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+            finally:
+                tryout._waited.heavy_slots = 0
+
+        t = threading.Thread(target=wait_cpu)
+        t.start()
+        assert started.wait(2)
+        time.sleep(0.15)
+        assert not (cpu_dir / "slot-1.lock").exists(), "cpu waiter held cpu/slot-1.lock while blocked on heavy"
+        t.join(timeout=3)
+        assert err and isinstance(err[0], tryout.SlotTimeout)
+
+
+def test_select_remote_host_prefers_windowless_hosts_for_windowless_jobs(isolated_env):
+    _, _, tryout, *_ = isolated_env
+    cfg = {"host": "mini", "hosts": ["mgmt"], "windowless_hosts": ["mgmt"], "allow_workers": False, "max_slots": 1}
+    idle = {"reachable": True, "eligible": True, "busy": False, "any_busy": False}
+    busy = {"reachable": True, "eligible": True, "busy": True, "any_busy": True}
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False):
+        # Both idle: windowless job picks mgmt so mini stays free for desktop/GUI work.
+        with mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a: {"host": h, **idle}):
+            assert tryout.select_remote_host(["mini", "mgmt"], cfg, pool="cpu", needs_window=False) == "mgmt"
+            assert tryout.select_remote_host(["mini", "mgmt"], cfg, pool="ios", needs_window=False) == "mgmt"
+            assert tryout.select_remote_host(["mini", "mgmt"], cfg, pool="gui", needs_window=True) == "mini"
+        # mgmt busy, mini idle: idle mini still wins over busy mgmt.
+        probes = {"mini": {"host": "mini", **idle}, "mgmt": {"host": "mgmt", **busy}}
+        with mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a: probes[h]):
+            assert tryout.select_remote_host(["mini", "mgmt"], cfg, pool="cpu", needs_window=False) == "mini"
+
+
+def test_iphone_runs_take_the_most_memory_before_a_windowless_mac(isolated_env):
+    _, _, tryout, *_ = isolated_env
+    cfg = {"host": "mini", "hosts": ["mgmt"], "windowless_hosts": ["mgmt"], "allow_workers": False, "max_slots": 1}
+    ram = {"mini": 16.0, "mgmt": 8.0}
+
+    def pick(pool, avoid=frozenset()):
+        return tryout.select_remote_host(["mini", "mgmt"], cfg, pool=pool, avoid=avoid)
+
+    probe = lambda h, *_a: {"host": h, "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": ram[h]}  # noqa: E731
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), mock.patch.object(tryout, "_probe_host_slot", side_effect=probe):
+        assert [pick("ios"), pick("cpu"), pick("ios", {"mini"}), pick("cpu", {"mgmt"})] == ["mini", "mgmt", "mgmt", "mini"]
+        ram["mini"] = 8.0  # a tie: the windowless Mac, so the desktop one stays free
+        assert pick("ios") == "mgmt"
+
+
+@pytest.mark.parametrize(("gib", "busy"), [(8, True), (16, False)])
+def test_a_remote_probe_reads_memory_once_for_its_rank_and_its_heavy_slot(isolated_env, tmp_path, monkeypatch, gib, busy):
+    """Runs the Python sent over ssh as a Mac would, with a stand-in `sysctl`."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "REMOTE_GUI_DIR", str(tmp_path / "locks/gui"))
+    fake = tmp_path / "bin" / "sysctl"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\necho {gib << 30}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake.parent), prepend=os.pathsep)
+
+    def as_a_mac(_h, body, timeout):
+        return json.loads(subprocess.check_output([sys.executable, "-c", "import sys; sys.platform='darwin'\n" + body], timeout=timeout))
+
+    with mock.patch.object(tryout, "_remote_inline_py", as_a_mac):
+        assert tryout._probe_host_slot("mini", str(tmp_path), "ios")["busy"] is False
+        with tryout.acquire_slot(tmp_path / "locks/heavy", wait_secs=1, label="gui-job"):
+            info = tryout._probe_host_slot("mini", str(tmp_path), "ios")
+    assert (info["ram_gb"], info["busy"], info["any_busy"]) == (gib, busy, True)
