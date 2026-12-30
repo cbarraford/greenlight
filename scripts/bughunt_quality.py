@@ -41,6 +41,7 @@ import audit  # noqa: E402
 import checklist  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+from _gl.diff_paths import parse_diff_path, split_diff_lines  # noqa: E402
 from greenlight import DEFAULT_AGENTS  # noqa: E402
 import tryout  # noqa: E402
 import verify_grade  # noqa: E402
@@ -458,15 +459,15 @@ def _find_strict_test_skips(diff_text: str) -> list[str]:
     old: str | None = None
     hdr = False
     hits: list[str] = []
-    for line in diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in split_diff_lines(diff_text):
         if line.startswith("diff --git "):
             f, old, hdr = None, None, True
             continue
         if hdr:
             if line.startswith("--- "):
-                old = line[6:] if line.startswith("--- a/") else None
+                old = parse_diff_path(line, "a/")
             elif line.startswith("+++ "):
-                f = line[6:] if line.startswith("+++ b/") else old
+                f = parse_diff_path(line, "b/") or old
             elif line.startswith("@@"):
                 hdr = False
             continue
@@ -748,8 +749,12 @@ def review_and_grade_patch(
     wt = Path(wt_dir)
     safe_base = _validate_git_ref(base_ref)
     reviewers, author = _reviewer_order(author_engine, agents)
-    diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
-    touched = [line.strip() for line in _git_stdout(wt, "-c", "core.quotepath=false", "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
+    diff_text = _git_stdout(
+        wt, "-c", "diff.external=", "-c", "core.quotepath=false",
+        "diff", *audit.PLAIN_PREFIX, "--no-ext-diff", "--no-color",
+        f"{safe_base}..HEAD", "--", timeout=30,
+    )
+    touched = [line for line in _git_stdout(wt, "diff", "--name-only", "-z", f"{safe_base}..HEAD", "--", timeout=15).split("\0") if line]
     tier_info = verify_grade.classify_diff(touched)
     touches_app = any(_is_app_ui_file(f) for f in touched) or bool(tier_info.get("ux_required"))
     req_dims = (*PATCH_DIMS, "ux_craft") if touches_app else PATCH_DIMS
