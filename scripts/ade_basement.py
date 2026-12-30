@@ -841,12 +841,23 @@ def _repo_worktree_paths(repo):
     ]
 
 
-def _display_listing(repo):
-    """Git already gives the board branch and checkout identity in one call per repository.
+def _shared_remote_config(repo):
+    """Whether every worktree of `repo` sees the same effective Git remote config."""
+    if "GIT_CONFIG" in os.environ:
+        return False
+    keys = git(repo, "config", "--includes", "--name-only", "--list").splitlines()
+    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
+        return False
+    return not ("extensions.worktreeconfig" in keys
+                and git(repo, "config", "--local", "--no-includes", "--bool", "extensions.worktreeConfig") != "false")
 
-    Only standard local checkouts use this shortcut. Anything ambiguous goes through
-    git_info below. The board never consumes projectId. Scans and actions still ask
-    each checkout for its own effective remote, including conditional Git config.
+
+def _repo_listing(repo, *, include_project_id=False):
+    """Git already gives branch and checkout identity in one call per repository.
+
+    Only standard local checkouts use this shortcut. Anything ambiguous (bare repos,
+    prunable/moved checkouts, crossed pointers, GIT_DIR overrides, or conditional/per-worktree
+    Git remote config when projectId is requested) falls back to git_info below.
     """
     raw = git(repo, "worktree", "list", "--porcelain", "-z")
     if not raw.endswith("\0"):  # older Git or a failed read
@@ -856,21 +867,32 @@ def _display_listing(repo):
         return _repo_worktree_paths(repo), {}
     paths = [fields[0][9:] for fields in entries]
     visible = [p for p in paths if not agent_worktree(p)]
-    if (paths[0] != repo or not os.path.isdir(os.path.join(repo, ".git"))
+    main = paths[0]
+    if ((main != repo and main != os.path.realpath(repo)) or not os.path.isdir(os.path.join(main, ".git"))
             or any(k in os.environ for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"))):
         return visible, {}
     infos = {}
+    rname = _repo_config.repo_name(main)
     for path, fields in zip(paths, entries, strict=True):
         if agent_worktree(path) or any(f.startswith(("prunable", "bare")) for f in fields):
             continue
         branch = next((f[7:] for f in fields if f.startswith("branch refs/heads/")), "")
         if not branch and "detached" not in fields:
             continue
-        if path != repo and not _linked_checkout(path, repo):
+        if path != main and not _linked_checkout(path, main):
             continue
-        infos[path] = {"path": path, "branch": branch, "repoId": repo, "repo": Path(repo).name,
-                       "isMainWorktree": path == repo}
+        infos[path] = {"path": path, "branch": branch, "repoId": main, "repo": rname, "isMainWorktree": path == main}
+    if include_project_id and infos:
+        if any(p != main for p in infos) and not _shared_remote_config(main):
+            return visible, {}
+        pid = ade_common.project_id(ade_common.base_remote(main, git_fn=git)[1])
+        for info in infos.values():
+            info["projectId"] = pid
     return visible, infos
+
+
+def _display_listing(repo):
+    return _repo_listing(repo, include_project_id=False)
 
 
 def _git_pointer(path: Path) -> str:
@@ -920,13 +942,30 @@ def _repo_sources(cwds):
     return [r for r in roots if r], infos
 
 
+def _scan_repo_paths(cwds):
+    """Worktree paths and full git metadata for scans, reusing per-repo listings when remotes are shared."""
+    roots = dict.fromkeys(r for r in saved() if r)
+    listings = _map_bounded(lambda r: _repo_listing(r, include_project_id=True), roots)
+    known = {p for _, infos in listings for p in infos}
+    unknown = [cwd for cwd in cwds if cwd not in known and os.path.realpath(cwd) not in known]
+    cwd_infos = dict(zip(unknown, _map_bounded(git_info, unknown), strict=True))
+    if cwd_infos:
+        seen_roots = set(roots) | {os.path.realpath(r) for r in roots} | {
+            info["repoId"] for _, infos in listings for info in infos.values() if info.get("repoId")
+        }
+        extra = dict.fromkeys(r for info in cwd_infos.values() if (r := info.get("repoId")) and r not in seen_roots)
+        if extra:
+            listings.extend(_map_bounded(lambda r: _repo_listing(r, include_project_id=True), extra))
+    paths = list(dict.fromkeys(p for group, _ in listings for p in group))
+    infos = {**cwd_infos, **{p: info for _, repo_infos in listings for p, info in repo_infos.items()}}
+    return paths, infos
+
+
 def _collect_repo_paths(ps, *, display=False):
     cwds = _pane_cwds(ps)
     if display:
         return _display_paths(cwds)
-    roots, infos = _repo_sources(cwds)
-    groups = _map_bounded(_repo_worktree_paths, roots)
-    return list(dict.fromkeys(p for group in groups for p in group)), infos
+    return _scan_repo_paths(cwds)
 
 
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
@@ -990,14 +1029,7 @@ def _scan_paths(paths, cwd_infos, target):
     info = cwd_infos.get(path) or git_info(path)
     cwd_infos[path] = info
     root = info.get("repoId")
-    if not root or root not in paths or "GIT_CONFIG" in os.environ:
-        return paths
-    # Keep the full project map when effective remotes can vary between worktrees.
-    keys = git(root, "config", "--includes", "--name-only", "--list").splitlines()
-    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
-        return paths
-    if "extensions.worktreeconfig" in keys and git(root, "config", "--local", "--no-includes", "--bool",
-                                                   "extensions.worktreeConfig") != "false":
+    if not root or root not in paths or not _shared_remote_config(root):
         return paths
     return [p for p in paths if p in (root, path)]
 
@@ -1017,7 +1049,22 @@ def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_b
                     ag["sessionCwd"] = rec["cwd"]
 
 
-def _worktrees(target=None, *, display=False, with_pane_states=False):
+def _group_owned_panes(ps, pm, scope):
+    owned: dict[str, list] = {}
+    owned_panes: list[tuple[dict, str]] = []
+    skipped_keys: set[str] = set()
+    for p in ps:
+        if (owner := _owner_of(p["cwd"], pm)) is None:
+            continue
+        if owner in scope:
+            owned.setdefault(owner, []).append(p)
+            owned_panes.append((p, owner))
+        else:
+            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    return owned, owned_panes, skipped_keys
+
+
+def _worktrees(target=None, *, display=False, with_pane_states=False, with_terminals=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -1030,18 +1077,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     paths, cwd_infos = _collect_repo_paths(ps, display=display)
     pm = _path_map(paths)
     scan_paths = _scan_paths(paths, cwd_infos, target)
-    scope = set(scan_paths)
-    owned: dict[str, list] = {}
-    owned_panes: list[tuple[dict, str]] = []
-    skipped_keys = set()
-    for p in ps:
-        if (owner := _owner_of(p["cwd"], pm)) is None:
-            continue
-        if owner in scope:
-            owned.setdefault(owner, []).append(p)
-            owned_panes.append((p, owner))
-        else:
-            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    owned, owned_panes, skipped_keys = _group_owned_panes(ps, pm, set(scan_paths))
     if skipped_keys:
         # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
         before = {k: v for k, v in before.items() if k not in skipped_keys}
@@ -1087,6 +1123,8 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     if with_pane_states:
         pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
         return out, paths, remaining, pstates
+    if with_terminals:
+        return out, paths, remaining, _terminals_from(remaining, pm, recs, now_ms)
     return out, paths, remaining
 
 
@@ -1154,10 +1192,16 @@ def display_listing():
     return {"worktrees": rows, "panes": listing, "pane_states": pstates}
 
 
+def scan_listing():
+    """Full scan inputs from one observation: live worktrees and their terminals."""
+    rows, _, _, terms = _worktrees(with_terminals=True)
+    return {"worktrees": rows, "terminals": terms}
+
+
 def scan_worktrees(target):
     """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
-    wts, paths, _ = _worktrees(target)
-    return wts, terminals(paths=paths)
+    wts, _, _, terms = _worktrees(target, with_terminals=True)
+    return wts, terms
 
 
 def show(worktree_id):
@@ -1800,13 +1844,78 @@ def session_subscription(session, name=None, *, strict=False):
     marker names none, so it counts only where the session holds that harness's own directory variable (as session_home)."""
     if not isinstance(session, str) or not LAUNCHED_RE.fullmatch(session):
         return None
+    if name is not None and name not in subscriptions.DIRECTORY:
+        return None
     value = _session_var(session, "GREENLIGHT_SUBSCRIPTION", strict) or ""
     if not subscriptions.ID_RE.fullmatch(value):
         return None
-    if name is not None and (name not in subscriptions.DIRECTORY
-                             or _session_var(session, subscriptions.DIRECTORY[name][1], strict) is None):
+    if name is not None and _session_var(session, subscriptions.DIRECTORY[name][1], strict) is None:
         return None
     return value
+
+
+def _parse_session_env(lines):
+    """Parse `tmux show-environment` lines into {var: value} where `-VAR` maps to ''."""
+    env = {line[1:]: "" for line in lines if line.startswith("-")}
+    env.update(line.split("=", 1) for line in lines if "=" in line)
+    return env
+
+
+def _sub_from_env(env, name):
+    """Extract a validated subscription id from a parsed tmux session environment."""
+    value = env.get("GREENLIGHT_SUBSCRIPTION") or ""
+    if not subscriptions.ID_RE.fullmatch(value):
+        return None
+    if name is not None and (name not in subscriptions.DIRECTORY or subscriptions.DIRECTORY[name][1] not in env):
+        return None
+    return value
+
+
+def _fetch_session_env_chunk(chunk):
+    """Fetch tmux session environments for `chunk` in one IPC round-trip; {} if any session vanished or output didn't match."""
+    marker = f"__GL_ENV_{SEP}__"
+    args: list[str] = []
+    for s in chunk:
+        if args:
+            args.append(";")
+        args.extend(["display-message", "-p", "-t", f"={s}", f"{marker}{s}", ";", "show-environment", "-t", f"={s}"])
+    try:
+        raw = tmux(*args)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return {}
+    chunk_set = set(chunk)
+    blocks: dict[str, list[str]] = {}
+    cur: str | None = None
+    for line in raw.splitlines():
+        if line.startswith(marker) and (sess := line[len(marker):]) in chunk_set:
+            cur = sess
+            blocks[cur] = []
+        elif cur is not None:
+            blocks[cur].append(line)
+    if set(blocks) != chunk_set:
+        return {}
+    return {s: _parse_session_env(lines) for s, lines in blocks.items()}
+
+
+def _batch_session_subscriptions(pairs):
+    """Resolve {(session, kind): subscription_or_None} via batched tmux show-environment with per-session fallback."""
+    out: dict[tuple[str, str | None], str | None] = {}
+    candidates: list[tuple[str, str]] = []
+    for pair in dict.fromkeys(pairs):
+        session, kind = pair
+        if isinstance(session, str) and LAUNCHED_RE.fullmatch(session) and kind in subscriptions.DIRECTORY:
+            candidates.append((session, kind))
+        else:
+            out[pair] = None
+    if not candidates:
+        return out
+    sessions = list(dict.fromkeys(s for s, _ in candidates))
+    envs: dict[str, dict[str, str]] = {}
+    for i in range(0, len(sessions), 64):
+        envs.update(_fetch_session_env_chunk(sessions[i:i + 64]))
+    for session, kind in candidates:
+        out[session, kind] = _sub_from_env(envs[session], kind) if session in envs else session_subscription(session, kind)
+    return out
 
 
 def session_home(session, name):
@@ -2145,6 +2254,29 @@ def revive():
     return start
 
 
+def _terminals_from(ps, pm, recs, now_ms, *, target_keys=None):
+    rows = []
+    pairs = []
+    for p in ps:
+        owner = _owner_of(p["cwd"], pm)
+        if target_keys is not None and (
+            not owner or not ({owner, os.path.normpath(owner), os.path.realpath(owner)} & target_keys)
+        ):
+            continue
+        kind = _pane_kind(p, owner, recs, now_ms)
+        session = p.get("session") or ""
+        pairs.append((session, kind))
+        rows.append((p, owner, kind, session))
+    subs = _batch_session_subscriptions(pairs)
+    return [
+        {"handle": p["handle"], "title": p["title"], "lastOutputAt": int(p["at"] or 0) * 1000,
+         "agentIdentity": kind, "worktreeId": owner, "tabId": "basement",
+         "leafId": p["handle"], "session": p.get("session"),
+         **({"subscription": sub} if (sub := subs.get((session, kind))) else {})}
+        for p, owner, kind, session in rows
+    ]
+
+
 def terminals(paths=None, *, worktree=None):
     ps = panes()
     target_keys: set[str] | None = None
@@ -2160,25 +2292,7 @@ def terminals(paths=None, *, worktree=None):
         target_keys = {worktree, norm_w, os.path.realpath(norm_w)}
     elif paths is None:
         paths, _ = _collect_repo_paths(ps)
-    pm = _path_map(paths)
-    recs, now_ms = _load_recs(), int(time.time() * 1000)
-    out = []
-    subs = {}
-    for p in ps:
-        owner = _owner_of(p["cwd"], pm)
-        if target_keys is not None and (
-            not owner or not ({owner, os.path.normpath(owner), os.path.realpath(owner)} & target_keys)
-        ):
-            continue
-        kind = _pane_kind(p, owner, recs, now_ms)
-        session = p.get("session") or ""
-        if (session, kind) not in subs:
-            subs[session, kind] = session_subscription(session, kind) if LAUNCHED_RE.fullmatch(session) and kind else None
-        out.append({"handle": p["handle"], "title": p["title"], "lastOutputAt": int(p["at"] or 0) * 1000,
-                    "agentIdentity": kind, "worktreeId": owner, "tabId": "basement",
-                    "leafId": p["handle"], "session": p.get("session"),
-                    **({"subscription": sub} if (sub := subs[session, kind]) else {})})
-    return out
+    return _terminals_from(ps, _path_map(paths), _load_recs(), int(time.time() * 1000), target_keys=target_keys)
 
 
 def set_goal(worktree_id, goal):
