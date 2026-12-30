@@ -249,7 +249,8 @@ def current_mr_state(r):
     mr = r.get("mr") or {}
     if not mr.get("iid"):
         return None
-    live = dict(greenlight.mr_details(r["project"], mr["iid"], r["forge"]))
+    with greenlight.fresh_branch_policy():
+        live = dict(greenlight.mr_details(r["project"], mr["iid"], r["forge"]))
     greenlight.live_cascade(r, live)
     candidate = greenlight.release_milestone(r["project"], r["forge"]) if not live.get("milestone") and "milestone" in greenlight.lifecycle(r["project"])[1] else None
     nxt = greenlight.evaluate(r, live, candidate)
@@ -258,7 +259,8 @@ def current_mr_state(r):
     approved = live.get("approved") if (r.get("mr") or {}).get("approved") is not None else None
     return {"sha": live.get("sha"), "target_branch": live.get("target_branch"), "step": nxt["step"], "owner": nxt["owner"],
             "action": nxt["action"], "threads_fingerprint": threads, "approved": approved,
-            "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None}
+            "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None,
+            "merge_cmd": nxt.get("cmd") if nxt["step"] == "merge" else None}
 
 
 def scanned_mr_state(r):
@@ -267,7 +269,8 @@ def scanned_mr_state(r):
     return {"sha": mr.get("sha"), "target_branch": mr.get("target_branch"),
             "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
             "threads_fingerprint": mr.get("threads_fingerprint"), "approved": mr.get("approved"),
-            "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None}
+            "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None,
+            "merge_cmd": nxt.get("cmd") if nxt["step"] == "merge" else None}
 
 
 def branch_has_open_mr(r):
@@ -3714,7 +3717,8 @@ def _merge_after_ready(r, generation, peers):
     """Only fuse an already audited merge. A stale or inconclusive read leaves the usual chained tick."""
     mr = r["mr"]
     try:
-        live = greenlight.mr_details(r["project"], mr["iid"], "github")
+        with greenlight.fresh_branch_policy():
+            live = greenlight.mr_details(r["project"], mr["iid"], "github")
         if (live.get("draft") is not False or fullsend.generation(r) != generation
                 or any(live.get(k) != mr.get(k) for k in ("sha", "target_branch", "source_branch"))):
             return None
