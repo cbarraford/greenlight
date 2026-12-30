@@ -1634,15 +1634,14 @@ def _local_head_sha(r):
     return ade_common.git(path, "rev-parse", "--verify", "-q", "HEAD")
 
 
-def has_own_remote_ref(path, branch, *, base_remote="origin", head_repo=""):
+def has_own_remote_ref(path, branch, *, base_remote="origin"):
     """True when `branch` already exists on the user's push remote (`origin`, or `base_remote` when there is no
-    `origin` remote on a non-fork clone): pushed under its own name, not a renamed alias for `branch.<local>.merge`."""
+    `origin` remote): pushed under its own name, not a renamed alias for `branch.<local>.merge`."""
     if not (path and branch and os.path.isdir(path)):
         return False
     if ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"):
         return True
-    if (not head_repo and base_remote and base_remote != "origin"
-            and not ade_common.git(path, "remote", "get-url", "origin")):
+    if base_remote and base_remote != "origin" and not ade_common.git(path, "remote", "get-url", "origin"):
         return bool(ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/remotes/{base_remote}/{branch}"))
     return False
 
@@ -1660,18 +1659,14 @@ def upstream_gone(r):
         p = subprocess.run(["git", "-C", r["path"], "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{r['branch']}"],
                            capture_output=True, text=True)
         gone = p.stdout.strip() == "[gone]"
-    return gone and not has_own_remote_ref(
-        r["path"], r["branch"],
-        base_remote=r.get("_base_remote") or "origin", head_repo=r.get("_head_repo") or "",
-    )
+    return gone and not has_own_remote_ref(r["path"], r["branch"], base_remote=r.get("_base_remote") or "origin")
 
 
 BASE_NAMES = frozenset(("main", "master", "develop", "development", "dev", "trunk", "staging", "next"))
 # ponytail: long-lived branches known by name; ask the forge for its protected ones if a repo's own (release/1.x) gets confused
 
 
-def resolve_upstream(path, branch, default_branch="", *, base_remote="origin", head_repo="",
-                     upstream=None, remote=None):
+def resolve_upstream(path, branch, default_branch="", *, base_remote="origin", upstream=None):
     """Resolve `(lookup_branch, kind)` for a local branch (`kind` in `self`, `base`, `own_remote`, `local`, `upstream`, `none`).
     Keeps `branch` when `branch.<b>.merge` is empty, equals `branch`, names a base branch, already exists on the user's
     push remote, or tracks a local-only upstream (`branch.<b>.remote == "."`)."""
@@ -1686,11 +1681,9 @@ def resolve_upstream(path, branch, default_branch="", *, base_remote="origin", h
     base = default_branch or (_repo_default_branch(path) if os.path.isdir(path) else "")
     if upstream in (base, *BASE_NAMES):
         return branch, "base"
-    if has_own_remote_ref(path, branch, base_remote=base_remote, head_repo=head_repo):
+    if has_own_remote_ref(path, branch, base_remote=base_remote):
         return branch, "own_remote"
-    if remote is None:
-        remote = ade_common.git(path, "config", f"branch.{branch}.remote") if os.path.isdir(path) else ""
-    if remote == ".":
+    if os.path.isdir(path) and ade_common.git(path, "config", f"branch.{branch}.remote") == ".":
         return branch, "local"
     return upstream, "upstream"
 
@@ -1707,7 +1700,7 @@ def lookup_branch(r):
     upstream = entry[0].get(r["branch"], "") if (cache and (entry := cache.get(r.get("repo_id")))) else None
     lookup, kind = resolve_upstream(
         r["path"], r["branch"], r.get("_base_branch") or "",
-        base_remote=r.get("_base_remote") or "origin", head_repo=r.get("_head_repo") or "", upstream=upstream,
+        base_remote=r.get("_base_remote") or "origin", upstream=upstream,
     )
     return lookup, kind not in ("base", "local")
 
@@ -1739,6 +1732,20 @@ def strangers_fork(mr):
     return bool(fork) and (who.get("login") or who.get("username")) != _me()
 
 
+def _git_is_ancestor(path, a, b):
+    return subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
+                          capture_output=True, timeout=30).returncode == 0
+
+
+def _mr_pushed_heads(r, mr):
+    """Commit SHAs previously pushed to `mr` on the forge (GitLab versions or GitHub PR commits)."""
+    if r["forge"] == "gitlab":
+        return [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
+    return [c["sha"] for page in gh("api", *_gh_host_flags(r["project"]), "--paginate", "--slurp",
+                                    f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
+            for c in page]
+
+
 def holds_tip(r, mr):
     """The MR/PR is this branch's work: its head is the local tip, or one holds the other with that commit not on the
     default branch, or the head is behind the tip and the branch's own work put it there (a follow-up after a merge-commit
@@ -1754,21 +1761,15 @@ def holds_tip(r, mr):
     rems = tuple(dict.fromkeys((base_rem, "origin")))
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
                     for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
-    anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
-                                      capture_output=True, timeout=30).returncode == 0
+    anc = lambda a, b: _git_is_ancestor(path, a, b)
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
     was_at = lambda h: h in _own_reflog(path, r["branch"])
     sha = mr.get("sha")
     if not tip or sha and (tip == sha or off_default(tip, sha) or off_default(sha, tip) or
                            bool(default) and anc(sha, tip) and was_at(sha)):
         return bool(tip)
-    if r["forge"] == "gitlab":
-        heads = [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
-    else:
-        heads = [c["sha"] for page in gh("api", *_gh_host_flags(r["project"]), "--paginate", "--slurp",
-                                         f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
-                 for c in page]
-    return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h)) for h in heads)
+    return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h))
+               for h in _mr_pushed_heads(r, mr))
 
 
 def _direct_commit(gs):
@@ -1786,44 +1787,50 @@ def _made_commit(gs):
     return _direct_commit(gs) or gs.startswith(("rebase", "pull")) and "(finish)" in gs
 
 
-def upstream_reflog_info(path, branch, upstream):
+def upstream_reflog_info(path, branch, upstream, base=""):
     """For an MR found only via a different upstream branch name (`branch.<local>.merge`), inspect `branch`'s reflog
     and return `(allowed, stacked_cut)`:
     - `allowed`: True only when reflog proves positive ownership (explicit rename from `refs/heads/<upstream>` or a
-      directly authored commit on `branch`). Missing/empty reflogs and bare rebases on real checkouts fail closed.
-    - `stacked_cut`: True when `branch` was created from `<upstream>` (e.g. `origin/<upstream>`) without a rename."""
-    if not (path and ade_common.git(path, "rev-parse", "--git-dir")):
+      directly authored commit on `branch`). Missing/empty reflogs and bare rebases fail closed.
+    - `stacked_cut`: False only when proven renamed from `upstream` or created directly from a base branch without
+      resetting onto another branch; True otherwise (e.g. stacked cut, reset, or `Created from HEAD`)."""
+    if not (path and os.path.exists(path)):
         return True, False
     out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}")
     if not out:
-        return False, False
+        return False, True
     want_rename = f"Branch: renamed refs/heads/{upstream} to refs/heads/{branch}"
-    renamed = committed = cut_from_upstream = False
+    base_names = {b for b in (base, *BASE_NAMES) if b}
+    renamed = committed = created_from_base = reset_seen = False
     for ln in out.splitlines():
         h, _, gs = ln.partition("\t")
         if gs == want_rename:
             renamed = True
         elif h and _direct_commit(gs):
             committed = True
-        if gs.startswith(("branch: Created", "branch: Reset", "reset:")):
+        elif gs.startswith(("branch: Reset", "reset:")):
+            reset_seen = True
+        elif gs.startswith("branch: Created"):
             if gs.startswith("branch: Created from "):
                 src = gs.removeprefix("branch: Created from ").strip()
-                cut_from_upstream = src == upstream or src.endswith(f"/{upstream}")
+                created_from_base = src.rsplit("/", 1)[-1] in base_names
             break
-    return renamed or committed, cut_from_upstream and not renamed
+    proven_non_stacked = renamed or (created_from_base and not reset_seen)
+    return renamed or committed, not proven_non_stacked
 
 
-def _upstream_mr_matches_tip(path, branch, mr, stacked_cut):
+def _upstream_mr_matches_tip(r, mr, stacked_cut):
     """Check that a finished MR found only via a different upstream branch name isn't a stacked parent's PR."""
+    path, branch = r["path"], r["branch"]
     sha = mr.get("sha")
     tip = ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
     if not (sha and tip):
         return not stacked_cut
-    anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
-                                      capture_output=True, timeout=30).returncode == 0
     if stacked_cut:
-        return tip == sha or anc(tip, sha)
-    return not (tip != sha and anc(sha, tip) and sha not in _own_reflog(path, branch))
+        if tip == sha or _git_is_ancestor(path, tip, sha):
+            return True
+        return any(h and (tip == h or _git_is_ancestor(path, tip, h)) for h in _mr_pushed_heads(r, mr))
+    return not (tip != sha and _git_is_ancestor(path, sha, tip) and sha not in _own_reflog(path, branch))
 
 
 def _own_reflog(path, branch):
@@ -3512,8 +3519,10 @@ class RowScanner:
         if born_after(r["path"], r["branch"], mr.get("merged_at") or mr.get("closed_at")):
             return False
         if via_upstream and via_upstream != r["branch"]:
-            allowed, stacked_cut = upstream_reflog_info(r["path"], r["branch"], via_upstream)
-            if not allowed or not _upstream_mr_matches_tip(r["path"], r["branch"], mr, stacked_cut):
+            allowed, stacked_cut = upstream_reflog_info(
+                r["path"], r["branch"], via_upstream, r.get("_base_branch") or "",
+            )
+            if not allowed or not _upstream_mr_matches_tip(r, mr, stacked_cut):
                 return False
         return tracked or holds_tip(r, mr)
 

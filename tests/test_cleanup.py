@@ -2025,17 +2025,17 @@ def test_stacked_workspace_not_deleted_when_parent_pr_merges(gl_home, tmp_path, 
     rp.commit_recoverable = lambda sha: False
 
     parent_merged = {
-        "label": "#400", "iid": 400, "state": "merged", "sha": parent_sha,
+        "label": "#400", "iid": 400, "state": "merged", "sha": parent_sha, "source_branch": "parent-feat",
         "title": "Parent PR", "web_url": "https://github.com/octo/app/pull/400",
         "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
     }
     child_open = {
-        "label": "#500", "iid": 500, "state": "open", "sha": child_sha,
+        "label": "#500", "iid": 500, "state": "open", "sha": child_sha, "source_branch": "child-feat",
         "title": "Child PR", "web_url": "https://github.com/octo/app/pull/500",
         "merged_at": None, "ended_at": None, "target": "main", "strangers": False,
     }
     renamed_merged = {
-        "label": "#600", "iid": 600, "state": "merged", "sha": renamed_sha,
+        "label": "#600", "iid": 600, "state": "merged", "sha": renamed_sha, "source_branch": "pushed-name",
         "title": "Renamed PR", "web_url": "https://github.com/octo/app/pull/600",
         "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
     }
@@ -2319,5 +2319,53 @@ def test_stacked_review_regressions_and_fork_clones(gl_home, tmp_path, monkeypat
     rp.prefetch = lambda names: prefetched.extend(names)
     cleanup._prefetch([{"id": "rsq", "repoId": "r1", "path": str(ren_sq), "branch": "refs/heads/local-sq"}], {"r1": rp})
     assert "pushed-sq" in prefetched and "local-sq" in prefetched
+
+    # 10. Stacked child cut from origin/parent at S1, parent pushes S2, main advances, child runs `git merge origin/main`
+    # (recording `Merge made`), then parent squash-merges onto main -> stacked_cut skips squash_landed -> MUST keep!
+    p_merge = tmp_path / "parent-merge"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-merge", str(p_merge), "origin/main")
+    (p_merge / "pm1.txt").write_text("s1\n")
+    g(p_merge, "add", "pm1.txt")
+    g(p_merge, "commit", "-q", "-m", "s1")
+    g(p_merge, "push", "-q", "-u", "origin", "parent-merge")
+
+    child_merge = tmp_path / "child-merge-main"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-merge-main", str(child_merge), "origin/parent-merge")
+
+    (p_merge / "pm2.txt").write_text("s2\n")
+    g(p_merge, "add", "pm2.txt")
+    g(p_merge, "commit", "-q", "-m", "s2")
+    p_merge_s2 = g(p_merge, "rev-parse", "HEAD")
+    g(p_merge, "push", "-q", "origin", "parent-merge")
+
+    (main_wt / "other.txt").write_text("other\n")
+    g(main_wt, "add", "other.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    g(child_merge, "merge", "-q", "--no-edit", "origin/main")  # reflog records "Merge made"
+
+    g(main_wt, "merge", "-q", "--squash", "parent-merge")
+    g(main_wt, "commit", "-q", "-m", "Squash parent-merge")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    pr_by_branch["parent-merge"] = [_mk_pr(404, "parent-merge", "merged", p_merge_s2)]
+    v_cm = cleanup.evaluate({"id": "cm", "path": str(child_merge), "branch": "refs/heads/child-merge-main",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_cm[0] == "keep" and "#404" not in v_cm[1], v_cm
+
+
+def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypatch):
+    """On GitLab, when local `feat-2` tracks `origin/feat` and names an open teammate MR `!55` where
+    `user_can_approve=False`, `repo.mrs(lookup)`'s `open` state must beat `repo.mrs(branch, iids)`'s
+    `not mine to approve` state so the active workspace is never deleted."""
+    monkeypatch.setattr(cleanup.blocking, "cached", lambda: set())
+    world = World([_mr(55, "opened", "feat", sha="h55", author="teammate")])
+    world.cant.add(55)
+    world.tree("/w/feat-2", tip="h55", merge="feat")
+    wt = {"path": "/w/feat-2", "branch": "refs/heads/feat-2", "linkedGitLabMR": 55}
+    assert _evaluate(world, wt) == ("keep", "MR !55 is open")
 
 

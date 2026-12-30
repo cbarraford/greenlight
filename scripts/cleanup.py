@@ -756,11 +756,13 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
     if lookup and branch:
         branches_cache = cache.get("branches") or {}
         head_repo = getattr(repo, "head_repo", "")
-        if (all(isinstance(bent := branches_cache.get(f"{repo.forge}:{repo.project}:{greenlight.branch_cache_key(b, head_repo)}"), dict)
-                and bent.get("iid") is None and bent.get("sha") == tip
-                and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
-                for b in dict.fromkeys((branch, lookup)))
-                and not is_ancestor(path, tip, repo.base)):
+
+        def _fresh_miss(b):
+            bent = branches_cache.get(f"{repo.forge}:{repo.project}:{greenlight.branch_cache_key(b, head_repo)}")
+            return (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
+                    and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE)
+
+        if all(_fresh_miss(b) for b in dict.fromkeys((branch, lookup))) and not is_ancestor(path, tip, repo.base):
             return []
     return None
 
@@ -863,21 +865,21 @@ def _target_base(repo, path, m):
     return repo.base
 
 
-def _tip_in_finished_mrs(repo, path, tip, finished, *, allow_any_remote=True):
-    """True when `tip` is accounted for by `finished` MRs (or any remote when `allow_any_remote` is True)."""
+def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_squash=True):
+    """True when `tip` is accounted for by `finished` MRs (and any remote unless `strict_mr` is True).
+    `strict_mr` (used for matches via a different upstream name) rejects tips ahead of the MR head, never accepts
+    unrelated remotes, and guards `squash_landed` against tips already in base (or skips it when `allow_squash=False`)."""
     contains = lambda sha: bool(sha) and (tip == sha or is_ancestor(path, tip, sha))
     if any(contains(m.get("sha")) for m in finished):
         return True
-    if not allow_any_remote and any(m.get("sha") and is_ancestor(path, m["sha"], tip) for m in finished):
+    if strict_mr and any(m.get("sha") and is_ancestor(path, m["sha"], tip) for m in finished):
         return False  # tip is strictly ahead of this MR's head: commits added after the MR
-    if allow_any_remote and not git(path, "rev-list", "-1", tip, "--not", "--remotes"):
+    if not strict_mr and not git(path, "rev-list", "-1", tip, "--not", "--remotes"):
         return True
     newest = finished[0] if finished else None
-    if newest and newest["state"] == "merged":
+    if allow_squash and newest and newest["state"] == "merged":
         base = _target_base(repo, path, newest)
-        # When matching via a different upstream name, a tip already in base proves nothing about this MR
-        # (e.g. a stacked child rebased onto main after its parent squash-merged).
-        if (allow_any_remote or not is_ancestor(path, tip, base)) and squash_landed(path, tip, base):
+        if (not strict_mr or not is_ancestor(path, tip, base)) and squash_landed(path, tip, base):
             return True
     return _pushed_head_safe(repo, tip, finished, contains)
 
@@ -896,7 +898,7 @@ def _evaluate_with_mrs(mrs, repo, path, tip):
     # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
     # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
     finished = [m for m in mrs if m["state"] != "open"]
-    if not _tip_in_finished_mrs(repo, path, tip, finished, allow_any_remote=True):
+    if not _tip_in_finished_mrs(repo, path, tip, finished):
         return ("skip", f"{reason}, but local commits aren't in the MR head or any remote"), None
     return None, reason
 
@@ -955,10 +957,10 @@ def _is_ours(repo, path, branch, m, *, tip=None, via_upstream=None):
     if greenlight.born_after(path, branch, m.get("ended_at")):
         return False
     if via_upstream and via_upstream != branch:
-        allowed, _ = greenlight.upstream_reflog_info(path, branch, via_upstream)
+        allowed, stacked_cut = greenlight.upstream_reflog_info(path, branch, via_upstream, repo.default)
         if not allowed:
             return False
-        if tip and not _tip_in_finished_mrs(repo, path, tip, [m], allow_any_remote=False):
+        if tip and not _tip_in_finished_mrs(repo, path, tip, [m], strict_mr=True, allow_squash=not stacked_cut):
             return False
     return True
 
@@ -968,13 +970,8 @@ def _lookup_branch(path, branch, repo):
     if not branch:
         return branch, False
     remote_name = git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
-    remote = None
-    if remote_name and remote_name != branch and remote_name not in (repo.default, *greenlight.BASE_NAMES):
-        remote = git(path, "config", f"branch.{branch}.remote", check=False)
     lookup, kind = greenlight.resolve_upstream(
-        path, branch, repo.default,
-        base_remote=getattr(repo, "remote", "origin"), head_repo=getattr(repo, "head_repo", ""),
-        upstream=remote_name, remote=remote,
+        path, branch, repo.default, base_remote=getattr(repo, "remote", "origin"), upstream=remote_name,
     )
     return lookup, kind == "self"
 
@@ -985,12 +982,13 @@ def _lookup_mrs(repo, path, branch, lookup, iids, tip):
         return [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
     own = [m for m in repo.mrs(branch, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
     # Only skip the upstream lookup when `branch` itself has an own-branch MR (not merely an explicit iid).
-    if any((m.get("source_branch") == branch) if "source_branch" in m else (m["iid"] not in iids) for m in own):
+    if any(m.get("source_branch") == branch for m in own):
         return own
     up = [m for m in repo.mrs(lookup, ()) if _is_ours(repo, path, branch, m, tip=tip, via_upstream=lookup)]
     if not own:
         return up
-    by_iid = {m["iid"]: m for m in up} | {m["iid"]: m for m in own}
+    # Let `up` win on duplicate iids: `repo.mrs(lookup, ...)` sees the real source branch (e.g. GitLab open vs "not mine to approve").
+    by_iid = {m["iid"]: m for m in own} | {m["iid"]: m for m in up}
     return sorted(by_iid.values(), key=lambda m: -m["iid"])
 
 

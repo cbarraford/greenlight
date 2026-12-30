@@ -572,4 +572,37 @@ assert greenlight.lookup_branch(row("org-child", org_child) | {"_base_remote": "
     "parent-unpushed", True,
 )
 
+# 18g. Stacked child reset onto origin/parent (or created via -B / `switch -c` from HEAD) + local commit:
+# MUST NOT adopt amended/rebased merged parent PR!
+reset_child = f"{T}/child-reset"
+git(main, "worktree", "add", "-q", "-b", "child-reset", reset_child, "origin/parent-unpushed")
+commit(reset_child, "wip")
+git(reset_child, "reset", "-q", "--hard", "origin/parent-unpushed")
+commit(reset_child, "child after reset")
+PRS.update({"parent-unpushed": 402, 402: ("merged", "e" * 40)})
+assert scanner().find_mr(row("child-reset", reset_child)) is None
+
+switch_child = f"{T}/child-from-head"
+git(main, "worktree", "add", "-q", "-b", "child-from-head", switch_child, p2_sha)
+git(switch_child, "branch", "-q", "-u", "origin/parent-unpushed")
+commit(switch_child, "child from sha")
+assert scanner().find_mr(row("child-from-head", switch_child)) is None
+
+# 18h. Branch cut from origin/feat under another local name (e.g. local alias), committed and pushed to origin/feat,
+# where GitLab rebased before merging -> VERSIONS holds local tip -> MUST still resolve!
+gl_feat = workspace("gl-up-feat")
+git(gl_feat, "push", "-q", "-u", "origin", "gl-up-feat")
+gl_alias = f"{T}/gl-local-alias"
+git(main, "worktree", "add", "-q", "-b", "gl-local-alias", gl_alias, "origin/gl-up-feat")
+alias_tip = commit(gl_alias, "alias work pushed to gl-up-feat")
+PRS.update({"gl-up-feat": 403, 403: ("merged", "a" * 40)})
+VERSIONS[403] = ["a" * 40, alias_tip]
+assert scanner().find_mr(row("gl-local-alias", gl_alias, forge="gitlab"))["iid"] == 403
+# Negative: unpushed stacked child whose parent was rebased before merge (VERSIONS only has parent's commit, not child's)
+gl_unpushed = f"{T}/gl-stacked-unpushed"
+git(main, "worktree", "add", "-q", "-b", "gl-stacked-unpushed", gl_unpushed, "origin/gl-up-feat")
+commit(gl_unpushed, "unpushed stacked child work")
+assert scanner().find_mr(row("gl-stacked-unpushed", gl_unpushed, forge="gitlab")) is None
+
+
 
