@@ -12,6 +12,7 @@ matches. So:
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,12 @@ SPLIT_OPS = frozenset({"&&", "||", ";", "|"})
 SECRET_DIRS = ("secrets", "webhooks")
 SECRET_NAMES = ("salt",)
 SECRET_EXTS = (".token", ".key", ".p8")
+AGY_WRITE_TOOLS = ("write_file", "edit_file", "write_to_file", "replace_file_content",
+                   "multi_replace_file_content", "sed_file", "notebook_edit")
+AGY_READ_TOOLS = ("read_file", "view_file", "grep_search", "list_dir", "find_by_name")
+_AGY_SETTINGS_INLINE_MAX = 65_536  # stay well under Linux's 131,072-byte MAX_ARG_STRLEN per argv entry
+_AGY_SETTINGS_KEEP = 16  # bounded per-scope policy cache; only stale files past _AGY_SETTINGS_MIN_AGE are evicted
+_AGY_SETTINGS_MIN_AGE = 60.0  # seconds; protects active/concurrent launches before agy opens --settings
 
 
 def home():
@@ -169,16 +176,26 @@ def excluded_dirs(permissions):
     return [r[6:-4] for r in permissions.get("deny", ()) if r.startswith("Read(/") and r.endswith("/**)")]
 
 
+def excluded_reads(permissions):
+    """Every path or glob this profile forbids Chief from reading: excluded workspaces plus secret dirs, files and globs."""
+    out = []
+    for r in permissions.get("deny", ()):
+        if r.startswith("Read(/") and r.endswith(")"):
+            p = r[6:-1]
+            out.append(p[:-3] if p.endswith("/**") else p)
+    return list(dict.fromkeys(out))
+
+
 def hook(event):
-    """Claude's PreToolUse answer for a Bash call from the phone: allow a plain forge read, ask about what could print a secret (with
-    nobody there to ask, that's a no), and leave every other call to the rules."""
+    """Claude's PreToolUse answer for a Bash call from the phone: ask about what could print a secret (with nobody there to
+    ask, that's a no), allow a plain forge read, and leave every other call to the rules."""
     if not phone_origin.here() or not isinstance(event, dict) or event.get("tool_name") != "Bash":
         return None
     tool_input = event.get("tool_input")
     cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
     cwd = str(event.get("cwd") or home())
     limits = phone_origin.walk_limits()
-    says = "allow" if phone_origin.free(cmd, cwd, limits=limits) else "ask" if phone_origin.may_tell(cmd, cwd, limits=limits) else None
+    says = "ask" if phone_origin.may_tell(cmd, cwd, limits=limits) else "allow" if phone_origin.free(cmd, cwd, limits=limits) else None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
 
 
@@ -389,22 +406,67 @@ def remove_always(rule):
     return False
 
 
+def _evict_agy_settings(settings_dir, keep_path):
+    """Prune stale cached agy policies past `_AGY_SETTINGS_KEEP` and orphaned `.tmp` files, protecting fresh launches."""
+    now = time.time()
+    try:
+        cached = []
+        for entry in os.scandir(settings_dir):
+            if entry.path == keep_path:
+                continue
+            try:
+                mtime = entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            if entry.name.startswith("agy-") and entry.name.endswith(".json"):
+                cached.append((mtime, entry.path))
+            elif entry.name.startswith(".agy-") and entry.name.endswith(".tmp") and now - mtime >= _AGY_SETTINGS_MIN_AGE:
+                with contextlib.suppress(OSError):
+                    os.remove(entry.path)
+        for mtime, old in sorted(cached, reverse=True)[_AGY_SETTINGS_KEEP - 1:]:
+            if now - mtime >= _AGY_SETTINGS_MIN_AGE:
+                with contextlib.suppress(OSError):
+                    os.remove(old)
+    except OSError:
+        pass
+
+
+def _agy_settings_arg(policy):
+    """Inline JSON when small; a private 0o600 file in `home()/chief-settings` when large, avoiding Linux E2BIG."""
+    payload = json.dumps(policy)
+    raw = payload.encode("utf-8")
+    if len(raw) <= _AGY_SETTINGS_INLINE_MAX:
+        return payload
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    settings_dir = os.path.join(home(), "chief-settings")
+    os.makedirs(settings_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(settings_dir, f"agy-{digest}.json")
+    with state_io.file_lock(os.path.join(settings_dir, ".lock"), mode=0o600):
+        state_io.write_private_atomic(path, payload)
+        _evict_agy_settings(settings_dir, path)
+    return path
+
+
 def chief_args(engine, settings):
     """Translate the read profile at each attempt, including resume and fallback. Only Claude understands stored Bash rules."""
     roots = settings["permissions"]["additionalDirectories"]
     excluded = excluded_dirs(settings["permissions"])
+    denied_reads = excluded_reads(settings["permissions"])
     if engine == "agy":
         reads = [f"command({cli} {group} {verb})" for cli, group, verbs in FORGE_READS for verb in verbs]
         # The provider may auto-read temporary directories, even outside --add-dir.
-        denied = ["write_file(*)", "edit_file(*)", *[f"read_file({wt})" for wt in excluded]]
+        agy_read_pats = list(dict.fromkeys([*denied_reads, *(f"{d}/**" for d in excluded)]))
+        denied = [*(f"{tool}(*)" for tool in AGY_WRITE_TOOLS),
+                  *(f"{tool}({pat})" for pat in agy_read_pats for tool in AGY_READ_TOOLS)]
         policy = {"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
                   "permissions": {"allow": reads, "deny": denied}}
-        return ["--settings", json.dumps(policy), *[a for root in roots for a in ("--add-dir", root)]]
+        return ["--settings", _agy_settings_arg(policy), *[a for root in roots for a in ("--add-dir", root)]]
     # Scoped read-only filesystem, no general shell. The MCP child alone can contact the forge.
     fs = ", ".join(f'{json.dumps(root)}="read"' for root in [":minimal", *roots])
-    nested = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})
-    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested if os.path.isdir(wt))  # chief_read refuses one made later
-    args = [os.path.join(SCRIPTS, "chief_read.py"), json.dumps(roots), json.dumps(nested)]
+    nested_dirs = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})
+    nested_fs = sorted({p for p in denied_reads if any(p.startswith(root.rstrip("/") + "/") for root in roots)})
+    fs += "".join(f', {json.dumps(p)}="none"' for p in nested_fs)
+    args = [os.path.join(SCRIPTS, "chief_read.py"), json.dumps(roots), json.dumps(nested_dirs)]
     config = ['default_permissions="chief"', f"permissions.chief.filesystem={{{fs}}}",
               "features.shell_tool=false", "features.unified_exec=false", "features.apps=false",
               f"mcp_servers.chief.command={json.dumps(sys.executable)}", f"mcp_servers.chief.args={json.dumps(args)}",
