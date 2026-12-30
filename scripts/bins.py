@@ -139,7 +139,7 @@ def python_script_cmd(script: str, *args: str) -> str:
     """
     py = str(python() or "")
     return shlex.join([
-        "sh", "-c",
+        "/bin/sh", "-c",
         's=$1; p=$2; shift 2; if [ -f "$s" ]; then py=python3; if [ -f "$p" ] && [ -x "$p" ]; then py="$p"; fi; exec "$py" "$s" "$@"; fi',
         "_", script, py, *args,
     ])

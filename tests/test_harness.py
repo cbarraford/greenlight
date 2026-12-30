@@ -1306,6 +1306,33 @@ def test_claude_hooks_work_with_minimal_system_path_and_fallback(harness_env, tm
             finally:
                 hook_relay.close(sock)
 
+        # Even with /bin absent from PATH (e.g. PATH=/opt/homebrew/bin), Stop and relay still work via /bin/sh.
+        no_bin_env = {"PATH": str(tmp_path), "HOME": str(tmp_path), "GREENLIGHT_HOME": home}
+        harness._hook_settings.cache_clear()
+        try:
+            interactive_s = json.loads(harness.ask_hook("claude")[1])
+        finally:
+            harness._hook_settings.cache_clear()
+        stop_no_bin = subprocess.run(
+            ["/bin/sh", "-c", interactive_s["hooks"]["Stop"][0]["hooks"][0]["command"]],
+            input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
+            capture_output=True, text=True, env=no_bin_env, check=False,
+        )
+        assert stop_no_bin.returncode == 0 and json.loads(stop_no_bin.stdout)["decision"] == "block", (stop_no_bin.stdout, stop_no_bin.stderr)
+        sock = hook_relay.listen()
+        assert sock is not None
+        try:
+            relay_no_bin = subprocess.run(
+                ["/bin/sh", "-c", interactive_s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]],
+                input="", capture_output=True, text=True,
+                env={**no_bin_env, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"},
+                check=False,
+            )
+            assert relay_no_bin.returncode == 0 and relay_no_bin.stdout == "{}\n", (relay_no_bin.returncode, relay_no_bin.stderr)
+            assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+        finally:
+            hook_relay.close(sock)
+
 
 def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):
     import bughunt

@@ -1151,9 +1151,21 @@ def test_rm_guard_direct_import_and_tee_passthrough(tmp_path):
 
 
 def test_hook_modules_stay_python39_compatible():
-    """Hook-path modules run under bare macOS `/usr/bin/python3` (3.9.6): forbid 3.10+ grammar and runtime constructs."""
+    """Hook-path modules run under bare macOS `/usr/bin/python3` (3.9.6): forbid 3.10+ AST grammar (`feature_version=(3, 9)`) and runtime constructs."""
     import ast
     from pathlib import Path
+
+    def _runtime_ann_assigns(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, ast.AnnAssign):
+                yield stmt.annotation
+            elif not isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                for field in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, field, None)
+                    if isinstance(sub, list):
+                        yield from _runtime_ann_assigns(sub)
+                for handler in getattr(stmt, "handlers", ()):
+                    yield from _runtime_ann_assigns(handler.body)
 
     scripts_dir = Path(agent_hook.__file__).resolve().parent
     for name in ("agent_hook.py", "rm_guard.py", "hook_relay.py", "diag.py", "bins.py"):
@@ -1180,7 +1192,7 @@ def test_hook_modules_stay_python39_compatible():
                         args.append(node.args.kwarg)
                     anns = [node.returns, *(a.annotation for a in args)]
                 elif isinstance(node, ast.Module | ast.ClassDef):
-                    anns = [stmt.annotation for stmt in node.body if isinstance(stmt, ast.AnnAssign)]
+                    anns = list(_runtime_ann_assigns(node.body))
                 else:
                     anns = []
                 for ann in anns:
@@ -1195,9 +1207,11 @@ def test_full_send_reason_degrades_cleanly_on_python_version_system_exit(tmp_pat
     import builtins
 
     real_import = builtins.__import__
+    attempted: list[str] = []
 
     def fake_import(name, *args, **kwargs):
         if name == "fullsend":
+            attempted.append(name)
             raise SystemExit("greenlight requires Python 3.12+")
         return real_import(name, *args, **kwargs)
 
@@ -1208,6 +1222,7 @@ def test_full_send_reason_degrades_cleanly_on_python_version_system_exit(tmp_pat
         "decision": "block",
         "reason": agent_hook.ASK_REASON,
     }
+    assert attempted == ["fullsend", "fullsend"]
 
 
 def test_agent_hook_works_under_system_python3(tmp_path, monkeypatch):

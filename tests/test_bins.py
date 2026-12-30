@@ -2,6 +2,7 @@
 import errno
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -316,19 +317,31 @@ def test_bins_python_prefers_stable_matching_symlink_and_config_override(gl_home
 
 def test_bins_python_script_cmd_handles_missing_and_directory_python_and_missing_script(tmp_path, monkeypatch):
     script = tmp_path / "probe.py"
-    script.write_text("import sys; print('|'.join(sys.argv[1:])); sys.exit(2)\n")
+    script.write_text("import os, sys; print(os.environ.get('WHICH_PY', '') + ':' + '|'.join(sys.argv[1:])); sys.exit(2)\n")
+    saved_py = tmp_path / "saved-python3"
+    saved_py.write_text(f"#!/bin/sh\nWHICH_PY=saved exec {shlex.quote(sys.executable)} \"$@\"\n")
+    saved_py.chmod(0o755)
     py_dir = tmp_path / "bin"
     py_dir.mkdir()
-    (py_dir / "python3").symlink_to(sys.executable)
-    env = {"PATH": f"{py_dir}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path)}
+    path_py = py_dir / "python3"
+    path_py.write_text(f"#!/bin/sh\nWHICH_PY=path exec {shlex.quote(sys.executable)} \"$@\"\n")
+    path_py.chmod(0o755)
 
-    for saved_py in (sys.executable, "/nonexistent/greenlight-python3", str(tmp_path), None):
-        monkeypatch.setattr(bins, "python", lambda p=saved_py: p)
+    # Valid saved Python is preferred over PATH python3 even when /bin is absent from PATH (e.g. PATH=/opt/homebrew/bin).
+    monkeypatch.setattr(bins, "python", lambda: str(saved_py))
+    cmd_saved = bins.python_script_cmd(str(script), "--flag", "val with spaces")
+    res_saved = subprocess.run(["/bin/sh", "-c", cmd_saved], capture_output=True, text=True, env={"PATH": str(py_dir), "HOME": str(tmp_path)}, check=False)
+    assert res_saved.returncode == 2 and res_saved.stdout == "saved:--flag|val with spaces\n", (res_saved.returncode, res_saved.stdout, res_saved.stderr)
+
+    # Missing, directory-replaced, or unset saved Python falls back to PATH python3 (even without /bin on PATH).
+    env_no_bin = {"PATH": str(py_dir), "HOME": str(tmp_path)}
+    for fallback_case in ("/nonexistent/greenlight-python3", str(tmp_path), None):
+        monkeypatch.setattr(bins, "python", lambda p=fallback_case: p)
         cmd = bins.python_script_cmd(str(script), "--flag", "val with spaces")
-        res = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env=env, check=False)
-        assert res.returncode == 2 and res.stdout == "--flag|val with spaces\n", (saved_py, res.returncode, res.stdout, res.stderr)
+        res = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env=env_no_bin, check=False)
+        assert res.returncode == 2 and res.stdout == "path:--flag|val with spaces\n", (fallback_case, res.returncode, res.stdout, res.stderr)
 
     # Missing script skips silently (exit 0).
     cmd_missing = bins.python_script_cmd(str(tmp_path / "gone.py"), "--flag")
-    res_missing = subprocess.run(["/bin/sh", "-c", cmd_missing], capture_output=True, text=True, env=env, check=False)
+    res_missing = subprocess.run(["/bin/sh", "-c", cmd_missing], capture_output=True, text=True, env=env_no_bin, check=False)
     assert res_missing.returncode == 0 and res_missing.stdout == "", (res_missing.returncode, res_missing.stderr)
