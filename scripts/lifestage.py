@@ -45,6 +45,8 @@ as `life["checks"]`:
                         Self-test when it failed or the code changed since. checks.self_test says which.
 
     lifestage.py selftest [--] <cmd...>     run the tests in this worktree and put the result on record (exits with theirs)
+    lifestage.py scenarios [--set <text>...] [--clear] [--json] [--min N]  pin or check acceptance scenarios for this worktree
+    lifestage.py reviewed <project> <iid> <sha> <target> <base>            record the head and base SHA reviewed for a PR
 
 Stdlib only, and it never imports greenlight.py.
 """
@@ -720,7 +722,25 @@ def _scenarios_cli(argv):
     return 0
 
 
+def _wants_help(argv: list[str]) -> bool:
+    cmd = argv[0] if argv else ""
+    if cmd == "selftest":
+        return argv[1:2] in (["-h"], ["--help"])
+    if cmd == "scenarios":
+        it = iter(argv[1:])
+        for a in it:
+            if a in ("--set", "--min"):
+                next(it, None)
+            elif a in ("-h", "--help"):
+                return True
+        return False
+    return any(a in ("-h", "--help") for a in argv)
+
+
 def main():
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     if sys.argv[1:2] == ["selftest"]:
         cmd = sys.argv[2:][sys.argv[2:3] == ["--"]:]
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
@@ -771,5 +791,6 @@ def evidence(ck):
 
 
 if __name__ == "__main__":
-    diag.check_state()
+    if not _wants_help(sys.argv[1:]):
+        diag.check_state()
     main()

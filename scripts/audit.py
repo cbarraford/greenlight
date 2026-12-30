@@ -50,7 +50,6 @@ import json
 import math
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -62,6 +61,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bins  # noqa: E402
 import phone_origin  # noqa: E402
+from _gl.diff_paths import (  # noqa: E402
+    parse_diff_git_paths as _parse_diff_git_paths,
+    parse_diff_path as _parse_diff_path,
+    unquote_git_path as _unquote_git_path,
+)
 from _gl.redaction import (  # noqa: E402
     CLIPPED_CREDENTIAL_RE,
     EMAIL_RE as EMAIL_RE,
@@ -236,6 +240,19 @@ def clip(text, n=MAXC):
     return text if len(text) <= n else text[:n] + f"\n… ({len(text) - n} more chars elided)"
 
 
+def _block_matches_path(header_lines, path, side):
+    want_hdr, want_pfx = ("--- ", "a/") if side == "LEFT" else ("+++ ", "b/")
+    rename_pfxs = ("rename from ", "copy from ") if side == "LEFT" else ("rename to ", "copy to ")
+    for row in header_lines:
+        if row.startswith(want_hdr) and (parsed := _parse_diff_path(row, want_pfx)) is not None:
+            return parsed == path
+        for rp in rename_pfxs:
+            if row.startswith(rp):
+                return _unquote_git_path(row[len(rp):]) == path
+    old_name, new_name = _parse_diff_git_paths(header_lines[0])
+    return (old_name if side == "LEFT" else new_name) == path
+
+
 def comment_diff(diff, path=None, line=None, limit=MAXC // 2, side="RIGHT"):
     """Give a reviewer the named side of a file and nearby changed lines in large diffs."""
     if not path:
@@ -245,14 +262,7 @@ def comment_diff(diff, path=None, line=None, limit=MAXC // 2, side="RIGHT"):
         if not block.startswith("diff --git "):
             continue
         header = re.split(r"(?=^@@ )", block, maxsplit=1, flags=re.M)[0]
-        prefix = "--- a/" if side == "LEFT" else "+++ b/"
-        header_match = any(row.startswith(prefix) and row[len(prefix):] == path for row in _lf_lines(header))
-        try:
-            names = shlex.split(_lf_lines(block)[0])
-        except ValueError:
-            names = []
-        fallback_match = len(names) == 4 and names[2 if side == "LEFT" else 3].removeprefix("a/" if side == "LEFT" else "b/") == path
-        if not (header_match or fallback_match):
+        if not _block_matches_path(_lf_lines(header), path, side):
             continue
         if len(block) <= limit:
             return block
@@ -411,30 +421,26 @@ def published_lines(diff):
             in_hunk = False
             # Only the destination leaves this branch; an old secret-bearing
             # filename may be removed or renamed away.
-            try:
-                names = shlex.split(line)
-            except ValueError:
-                names = []
-            if len(names) == 4 and names[:2] == ["diff", "--git"] and names[3].startswith("b/"):
-                dest = names[3]
-            else:
-                # Git leaves spaces unquoted in ordinary diff headers. For a
-                # same-path add (including an empty file) locate the boundary
-                # by matching the complete a/ and b/ path, not word count.
-                raw = line[len("diff --git "):]
-                matches = ["b/" + raw[2:i] for i in range(2, len(raw))
-                           if raw.startswith("a/") and raw[i:] == " b/" + raw[2:i]]
-                dest = matches[0] if len(matches) == 1 else ("b/" + raw.rsplit(" b/", 1)[-1] if " b/" in raw else None)
-                if dest is None:
-                    raise ValueError("ambiguous diff destination path: cannot safely audit")
-        elif line.startswith("deleted file mode ") or line == "+++ /dev/null":
+            _, new_path = _parse_diff_git_paths(line)
+            if new_path is None:
+                raise ValueError("ambiguous diff destination path: cannot safely audit")
+            dest = "b/" + new_path
+        elif not in_hunk and (line.startswith("deleted file mode ") or line.split("\t", 1)[0] in ("+++ /dev/null", '+++ "/dev/null"')):
             dest = None
         elif line.startswith("@@"):
             in_hunk = True
         elif in_hunk and line.startswith("+"):
             out.append(line)  # +++ text inside a hunk is still added content
-        elif not in_hunk and line.startswith(("+++ b/", "rename to ", "copy to ")):
-            out.append(line)
+        elif not in_hunk and line.startswith("+++ "):
+            if dst_path := _parse_diff_path(line, "b/"):
+                dest = "b/" + dst_path
+                out.append("+++ b/" + dst_path)
+        elif not in_hunk and line.startswith(("rename to ", "copy to ")):
+            pfx = "rename to " if line.startswith("rename to ") else "copy to "
+            dst_path = _unquote_git_path(line[len(pfx):])
+            if dst_path:
+                dest = "b/" + dst_path
+            out.append(pfx + dst_path)
     if dest:
         out.append(dest)
     return out
@@ -521,9 +527,9 @@ def test_signals(diff):
             continue
         if hdr:  # between `diff --git` and the first hunk: the file's names
             if line.startswith("--- "):
-                old = line[6:] if line.startswith("--- a/") else None
+                old = _parse_diff_path(line, "a/")
             elif line.startswith("+++ "):
-                f = line[6:] if line.startswith("+++ b/") else old
+                f = _parse_diff_path(line, "b/") or old
             elif line.startswith("@@"):
                 hdr = False
             continue
@@ -641,8 +647,8 @@ def _diff_parts(diff):
 
 def _has_test_file(piece, continues=""):
     """Whether any of a part's diff is a test file's, by its old or new name: the names test_signals counts."""
-    headers = re.findall(r"(?m)^diff --git ([^\n]+)", f"{continues}\n{piece}")
-    return any(TEST_FILE_RE.search(name) for h in headers for name in re.split(r" (?=b/)", h.replace('"', "")))
+    headers = re.findall(r"(?m)^diff --git [^\r\n]+", f"{continues}\n{piece}")
+    return any(TEST_FILE_RE.search(name) for h in headers for name in _parse_diff_git_paths(h) if name)
 
 
 def diff_contexts(goal, diff):
@@ -1507,7 +1513,8 @@ def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
+    return base and git(path, "-c", "diff.external=", "-c", "core.quotepath=false", "diff", *PLAIN_PREFIX,
+                        "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
 def branch_messages(path, target=None, sha="HEAD"):
@@ -1551,8 +1558,8 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color",
-                   parent.strip(), commit)
+        diff = git(path, "-c", "diff.external=", "-c", "core.quotepath=false", "diff", *PLAIN_PREFIX,
+                   "--no-ext-diff", "--no-textconv", "--text", "--no-color", parent.strip(), commit)
         if diff is None:
             return None
         out.extend(published_lines(diff))
@@ -1852,9 +1859,9 @@ def review_position(diff, path, line, side="RIGHT"):
             old_path = new_path = None
             old_no = new_no = None
         elif old_no is None and row.startswith("--- "):
-            old_path = row[6:] if row.startswith("--- a/") else None
+            old_path = _parse_diff_path(row, "a/")
         elif old_no is None and row.startswith("+++ "):
-            new_path = row[6:] if row.startswith("+++ b/") else None
+            new_path = _parse_diff_path(row, "b/")
         elif row.startswith("@@ "):
             m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", row)
             old_no, new_no = (int(m[1]), int(m[2])) if m else (None, None)
