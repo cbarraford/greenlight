@@ -5340,8 +5340,9 @@ test("the standby follows the focused session within a workspace, including spli
   const moved = await hint();
   assert.equal(moved.ws, "@local");
   assert.ok(!JSON.stringify(moved).includes("/untrusted"), "tmux resolves the folder from the session");
-  await page.evaluate(() => newTab("@local", "echo hi"));
+  await page.evaluate(() => newTab("@local", "echo " + "x".repeat(1020)));
   const runOpen = (await posts(page, "open")).at(-1);
+  assert.ok(runOpen?.run && runOpen.run.length > 1000, "long command sets open.run");
   assert.notEqual(runOpen?.session, splitHint.nextSession, "run command does not consume nextSession");
   assert.equal(runOpen?.nextSession, splitHint.nextSession, "run command preserves nextSession for next plain tab");
 });
