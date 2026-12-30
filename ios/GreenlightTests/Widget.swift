@@ -644,7 +644,7 @@ private extension Glance.Box {
         #expect(entries4[0].glance.oldest?.reachable == false)
         #expect(box4.loadKnown()?["a"]?.oldest?.id == "q1")
 
-        // 5. Interactive answer + pairing change mid-fetch preserves A's newer answer instead of rolling back to stale q1.
+        // 5. Interactive answer + pairing change mid-fetch preserves A's newer answer and uses current clock() as As of fallback for newly paired B.
         let b = try host("b")
         let box5 = Glance.Box.files(known: dir.appending(path: "k5.json"), reply: dir.appending(path: "r5.json"))
         hostsLock.withLock { liveHosts = [a] }
@@ -656,18 +656,24 @@ private extension Glance.Box {
             })
         }
         await gate5.waitForArrival()
+        let answer5At = clock.now
         _ = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
             box: box5, clock: { clock.now },
             passcodeRefusal: { nil }, loadHosts: { .success([a]) },
             send: { _, _, _, _ in .recorded }, fetch: { _, _ in [(a, [q2])] }
         )
+        clock.advance(by: 1)
+        let afterPair5At = clock.now
         hostsLock.withLock { liveHosts = [a, b] }
         await gate5.release()
         let entries5 = await fetch5.value
         #expect(entries5.count == 2)
         #expect(entries5[1].glance.oldest?.question.id == "q2")
         #expect(entries5[1].glance.oldest?.reachable == true)
+        #expect(entries5[1].glance.silent == ["b"])
+        #expect(entries5[1].glance.asOf == afterPair5At && entries5[1].glance.asOf != answer5At)
+        #expect(entries5[1].glance.checked == nil)
         #expect(box5.loadKnown()?["a"]?.oldest?.id == "q2")
 
         // 6. Unreachable answer on A + unpairing B mid-fetch keeps A unreachable with its cached As of time.
@@ -717,6 +723,7 @@ private extension Glance.Box {
             })
         }
         await gate7.waitForArrival()
+        let answer7At = clock.now
         _ = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
             box: box7, clock: { clock.now },
@@ -724,12 +731,16 @@ private extension Glance.Box {
             send: { _, _, _, _ in .recorded },
             fetch: { _, _ in [(a, [q2]), (b, nil)] }
         )
+        clock.advance(by: 1)
         hostsLock.withLock { liveHosts = [a] }
         await gate7.release()
         let entries7 = await fetch7.value
         #expect(entries7.count == 2)
         #expect(entries7[1].glance.oldest?.question.id == "q2")
         #expect(entries7[1].glance.oldest?.reachable == true)
+        #expect(entries7[1].glance.silent.isEmpty)
+        #expect(entries7[1].glance.asOf == nil)
+        #expect(entries7[1].glance.checked == answer7At)
 
         // 8. Nil-hostDevices reply (vault unavailable mid-fetch) still uses and saves fresh fetched results.
         let box8 = Glance.Box.files(known: dir.appending(path: "k8.json"), reply: dir.appending(path: "r8.json"))

@@ -196,12 +196,12 @@ struct Glance: Hashable {
     }
 
     /// What `look` showed, from what was kept of it.
-    private static func again(_ known: [String: Known], hosts: [Host], asked: Set<String>, reached: Set<String>, at: Date) -> Glance {
+    private static func again(_ known: [String: Known], hosts: [Host], asked: Set<String>, reached: Set<String>, at: Date, checked: Date? = nil) -> Glance {
         var glance = Glance(paired: !asked.isEmpty)
         let missing = asked.subtracting(reached)
         glance.silent = hosts.filter { missing.contains($0.device) }.map(\.name)
         glance.asOf = missing.map { known[$0]?.at ?? at }.min()
-        if glance.paired, missing.isEmpty { glance.checked = at }
+        if glance.paired, missing.isEmpty { glance.checked = checked ?? at }
         glance.add(known, reached: reached)
         return glance
     }
@@ -263,7 +263,7 @@ struct Glance: Hashable {
                                 merged[dev] = entry
                             }
                             if latestLoaded != nil { box.saveKnown(merged) }
-                            base = again(merged, hosts: latestHosts, asked: latestDevices, reached: kept.reached.intersection(latestDevices), at: latest.at)
+                            base = again(merged, hosts: latestHosts, asked: latestDevices, reached: kept.reached.intersection(latestDevices), at: clock(), checked: latest.at)
                         }
                     } else {
                         if latestReply?.id != initialReply?.id { activeReply = latestReply }
