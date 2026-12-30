@@ -1,4 +1,5 @@
 import AppIntents
+import LocalAuthentication
 import SwiftUI
 import Testing
 import UserNotifications
@@ -161,6 +162,8 @@ private extension Glance.Box {
     @Test func answerIntentRequiresUnlockAndIsNotDiscoverable() async throws {
         #expect(AnswerQuestionIntent.authenticationPolicy == .requiresLocalDeviceAuthentication)
         #expect(AnswerQuestionIntent.isDiscoverable == false)
+        #expect(AnswerQuestionIntent.refusal(for: NSError(domain: LAErrorDomain, code: LAError.passcodeNotSet.rawValue)) == AnswerQuestionIntent.noPasscode)
+        #expect(AnswerQuestionIntent.refusal(for: NSError(domain: LAErrorDomain, code: LAError.biometryLockout.rawValue)) == nil && AnswerQuestionIntent.refusal(for: nil) == nil)
         let prefix = "widget-intent-test-\(UUID().uuidString)-"
         let box = Glance.Box.keychain(prefix: prefix)
         defer { Glance.Box.clearKeychain(prefix: prefix) }
@@ -435,6 +438,8 @@ private extension Glance.Box {
         #expect(await log.fetched.isEmpty)
         #expect(revoked.tone == .note && revoked.words.contains("no longer knows"))
         #expect(box.loadKnown()?["a"] == nil)
+        let revokedEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, nil)] })
+        #expect(revokedEntries.count == 2 && revokedEntries[1].glance == Glance.look([], was: [:], at: clock.now).glance)
 
         // 8. adjustedWas + Glance.add: host A had 2 questions, answers q1, then A drops off while B has q2 -> B's question is shown, not hidden!
         let q1b = try question("Sign-in 2", asked: 30, id: "q1b", seen: "s1b", text: "Second on A?", options: opts)
@@ -454,21 +459,22 @@ private extension Glance.Box {
         #expect(afterPartial[1].glance.oldest?.question.id == "q2")
         #expect(afterPartial[1].glance.oldest?.reachable == true)
         #expect(afterPartial[1].glance.link == AppLink.question(device: "b", id: "q2").url)
+        #expect(afterPartial[1].glance.asOf == clock.now)
 
         // 9. No passcode, missing local device, unavailable vault, corrupt vault: never send.
         await log.reset()
         let noPass = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
             box: box, clock: { clock.now },
-            passcodeRefusal: { Passcode.missing },
+            passcodeRefusal: { AnswerQuestionIntent.noPasscode },
             loadHosts: { .success([a]) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
             fetch: { _, _ in [(a, [q1])] }
         )
         #expect(await log.count == 0)
-        #expect(noPass.tone == .note && noPass.words == Passcode.missing)
+        #expect(noPass.tone == .note && noPass.words == AnswerQuestionIntent.noPasscode)
         let noPassEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q1])] })
-        #expect(noPassEntries.count == 2 && noPassEntries[0].glance.feedback?.words == Passcode.missing)
+        #expect(noPassEntries.count == 2 && noPassEntries[0].glance.feedback?.words == AnswerQuestionIntent.noPasscode)
 
         await log.reset()
         let unpaired = await Glance.answer(
@@ -557,7 +563,7 @@ private extension Glance.Box {
         let q2 = try question("Export", asked: 20, id: "q2", seen: "s2")
         let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
 
-        // 1. Passcode refusal (glance == nil) landing mid-fetch on an empty cache still uses and saves fetched results.
+        // 1. Passcode refusal (nothing `heard`) landing mid-fetch on an empty cache still uses and saves fetched results.
         let box1 = Glance.Box.files(known: dir.appending(path: "k1.json"), reply: dir.appending(path: "r1.json"))
         let gate1 = SyncGate()
         let fetch1 = Task {
@@ -570,19 +576,19 @@ private extension Glance.Box {
         _ = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
             box: box1, clock: { clock.now },
-            passcodeRefusal: { Passcode.missing }, loadHosts: { .success([a]) },
+            passcodeRefusal: { AnswerQuestionIntent.noPasscode }, loadHosts: { .success([a]) },
             send: { _, _, _, _ in .recorded }, fetch: { _, _ in [] }
         )
         await gate1.release()
         let entries1 = await fetch1.value
         #expect(entries1.count == 2)
-        #expect(entries1[0].glance.feedback?.words == Passcode.missing)
+        #expect(entries1[0].glance.feedback?.words == AnswerQuestionIntent.noPasscode)
         #expect(entries1[0].glance.oldest?.question.id == "q2")
         #expect(box1.loadKnown()?["a"]?.oldest?.id == "q2")
 
         // 2. Expired reply cleared by another timeline mid-fetch on an empty cache still uses and saves fetched results.
         let box2 = Glance.Box.files(known: dir.appending(path: "k2.json"), reply: dir.appending(path: "r2.json"))
-        box2.saveReply(Glance.Reply(id: UUID(), feedback: .init(tone: .sent, words: "old", until: clock.now.addingTimeInterval(-5)), glance: nil, hostDevices: nil, at: clock.now.addingTimeInterval(-10)))
+        box2.saveReply(Glance.Reply(id: UUID(), feedback: .init(tone: .sent, words: "old", until: clock.now.addingTimeInterval(-5)), hostDevices: nil, at: clock.now.addingTimeInterval(-10)))
         let gate2 = SyncGate()
         let fetch2 = Task {
             await Glance.timeline(loadHosts: { [a] }, box: box2, clock: { clock.now }, fetch: { _ in
@@ -692,7 +698,7 @@ private extension Glance.Box {
         #expect(entries6[1].glance.oldest?.reachable == false)
         #expect(entries6[1].glance.asOf == cachedAt)
 
-        // 7. Skipped saveIfSafe in answer (failed read + offline B) + unpairing B mid-fetch still preserves A's newer q2 from Reply.known.
+        // 7. Skipped saveIfSafe in answer (failed read + offline B) + unpairing B mid-fetch still preserves A's newer q2 from the reply.
         let box7Lock = NSLock()
         nonisolated(unsafe) var storedReply7: Glance.Reply?
         let box7 = Glance.Box(

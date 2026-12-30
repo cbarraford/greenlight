@@ -464,29 +464,31 @@ import XCTest
         XCTAssertEqual(found, [])
     }
 
-    func testWidgetLinksOpenQuestionSettledAndLoftWithoutAnswering() throws {
+    /// The links a widget opens. Any web page can open one too, so none of them answers.
+    func testALinkOpensAScreenAndNeverAnswers() throws {
         _ = try host.ask("job", mins: 20)
         let q2 = try host.ask("long", mins: 5)
+        try host("ask_first")
         launch()
         try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        let device = try XCTUnwrap((try host("allow")["allowed"] as? [String])?.first)
         title("Two answers needed")
+        func open(_ link: String) throws { XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: "greenlight://" + link))) }  // `app.open` would start the app again
 
-        let devices = try XCTUnwrap(try host("state")["devices"] as? [String])
-        let device = try XCTUnwrap(devices.first)
-
-        // Opening a question link navigates straight to that question and never records an answer.
-        app.open(try XCTUnwrap(URL(string: "greenlight://question?host=\(device)&id=\(q2)&answer=Retry+it")))
+        try open("question?host=\(device)&id=\(q2)&answer=Retry+it")  // not the oldest
         see(app.buttons["send"])
         see(app.staticTexts["2 of 2"])
+        try open("question?host=gone&id=\(q2)&answer=Retry+it")  // a host this phone hasn't paired
+        title("Two answers needed")
         XCTAssertEqual(try host.answers, [])
 
-        // Opening a settled question link explains that it is already settled.
         try host("answer", ["id": q2, "text": "Throw it away and start again"])
-        app.open(try XCTUnwrap(URL(string: "greenlight://question?host=\(device)&id=\(q2)")))
-        see(app.staticTexts["This one is settled"])
-
-        // Opening the Loft link returns to Loft with the remaining question.
-        app.open(try XCTUnwrap(URL(string: "greenlight://loft")))
         title("One answer needed")
+        try open("question?host=\(device)&id=\(q2)")
+        see(app.staticTexts["This one is settled"])
+        try open("loft")
+        title("One answer needed")
+        XCTAssertEqual(try host.answers, ["Throw it away and start again, mac"])
     }
 }

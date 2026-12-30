@@ -545,7 +545,7 @@ class Control:
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "devices": [d["id"] for d in phones if d.get("id")], "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "parked": len(self.handler_cls.parked), "read": self.voice.read,
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "parked": len(self.handler_cls.parked), "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}

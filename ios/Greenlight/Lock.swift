@@ -135,14 +135,20 @@ struct Gate {
         }
     }
 
-    nonisolated private static var noPasscode: String { Passcode.missing }
+    nonisolated private static let noPasscode = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then come back."
 
     /// Why an answer given on a notification can't count. iOS asks for the passcode before it hands one over, but asks nothing on a phone that
     /// has none, and there the app itself stays shut.
-    static var refusal: String? { Passcode.refusal }
+    static var refusal: String? {
+        #if DEBUG
+        if let raw = GreenlightApp.argument("lock") { return raw.hasSuffix("none") ? noPasscode : nil }
+        #endif
+        var missing: NSError?
+        return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &missing) ? nil : refusal(for: missing)
+    }
 
     /// Any other trouble says nothing about the passcode, and then iOS has asked for it.
-    nonisolated static func refusal(for trouble: NSError?) -> String? { Passcode.refusal(for: trouble) }
+    nonisolated static func refusal(for trouble: NSError?) -> String? { trouble?.code == LAError.passcodeNotSet.rawValue ? noPasscode : nil }
 
     private func cover(_ scene: UIWindowScene) {
         if let old = window {

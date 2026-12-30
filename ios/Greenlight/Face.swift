@@ -4,37 +4,17 @@ import Security
 import SwiftUI
 import WidgetKit
 
-/// Whether this iPhone has a passcode set: answering from a notification or a widget requires one.
-enum Passcode {
-    static let missing = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then come back."
-
-    static var refusal: String? {
-        #if DEBUG
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "-lock"), args.count > i + 1 {
-            return args[i + 1].hasSuffix("none") ? missing : nil
-        }
-        #endif
-        var error: NSError?
-        return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) ? nil : refusal(for: error)
-    }
-
-    static func refusal(for trouble: NSError?) -> String? {
-        trouble?.code == LAError.passcodeNotSet.rawValue ? missing : nil
-    }
-}
-
 /// What the widget knows: how many answers are needed, and the longest-waiting question.
-struct Glance: Codable, Hashable, Sendable {
+struct Glance: Hashable {
     /// One host's part of it, kept for when that host isn't answering.
-    struct Known: Codable, Hashable, Sendable {
+    struct Known: Codable, Hashable {
         var count: Int, about: String?, asked: Double, at: Date
         var hostName: String?
         var oldest: Question?
     }
 
     /// The longest-waiting open question across paired hosts, for the medium widget and tap link.
-    struct Pick: Codable, Hashable, Sendable {
+    struct Pick: Hashable {
         let device: String
         let hostName: String
         let question: Question
@@ -42,9 +22,9 @@ struct Glance: Codable, Hashable, Sendable {
     }
 
     /// The outcome of pressing an answer button in the widget, shown briefly before moving on.
-    struct Feedback: Codable, Hashable, Sendable {
-        enum Tone: String, Codable, Hashable, Sendable { case sent, note }
-        enum Scope: Codable, Hashable, Sendable {
+    struct Feedback: Codable, Hashable {
+        enum Tone: String, Codable { case sent, note }
+        enum Scope: Codable, Hashable {
             case any
             case host(String)
             case question(device: String, id: String)
@@ -69,21 +49,24 @@ struct Glance: Codable, Hashable, Sendable {
     }
 
     /// Saved after an interactive answer button runs so the immediate timeline reload shows its outcome and transitions cleanly.
-    struct Reply: Codable, Hashable, Sendable {
+    struct Reply: Codable {
         let id: UUID
         let feedback: Feedback
-        let glance: Glance?
         let hostDevices: Set<String>?
-        var reached: Set<String>? = nil
-        var known: [String: Known]? = nil
+        var heard: Heard? = nil
         let at: Date
+    }
+
+    /// What the hosts said after an answer: enough to draw the widget again without asking them.
+    struct Heard: Codable {
+        let known: [String: Known], asked: Set<String>, reached: Set<String>
     }
 
     static let widgetKind = "answers"
 
     /// Shared persistence for widget cache and answer feedback across the app and widget extension processes.
-    struct Box: Sendable {
-        enum KeychainRead: Sendable { case data(Data), notFound, failed }
+    struct Box {
+        enum KeychainRead { case data(Data), notFound, failed }
 
         let loadKnown: @Sendable () -> [String: Known]?
         let saveKnown: @Sendable ([String: Known]) -> Void
@@ -212,6 +195,14 @@ struct Glance: Codable, Hashable, Sendable {
         return (glance, known)
     }
 
+    /// What `look` showed, from what was kept of it.
+    private static func again(_ known: [String: Known], asked: Set<String>, reached: Set<String>, at: Date) -> Glance {
+        var glance = Glance(paired: !asked.isEmpty)
+        glance.asOf = asked.subtracting(reached).map { known[$0]?.at ?? at }.min()
+        glance.add(known, reached: reached)
+        return glance
+    }
+
     /// The pairings can't be read, as before the first unlock: that isn't having none. What was known, as of then.
     static func unread(was: [String: Known]) -> Glance {
         var glance = Glance(asOf: was.values.map(\.at).min())
@@ -245,8 +236,8 @@ struct Glance: Codable, Hashable, Sendable {
            reply.hostDevices == startDevices,
            reply.feedback.active(at: startNow),
            startNow.timeIntervalSince(reply.at) < 2,
-           let kept = reply.glance {
-            base = kept
+           let kept = reply.heard {
+            base = again(kept.known, asked: kept.asked, reached: kept.reached, at: reply.at)
         } else {
             let loadedWas = box.loadKnown()
             if let initialHosts = hosts {
@@ -256,29 +247,19 @@ struct Glance: Codable, Hashable, Sendable {
                 if let latestHosts = hosts {
                     let latestDevices = Set(latestHosts.map(\.device))
                     let latestReply = box.loadReply()
-                    if latestReply?.id != initialReply?.id, let latest = latestReply, latest.hostDevices != nil, let kept = latest.glance {
+                    if latestReply?.id != initialReply?.id, let latest = latestReply, latest.hostDevices != nil, let kept = latest.heard {
                         // An interactive answer completed while our fetch was in flight; never roll back its newer state.
                         activeReply = latest
                         if latest.hostDevices == latestDevices {
-                            base = kept
+                            base = again(kept.known, asked: kept.asked, reached: kept.reached, at: latest.at)
                         } else {
                             let latestLoaded = box.loadKnown()
                             var merged = (latestLoaded ?? loadedWas ?? [:]).filter { latestDevices.contains($0.key) }
-                            if let replyKnown = latest.known {
-                                for (dev, entry) in replyKnown where latestDevices.contains(dev) {
-                                    merged[dev] = entry
-                                }
+                            for (dev, entry) in kept.known where latestDevices.contains(dev) {
+                                merged[dev] = entry
                             }
                             if latestLoaded != nil { box.saveKnown(merged) }
-                            let now = clock()
-                            let keptReached = Set(latest.reached ?? []).intersection(latestDevices)
-                            var g = Glance(paired: !latestHosts.isEmpty)
-                            for h in latestHosts where !keptReached.contains(h.device) {
-                                let ts = merged[h.device]?.at ?? now
-                                g.asOf = min(g.asOf ?? ts, ts)
-                            }
-                            g.add(merged, reached: keptReached)
-                            base = g
+                            base = again(merged, asked: latestDevices, reached: kept.reached.intersection(latestDevices), at: clock())
                         }
                     } else {
                         if latestReply?.id != initialReply?.id { activeReply = latestReply }
@@ -319,7 +300,7 @@ struct Glance: Codable, Hashable, Sendable {
         choice: String,
         box: Box = .shared,
         clock: @Sendable () -> Date = { .now },
-        passcodeRefusal: @Sendable () -> String? = { Passcode.refusal },
+        passcodeRefusal: @Sendable () -> String? = { AnswerQuestionIntent.passcodeRefusal() },
         loadHosts: @Sendable () -> Result<[Host], Vault.LoadError> = { Vault().load() },
         send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
         fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) }
@@ -331,37 +312,37 @@ struct Glance: Codable, Hashable, Sendable {
             _ words: String,
             duration: TimeInterval,
             scope: Feedback.Scope,
-            glance: Glance?,
             hosts: [Host]?,
-            reached: Set<String>? = nil,
-            known: [String: Known]? = nil
+            heard: Heard? = nil
         ) -> Feedback {
             let doneAt = clock()
             let fb = Feedback(tone: tone, words: words, until: doneAt.addingTimeInterval(duration), scope: scope)
             let devices = hosts.map { Set($0.map(\.device)) }
-            box.saveReply(Reply(id: UUID(), feedback: fb, glance: glance, hostDevices: devices, reached: reached, known: known, at: doneAt))
+            box.saveReply(Reply(id: UUID(), feedback: fb, hostDevices: devices, heard: heard, at: doneAt))
             return fb
         }
-        func reachedSet(_ lists: [(host: Host, questions: [Question]?)]) -> Set<String> {
-            Set(lists.compactMap { $0.questions == nil ? nil : $0.host.device })
+        /// Keeps what the hosts say now, for the next look and for the widget to draw right away.
+        func keep(_ lists: [(host: Host, questions: [Question]?)], was: [String: Known]) -> Heard {
+            let known = look(lists, was: was, at: clock()).known
+            saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
+            return Heard(known: known, asked: Set(lists.map(\.host.device)), reached: Set(lists.filter { $0.questions != nil }.map(\.host.device)))
         }
         if let why = passcodeRefusal() {
-            return finish(.note, why, duration: 10, scope: .any, glance: nil, hosts: nil)
+            return finish(.note, why, duration: 10, scope: .any, hosts: nil)
         }
         let hosts: [Host]
         switch loadHosts() {
         case .success(let loaded):
             hosts = loaded
         case .failure(.unavailable):
-            return finish(.note, "Unlock your iPhone to answer.", duration: 10, scope: .any, glance: unread(was: was), hosts: nil)
+            return finish(.note, "Unlock your iPhone to answer.", duration: 10, scope: .any, hosts: nil)
         case .failure(.corrupt):
-            return finish(.note, Vault.LoadError.corrupt.message, duration: 10, scope: .any, glance: unread(was: was), hosts: nil)
+            return finish(.note, Vault.LoadError.corrupt.message, duration: 10, scope: .any, hosts: nil)
         }
         guard let host = hosts.first(where: { $0.device == device }) else {
             let lists = await fetch(hosts, nil)
-            let (glance, known) = look(lists, was: was, at: clock())
-            saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-            return finish(.note, "That host is no longer paired.", duration: 10, scope: .any, glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
+            let heard = keep(lists, was: was)
+            return finish(.note, "That host is no longer paired.", duration: 10, scope: .any, hosts: hosts, heard: heard)
         }
         let outcome: Outcome
         do throws(Trouble) {
@@ -372,22 +353,19 @@ struct Glance: Codable, Hashable, Sendable {
                 let others = hosts.filter { $0.device != device }
                 let rest = others.isEmpty ? [] : await fetch(others, "")
                 let lists = rest + [(host, nil)]
-                let (glance, known) = look(lists, was: was, at: clock())
-                saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, "Can't reach \(host.name). Your answer may not have arrived.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
+                let heard = keep(lists, was: was)
+                return finish(.note, "Can't reach \(host.name). Your answer may not have arrived.", duration: 10, scope: .question(device: device, id: questionID), hosts: hosts, heard: heard)
             case .unpaired:
                 var trimmedWas = was
                 trimmedWas.removeValue(forKey: device)
                 let others = hosts.filter { $0.device != device }
                 let lists = others.isEmpty ? [] : await fetch(others, "")
-                let (glance, known) = look(lists, was: trimmedWas, at: clock())
-                saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, "\(host.name) no longer knows this iPhone.", duration: 10, scope: .any, glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
+                let heard = keep(lists, was: trimmedWas)
+                return finish(.note, "\(host.name) no longer knows this iPhone.", duration: 10, scope: .any, hosts: hosts, heard: heard)
             case .refused(let why):
                 let lists = await fetch(hosts, device)
-                let (glance, known) = look(lists, was: was, at: clock())
-                saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
+                let heard = keep(lists, was: was)
+                return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), hosts: hosts, heard: heard)
             }
         }
         var adjustedWas = was
@@ -399,20 +377,18 @@ struct Glance: Codable, Hashable, Sendable {
             adjustedWas[device] = old
         }
         let lists = await fetch(hosts, device)
-        let (glance, known) = look(lists, was: adjustedWas, at: clock())
-        saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-        let reached = reachedSet(lists)
+        let heard = keep(lists, was: adjustedWas)
         switch outcome {
         case .recorded:
-            return finish(.sent, "Sent “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
+            return finish(.sent, "Sent “\(choice)”", duration: 3, scope: .host(device), hosts: hosts, heard: heard)
         case .passed:
-            return finish(.sent, "Sent to Chief: “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
+            return finish(.sent, "Sent to Chief: “\(choice)”", duration: 3, scope: .host(device), hosts: hosts, heard: heard)
         case .changed:
-            return finish(.note, "The question changed, so your answer wasn't sent.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reached, known: known)
+            return finish(.note, "The question changed, so your answer wasn't sent.", duration: 10, scope: .question(device: device, id: questionID), hosts: hosts, heard: heard)
         case .closed:
-            return finish(.note, "That question was already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
+            return finish(.note, "That question was already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), hosts: hosts, heard: heard)
         case .held(let why):
-            return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reached, known: known)
+            return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), hosts: hosts, heard: heard)
         }
     }
 
@@ -483,6 +459,16 @@ struct AnswerQuestionIntent: AppIntent {
         self.choice = choice
     }
 
+    static let noPasscode = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then answer again."
+
+    /// iOS asks for the passcode before it runs this, but asks nothing on a phone that has none, so there it answers nothing.
+    static func passcodeRefusal() -> String? {
+        var trouble: NSError?
+        return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &trouble) ? nil : refusal(for: trouble)
+    }
+
+    static func refusal(for trouble: NSError?) -> String? { trouble?.code == LAError.passcodeNotSet.rawValue ? noPasscode : nil }
+
     func perform() async throws -> some IntentResult {
         await execute()
         return .result()
@@ -492,7 +478,7 @@ struct AnswerQuestionIntent: AppIntent {
     func execute(
         box: Glance.Box = .shared,
         clock: @Sendable () -> Date = { .now },
-        passcodeRefusal: @Sendable () -> String? = { Passcode.refusal },
+        passcodeRefusal: @Sendable () -> String? = { AnswerQuestionIntent.passcodeRefusal() },
         loadHosts: @Sendable () -> Result<[Host], Vault.LoadError> = { Vault().load() },
         send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
         fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) },
