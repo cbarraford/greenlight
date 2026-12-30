@@ -354,11 +354,16 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     press(ui1, "click:id:chat-tab-main@dashboard")
     st_main_hl = wait_state(
         ui1,
-        lambda s: s.get("activeChatTab") == "main" and any(t["id"] == "tab-1" and t.get("asking") for t in s.get("chatTabs") or []),
-        desc="switched to main while tab-1 stays highlighted as asking",
+        lambda s: (
+            s.get("activeChatTab") == "main"
+            and "Context cleared" in s.get("lastChatText", "")
+            and any(t["id"] == "tab-1" and t.get("asking") for t in s.get("chatTabs") or [])
+        ),
+        desc="switched back to isolated main tab while tab-1 stays highlighted as asking",
         timeout=10.0,
     )
     assert st_main_hl["activeChatTab"] == "main", st_main_hl
+    assert "Context cleared" in st_main_hl.get("lastChatText", ""), st_main_hl
     for mode in ("light", "dark"):
         assert ui1.action("setAppearance", to=mode)["ok"]
         s_tabs = shot_dir / f"chat-tabs-{mode}.png"
