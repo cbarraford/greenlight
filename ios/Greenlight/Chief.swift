@@ -263,7 +263,9 @@ private struct Talk: View {
             canMutate: host.trouble == nil && !mutatingTab,
             select: { selectTab($0) },
             add: { addTab() },
-            close: { closeTab($0) }
+            fork: { forkTab($0) },
+            close: { closeTab($0) },
+            move: { moveTab($0, to: $1) }
         )
     }
 
@@ -450,6 +452,24 @@ private struct Talk: View {
         }
     }
 
+    private func forkTab(_ sourceID: String) {
+        guard !mutatingTab, tabs.count < 12 else { return }
+        mutatingTab = true
+        Task {
+            defer { mutatingTab = false }
+            do throws(Trouble) {
+                let res = try await API.forkChatTab(host.host, from: sourceID)
+                guard store.paired(host.host) else { return }
+                applyTabMeta(mergeMutatedTabs(res.tabs), rev: res.rev, selected: nil, selectSeq: nil, activeTab: selectedTab)
+                seenReplyAt[res.tab.id] = 0
+                selectTab(res.tab.id)
+                beat += 1
+            } catch {
+                states[selectedTab, default: TabState()].note = said(error, "couldn't fork that tab.")
+            }
+        }
+    }
+
     private func closeTab(_ id: String) {
         guard !mutatingTab, tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         mutatingTab = true
@@ -468,6 +488,26 @@ private struct Talk: View {
                 }
             } catch {
                 states[selectedTab, default: TabState()].note = said(error, "couldn't close that tab.")
+            }
+        }
+    }
+
+    private func moveTab(_ id: String, to destinationIndex: Int) {
+        guard !mutatingTab, let reordered = ChiefTabMetaSync.reordered(tabs, moving: id, to: destinationIndex) else { return }
+        let previous = tabs
+        tabs = reordered
+        store.known.keep(reordered, "chief-tabs", host.host)
+        mutatingTab = true
+        Task {
+            defer { mutatingTab = false }
+            do throws(Trouble) {
+                let res = try await API.reorderChatTabs(host.host, order: reordered.map(\.id))
+                guard store.paired(host.host) else { return }
+                applyTabMeta(mergeMutatedTabs(res.tabs), rev: res.rev, selected: nil, selectSeq: nil, activeTab: selectedTab)
+            } catch {
+                tabs = previous
+                store.known.keep(previous, "chief-tabs", host.host)
+                states[selectedTab, default: TabState()].note = said(error, "couldn't reorder tabs.")
             }
         }
     }
@@ -709,14 +749,16 @@ private struct ChiefTabStrip: View {
     let canMutate: Bool
     let select: (String) -> Void
     let add: () -> Void
+    let fork: (String) -> Void
     let close: (String) -> Void
+    let move: (String, Int) -> Void
 
     var body: some View {
         HStack(spacing: DS.Space.s4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: DS.Space.s8) {
-                    ForEach(tabs) { tab in
-                        pill(tab)
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
+                        pill(tab, index: idx)
                     }
                 }
             }
@@ -736,38 +778,69 @@ private struct ChiefTabStrip: View {
         .accessibilityIdentifier("chief-tab-strip")
     }
 
-    private func pill(_ tab: ChatTab) -> some View {
+    @ViewBuilder
+    private func pillBadge(_ tab: ChatTab, fresh: Bool) -> some View {
+        if tab.asking {
+            Icon("needs-fill", 12).foregroundStyle(Color.needs)
+        } else if tab.running {
+            Icon("working", 12).foregroundStyle(Color(DS.Palette.statusWorkingFg))
+        } else if fresh {
+            Circle().fill(Color.go).frame(width: 7, height: 7).accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func pillMenu(_ tab: ChatTab, index: Int, canFork: Bool, canMoveLeft: Bool, canMoveRight: Bool) -> some View {
+        if canFork { Button("Fork Tab") { fork(tab.id) } }
+        if canMoveLeft { Button("Move Left") { move(tab.id, index - 1) } }
+        if canMoveRight { Button("Move Right") { move(tab.id, index + 1) } }
+        if tabs.count > 1, canMutate { Button("Close Tab", role: .destructive) { close(tab.id) } }
+    }
+
+    private func pillButton(_ tab: ChatTab, index: Int, isSelected: Bool, fresh: Bool, canFork: Bool, canMoveLeft: Bool, canMoveRight: Bool) -> some View {
+        let badge = tab.asking ? ", has open question" : tab.running ? ", working" : fresh ? ", new answer" : ""
+        let titleInk: Color = tab.asking ? (isSelected ? Color.ink : Color.needs) : (isSelected ? Color.ink : Color.muted)
+        let titleWeight = (isSelected || tab.asking) ? 600 : 500
+        return Button { select(tab.id) } label: {
+            HStack(spacing: DS.Space.s4) {
+                pillBadge(tab, fresh: fresh)
+                Text(tab.title)
+                    .type(DS.TypeRole.label, titleWeight)
+                    .foregroundStyle(titleInk)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DS.Space.s12)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(tab.title)\(badge)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("chief-tab-\(tab.id)")
+        .accessibilityAction(named: "Move Left") { if canMoveLeft { move(tab.id, index - 1) } }
+        .accessibilityAction(named: "Move Right") { if canMoveRight { move(tab.id, index + 1) } }
+        .accessibilityAction(named: "Fork Tab") { if canFork { fork(tab.id) } }
+    }
+
+    private func pill(_ tab: ChatTab, index: Int) -> some View {
         let isSelected = tab.id == selected
         let fresh = hasNewAnswer(tab)
-        let badge = tab.asking ? ", has open question" : tab.running ? ", working" : fresh ? ", new answer" : ""
+        let canMoveLeft = canMutate && index > 0
+        let canMoveRight = canMutate && index < tabs.count - 1
+        let canFork = canMutate && tabs.count < 12
+        let fill: Color = tab.asking ? Color(DS.Palette.statusNeedsBg) : (isSelected ? Color.surface : Color.clear)
+        let border: Color = tab.asking
+            ? (isSelected ? Color(DS.Palette.statusNeedsSolid) : Color(DS.Palette.statusNeedsBorder))
+            : (isSelected ? Color.edge : Color.hairline)
+        let borderWidth: CGFloat = (tab.asking && isSelected) ? 1.5 : 1
+
         return HStack(spacing: 0) {
-            Button { select(tab.id) } label: {
-                HStack(spacing: DS.Space.s4) {
-                    if tab.asking {
-                        Icon("needs", 12).foregroundStyle(Color.needs)
-                    } else if tab.running {
-                        Icon("working", 12).foregroundStyle(Color(DS.Palette.statusWorkingFg))
-                    } else if fresh {
-                        Circle().fill(Color.go).frame(width: 7, height: 7).accessibilityHidden(true)
-                    }
-                    Text(tab.title)
-                        .type(DS.TypeRole.label, isSelected ? 600 : 500)
-                        .foregroundStyle(isSelected ? Color.ink : Color.muted)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, DS.Space.s12)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(tab.title)\(badge)")
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityIdentifier("chief-tab-\(tab.id)")
+            pillButton(tab, index: index, isSelected: isSelected, fresh: fresh, canFork: canFork, canMoveLeft: canMoveLeft, canMoveRight: canMoveRight)
 
             if isSelected, tabs.count > 1, canMutate {
                 Button { close(tab.id) } label: {
                     Icon("close", 12)
-                        .foregroundStyle(Color.muted)
+                        .foregroundStyle(tab.asking ? Color.needs : Color.muted)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(.rect)
                 }
@@ -776,8 +849,17 @@ private struct ChiefTabStrip: View {
                 .accessibilityIdentifier("chief-tab-close-\(tab.id)")
             }
         }
-        .background(isSelected ? Color.surface : Color.clear, in: .rect(cornerRadius: DS.Radius.sm))
-        .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(isSelected ? Color.edge : Color.hairline))
+        .background(fill, in: .rect(cornerRadius: DS.Radius.sm))
+        .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(border, lineWidth: borderWidth))
+        .contextMenu {
+            pillMenu(tab, index: index, canFork: canFork, canMoveLeft: canMoveLeft, canMoveRight: canMoveRight)
+        }
+        .draggable(tab.id)
+        .dropDestination(for: String.self) { items, _ in
+            guard canMutate, let draggedID = items.first, draggedID != tab.id else { return false }
+            move(draggedID, index)
+            return true
+        }
     }
 }
 
@@ -971,5 +1053,16 @@ enum ChiefTabMetaSync {
             if wanted != selectedTab { selectTabID = wanted }
         }
         return Outcome(validIDs: validIDs, prunedIDs: prunedIDs, selectTabID: selectTabID)
+    }
+
+    /// Reorder `tabs` by moving `id` to `destinationIndex` (clamped). Returns nil if no-op or missing.
+    static func reordered(_ tabs: [ChatTab], moving id: String, to destinationIndex: Int) -> [ChatTab]? {
+        guard tabs.count > 1, let from = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let to = min(max(0, destinationIndex), tabs.count - 1)
+        guard from != to else { return nil }
+        var out = tabs
+        let item = out.remove(at: from)
+        out.insert(item, at: to)
+        return out
     }
 }

@@ -577,6 +577,34 @@ enum API {
         return (c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }, c.rev ?? 0)
     }
 
+    /// Reorder Chief chat tabs on `h`.
+    static func reorderChatTabs(_ h: Host, order: [String]) async throws(Trouble) -> (tabs: [ChatTab], rev: Int) {
+        struct Reordered: Decodable {
+            struct RawTab: Decodable { let id: String, title: String }
+            let tabs: [RawTab], rev: Int?
+        }
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs/reorder"), token: h.token, body: ["order": order])
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Reordered.self, data)
+        return (c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }, c.rev ?? 0)
+    }
+
+    /// Fork an existing Chief chat tab on `h`, copying its context and conversation history into a new tab.
+    static func forkChatTab(_ h: Host, from sourceID: String, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab], rev: Int) {
+        struct Forked: Decodable {
+            struct RawTab: Decodable { let id: String, title: String }
+            let tab: RawTab, tabs: [RawTab], rev: Int?
+        }
+        var body: [String: String] = ["from": sourceID]
+        if let title { body["title"] = title }
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs/fork"), token: h.token, body: body)
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Forked.self, data)
+        let tab = ChatTab(id: c.tab.id, title: c.tab.title, running: false, asking: false, reply_at: 0)
+        let list = c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
+        return (tab, list, c.rev ?? 0)
+    }
+
     /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.
     static func chief(_ h: Host, _ op: String, _ body: any Encodable & Sendable = [String: String]()) async throws(Trouble) -> String? {
         let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/\(op)"), token: h.token, body: body, secs: 30)

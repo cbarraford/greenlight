@@ -1227,12 +1227,48 @@ def live_question_status(snapshot, recs=None, seen=None):
     return "valid"
 
 
+def _fork_claude_path():
+    return os.path.join(DIR, ".fork-claude")
+
+
+def _should_fork_claude(sid, subscription=None):
+    """True when this chat directory was forked from another tab and hasn't diverged its Claude session yet."""
+    if not sid:
+        return False
+    try:
+        with open(_fork_claude_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get(os.path.basename(session_path("claude", subscription))) == sid
+
+
+def _clear_fork_claude(path):
+    """Clear the one-shot Claude fork marker for `path` once the forked tab has saved its own session id."""
+    marker = _fork_claude_path()
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or os.path.basename(path) not in data:
+        return
+    data.pop(os.path.basename(path), None)
+    if data:
+        _write_private(marker, json.dumps(data))
+    else:
+        with contextlib.suppress(OSError):
+            os.remove(marker)
+
+
 def session(engine, val=None, subscription=None):
     f = session_path(engine, subscription)
     if val is not None:
         with scope_lock():
             if scope_current_unlocked():
                 _write_private(f, val)
+                if engine == "claude":
+                    _clear_fork_claude(f)
     try:
         with open(f, encoding="utf-8") as fh:
             sid = fh.read().strip()
@@ -1683,7 +1719,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
 def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
     """Run one turn, stream events. Returns (sid or None, error or None or "retry").
     check: a done whose reply ignored the user (IGNORED) isn't emitted; the process is killed and "retry" returned."""
-    if not norm.images and engine in _cc_warm.WARM_ENGINES and _cc_warm.enabled():
+    if not norm.images and "--fork-session" not in cmd and engine in _cc_warm.WARM_ENGINES and _cc_warm.enabled():
         warm_res = _run_warm(cmd, engine, text, norm, check=check, guard=guard, defer_done=defer_done)
         if warm_res is not None:
             return warm_res
@@ -2795,10 +2831,15 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
             norm.image_refused, norm.image_partial, norm.text = False, "", ""
             norm.error = norm.pending_done = None
         # An approval belongs to the first invocation only. No retry may replay it.
+        fork = engine == "claude" and bool(session_id) and _should_fork_claude(session_id)
+        if fork and not harness._takes_flag(harness.binary("claude"), "--fork-session"):
+            session_id, fork = None, False  # never resume & mutate the source tab's Claude session
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
                                         sid=session_id, system=request.prompt, stream=True, images=norm.images,
                                         allow=TURN.get("allow", ()) if first else (), settings=_chief_settings(engine))
+            if fork:
+                cmd = harness.with_fork_session(cmd)
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
             seen_forget()

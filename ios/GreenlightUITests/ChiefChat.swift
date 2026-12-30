@@ -421,19 +421,44 @@ import XCTest
         app.buttons["chief-tab-main"].tap()
         see(app.buttons["Start it again"])
 
-        // A tab added on the host (e.g. from the Mac app or Chief) appears, can be renamed & selected by Chief, and closed
-        try host("add_tab", ["title": "From Mac", "select": "yes"])
-        see(app.buttons["chief-tab-tab-2"], 15)
-        try until("iPhone follows Chief's tab selection", 15) {
-            app.buttons["chief-tab-tab-2"].isSelected
-        }
-        try host("rename_tab", ["id": "tab-2", "title": "Chief Renamed"])
-        try until("iPhone shows Chief's renamed tab title", 15) {
-            app.buttons["chief-tab-tab-2"].label.contains("Chief Renamed")
+        // Rearrange tabs via long-press context menu ("Move Left") and verify order updates and persists
+        XCTAssertLessThan(app.buttons["chief-tab-main"].frame.minX, app.buttons["chief-tab-tab-1"].frame.minX)
+        app.buttons["chief-tab-tab-1"].press(forDuration: 0.8)
+        see(app.buttons["Move Left"])
+        app.buttons["Move Left"].tap()
+        try until("Tab 2 moved left of Main", 10) {
+            app.buttons["chief-tab-tab-1"].frame.minX < app.buttons["chief-tab-main"].frame.minX
         }
 
-        // Close Tab 2 (currently selected)
+        // Fork Main via long-press context menu ("Fork Tab"): opens beside Main with Main's copied conversation history
+        app.buttons["chief-tab-main"].press(forDuration: 1.0)
+        try until("Fork Tab menu item is hittable", 10) { app.buttons["Fork Tab"].isHittable }
+        app.buttons["Fork Tab"].tap()
+        see(app.buttons["chief-tab-tab-2"], 15)
+        try until("Forked tab is selected and shows copied Main history", 15) {
+            app.buttons["chief-tab-tab-2"].isSelected && text("Where are we? please wait").exists
+        }
+        // Close the fork before continuing
         app.buttons["chief-tab-close-tab-2"].tap()
         XCTAssertTrue(app.buttons["chief-tab-tab-2"].waitForNonExistence(timeout: 10))
+
+        // A tab added on the host (e.g. from the Mac app or Chief) appears, can be renamed, reordered & selected by Chief, and closed
+        try host("add_tab", ["title": "From Mac", "select": "yes"])
+        see(app.buttons["chief-tab-tab-3"], 15)
+        try until("iPhone follows Chief's tab selection", 15) {
+            app.buttons["chief-tab-tab-3"].isSelected
+        }
+        try host("rename_tab", ["id": "tab-3", "title": "Chief Renamed"])
+        try until("iPhone shows Chief's renamed tab title", 15) {
+            app.buttons["chief-tab-tab-3"].label.contains("Chief Renamed")
+        }
+        try host("reorder_tabs", ["order": "tab-3,main,tab-1"])
+        try until("iPhone reflects host tab reorder", 15) {
+            app.buttons["chief-tab-tab-3"].frame.minX < app.buttons["chief-tab-main"].frame.minX
+        }
+
+        // Close Tab 3 (currently selected)
+        app.buttons["chief-tab-close-tab-3"].tap()
+        XCTAssertTrue(app.buttons["chief-tab-tab-3"].waitForNonExistence(timeout: 10))
     }
 }

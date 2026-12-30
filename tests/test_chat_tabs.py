@@ -721,3 +721,184 @@ def test_shared_tabs_scope_isolation_inactive_self_close_and_enospc(srv, home, m
     assert chat_tabs.main(["list"]) == 0
     recovered = json.loads(capfd.readouterr().out)
     assert [t["id"] for t in recovered["tabs"]] == ["main"]
+
+
+def test_chat_tabs_reorder_cli_api_permissions_and_plain_asking(srv, home, capfd):  # noqa: F811
+    """Shared tab reorder persists, bumps rev, preserves concurrent tabs, works over HTTP API, and plain questions set asking."""
+    # 1. Registry & CLI reorder + outbox notification + concurrent-tab preservation + validation
+    t1 = chat_tabs.add(title="Alpha")["tab"]["id"]
+    t2 = chat_tabs.add(title="Beta")["tab"]["id"]
+    before_rev = chat_tabs.rev()
+    assert [t["id"] for t in chat_tabs.load()] == ["main", t1, t2]
+
+    # Invalid inputs rejected without mutating rev
+    assert chat_tabs.reorder([])["ok"] is False
+    assert chat_tabs.reorder(["../evil"])["ok"] is False
+    assert chat_tabs.reorder(["tab-999"])["ok"] is False
+    assert chat_tabs.rev() == before_rev
+
+    # Reorder via CLI with duplicate id and omitted concurrent tab (t1 appended after requested order)
+    rc = chat_tabs.main(["reorder", t2, "main", t2])
+    assert rc == 0
+    cli_out = json.loads(capfd.readouterr().out)
+    assert cli_out["ok"] is True
+    assert [t["id"] for t in cli_out["tabs"]] == [t2, "main", t1]
+    assert cli_out["rev"] == before_rev + 1
+    assert [t["id"] for t in chat_tabs.load()] == [t2, "main", t1]
+
+    # Outbox carries the reordered tab list
+    outbox_lines = [json.loads(ln) for ln in (home / "outbox.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [t["id"] for t in outbox_lines[-1]["chat_tabs"]] == [t2, "main", t1]
+
+    # No-op reorder succeeds without bumping rev
+    noop = chat_tabs.reorder([t2, "main", t1])
+    assert noop["ok"] is True and noop["rev"] == cli_out["rev"]
+
+    # 3. Phone HTTP API POST /v1/chief/tabs/reorder + validation + /v1/chief reflects new order
+    token = paired(srv)
+    r = call(srv, "POST", "/v1/chief/tabs/reorder", token=token, body={"order": []})
+    assert r.code == 400
+    r = call(srv, "POST", "/v1/chief/tabs/reorder", token=token, body={"order": ["bad-id"]})
+    assert r.code == 400
+    r = call(srv, "POST", "/v1/chief/tabs/reorder", token=token, body={"order": [t1, t2, "main"]})
+    assert r.code == 200 and r.doc["did"] == "reordered"
+    assert [t["id"] for t in r.doc["tabs"]] == [t1, t2, "main"]
+    assert r.doc["rev"] == cli_out["rev"] + 1
+    chief_doc = _chief_get(srv, token, tab=t1).doc
+    assert [t["id"] for t in chief_doc["tabs"]] == [t1, t2, "main"]
+
+    # 4. Plain-text Chief question (question_status == "saved" without Options) lights up asking in _tab_summary
+    plain_log = phone_chief._log("t-plain", t2)
+    plain_log.parent.mkdir(parents=True, exist_ok=True)
+    plain_log.write_text(
+        json.dumps({"e": "done", "ok": True, "text": "Which branch should I target?", "question_status": "saved"}) + "\n",
+        encoding="utf-8",
+    )
+    plain_reply = phone_chief.read_turn("t-plain", t2)
+    assert plain_reply["asks"] is True
+    assert "asks" not in phone_chief._public(plain_reply)
+    doc = {"messages": [{"id": "m1", "kind": "you", "text": "status", "at": 100.0, "denied": [], "turn": "t-plain", "reply": plain_reply}],
+           "ids": ["m1"], "denied": [], "stopped_untaken": []}
+    assert phone_chief._whole(doc) is True
+    assert phone_chief._tab_summary({"id": t2, "title": "Beta"}, doc)["asking"] is True
+    # Stopped or expired question does not highlight
+    doc["messages"][0]["stopped"] = True
+    assert phone_chief._tab_summary({"id": t2, "title": "Beta"}, doc)["asking"] is False
+    expired_log = phone_chief._log("t-exp", t2)
+    expired_log.write_text(
+        json.dumps({"e": "done", "ok": True, "text": "Old question?", "question_status": "expired"}) + "\n",
+        encoding="utf-8",
+    )
+    exp_reply = phone_chief.read_turn("t-exp", t2)
+    assert exp_reply["asks"] is False
+    doc2 = {"messages": [{"id": "m2", "kind": "you", "text": "hi", "at": 101.0, "denied": [], "turn": "t-exp", "reply": exp_reply}],
+            "ids": ["m2"], "denied": [], "stopped_untaken": []}
+    assert phone_chief._tab_summary({"id": t2, "title": "Beta"}, doc2)["asking"] is False
+
+
+def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, monkeypatch, capfd):  # noqa: F811
+    """Forking copies Claude session (marked for one-shot --fork-session), continuation, and sanitized phone thread beside source."""
+    import hashlib
+    import chat
+    import harness
+
+    # 1. Seed source tab ("main") with Claude session, Codex session (must NOT be copied), continuation.json, and phone thread.json
+    src_mac = chat_tabs.mac_dir("main")
+    src_mac.mkdir(parents=True, exist_ok=True)
+    src_sid = "11111111-2222-3333-4444-555555555555"
+    (src_mac / "session").write_text(src_sid, encoding="utf-8")
+    (src_mac / "session_codex").write_text("codex-sid-do-not-share", encoding="utf-8")
+    claude_h = hashlib.sha256((src_sid + "\0").encode()).hexdigest()[:16]
+    (src_mac / "continuation.json").write_text(
+        json.dumps({
+            "sessions": {"claude": {"instructions": "abc"}},
+            "scope": [],
+            "recent": [{"user": "Where are we?", "chief": "PR #1282 is open.", "scope": [], "seen": {"claude": claude_h, "codex": "deadbeef00000000"}}],
+            "questions": [],
+        }),
+        encoding="utf-8",
+    )
+    src_phone = chat_tabs.phone_dir("main")
+    src_phone.mkdir(parents=True, exist_ok=True)
+    (src_phone / "thread.json").write_text(
+        json.dumps({
+            "messages": [
+                {
+                    "id": "m1", "kind": "you", "text": "Status?", "at": 100.0, "denied": ["x"], "turn": "t1",
+                    "reply": {"turn": "t1", "rev": 2, "state": "done", "text": "Pick one?", "status": "",
+                              "steps": [], "options": ["A", "B"], "approvals": [{"id": "a1", "tool": "Bash", "what": "ls", "held": False}],
+                              "model": "claude", "accepted": False, "took": True, "asks": True},
+                },
+                {"id": "m2", "kind": "you", "text": "In flight", "at": 101.0, "denied": [], "turn": "t2"},
+            ],
+            "ids": ["m1", "m2"], "denied": ["x"], "stopped_untaken": ["m2"],
+        }),
+        encoding="utf-8",
+    )
+    t_other = chat_tabs.add(title="Other")["tab"]["id"]
+
+    # 3. CLI fork places the forked tab directly after source ("main"), before "Other"
+    rc = chat_tabs.main(["fork", "main", "--select"])
+    assert rc == 0
+    forked = json.loads(capfd.readouterr().out)
+    assert forked["ok"] is True
+    fid = forked["tab"]["id"]
+    assert forked["tab"]["title"] == "Main (fork)"
+    assert [t["id"] for t in forked["tabs"]] == ["main", fid, t_other]
+    assert forked["selected"] == fid
+
+    # Forked Mac dir has Claude session + .fork-claude marker, NO codex session, and sanitized continuation.json
+    dst_mac = chat_tabs.mac_dir(fid)
+    assert (dst_mac / "session").read_text(encoding="utf-8") == src_sid
+    assert not (dst_mac / "session_codex").exists()
+    assert json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8")) == {"session": src_sid}
+    cont = json.loads((dst_mac / "continuation.json").read_text(encoding="utf-8"))
+    assert cont["sessions"] == {}
+    assert cont["recent"][0]["seen"] == {"claude": claude_h}  # codex cleared, claude preserved
+
+    # Forked phone thread keeps completed history without stale approvals/options/asking or in-flight turns
+    dst_phone_thread = json.loads((chat_tabs.phone_dir(fid) / "thread.json").read_text(encoding="utf-8"))
+    assert len(dst_phone_thread["messages"]) == 1
+    assert dst_phone_thread["messages"][0]["text"] == "Status?"
+    assert dst_phone_thread["messages"][0]["reply"]["options"] == []
+    assert dst_phone_thread["messages"][0]["reply"]["approvals"] == []
+    assert dst_phone_thread["messages"][0]["reply"]["asks"] is False
+    assert phone_chief._whole(dst_phone_thread) is True
+
+    # 4. chat.py fork marker lifecycle + harness.argv --fork-session flag
+    monkeypatch.setattr(chat, "DIR", str(dst_mac))
+    assert chat._should_fork_claude(src_sid) is True
+    with monkeypatch.context() as mc:
+        mc.setattr(harness, "_takes_flag", lambda _b, flag, _sub=None: flag == "--fork-session")
+        cmd_plain, _ = harness.argv("claude", "Normal resume", sid=src_sid)
+        assert "--resume" in cmd_plain and "--fork-session" not in cmd_plain
+        cmd_fork = harness.with_fork_session(cmd_plain)
+        assert "--resume" in cmd_fork and "--fork-session" in cmd_fork
+        assert cmd_fork[cmd_fork.index("--resume") + 2] == "--fork-session"
+    # Saving the new forked session id clears .fork-claude so future turns resume normally
+    chat.session("claude", "99999999-aaaa-bbbb-cccc-dddddddddddd")
+    assert not (dst_mac / ".fork-claude").exists()
+    assert chat._should_fork_claude("99999999-aaaa-bbbb-cccc-dddddddddddd") is False
+    # Source tab's session was untouched
+    assert (src_mac / "session").read_text(encoding="utf-8") == src_sid
+
+    # 5. fork-dir for secondary Center windows validates dir names and copies context
+    sec_src = home / "chat-5"
+    sec_src.mkdir(parents=True, exist_ok=True)
+    (sec_src / "session").write_text("sec-sid-1", encoding="utf-8")
+    assert chat_tabs.fork_dir("../evil", "chat-5-tab-1")["ok"] is False
+    assert chat_tabs.fork_dir("chat-5", "chat-5-tab-1")["ok"] is True
+    assert (home / "chat-5-tab-1" / "session").read_text(encoding="utf-8") == "sec-sid-1"
+    assert json.loads((home / "chat-5-tab-1" / ".fork-claude").read_text(encoding="utf-8")) == {"session": "sec-sid-1"}
+
+    # 6. HTTP API POST /v1/chief/tabs/fork validates and forks beside source
+    token = paired(srv)
+    r_bad = call(srv, "POST", "/v1/chief/tabs/fork", token=token, body={"from": "../bad"})
+    assert r_bad.code == 400
+    r_ok = call(srv, "POST", "/v1/chief/tabs/fork", token=token, body={"from": fid})
+    assert r_ok.code == 200 and r_ok.doc["did"] == "forked"
+    assert r_ok.doc["tab"]["title"] == "Main (fork)"  # strips duplicate "(fork)" suffix
+    fid2 = r_ok.doc["tab"]["id"]
+    assert [t["id"] for t in r_ok.doc["tabs"]] == ["main", fid, fid2, t_other]
+    chief_doc = _chief_get(srv, token, tab=fid2).doc
+    assert len(chief_doc["messages"]) == 1 and chief_doc["messages"][0]["text"] == "Status?"

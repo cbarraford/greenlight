@@ -296,6 +296,163 @@ extension Core {
             activeTabByHost[hostNorm(chatHost)] = target
         }
         tabsRev &+= 1
+        preloadBackgroundTabStates(for: tabs, on: chatHost)
+    }
+
+    static func reorderedTabs(_ tabs: [ChatTabInfo], moving id: String, to destinationIndex: Int) -> [ChatTabInfo]? {
+        guard tabs.count > 1, let from = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let to = min(max(0, destinationIndex), tabs.count - 1)
+        guard from != to else { return nil }
+        var out = tabs
+        let item = out.remove(at: from)
+        out.insert(item, at: to)
+        return out
+    }
+
+    func moveTab(_ id: String, by delta: Int) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        moveTab(id, to: idx + delta)
+    }
+
+    /// Rearrange Chief chat tabs locally and (for primary host tabs) persist the shared order on the host.
+    func moveTab(_ id: String, to destinationIndex: Int) {
+        guard let reordered = Self.reorderedTabs(tabs, moving: id, to: destinationIndex) else { return }
+        let previous = tabs
+        let targetHost = chatHost
+        let hk = hostNorm(targetHost)
+        let revAtStart = tabsRevByHost[hk] ?? 0
+        tabs = reordered
+        tabsRev &+= 1
+        if session > 0 {
+            onSecondaryTabsChanged()
+            return
+        }
+        hostTabs[hk] = reordered
+        let args = reordered.map { shellQuote($0.id) }.joined(separator: " ")
+        executor.run("\(pyCmd(on: targetHost))/chat_tabs.py reorder \(args)", on: targetHost) { [weak self] r in
+            guard let self else { return }
+            if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true,
+               let list = reply.tabs, !list.isEmpty {
+                self.meetTabs(list, rev: reply.rev ?? 0, from: targetHost)
+            } else {
+                if (self.tabsRevByHost[hk] ?? 0) == revAtStart {
+                    self.hostTabs[hk] = previous
+                    if sameHost(targetHost, self.chatHost) { self.tabs = previous; self.tabsRev &+= 1 }
+                }
+                self.syncTabs(with: targetHost)
+            }
+        }
+    }
+
+    /// Load saved transcripts for unopened tabs on `h` so unanswered plain questions / approvals highlight after relaunch or host switch.
+    func preloadBackgroundTabStates(for list: [ChatTabInfo], on h: String) {
+        let target = h
+        let missing = list.compactMap { tab -> (String, String, URL)? in
+            if tab.id == activeTabID && sameHost(target, chatHost) { return nil }
+            let key = tabStateKey(tab.id, on: target)
+            guard tabStates[key] == nil else { return nil }
+            return (tab.id, key, tabTranscriptFile(for: tab.id, on: target))
+        }
+        guard !missing.isEmpty else { return }
+        let apply: ([(String, String, [Msg])]) -> Void = { [weak self] loaded in
+            guard let self, !self.closed else { return }
+            var changed = false
+            for (tid, key, savedMsgs) in loaded where self.tabStates[key] == nil && self.tabExists(tid, on: target) {
+                let st = ChatTabState(id: tid, hostKey: hostNorm(target), msgs: savedMsgs)
+                st.input = ud.string(forKey: self.tabDraftKey(for: tid, on: target)) ?? ""
+                st.savedScroll = ud.data(forKey: self.tabScrollKey(for: tid, on: target)).flatMap { try? JSONDecoder().decode(ChatScrollSnap.self, from: $0) }
+                self.tabStates[key] = st
+                changed = true
+            }
+            if changed { self.tabsRev &+= 1 }
+        }
+        let readFiles: () -> [(String, String, [Msg])] = {
+            missing.compactMap { tid, key, url in
+                guard FileManager.default.fileExists(atPath: url.path),
+                      let data = try? Data(contentsOf: url),
+                      let saved = try? JSONDecoder().decode([Msg.Saved].self, from: data) else { return nil }
+                return (tid, key, saved.map(Msg.init))
+            }
+        }
+        if unittest {
+            apply(readFiles())
+            return
+        }
+        persistQ.async {
+            let loaded = readFiles()
+            guard !loaded.isEmpty else { return }
+            DispatchQueue.main.async { apply(loaded) }
+        }
+    }
+
+    static func forkTitle(from sourceTitle: String) -> String {
+        let base = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s*\(fork\)$"#, with: "", options: .regularExpression)
+            .nilIfEmpty ?? "Main"
+        let suffix = " (fork)"
+        let head = String(base.prefix(max(1, ChatTabInfo.maxTitle - suffix.count))).trimmingCharacters(in: .whitespaces)
+        return head + suffix
+    }
+
+    func clonedMessagesForFork(from sourceID: String, on h: String) -> [Msg] {
+        let raw = isActiveTab(sourceID, on: h) ? msgs : ensureTabState(sourceID, on: h).msgs
+        return raw.map { m in
+            let copy = Msg(m.role, m.text)
+            copy.steps = m.steps
+            copy.duration = m.duration
+            copy.failed = m.failed
+            copy.canvas = m.canvas
+            copy.host = m.host
+            copy.count = m.count
+            return copy
+        }
+    }
+
+    /// Fork an existing Chief chat tab, copying its visible history and session context into a new tab placed beside it.
+    func forkTab(_ sourceID: String, title: String? = nil) {
+        guard tabs.count < ChatTabInfo.maxTabs, !addingTab,
+              let srcIdx = tabs.firstIndex(where: { $0.id == sourceID }) else { return }
+        let targetHost = chatHost
+        let copied = clonedMessagesForFork(from: sourceID, on: targetHost)
+        let srcTitle = tabs[srcIdx].title
+        if session > 0 {
+            let tid = "tab-\(localNextTab)"
+            localNextTab += 1
+            let now = Date().timeIntervalSince1970
+            let label = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? Self.forkTitle(from: srcTitle)
+            let info = ChatTabInfo(id: tid, title: String(label.prefix(ChatTabInfo.maxTitle)), created: now, updated: now)
+            tabs.insert(info, at: srcIdx + 1)
+            let st = ChatTabState(id: tid, hostKey: hostNorm(targetHost), msgs: copied)
+            tabStates[tabStateKey(tid, on: targetHost)] = st
+            saveTabTranscript(copied, to: tabTranscriptFile(for: tid, on: targetHost))
+            let srcDir = chatDirName(session: session, tab: sourceID)
+            let dstDir = chatDirName(session: session, tab: tid)
+            if !srcDir.isEmpty, !dstDir.isEmpty {
+                executor.run("\(pyCmd(on: targetHost))/chat_tabs.py fork-dir \(shellQuote(srcDir)) \(shellQuote(dstDir))", on: targetHost)
+            }
+            tabsRev &+= 1
+            switchTab(to: tid, persist: false)
+            onSecondaryTabsChanged()
+            return
+        }
+        addingTab = true
+        let titleArg = title.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }.map { " --title \(shellQuote($0))" } ?? ""
+        executor.run("\(pyCmd(on: targetHost))/chat_tabs.py fork \(shellQuote(sourceID))\(titleArg)", on: targetHost) { [weak self] r in
+            guard let self else { return }
+            self.addingTab = false
+            if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true, let newTab = reply.tab {
+                let st = ChatTabState(id: newTab.id, hostKey: hostNorm(targetHost), msgs: copied)
+                self.tabStates[self.tabStateKey(newTab.id, on: targetHost)] = st
+                self.saveTabTranscript(copied, to: self.tabTranscriptFile(for: newTab.id, on: targetHost))
+                if let list = reply.tabs, !list.isEmpty { self.meetTabs(list, rev: reply.rev ?? 0, from: targetHost) }
+                else if sameHost(targetHost, self.chatHost), !self.tabs.contains(where: { $0.id == newTab.id }) {
+                    let insertAt = (self.tabs.firstIndex(where: { $0.id == sourceID }).map { $0 + 1 }) ?? self.tabs.count
+                    self.tabs.insert(newTab, at: insertAt)
+                    self.hostTabs[hostNorm(targetHost)] = self.tabs
+                }
+                if sameHost(targetHost, self.chatHost) { self.switchTab(to: newTab.id) }
+            }
+        }
     }
 
     /// Add a new Chief chat tab (host-shared on primary window, window-local on secondary L1 windows).
@@ -476,6 +633,7 @@ extension Core {
             if voice.on { voice.switchTab(to: pick.title) }
         }
         tabsRev &+= 1
+        preloadBackgroundTabStates(for: incoming, on: h)
     }
 
     /// Swap the visible tab set when `chatHost` changes (flushing oldHost BEFORE changing chatHost).
@@ -504,6 +662,7 @@ extension Core {
         tabs = list
         let pick = activeTabByHost[newKey].flatMap { id in list.contains(where: { $0.id == id }) ? id : nil } ?? list[0].id
         restoreActiveTab(pick, on: newHost)
+        preloadBackgroundTabStates(for: list, on: newHost)
         syncTabs(with: newHost)
     }
 
@@ -597,65 +756,197 @@ extension Core {
 /// Hover tracker for `ChatTabStrip` (an ObservableObject rather than `@State`, since CLT `swiftc` forbids SwiftUI macros).
 final class ChatTabHover: ObservableObject { @Published var id: String? }
 
-/// Chief chat tab strip (§10.6): sits under the chat header in both typed chat and live voice mode so you can add, switch and close tabs without hanging up.
+private struct ChatTabFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Drag state & pure geometry for rearranging Chief chat tabs (§10.6).
+final class ChatTabDrag: ObservableObject {
+    @Published var draggingID: String?
+    @Published var translationX: CGFloat = 0
+    @Published var targetIndex: Int?
+    var frames: [String: CGRect] = [:]
+
+    func reset() {
+        draggingID = nil
+        translationX = 0
+        targetIndex = nil
+    }
+
+    /// Compute the landing index for `draggingID` shifted by `translationX` across `tabs` using measured strip frames.
+    static func targetIndex(for draggingID: String, translationX: CGFloat, tabs: [ChatTabInfo], frames: [String: CGRect]) -> Int? {
+        guard tabs.count > 1,
+              let from = tabs.firstIndex(where: { $0.id == draggingID }),
+              let origin = frames[draggingID] else { return nil }
+        let center = origin.midX + translationX
+        var dest = from
+        for (i, tab) in tabs.enumerated() where i != from {
+            guard let f = frames[tab.id] else { continue }
+            if i < from, center < f.midX {
+                dest = min(dest, i)
+            } else if i > from, center > f.midX {
+                dest = max(dest, i)
+            }
+        }
+        return dest
+    }
+
+    /// Horizontal displacement for a non-dragged sibling at `index` while `draggingID` hovers over `targetIndex`.
+    static func siblingOffset(at index: Int, from: Int, target: Int, dragWidth: CGFloat, spacing: CGFloat) -> CGFloat {
+        let shift = dragWidth + spacing
+        if from < target, index > from, index <= target { return -shift }
+        if from > target, index >= target, index < from { return shift }
+        return 0
+    }
+
+    /// Clamp dragged tab offset to 12pt past either end of the strip (§10.6).
+    static func clampedTranslation(for draggingID: String, raw: CGFloat, tabs: [ChatTabInfo], frames: [String: CGRect]) -> CGFloat {
+        guard let origin = frames[draggingID],
+              let firstID = tabs.first?.id, let lastID = tabs.last?.id,
+              let firstFrame = frames[firstID], let lastFrame = frames[lastID] else { return raw }
+        let minDx = (firstFrame.minX - 12) - origin.minX
+        let maxDx = (lastFrame.maxX + 12) - origin.maxX
+        return min(max(raw, minDx), maxDx)
+    }
+}
+
+/// Chief chat tab strip (§10.6): sits under the chat header in both typed chat and live voice mode so you can add, switch, rearrange and close tabs without hanging up.
 struct ChatTabStrip: View, Looked {
     @ObservedObject var c: Core
     @StateObject private var hover = ChatTabHover()
+    @StateObject private var drag = ChatTabDrag()
 
     var body: some View {
         let _ = (c.look, c.tabsRev, c.questionsRev, c.approvalsRev)  // re-ink on light/dark or look flip and badge updates
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let dragFrom = drag.draggingID.flatMap { id in c.tabs.firstIndex(where: { $0.id == id }) }
+        let dragWidth = drag.draggingID.flatMap { drag.frames[$0]?.width } ?? 0
         HStack(spacing: DS.Space.s4) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DS.Space.s4) {
-                    ForEach(c.tabs) { tab in
-                        tabButton(tab)
+                ZStack(alignment: .leading) {
+                    if let target = drag.targetIndex, target < c.tabs.count,
+                       let wellFrame = drag.frames[c.tabs[target].id], dragWidth > 0 {
+                        RoundedRectangle(cornerRadius: corner)
+                            .fill(state(DS.Palette.bgSunken))
+                            .overlay(RoundedRectangle(cornerRadius: corner).stroke(line.opacity(0.6), lineWidth: 1))
+                            .frame(width: dragWidth, height: DS.Layout.controlHeightSm)
+                            .offset(x: wellFrame.minX)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: target)
                     }
+                    HStack(spacing: DS.Space.s4) {
+                        ForEach(Array(c.tabs.enumerated()), id: \.element.id) { idx, tab in
+                            tabButton(tab, index: idx, dragFrom: dragFrom, dragWidth: dragWidth, reduceMotion: reduceMotion)
+                        }
+                    }
+                    .padding(.vertical, DS.Space.s4)
                 }
-                .padding(.vertical, DS.Space.s4)
+                .coordinateSpace(name: "chat-tab-strip")
+                .onPreferenceChange(ChatTabFrameKey.self) { next in
+                    if drag.frames != next { drag.frames = next }
+                }
             }
             addButton
         }
         .padding(.horizontal, DS.Space.s12)
         .frame(height: DS.Layout.controlHeightMd + DS.Space.s8)
         .background(chrome)
+        .onChange(of: c.tabs.map(\.id)) { _, ids in
+            if let activeDrag = drag.draggingID, !ids.contains(activeDrag) { drag.reset() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if drag.draggingID != nil { drag.reset() }
+        }
+        .onExitCommand {
+            if drag.draggingID != nil { drag.reset() }
+        }
     }
 
-    private func tabButton(_ tab: ChatTabInfo) -> some View {
+    @ViewBuilder
+    private func tabBadge(asking: Bool, working: Bool, fresh: Bool) -> some View {
+        if asking {
+            Image(ds: "needs-fill", size: iconSize(DS.TypeRole.caption.size))
+                .foregroundColor(needsInk)
+                .accessibilityHidden(true)
+        } else if working {
+            Image(ds: "working", size: iconSize(DS.TypeRole.caption.size))
+                .modifier(Spin(active: true))
+                .foregroundColor(self.working)
+                .accessibilityHidden(true)
+        } else if fresh {
+            Circle()
+                .fill(accent)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func tabContextMenu(_ tab: ChatTabInfo, canFork: Bool, canMoveLeft: Bool, canMoveRight: Bool, canClose: Bool, closing: Bool) -> some View {
+        Button { c.forkTab(tab.id) } label: {
+            Label { Text("Fork Tab") } icon: { Image(ds: "branch", size: iconSize(DS.TypeRole.caption.size)) }
+        }
+        .disabled(!canFork)
+        if canMoveLeft || canMoveRight { Divider() }
+        if canMoveLeft {
+            Button { c.moveTab(tab.id, by: -1) } label: {
+                Label { Text("Move Tab Left") } icon: { Image(ds: "chevron-left", size: iconSize(DS.TypeRole.caption.size)) }
+            }
+        }
+        if canMoveRight {
+            Button { c.moveTab(tab.id, by: 1) } label: {
+                Label { Text("Move Tab Right") } icon: { Image(ds: "chevron-right", size: iconSize(DS.TypeRole.caption.size)) }
+            }
+        }
+        if canClose {
+            Divider()
+            Button { c.closeTab(tab.id) } label: { Text("Close Tab") }
+                .disabled(closing)
+        }
+    }
+
+    private func tabButton(_ tab: ChatTabInfo, index: Int, dragFrom: Int?, dragWidth: CGFloat, reduceMotion: Bool) -> some View {
         let selected = tab.id == c.activeTabID
-        let hovered = hover.id == tab.id
+        let hovered = hover.id == tab.id && drag.draggingID == nil
         let asking = c.tabHasOpenQuestion(tab.id)
         let working = c.tabIsRunning(tab.id)
         let fresh = c.tabHasNewAnswer(tab.id)
         let canClose = c.tabs.count > 1
+        let canFork = c.tabs.count < ChatTabInfo.maxTabs && !c.addingTab
+        let canMoveLeft = index > 0
+        let canMoveRight = index < c.tabs.count - 1
         let closing = c.closingTabIDs.contains(c.tabStateKey(tab.id))
         let showClose = canClose && (selected || hovered)
-        let fill: Color = selected
-            ? (mono ? card : (lk.dark ? Color(DS.Palette.elementActive, dark: true) : bg))
-            : (hovered ? card : .clear)
-        let strokeColor: Color = selected ? (mono ? fg : (lk.dark ? .clear : line)) : (mono && hovered ? line : .clear)
+        let isDragging = drag.draggingID == tab.id
+        let siblingShift: CGFloat = (!isDragging && dragFrom != nil && drag.targetIndex != nil)
+            ? ChatTabDrag.siblingOffset(at: index, from: dragFrom!, target: drag.targetIndex!, dragWidth: dragWidth, spacing: DS.Space.s4)
+            : 0
+        let fill: Color = asking
+            ? state(DS.Palette.statusNeedsBg)
+            : selected
+                ? (mono ? card : (lk.dark ? Color(DS.Palette.elementActive, dark: true) : bg))
+                : (hovered ? card : .clear)
+        let strokeColor: Color = asking
+            ? (selected || hovered ? needs : state(DS.Palette.statusNeedsBorder))
+            : selected
+                ? (mono ? fg : (lk.dark ? .clear : line))
+                : (mono && hovered ? line : .clear)
+        let strokeWidth: CGFloat = (asking && selected) ? 1.5 : 1
+        let titleColor: Color = asking
+            ? (selected ? fg : needsInk)
+            : (selected ? fg : (hovered ? fg : dim))
+        let titleWeight: Font.Weight = (selected || asking) ? .semibold : .medium
         let badgeDesc = asking ? ", has open question" : working ? ", working" : fresh ? ", new answer" : ""
 
         return HStack(spacing: DS.Space.s4) {
             Button { c.switchTab(to: tab.id) } label: {
                 HStack(spacing: DS.Space.s4) {
-                    if asking {
-                        Image(ds: "needs", size: iconSize(DS.TypeRole.caption.size))
-                            .foregroundColor(needsInk)
-                            .accessibilityHidden(true)
-                    } else if working {
-                        Image(ds: "working", size: iconSize(DS.TypeRole.caption.size))
-                            .modifier(Spin(active: true))
-                            .foregroundColor(self.working)
-                            .accessibilityHidden(true)
-                    } else if fresh {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                    }
+                    tabBadge(asking: asking, working: working, fresh: fresh)
                     Text(tab.title)
-                        .font(ui(DS.TypeRole.label, selected ? .semibold : .medium))
-                        .foregroundColor(selected ? fg : (hovered ? fg : dim))
+                        .font(ui(DS.TypeRole.label, titleWeight))
+                        .foregroundColor(titleColor)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -668,11 +959,14 @@ struct ChatTabStrip: View, Looked {
             .accessibilityLabel("\(tab.title)\(badgeDesc)")
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityIdentifier("chat-tab-\(tab.id)")
+            .accessibilityAction(named: "Move Left") { if canMoveLeft { c.moveTab(tab.id, by: -1) } }
+            .accessibilityAction(named: "Move Right") { if canMoveRight { c.moveTab(tab.id, by: 1) } }
+            .accessibilityAction(named: "Fork Tab") { if canFork { c.forkTab(tab.id) } }
 
             if showClose {
                 Button { c.closeTab(tab.id) } label: {
                     Image(ds: "close", size: iconSize(9), medium: true)
-                        .foregroundColor(closing ? faint : dim)
+                        .foregroundColor(closing ? faint : (asking ? needsInk : dim))
                         .frame(width: 16, height: 16)
                         .contentShape(Rectangle())
                 }
@@ -688,8 +982,41 @@ struct ChatTabStrip: View, Looked {
         .padding(.trailing, showClose ? DS.Space.s4 : DS.Space.s8)
         .frame(height: DS.Layout.controlHeightSm)
         .background(RoundedRectangle(cornerRadius: corner).fill(fill))
-        .overlay(RoundedRectangle(cornerRadius: corner).stroke(strokeColor, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: corner).stroke(strokeColor, lineWidth: strokeWidth))
+        .background(GeometryReader { g in
+            Color.clear.preference(key: ChatTabFrameKey.self, value: [tab.id: g.frame(in: .named("chat-tab-strip"))])
+        })
+        .scaleEffect(isDragging ? 1.04 : 1.0)
+        .offset(x: isDragging ? drag.translationX : siblingShift, y: isDragging ? -3 : 0)
+        .shadow(color: isDragging ? Color.black.opacity(lk.dark ? 0.45 : 0.14) : .clear, radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
+        .zIndex(isDragging ? 10 : 0)
+        .animation(isDragging || reduceMotion ? nil : .easeOut(duration: 0.15), value: siblingShift)
         .onHover { over in hover.id = over ? tab.id : (hover.id == tab.id ? nil : hover.id) }
+        .simultaneousGesture(tabDragGesture(for: tab))
+        .contextMenu {
+            tabContextMenu(tab, canFork: canFork, canMoveLeft: canMoveLeft, canMoveRight: canMoveRight, canClose: canClose, closing: closing)
+        }
+    }
+
+    private func tabDragGesture(for tab: ChatTabInfo) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named("chat-tab-strip"))
+            .onChanged { val in
+                guard c.tabs.count > 1 else { return }
+                if drag.draggingID == nil {
+                    drag.draggingID = tab.id
+                    if c.activeTabID != tab.id { c.switchTab(to: tab.id) }
+                }
+                guard drag.draggingID == tab.id else { return }
+                let dx = ChatTabDrag.clampedTranslation(for: tab.id, raw: val.translation.width, tabs: c.tabs, frames: drag.frames)
+                drag.translationX = dx
+                drag.targetIndex = ChatTabDrag.targetIndex(for: tab.id, translationX: dx, tabs: c.tabs, frames: drag.frames)
+            }
+            .onEnded { _ in
+                guard drag.draggingID == tab.id else { return }
+                let dest = drag.targetIndex
+                drag.reset()
+                if let dest { c.moveTab(tab.id, to: dest) }
+            }
     }
 
     private var addButton: some View {

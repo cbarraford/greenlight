@@ -3,8 +3,10 @@
 
   chat_tabs.py list                       {"tabs": [...], "rev": ..., "selected": ..., "select_seq": ...}
   chat_tabs.py add [--title T] [--select] add a tab and print {"ok": true, "tab": ..., "tabs": ..., "rev": ...}
+  chat_tabs.py fork <id> [--title T] [--select]  fork a tab's context and history into a new tab
   chat_tabs.py close <id>                 close a tab, stop/clear its chats, and print {"ok": true, "tabs": ..., "rev": ...}
   chat_tabs.py rename <id> <title>        rename a tab and print {"ok": true, "tabs": ..., "rev": ...}
+  chat_tabs.py reorder <id> [<id> ...]    reorder tabs and print {"ok": true, "tabs": ..., "rev": ...}
   chat_tabs.py reset-auto-title <id>      restore an auto-titled tab back to its default label on Clear
   chat_tabs.py select <id>                change the selected tab on Mac and iPhone (and live chat)
   chat_tabs.py auto-title <id> <text>     set an initial title from a tab's first message if still default
@@ -12,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -35,6 +38,10 @@ MAIN_ID = "main"
 DEFAULT_TITLE = "Main"
 TAB_ID_RE = re.compile(r"^(?:main|tab-[1-9][0-9]{0,9})$")
 ORPHAN_DIR_RE = re.compile(r"^chat(?:-phone)?-(tab-[1-9][0-9]{0,9})$")
+CHAT_DIR_NAME_RE = re.compile(r"^chat(?:-[1-9][0-9]{0,9})?(?:-tab-[1-9][0-9]{0,9})?$")
+CLAUDE_SESSION_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?$")
+CLAUDE_OWNER_RE = re.compile(r"^session_owner_claude(?:\.[0-9a-f]+)?$")
+CONTINUATION_RE = re.compile(r"^continuation(?:\.[0-9a-f]+)?\.json$")
 MAX_TABS = 12
 MAX_TITLE = 40
 AUTO_TITLE_MAX = 24
@@ -423,6 +430,136 @@ def add(title: str | None = None, *, select: bool = False) -> dict[str, Any]:
     return {"ok": True, "tab": out_tab, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
 
 
+def _fork_title(source_title: str) -> str:
+    base = re.sub(r"\s*\(fork\)$", "", source_title.strip()) or DEFAULT_TITLE
+    suffix = " (fork)"
+    return clean_title(f"{base[: MAX_TITLE - len(suffix)].rstrip()}{suffix}", DEFAULT_TITLE)
+
+
+def _sanitize_continuation(raw: bytes, claude_sids: set[str]) -> bytes | None:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    # Keep seen hashes only for copied Claude sessions (which use --fork-session); clear all others so Codex/Agy/etc. get recent exchanges.
+    keep_hashes = {hashlib.sha256((sid + "\0").encode()).hexdigest()[:16] for sid in claude_sids if sid}
+    for key in ("recent", "questions"):
+        rows = doc.get(key)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("seen"), dict):
+                    row["seen"] = {k: v for k, v in row["seen"].items() if v in keep_hashes}
+    doc["sessions"] = {}
+    return json.dumps(doc).encode("utf-8")
+
+
+def _sanitize_phone_thread(raw: bytes) -> bytes | None:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("messages"), list):
+        return None
+    copied_msgs: list[dict[str, Any]] = []
+    for m in doc["messages"]:
+        if not isinstance(m, dict) or not isinstance(m.get("reply"), dict):
+            continue
+        r = dict(m["reply"])
+        if r.get("state") not in ("done", "failed"):
+            continue
+        r["approvals"] = []
+        r["options"] = []
+        r["asks"] = False
+        msg_copy = {k: v for k, v in m.items() if k != "stopped"}
+        msg_copy["denied"] = []
+        msg_copy["reply"] = r
+        copied_msgs.append(msg_copy)
+    if not copied_msgs:
+        return None
+    out = {"messages": copied_msgs, "ids": [str(m["id"]) for m in copied_msgs if m.get("id")], "denied": [], "stopped_untaken": []}
+    return json.dumps(out).encode("utf-8")
+
+
+def _fork_chat_dir(src: Path, dst: Path, *, phone: bool = False) -> None:
+    """Copy Claude sessions (marked for one-shot --fork-session), continuation context, and (for phone) thread history."""
+    if not src.is_dir():
+        return
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fork_claude: dict[str, str] = {}
+    with contextlib.suppress(OSError):
+        for entry in src.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if CLAUDE_SESSION_RE.fullmatch(name):
+                with contextlib.suppress(OSError):
+                    sid = entry.read_text(encoding="utf-8").strip()
+                    if sid:
+                        state_io.write_private_atomic(dst / name, sid)
+                        fork_claude[name] = sid
+            elif CLAUDE_OWNER_RE.fullmatch(name):
+                with contextlib.suppress(OSError):
+                    state_io.write_private_atomic(dst / name, entry.read_text(encoding="utf-8"))
+    if fork_claude:
+        state_io.write_private_atomic(dst / ".fork-claude", json.dumps(fork_claude))
+    sids = set(fork_claude.values())
+    with contextlib.suppress(OSError):
+        for entry in src.iterdir():
+            if entry.is_file() and CONTINUATION_RE.fullmatch(entry.name):
+                with contextlib.suppress(OSError):
+                    if clean := _sanitize_continuation(entry.read_bytes(), sids):
+                        state_io.write_private_atomic(dst / entry.name, clean.decode("utf-8"))
+    if phone and (tf := src / "thread.json").is_file():
+        with contextlib.suppress(OSError):
+            if clean_thread := _sanitize_phone_thread(tf.read_bytes()):
+                state_io.write_private_atomic(dst / "thread.json", clean_thread.decode("utf-8"))
+
+
+def fork_dir(src_name: str, dst_name: str) -> dict[str, Any]:
+    """Fork a secondary Center window's chat directory (`chat-<n>` -> `chat-<n>-tab-<k>`) safely on this host."""
+    if not CHAT_DIR_NAME_RE.fullmatch(src_name) or not CHAT_DIR_NAME_RE.fullmatch(dst_name) or src_name == dst_name:
+        return {"ok": False, "error": "Invalid chat directory name."}
+    _fork_chat_dir(paths.state_path(src_name), paths.state_path(dst_name), phone=False)
+    return {"ok": True}
+
+
+def fork(source_id: str, title: str | None = None, *, select: bool = False) -> dict[str, Any]:
+    """Create a new shared tab beside `source_id`, copying its context and history without mutating the source."""
+    if not valid_id(source_id):
+        return {"ok": False, "error": "Unknown tab id."}
+    sweep_orphans()
+    now = int(time.time())
+    with state_io.file_lock(tab_lock_path(source_id)), _store() as doc:
+        src_idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == source_id), None)
+        if src_idx is None:
+            return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+        if len(doc["tabs"]) >= MAX_TABS:
+            return {"ok": False, "error": f"You can have up to {MAX_TABS} chat tabs."}
+        used = {t["id"] for t in doc["tabs"]}
+        disk = _disk_tab_numbers()
+        nxt = max(int(doc["next"]), (max(disk) + 1) if disk else 1)
+        while f"tab-{nxt}" in used or nxt in disk:
+            nxt += 1
+        tid = f"tab-{nxt}"
+        doc["next"] = nxt + 1
+        label = clean_title(title, "") or _fork_title(str(doc["tabs"][src_idx]["title"]))
+        _fork_chat_dir(mac_dir(source_id), mac_dir(tid), phone=False)
+        _fork_chat_dir(phone_dir(source_id), phone_dir(tid), phone=True)
+        tab: dict[str, Any] = {"id": tid, "title": label, "created": now, "updated": now}
+        doc["tabs"].insert(src_idx + 1, tab)
+        sel_event: tuple[str, int] | None = None
+        if select:
+            seq = int(doc.get("select_seq") or 0) + 1
+            doc["selected"], doc["select_seq"] = tid, seq
+            sel_event = (tid, seq)
+        out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
+        out_tab = _public_tabs([tab])[0]
+        cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
+    return {"ok": True, "tab": out_tab, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
+
+
 def select(tab_id: str) -> dict[str, Any]:
     """Select an existing tab as the active tab on Mac and iPhone (and live chat)."""
     if not valid_id(tab_id):
@@ -546,6 +683,31 @@ def rename(tab_id: str, title: str, *, auto: bool = False) -> dict[str, Any]:
     return {"ok": True, "tabs": out_tabs, "rev": cur_rev}
 
 
+def reorder(order: list[str]) -> dict[str, Any]:
+    """Reorder existing tabs according to `order`, keeping any concurrently added tabs in their relative order."""
+    if not isinstance(order, list) or not order or len(order) > MAX_TABS or not all(valid_id(tid) for tid in order):
+        return {"ok": False, "error": "Invalid tab order."}
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for tid in order:
+        if tid not in seen:
+            seen.add(tid)
+            wanted.append(tid)
+    with _store() as doc:
+        by_id = {t["id"]: t for t in doc["tabs"]}
+        placed = [by_id[tid] for tid in wanted if tid in by_id]
+        if not placed:
+            return {"ok": False, "error": "None of those tabs exist.", "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+        placed_ids = {t["id"] for t in placed}
+        new_tabs = placed + [t for t in doc["tabs"] if t["id"] not in placed_ids]
+        if [t["id"] for t in new_tabs] != [t["id"] for t in doc["tabs"]]:
+            doc["tabs"] = new_tabs
+            out_tabs, cur_rev = _commit_and_notify(doc)
+        else:
+            out_tabs, cur_rev = _public_tabs(doc["tabs"]), int(doc.get("rev") or 0)
+    return {"ok": True, "tabs": out_tabs, "rev": cur_rev}
+
+
 def reset_auto_title(tab_id: str) -> dict[str, Any]:
     """On Clear / Start over, restore an auto-generated title back to the tab's default label."""
     if not valid_id(tab_id):
@@ -605,9 +767,25 @@ def main(argv: list[str]) -> int:
             res = add(title=parsed[0], select=parsed[1])
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
+        if len(argv) >= 2 and argv[0] == "fork":
+            parsed = _parse_add_args(argv[2:])
+            if parsed is None:
+                print(__doc__, file=sys.stderr)
+                return 2
+            res = fork(argv[1], title=parsed[0], select=parsed[1])
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if len(argv) == 3 and argv[0] == "fork-dir":
+            res = fork_dir(argv[1], argv[2])
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
         if len(argv) == 2 and argv[0] in ("close", "select", "reset-auto-title"):
             fn = {"close": close, "select": select, "reset-auto-title": reset_auto_title}[argv[0]]
             res = fn(argv[1])
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if len(argv) >= 2 and argv[0] == "reorder":
+            res = reorder(argv[1:])
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
         if len(argv) >= 3 and argv[0] in ("rename", "auto-title"):

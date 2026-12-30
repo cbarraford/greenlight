@@ -613,6 +613,17 @@ class Control:
         import chat_tabs  # noqa: PLC0415
         return chat_tabs.select(id)
 
+    def reorder_tabs(self, order, **_):
+        """Reorder shared Chief chat tabs on the host (as Mac or Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        ids = [s.strip() for s in order.split(",") if s.strip()] if isinstance(order, str) else list(order)
+        return chat_tabs.reorder(ids)
+
+    def fork_tab(self, id, title="", select="", **_):  # noqa: A002
+        """Fork a shared Chief chat tab on the host (as Mac or Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        return chat_tabs.fork(id, title=title or None, select=select == "yes")
+
     def close_tab(self, id, **_):  # noqa: A002
         """Close a shared Chief chat tab on the host (as the Mac app or Chief would)."""
         import chat_tabs  # noqa: PLC0415

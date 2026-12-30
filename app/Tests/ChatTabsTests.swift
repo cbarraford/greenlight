@@ -29,6 +29,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
         var tabCounter = 1
         var rev = 0
         var failClose = false
+        var failReorder = false
         var hostTabList: [ChatTabInfo] = [ChatTabInfo.mainDefault()]
         var manualTitles: Set<String> = []
         var runCalls: [(cmd: String, host: String)] = []
@@ -47,6 +48,45 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
                 let obj: [String: Any] = [
                     "ok": true, "rev": rev,
                     "tab": ["id": t.id, "title": t.title, "created": t.created, "updated": t.updated],
+                    "tabs": hostTabList.map { ["id": $0.id, "title": $0.title, "created": $0.created, "updated": $0.updated] },
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+                onFinish(RPCResult(stdout: String(decoding: data, as: UTF8.self), stderrTail: "", exitCode: 0))
+                return Process()
+            }
+            if remote.contains("chat_tabs.py fork ") {
+                let id = "tab-\(tabCounter)"; tabCounter += 1; rev += 1
+                let now = Date().timeIntervalSince1970
+                let tokens = remote.split(whereSeparator: { $0.isWhitespace }).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
+                let srcID = tokens.firstIndex(of: "fork").flatMap { $0 + 1 < tokens.count ? tokens[$0 + 1] : nil } ?? "main"
+                let srcIdx = hostTabList.firstIndex(where: { $0.id == srcID }) ?? (hostTabList.count - 1)
+                let t = ChatTabInfo(id: id, title: Core.forkTitle(from: hostTabList[srcIdx].title), created: now, updated: now)
+                hostTabList.insert(t, at: srcIdx + 1)
+                let obj: [String: Any] = [
+                    "ok": true, "rev": rev,
+                    "tab": ["id": t.id, "title": t.title, "created": t.created, "updated": t.updated],
+                    "tabs": hostTabList.map { ["id": $0.id, "title": $0.title, "created": $0.created, "updated": $0.updated] },
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+                onFinish(RPCResult(stdout: String(decoding: data, as: UTF8.self), stderrTail: "", exitCode: 0))
+                return Process()
+            }
+            if remote.contains("chat_tabs.py reorder") {
+                if failReorder {
+                    onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 255))
+                    return Process()
+                }
+                rev += 1
+                let tokens = remote.split(whereSeparator: { $0.isWhitespace }).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
+                if let idx = tokens.firstIndex(of: "reorder") {
+                    let wanted = Array(tokens[(idx + 1)...])
+                    let byId = Dictionary(uniqueKeysWithValues: hostTabList.map { ($0.id, $0) })
+                    let placed = wanted.compactMap { byId[$0] }
+                    let placedIDs = Set(placed.map(\.id))
+                    hostTabList = placed + hostTabList.filter { !placedIDs.contains($0.id) }
+                }
+                let obj: [String: Any] = [
+                    "ok": true, "rev": rev,
                     "tabs": hostTabList.map { ["id": $0.id, "title": $0.title, "created": $0.created, "updated": $0.updated] },
                 ]
                 let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
@@ -743,13 +783,121 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     check("sentBack after closing originating tab does not leak Undo note into active tab",
           c.activeTabID != closedTabID && !c.tabExists(closedTabID, on: "local") && c.msgs.count == activeCountAfterClose)
 
-    // 6. ChatTabStrip renders cleanly in Default (light & dark) and Phosphor
+    // 6. Tab reordering (primary host persistence, failure resync, secondary window local persistence, drag geometry)
+    let reExec = ChatTabsExec()
+    let reCore = Core(session: 0, executor: reExec)
+    reCore.chatHost = "local"
+    reCore.addTab(title: "Alpha")
+    reCore.addTab(title: "Beta")
+    check("setup creates three tabs in creation order", reCore.tabs.map(\.id) == ["main", "tab-1", "tab-2"])
+    reCore.moveTab("tab-2", to: 0)
+    check("primary moveTab reorders optimistically and persists shared order via chat_tabs.py reorder",
+          reCore.tabs.map(\.id) == ["tab-2", "main", "tab-1"]
+          && reExec.hostTabList.map(\.id) == ["tab-2", "main", "tab-1"]
+          && reExec.runCalls.last?.cmd.contains("chat_tabs.py reorder 'tab-2' 'main' 'tab-1'") == true)
+    reCore.moveTab("tab-2", by: 1)
+    check("moveTab(by:) shifts tab one slot right and persists",
+          reCore.tabs.map(\.id) == ["main", "tab-2", "tab-1"])
+    // Failure on reorder rolls back to previous authoritative host order (even while offline)
+    reExec.failReorder = true
+    reCore.moveTab("tab-1", to: 0)
+    check("failed host reorder rolls back to previous authoritative order",
+          reCore.tabs.map(\.id) == ["main", "tab-2", "tab-1"]
+          && reCore.hostTabs["local"]?.map(\.id) == ["main", "tab-2", "tab-1"])
+    reExec.failReorder = false
+
+    // Secondary window reorder stays local and fires onSecondaryTabsChanged
+    var secReordered = 0
+    let secRe = Core(session: 11, executor: reExec)
+    secRe.onSecondaryTabsChanged = { secReordered += 1 }
+    secRe.addTab(title: "Local A")
+    secRe.addTab(title: "Local B")
+    let callsBeforeSecReorder = reExec.runCalls.count
+    secRe.moveTab("tab-2", to: 0)
+    check("secondary window moveTab persists locally without calling host chat_tabs.py reorder",
+          secRe.tabs.map(\.id) == ["tab-2", "main", "tab-1"]
+          && reExec.runCalls.count == callsBeforeSecReorder
+          && secReordered == 3)
+
+    // Drag geometry helpers: targetIndex, siblingOffset, clampedTranslation
+    let dragTabs = [
+        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "tab-1", title: "Alpha", created: 1, updated: 1),
+        ChatTabInfo(id: "tab-2", title: "Beta", created: 2, updated: 2),
+    ]
+    let dragFrames: [String: CGRect] = [
+        "main": CGRect(x: 0, y: 0, width: 60, height: 24),
+        "tab-1": CGRect(x: 64, y: 0, width: 60, height: 24),
+        "tab-2": CGRect(x: 128, y: 0, width: 60, height: 24),
+    ]
+    check("ChatTabDrag computes targetIndex, siblingOffset, and clampedTranslation accurately",
+          ChatTabDrag.targetIndex(for: "main", translationX: 70, tabs: dragTabs, frames: dragFrames) == 1
+          && ChatTabDrag.targetIndex(for: "main", translationX: 140, tabs: dragTabs, frames: dragFrames) == 2
+          && ChatTabDrag.targetIndex(for: "tab-2", translationX: -140, tabs: dragTabs, frames: dragFrames) == 0
+          && ChatTabDrag.siblingOffset(at: 1, from: 0, target: 2, dragWidth: 60, spacing: 4) == -64
+          && ChatTabDrag.siblingOffset(at: 0, from: 2, target: 0, dragWidth: 60, spacing: 4) == 64
+          && ChatTabDrag.clampedTranslation(for: "main", raw: -999, tabs: dragTabs, frames: dragFrames) == -12
+          && ChatTabDrag.clampedTranslation(for: "tab-2", raw: 999, tabs: dragTabs, frames: dragFrames) == 12)
+
+    // 7. Fork tab: copies visible history (sanitized) beside source tab and runs host fork / secondary fork-dir
+    let fkExec = ChatTabsExec()
+    let fkCore = Core(session: 0, executor: fkExec)
+    fkCore.chatHost = "local"
+    let fkUser = Msg(.you, "Investigate auth bug")
+    let fkReply = Msg(.greenlight, "Should we patch token refresh?")
+    fkReply.asksPlainly = true
+    fkReply.options = ["Patch", "Skip"]
+    fkCore.msgs = [fkUser, fkReply]
+    fkCore.forkTab("main")
+    check("primary forkTab inserts forked tab beside source, copies history without stale options/asksPlainly, and switches to it",
+          fkCore.tabs.map(\.id) == ["main", "tab-1"]
+          && fkCore.tabs[1].title == "Main (fork)"
+          && fkCore.activeTabID == "tab-1"
+          && fkCore.msgs.map(\.text) == ["Investigate auth bug", "Should we patch token refresh?"]
+          && fkCore.msgs.last?.asksPlainly == false && fkCore.msgs.last?.options.isEmpty == true
+          && !fkCore.tabHasOpenQuestion("tab-1") && fkCore.tabHasOpenQuestion("main")
+          && fkExec.runCalls.last?.cmd.contains("chat_tabs.py fork 'main'") == true)
+    // Secondary window forkTab copies history locally and invokes fork-dir for chat-<n>
+    var secForkSaved = 0
+    let secFk = Core(session: 12, executor: fkExec)
+    secFk.onSecondaryTabsChanged = { secForkSaved += 1 }
+    secFk.msgs = [Msg(.you, "Secondary context"), Msg(.greenlight, "Secondary reply")]
+    secFk.forkTab("main")
+    check("secondary window forkTab copies visible history, places beside main, and calls chat_tabs.py fork-dir",
+          secFk.tabs.map(\.id) == ["main", "tab-1"]
+          && secFk.activeTabID == "tab-1"
+          && secFk.msgs.map(\.text) == ["Secondary context", "Secondary reply"]
+          && secForkSaved == 1
+          && fkExec.runCalls.last?.cmd.contains("chat_tabs.py fork-dir 'chat-12' 'chat-12-tab-1'") == true)
+
+    // 8. Background tab with unanswered plain question highlights immediately after relaunch / host switch (before opening it)
+    let bgQExec = ChatTabsExec()
+    let bgQ = Core(session: 0, executor: bgQExec)
+    bgQ.chatHost = "local"
+    let savedPlain = Msg(.greenlight, "Should I merge now?")
+    savedPlain.asksPlainly = true
+    let savedUrl = bgQ.tabTranscriptFile(for: "tab-9", on: "local")
+    bgQ.saveTabTranscript([savedPlain], to: savedUrl)
+    bgQ.meetTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-9", title: "Saved Q", created: 1, updated: 1)], rev: 1, from: "local")
+    check("background tab with saved plain question highlights immediately after meetTabs without opening it",
+          bgQ.activeTabID == "main" && bgQ.tabHasOpenQuestion("tab-9"))
+    // Answering/clearing removes highlight
+    bgQ.switchTab(to: "tab-9")
+    bgQ.msgs.append(Msg(.you, "Yes, merge it"))
+    check("answering plain question clears open-question highlight on tab",
+          !bgQ.tabHasOpenQuestion("tab-9"))
+    try? FileManager.default.removeItem(at: savedUrl)
+
+    // 9. ChatTabStrip renders cleanly in Default (light & dark) and Phosphor, including highlighted asking tabs
     let origLook = chatLookId
     let origApp = ud.string(forKey: "appearance")
     defer {
         chatLookId = origLook
         if let origApp { ud.set(origApp, forKey: "appearance") } else { ud.removeObject(forKey: "appearance") }
     }
+    let askRender = Msg(.greenlight, "Pick a branch?")
+    askRender.asksPlainly = true
+    c.msgs.append(askRender)
     var renderedAll = true
     for (look, appMode) in [("default", "light"), ("default", "dark"), ("phosphor", "dark")] {
         chatLookId = look
@@ -760,5 +908,5 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
         hosting.layoutSubtreeIfNeeded()
         if hosting.fittingSize.width <= 0 { renderedAll = false }
     }
-    check("ChatTabStrip renders in Default light/dark and Phosphor", renderedAll)
+    check("ChatTabStrip renders highlighted asking tabs in Default light/dark and Phosphor", renderedAll)
 }

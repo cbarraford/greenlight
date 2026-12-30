@@ -266,6 +266,14 @@ def _restricted_controls(name, review, sid, images, model, effort):
     return perms
 
 
+def with_fork_session(cmd):
+    """Insert `--fork-session` after `--resume <sid>` for a one-shot Claude session fork when supported."""
+    if "--resume" in cmd and "--fork-session" not in cmd and _takes_flag(binary("claude"), "--fork-session"):
+        idx = cmd.index("--resume") + 2
+        return [*cmd[:idx], "--fork-session", *cmd[idx:]]
+    return cmd
+
+
 def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=(), settings=None, review=False):
     if name not in H:
         raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
