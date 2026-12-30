@@ -2,6 +2,10 @@
 import json
 import os
 import stat
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 
@@ -125,3 +129,179 @@ def test_reading_a_pane_and_the_usage_need_no_approval(home, monkeypatch, tmp_pa
     monkeypatch.setattr(cp, "SCRIPTS", os.path.realpath(unsafe))
     monkeypatch.setattr(cp, "window_only", lambda: None)
     assert not any("greenlight.py" in r for r in cp.profile([])["permissions"]["allow"])
+
+
+def test_codex_and_agy_chief_args_deny_all_secret_rules(home, tmp_path, monkeypatch):
+    from _gl import harnesses_gen
+
+    (home / "diag").mkdir()
+    (home / "diag" / "salt").write_text("salt-secret")
+    for name in ("api.token", "live.key", "push.p8"):
+        (home / name).write_text("top-secret")
+    # secrets/ and webhooks/ intentionally do NOT exist yet
+    inside = tmp_path / "inside"
+    outside = tmp_path / "outside"
+    inside.mkdir()
+    outside.mkdir()
+    (home / "last.json").write_text(json.dumps({"rows": [{"path": str(inside)}, {"path": str(outside)}]}))
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(inside)]))
+
+    prof = cp.profile()
+    secret_paths = (
+        f"{home}/diag/salt",
+        f"{home}/salt",
+        f"{home}/**/salt",
+        f"{home}/secrets",
+        f"{home}/webhooks",
+        f"{home}/*.token",
+        f"{home}/**/*.token",
+        f"{home}/*.key",
+        f"{home}/**/*.key",
+        f"{home}/*.p8",
+        f"{home}/**/*.p8",
+    )
+
+    codex_flags = cp.chief_args("codex", prof)
+    fs_flag = next(f for f in codex_flags if f.startswith("permissions.chief.filesystem="))
+    assert f'"{home}"="read"' in fs_flag
+    for pat in secret_paths:
+        assert f'"{pat}"="none"' in fs_flag, f"Codex missing deny for {pat}: {fs_flag}"
+
+    agy_flags = cp.chief_args("agy", prof)
+    agy_policy = json.loads(agy_flags[agy_flags.index("--settings") + 1])
+    agy_deny = set(agy_policy["permissions"]["deny"])
+    write_tools = ("write_file", "edit_file", "write_to_file", "replace_file_content",
+                   "multi_replace_file_content", "sed_file", "notebook_edit")
+    read_tools = ("read_file", "view_file", "grep_search", "list_dir", "find_by_name")
+    assert set(cp.AGY_WRITE_TOOLS) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(cp.AGY_READ_TOOLS) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(write_tools) <= set(cp.AGY_WRITE_TOOLS)
+    assert set(read_tools) <= set(cp.AGY_READ_TOOLS)
+    for tool in write_tools:
+        assert f"{tool}(*)" in agy_deny, f"agy missing write deny {tool}(*)"
+    for tool in read_tools:
+        for pat in (*secret_paths, f"{home}/secrets/**", f"{home}/webhooks/**", str(outside), f"{outside}/**"):
+            assert f"{tool}({pat})" in agy_deny, f"agy missing read deny {tool}({pat})"
+
+
+def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monkeypatch):
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    rows = [{"path": str(inside)}]
+    excluded = []
+    for i in range(250):
+        wt = tmp_path / f"excluded-workspace-long-path-segment-{i:04d}-alpha-beta"
+        wt.mkdir()
+        excluded.append(str(wt))
+        rows.append({"path": str(wt)})
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(inside)]))
+
+    agy_flags = cp.chief_args("agy", cp.profile())
+    settings_arg = agy_flags[agy_flags.index("--settings") + 1]
+    assert os.path.isabs(settings_arg) and os.path.isfile(settings_arg)
+    assert stat.S_IMODE(os.lstat(settings_arg).st_mode) == 0o600
+    # Every argv entry stays well under Linux's 131,072-byte MAX_ARG_STRLEN and execve succeeds.
+    assert all(len(a.encode("utf-8")) < 131_072 for a in agy_flags)
+    subprocess.run([sys.executable, "-c", "pass", *agy_flags], check=True)
+
+    with open(settings_arg) as fh:
+        policy = json.load(fh)
+    deny = set(policy["permissions"]["deny"])
+    assert f"read_file({home}/diag/salt)" in deny
+    assert f"read_file({excluded[0]})" in deny and f"grep_search({excluded[-1]}/**)" in deny
+
+    # Rewriting repairs tampered content, loosened permissions (0o644), or a symlink without touching the symlink target, and refreshes mtime.
+    stale = time.time() - 300
+    os.utime(settings_arg, (stale, stale))
+    with open(settings_arg, "w") as fh:
+        fh.write('{"permissions": {"deny": []}}')
+    os.chmod(settings_arg, 0o644)
+    repaired = cp.chief_args("agy", cp.profile())[agy_flags.index("--settings") + 1]
+    assert repaired == settings_arg
+    st = os.lstat(settings_arg)
+    assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_mtime > stale + 100
+    with open(settings_arg) as fh:
+        assert json.load(fh) == policy
+
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("untouched")
+    os.remove(settings_arg)
+    os.symlink(decoy, settings_arg)
+    cp.chief_args("agy", cp.profile())
+    assert not os.path.islink(settings_arg) and stat.S_IMODE(os.lstat(settings_arg).st_mode) == 0o600
+    assert decoy.read_text() == "untouched"
+
+    # Eviction removes stale cached policies past _AGY_SETTINGS_KEEP and stale .tmp files, while preserving fresh concurrent ones.
+    settings_dir = os.path.dirname(settings_arg)
+    now = time.time()
+    stale_old = []
+    for i in range(cp._AGY_SETTINGS_KEEP + 3):
+        p = os.path.join(settings_dir, f"agy-old{i:013d}.json")
+        with open(p, "w") as fh:
+            fh.write("{}")
+        ts = now - 500 + i
+        os.utime(p, (ts, ts))
+        stale_old.append(p)
+    fresh_concurrent = os.path.join(settings_dir, "agy-fresh0000000000.json")
+    stale_tmp = os.path.join(settings_dir, ".agy-stale.tmp")
+    fresh_tmp = os.path.join(settings_dir, ".agy-fresh.tmp")
+    for p, ts in ((fresh_concurrent, now - 5), (stale_tmp, now - 300), (fresh_tmp, now - 5)):
+        with open(p, "w") as fh:
+            fh.write("{}")
+        os.utime(p, (ts, ts))
+
+    cp.chief_args("agy", cp.profile())
+    assert os.path.exists(settings_arg) and os.path.exists(fresh_concurrent) and os.path.exists(fresh_tmp)
+    assert not os.path.exists(stale_tmp)
+    # The oldest stale entries past the 15 newest + current are evicted, while the newer stale ones survive.
+    assert not any(os.path.exists(p) for p in stale_old[:5])
+    assert all(os.path.exists(p) for p in stale_old[-14:])
+
+    # Fresh policies beyond _AGY_SETTINGS_KEEP all survive the _AGY_SETTINGS_MIN_AGE guard.
+    fresh_burst = []
+    for i in range(cp._AGY_SETTINGS_KEEP + 3):
+        p = os.path.join(settings_dir, f"agy-burst{i:011d}.json")
+        with open(p, "w") as fh:
+            fh.write("{}")
+        ts = now - 25 + i
+        os.utime(p, (ts, ts))
+        fresh_burst.append(p)
+    cp.chief_args("agy", cp.profile())
+    assert all(os.path.exists(p) for p in fresh_burst)
+
+    # Publish and eviction serialize under settings_dir/.lock so a concurrent launch cannot race and delete a rewritten policy.
+    in_evict, allow_evict, t2_wrote = threading.Event(), threading.Event(), threading.Event()
+    real_write, real_evict = cp.state_io.write_private_atomic, cp._evict_agy_settings
+    writes, evicts = 0, 0
+
+    def tracked_write(path, text, **kw):
+        nonlocal writes
+        writes += 1
+        if writes >= 2:
+            t2_wrote.set()
+        return real_write(path, text, **kw)
+
+    def slow_first_evict(d, keep):
+        nonlocal evicts
+        evicts += 1
+        if evicts == 1:
+            in_evict.set()
+            allow_evict.wait(timeout=5)
+        real_evict(d, keep)
+
+    monkeypatch.setattr(cp.state_io, "write_private_atomic", tracked_write)
+    monkeypatch.setattr(cp, "_evict_agy_settings", slow_first_evict)
+    results: list[str] = []
+    prof = cp.profile()
+    t1 = threading.Thread(target=lambda: results.append(cp.chief_args("agy", prof)[agy_flags.index("--settings") + 1]))
+    t2 = threading.Thread(target=lambda: results.append(cp.chief_args("agy", prof)[agy_flags.index("--settings") + 1]))
+    t1.start()
+    assert in_evict.wait(timeout=5)
+    t2.start()
+    # Without a lock covering both publish and eviction, t2 enters write_private_atomic and finishes immediately.
+    assert not t2_wrote.wait(timeout=0.05) and evicts == 1 and not results
+    allow_evict.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert t2_wrote.is_set() and evicts == 2 and results == [settings_arg, settings_arg] and os.path.isfile(settings_arg)
