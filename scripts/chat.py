@@ -727,6 +727,7 @@ RETRY_PREFIX = "Your previous reply ignored the user's message. Answer it now: "
 from chat_norm import (
     THINKING as THINKING,
     Norm as Norm,
+    _as_dict as _as_dict,
     call as call,
     clip as clip,
     cmd_title as cmd_title,
@@ -1295,7 +1296,7 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
             _write_bg_shells(e["shells"], hiding, needles)
             continue
         if e["e"] == "done" and not e["ok"]:
-            norm.last_failure = str(e["text"] or "")
+            norm.last_failure = "\n".join(filter(None, (str(e["text"] or ""), str(getattr(norm, "last_error", "") or ""))))
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -1333,15 +1334,12 @@ def _clean_error_event(norm, engine, event):
 def _image_events(norm, engine, event, unread, *, check=False):
     """Only accept an agy answer after a successful image read for each path in this attempt."""
     if unread:
-        raw_step = event.get("step_update")
-        step = raw_step if isinstance(raw_step, dict) else {}
-        raw_info = step.get("tool_info")
-        info = raw_info if isinstance(raw_info, dict) else {}
+        step = _as_dict(event.get("step_update"))
+        info = _as_dict(step.get("tool_info"))
         # agy reports the path on DONE, not the pixels. Corrupt files produce ERROR even on a SUCCESS turn.
         if (event.get("event") == "step_update" and step.get("step_type") == "tool" and step.get("state") == "DONE"
                 and (step.get("tool_name") or info.get("name")) in ("read_file", "view_file") and not info.get("error")):
-            raw_args = info.get("parameters")
-            args = raw_args if isinstance(raw_args, dict) else {}
+            args = _as_dict(info.get("parameters"))
             path = args.get("Path") or args.get("AbsolutePath")
             if isinstance(path, str):
                 with contextlib.suppress(ValueError):  # no file has such a path
@@ -1396,9 +1394,22 @@ def _apply_warm_sentinel(p, d, stderr_buf):
     return False
 
 
+def _record_norm_error(norm, engine, event, exc, state):
+    """Record an unforeseen normalizer crash without leaking attachment paths or losing terminal error hints."""
+    diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+    state["norm_error"] = True
+    res = event.get("result")
+    err_obj = event.get("error") or (res.get("error") if isinstance(res, dict) else None)
+    if err_obj:
+        hint = _reason_text(err_obj)
+        if norm.images:
+            hint = attach.without_paths(DIR, hint, norm.stored)
+        norm.note_error(hint)
+
+
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
-    sid, private = None, set[str]()
-    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
+    sid, private = None, set[Any]()
+    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": "", "norm_error": False}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1441,7 +1452,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         try:
             raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
         except Exception as exc:  # a future CLI schema quirk must never abort the turn or skip fallbacks
-            diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+            _record_norm_error(norm, engine, d, exc, state)
             continue
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
@@ -1489,6 +1500,8 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and not p.returncode and engine in LOST_SESSION_RES and heard and not norm.text.strip():
         norm.plain_exit = True
         return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
+    if not done and not p.returncode and state.get("norm_error"):
+        return sid, cli_error or f"{engine} stream error"
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)

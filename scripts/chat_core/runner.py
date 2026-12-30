@@ -128,7 +128,7 @@ def mask_attachment_events(
     raw: list[dict[str, Any]],
     hiding: bool,
     needles: Any,
-    private: set[str],
+    private: set[Any],
     *,
     chat_dir: str,
     mentions_fn: Any,
@@ -137,9 +137,11 @@ def mask_attachment_events(
 ) -> None:
     """Mask attachment paths and hidden step outputs in-place before emitting events."""
     for e in raw:
+        eid = e.get("id")
+        key = eid if eid is None or isinstance(eid, str) or (isinstance(eid, int) and not isinstance(eid, bool)) else str(eid)
         if hiding and e["e"] == "step" and mentions_fn(chat_dir, e):
-            private.add(e["id"])
-        elif hiding and e["e"] == "step_done" and e.get("id") in private:
+            private.add(key)
+        elif hiding and e["e"] == "step_done" and key in private:
             e["out"] = hidden_text
             e.pop("full", None)
             e.pop("screens", None)
