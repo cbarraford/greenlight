@@ -603,13 +603,9 @@ def _parse_pr_rule(params: Any) -> tuple[int, set[str] | None, bool]:
     """Parse a GitHub `pull_request` ruleset's parameters -> `(approvals, allowed_methods_or_None, valid)`."""
     if not isinstance(params, dict):
         return 0, None, False
-    if "required_approving_review_count" in params:
-        cnt = params["required_approving_review_count"]
-        if type(cnt) is not int or cnt < 0:
-            return 0, None, False
-        approvals = cnt
-    else:
-        approvals = 0
+    approvals = params.get("required_approving_review_count", 0)
+    if type(approvals) is not int or approvals < 0:
+        return 0, None, False
     if "allowed_merge_methods" not in params:
         return approvals, None, True
     raw = params["allowed_merge_methods"]

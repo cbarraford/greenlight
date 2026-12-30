@@ -617,23 +617,27 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext
     if mr.get("detailed_merge_status") != "mergeable":
         return blocked_merge(mr, opts, proj)
 
+    base, default = mr.get("target_branch"), mr.get("_default_branch") or gl._repo_default_branch(ws.get("path"))
+    held = gl.intents(ws, mr)["is_held"]
+    if not held and default and base != default and not flag_on(opts, "merge_any_base"):
+        if mr.get("_base_mr"):
+            return "dependency", f"targets {base}: waiting on {gl.ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
+        return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
+
     github = ws.get("forge") == "github"
     how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
     if not how:
-        return "me", "no merge method is allowed by the repository and branch rules: check branch rulesets", None
+        if mr.get("_merge_methods_blocked"):
+            return "me", "no usable merge method: repository and branch rules allow none or could not be parsed (check rulesets and branch protection)", None
+        return "me", "merge_method is empty in config: set merge, squash, or rebase", None
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]
         if github
         else ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"] + ([f"--{how}"] if how != "merge" else [])
     )
-    if gl.intents(ws, mr)["is_held"]:
+    if held:
         return "me", "mergeable, but the goal says hold: merge now?", merge
-    base, default = mr.get("target_branch"), mr.get("_default_branch") or gl._repo_default_branch(ws.get("path"))
-    if default and base != default and not flag_on(opts, "merge_any_base"):
-        if mr.get("_base_mr"):
-            return "dependency", f"targets {base}: waiting on {gl.ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
-        return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
     return merge_approval(ws, mr, opts, merge, gl=gl)
 
 

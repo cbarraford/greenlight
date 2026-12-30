@@ -989,6 +989,12 @@ def test_gh_rules_policy_and_merge_methods() -> None:
         {"mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": True},
         allowed_methods=["merge", "squash"],
     ) == ["merge"]
+    # Linear history or explicit all-False repo flags still block even without allowed repo methods
+    assert forge._gh_policy_methods({}, {"requiresLinearHistory": True}, None) == ([], True)
+    assert forge._gh_policy_methods(
+        {"mergeCommitAllowed": False, "squashMergeAllowed": False, "rebaseMergeAllowed": False}, {}, None,
+    ) == ([], True)
+    assert forge._gh_policy_methods({}, {}, None) == ([], False)
     assert "requiresLinearHistory" in forge.GH_LIVE_FIELDS
 
 
@@ -1050,9 +1056,19 @@ def test_gh_pr_merge_methods_and_blocked_policies(tmp_path: Path) -> None:
         assert pr_blk["_merge_methods"] == [] and pr_blk["_merge_methods_blocked"] is True
         assert lifecycle.mr_merge_method("merge", pr_blk) == ""
         assert stacks.needs_rebase(pr_blk, lifecycle.mr_merge_method("merge", pr_blk)) is True
-        assert (owner_blk, cmd_blk) == ("me", None) and "no merge method" in act_blk
+        assert (owner_blk, cmd_blk) == ("me", None) and "no usable merge method" in act_blk
 
-    # Malformed ruleset list fails closed, caches as a 5-min miss (never 1h valid), and keeps gh_required_approvals None
+    # Stacked PR waiting on its parent stays a dependency even when branch merge methods are blocked
+    stacked_blk = {**pr_blk, "target_branch": "parent-feat", "_base_mr": 13}
+    owner_st, act_st, cmd_st = evaluator.check_merge(stacked_blk, {"project": "acme/s", "forge": "github", "goal": "Ship"}, gl=eval_gl)
+    assert (owner_st, cmd_st) == ("dependency", None) and "waiting on #13" in act_st
+
+    # Empty configured merge_method reports config error instead of blaming branch rulesets
+    empty_gl = _fake_eval_gl(lifecycle_opts=lambda _p: {}, repo_merge_method=lambda _p, o=None: "")
+    owner_em, act_em, cmd_em = evaluator.check_merge(pr_sq, {"project": "acme/squash-rule", "forge": "github", "goal": "Ship"}, gl=empty_gl)
+    assert (owner_em, cmd_em) == ("me", None) and "config" in act_em
+
+    # Malformed ruleset list fails closed, caches as a 5-min miss (never 1h valid), stays blocked on cache hit, and keeps gh_required_approvals None
     gl_bad, bad_calls = _gh_pr_fixture(
         tmp_path, "acme/malformed", [{"type": "pull_request", "parameters": {"allowed_merge_methods": "rebase"}}],
     )
@@ -1061,6 +1077,11 @@ def test_gh_pr_merge_methods_and_blocked_policies(tmp_path: Path) -> None:
     assert forge.gh_required_approvals("acme/malformed", "main", gl=gl_bad) is None and bad_calls[0] == 1
     owner_bad, _, cmd_bad = evaluator.check_merge(pr_bad, {"project": "acme/malformed", "forge": "github", "goal": "Ship it"}, gl=eval_gl)
     assert (owner_bad, cmd_bad) == ("me", None)
+    # Second gh_pr() before APPROVAL_RULES_MISS_TTL expires stays blocked from cache without re-fetching rules
+    pr_bad_hit = forge.gh_pr("acme/malformed", 42, gl=gl_bad)
+    assert bad_calls[0] == 1 and pr_bad_hit["_merge_methods"] == [] and pr_bad_hit["_merge_methods_blocked"] is True
+    owner_hit, _, cmd_hit = evaluator.check_merge(pr_bad_hit, {"project": "acme/malformed", "forge": "github", "goal": "Ship it"}, gl=eval_gl)
+    assert (owner_hit, cmd_hit) == ("me", None)
     cache_path = tmp_path / "state" / "approval_rules.json"
     cached = json.loads(cache_path.read_text())
     assert cached["acme/malformed@main"]["n"] is None and cached["acme/malformed@main"]["valid"] is False

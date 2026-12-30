@@ -689,7 +689,8 @@ def _valid_policy_hit(hit: Any) -> bool:
 
 
 def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
-    """Summary of GitHub branch rulesets on `branch` (`n`, `linear`, `methods`), cached in `approval_rules.json`."""
+    """Summary of GitHub branch rulesets on `branch`, cached in `approval_rules.json`:
+    valid `{"n", "linear", "methods", "at"}`, invalid `{"n": None, "valid": False, "at"}`, or `None` on fetch failure."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
     hit = load_approval_rules(f).get(key) or {}
     age = time.time() - (hit.get("at") or 0)
@@ -784,12 +785,14 @@ def _gh_policy_methods(
     rule_policy: dict[str, Any] | None,
 ) -> tuple[list[str], bool]:
     """Resolve allowed merge methods and whether repo+branch rules leave none (or an invalid ruleset)."""
-    if isinstance(rule_policy, dict) and rule_policy.get("valid") is False:
+    pol = rule_policy if isinstance(rule_policy, dict) else {}
+    if pol.get("valid") is False:
         return [], True
-    rule_methods = rule_policy.get("methods") if isinstance(rule_policy, dict) else None
-    linear = bool(protection.get("requiresLinearHistory")) or bool(isinstance(rule_policy, dict) and rule_policy.get("linear"))
+    rule_methods = pol.get("methods")
+    linear = bool(protection.get("requiresLinearHistory")) or bool(pol.get("linear"))
+    repo_known = any(k in repo for k in ("mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"))
     methods = gh_merge_methods(repo, linear_history=linear, allowed_methods=rule_methods)
-    blocked = not methods and (bool(gh_merge_methods(repo)) or rule_methods is not None)
+    blocked = not methods and (repo_known or rule_methods is not None or linear)
     return methods, blocked
 
 
