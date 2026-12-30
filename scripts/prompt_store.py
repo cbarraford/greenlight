@@ -25,21 +25,29 @@ KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads
 
 
 def _prompt_stem(repo):
-    return str(repo or "").strip("/").replace("/", "__")
+    s = str(repo or "").strip("/")
+    parts = s.split("/")
+    if not s or any(not p or p.startswith(".") for p in parts):
+        raise ValueError(f"bad repo key: {repo!r}")
+    return "__".join(parts)
 
 
 def _repo_lookup_keys(repo, project=None):
-    """Lookup keys for per-repo settings, most specific first: org/repo (when not a fs path), then bare repo."""
-    keys = []
+    """Lookup keys for per-repo settings, most specific first: qualified project, explicit repo, then bare short name."""
+    valid = []
     for raw in (project, repo):
         raw_s = str(raw or "")
         if not raw_s or raw_s.startswith(("/", "~")):
             continue
         s = raw_s.strip("/")
-        if not s or any(p.startswith(".") for p in s.split("/")):
+        if not s or any(not p or p.startswith(".") for p in s.split("/")):
             continue
+        valid.append(s)
+    keys = []
+    for s in valid:
         if s not in keys:
             keys.append(s)
+    for s in valid:
         short = s.rsplit("/", 1)[-1]
         if short and short not in keys:
             keys.append(short)
@@ -370,12 +378,13 @@ def _agent_moves(r, mr, repo, on, card, attempts):
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     proj = r.get("project")
+    agent_tables = [prompt_agents(k) for k in _repo_lookup_keys(repo, proj)]
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
             text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
-            pick = prompt_agent(repo, kind, proj)
+            pick = next((p for tbl in agent_tables if (p := pick_of(tbl.get(kind)))), None)
             order = None
             if kind == "verify":
                 import orchestrate  # noqa: PLC0415

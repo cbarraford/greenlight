@@ -987,7 +987,7 @@ def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
 
 
 def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(gl_home, tmp_path, monkeypatch):
-    """Dot-prefixed repos (e.g. ~/.dotfiles) are rejected cleanly on import instead of being trapped, and legacy entries can still be removed."""
+    """Dot-prefixed repos (e.g. ~/.dotfiles) are rejected cleanly via invalid_repos on import, and legacy or dot-remote clones can still be removed."""
     import ade_basement
     import greenlight
     import importers
@@ -996,15 +996,30 @@ def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(g
     dotrepo = tmp_path / ".dotfiles"
     dotrepo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dotrepo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/alice/.dotfiles.git"], cwd=dotrepo, check=True)
+
+    goodrepo = tmp_path / "good-repo"
+    goodrepo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=goodrepo, check=True)
+
+    dotremote_clone = tmp_path / "dotfiles"
+    dotremote_clone.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dotremote_clone, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/alice/.dotfiles.git"], cwd=dotremote_clone, check=True)
+
     monkeypatch.setattr(ade_basement, "HOME", gl_home)
     monkeypatch.setattr(ade_basement, "REPOS", gl_home / "repos.json")
     monkeypatch.setattr(greenlight, "orca", lambda *a: {"repos": []})
 
-    # Folder import refuses dot-prefixed repo names with an explicit error and never writes repos.json
+    # Folder import refuses dot-prefixed repo names via invalid_repos (single source of truth) and never writes repos.json
     imp = admin.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(dotrepo)]}))
-    assert imp["repos"] == [] and imp["invalid_repos"] == [], imp
-    assert ".dotfiles" in (imp["sources"]["folder"].get("error") or ""), imp
+    assert imp["repos"] == [] and imp["invalid_repos"] == [str(dotrepo.resolve())], imp
     assert ade_basement.saved() == []
+
+    # Mixed import of good + dot-prefixed folders keeps good and reports dot-prefixed in invalid_repos
+    mixed = admin.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(goodrepo), str(dotrepo)]}))
+    assert mixed["repos"] == [str(goodrepo.resolve())] and mixed["invalid_repos"] == [str(dotrepo.resolve())], mixed
+    assert ade_basement.saved() == [str(goodrepo.resolve())]
 
     # Backend/ADE import plan also rejects dot-prefixed repos via invalid_repos
     planned = importers.plan({"orca": {"repos": [str(dotrepo)], "goals": {}}})
@@ -1019,18 +1034,78 @@ def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(g
         assert "error" in admin.settings("prompt-get", f"{bad}/review", ""), bad
         assert "error" in admin.settings("repo-remove", bad, ""), bad
 
-    # A legacy dot-prefixed repo already in repos.json can still be removed via Settings instead of being trapped
+    # Unregistered dot-prefixed name cannot remove an unrelated registered checkout via stdin checkout
+    bad_rm = admin.settings("repo-remove", ".missing", json.dumps({"checkout": str(goodrepo.resolve())}))
+    assert bad_rm == {"error": "bad repo"}, bad_rm
+    assert ade_basement.saved() == [str(goodrepo.resolve())]
+
+    # A legacy dot-prefixed repo already in repos.json can still be removed via Settings (including with dot forge path in stdin)
     ade_basement.register(str(dotrepo))
-    assert ade_basement.saved() == [str(dotrepo.resolve())]
-    rm = admin.settings("repo-remove", ".dotfiles", "")
+    rm = admin.settings("repo-remove", ".dotfiles", json.dumps({"path": "alice/.dotfiles", "checkout": str(dotrepo.resolve())}))
     assert rm.get("ok") is True and rm["unregistered"] == [str(dotrepo.resolve())], rm
-    assert ade_basement.saved() == []
+    assert str(dotrepo.resolve()) not in ade_basement.saved()
 
+    # A valid normal-named clone whose remote has a dot-prefixed repo name (alice/.dotfiles) can also be removed cleanly
+    ade_basement.register(str(dotremote_clone))
+    rm_normal = admin.settings("repo-remove", "dotfiles", json.dumps({"path": "alice/.dotfiles", "checkout": str(dotremote_clone.resolve())}))
+    assert rm_normal.get("ok") is True and rm_normal["unregistered"] == [str(dotremote_clone.resolve())], rm_normal
+    assert str(dotremote_clone.resolve()) not in ade_basement.saved()
 
-def test_settings_qualified_org_repo_prompts_and_autorun(gl_home):
-    """Settings prompt-* and autorun-* accept qualified org/repo and subgroup paths and resolve them at runtime."""
+    # A registered bare-with-worktrees checkout (.../.bare) unregisters and purges its logical repo config even if an older client sends arg=".bare"
     import prompt_store
-    from dash_rpc import admin
+
+    bare_wrap = tmp_path / "bare-app"
+    bare_dir = bare_wrap / ".bare"
+    bare_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare"], cwd=bare_dir, check=True)
+    (bare_wrap / ".git").write_text("gitdir: ./.bare\n")
+    ade_basement.remember(str(bare_dir.resolve()))
+    admin.settings("prompt-set", "bare-app/ci", "Bare app CI")
+    admin.settings("autorun-set", "bare-app", json.dumps({"ci": 1}))
+    (gl_home / "lifecycles").mkdir(exist_ok=True)
+    (gl_home / "lifecycles" / "bare-app.md").write_text("# bare-app\n")
+    rm_bare = admin.settings("repo-remove", ".bare", json.dumps({"checkout": str(bare_dir.resolve())}))
+    assert rm_bare.get("ok") is True and rm_bare["unregistered"] == [str(bare_dir.resolve())], rm_bare
+    assert set(rm_bare["removed_config"]) >= {"autorun", "lifecycle", "prompts"}, rm_bare
+    assert str(bare_dir.resolve()) not in ade_basement.saved()
+    assert not prompt_store.own_prompt("bare-app", "ci").exists()
+    assert not (gl_home / "lifecycles" / "bare-app.md").exists()
+    assert "bare-app" not in prompt_store.autorun()
+
+
+def test_settings_qualified_org_repo_prompts_and_autorun(gl_home, tmp_path, monkeypatch, signed_in_agents):
+    """Settings prompt-*, autorun-*, repo-config-get, and runtime dispatchers resolve qualified org/repo keys with bare fallback and no '..' escape."""
+    import greenlight
+    import orchestrate
+    import prompt_store
+    from dash_rpc import admin, run_ops
+
+    # Legacy bare prompt and agent pick surface as read-only inheritance metadata without pretending to be repo-owned:
+    # saving only the agent preserves prompt inheritance, and resetting a qualified prompt returns own=False cleanly
+    admin.settings("prompt-set", "app/review", "Legacy bare review")
+    admin.settings("prompt-agent-set", "app/review", json.dumps({"model": "claude-opus-5-5", "effort": "low"}))
+    inherited = admin.settings("prompt-get", "acme/app/review", "")
+    assert inherited.get("own") is False and inherited["text"] == "" and inherited["model"] == "", inherited
+    assert inherited.get("inherited_from") == "app" and inherited["inherited_text"].strip() == "Legacy bare review", inherited
+    assert inherited.get("inherited_agent_from") == "app" and inherited["inherited_model"] == "claude-opus-5-5" and inherited["inherited_effort"] == "low", inherited
+
+    agent_only = admin.settings("prompt-agent-set", "acme/app/review", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+    assert agent_only["own"] is False and agent_only["model"] == "codex:gpt-5.5" and "inherited_model" not in agent_only, agent_only
+    assert agent_only.get("inherited_from") == "app" and not prompt_store.own_prompt("acme/app", "review").exists(), agent_only
+    admin.settings("prompt-set", "acme/app/review", "Qualified override")
+    reset_with_bare = admin.settings("prompt-set", "acme/app/review", "")
+    assert reset_with_bare["own"] is False and reset_with_bare["text"] == "" and reset_with_bare.get("inherited_from") == "app", reset_with_bare
+    admin.settings("prompt-agent-set", "acme/app/review", "{}")
+    admin.settings("prompt-set", "app/review", "")
+    admin.settings("prompt-agent-set", "app/review", "{}")
+
+    # Lookup precedence prefers qualified project, then explicit repo/local folder name, then project basename
+    assert prompt_store._repo_lookup_keys("local-clone", "acme/app") == ["acme/app", "local-clone", "app"]
+    admin.settings("prompt-set", "local-clone/threads", "Local clone threads")
+    admin.settings("prompt-set", "app/threads", "Bare app threads")
+    assert prompt_store.prompt_of("local-clone", "threads", "acme/app") == ("Local clone threads", True)
+    admin.settings("prompt-set", "local-clone/threads", "")
+    admin.settings("prompt-set", "app/threads", "")
 
     for slug in ("acme/app", "group/sub/app"):
         pg = admin.settings("prompt-get", f"{slug}/review", "")
@@ -1056,22 +1131,79 @@ def test_settings_qualified_org_repo_prompts_and_autorun(gl_home):
         cleared = admin.settings("prompt-set", f"{slug}/review", "")
         assert cleared.get("own") is False, (slug, cleared)
 
-    # repo-remove on a qualified org/repo purges its qualified prompts and autorun without affecting other orgs
+    # Real runtime callers: orchestrate.prompt_pick, prompt_store.moves, and dash_rpc.run_ops.run
+    admin.settings("prompt-agent-set", "acme/app/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+    row = {
+        "name": "ws-acme",
+        "path": str(tmp_path),
+        "branch": "fix-ci",
+        "project": "acme/app",
+        "next": {"step": "ci_green", "owner": "agent", "action": "Fix CI"},
+        "mr": {"state": "opened", "role": "author", "pipeline": "failed", "iid": 7, "ref": "#7", "title": "Fix", "target_branch": "main", "sha": "abc123"},
+    }
+    assert orchestrate.prompt_pick(row) == ("codex", "gpt-5.5", "high")
+    other_row = {**row, "project": "other/app"}
+    assert orchestrate.prompt_pick(other_row) is None
+
+    mv = prompt_store.moves(row)
+    ci_mv = next(m for m in mv if m["kind"] == "ci")
+    assert ci_mv["agent"] == "codex" and "gpt-5.5" in ci_mv["flags"] and any("high" in f for f in ci_mv["flags"]), ci_mv
+
+    launched = []
+    run_src = DashDataSource(
+        live_agents=lambda: {"wt-1": ({"worktreeId": "wt-1", "displayName": "ws-acme", "path": str(tmp_path), "branch": "fix-ci", "agents": []}, {})},
+        _active_pane_error=lambda w, ag: None,
+        _scanned_row_for=lambda **kw: row,
+        _launch_with_login=lambda fn, agent, pick, **kw: (launched.append((agent, pick)) or (agent, {"ok": True}, None)),
+    )
+    run_res = run_ops.run("ws-acme", "Fix CI", kind="ci", data_source=run_src)
+    assert run_res.get("ok") is True and launched == [("codex", ("codex", "gpt-5.5", "high"))], (run_res, launched)
+
+    # repo-config-get resolves qualified org/repo prompts + autorun and never escapes prompts/ on a malicious '..' remote
+    acme_repo = tmp_path / "acme-app"
+    acme_repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=acme_repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=acme_repo, check=True)
+    evil_repo = tmp_path / "evil-app"
+    evil_repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=evil_repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/.."], cwd=evil_repo, check=True)
+    (gl_home / "review.md").write_text("SECRET OUTSIDE PROMPTS\n")
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"repos": [
+        {"displayName": "acme-app", "path": str(acme_repo)},
+        {"displayName": "evil-app", "path": str(evil_repo)},
+    ]})
     admin.settings("prompt-set", "acme/app/ci", "Acme CI")
+    rc = admin.settings("repo-config-get", "acme/app", "")
+    rc_keys = {k["key"]: k for k in rc["keys"]}
+    assert rc_keys["prompts.ci"]["source"] == "you" and rc_keys["prompts.ci"]["value"] == "Acme CI", rc_keys["prompts.ci"]
+    assert rc_keys["automation.autorun"]["source"] == "you" and rc_keys["automation.autorun"]["value"] == {"ci": 1}, rc_keys["automation.autorun"]
+    rc_evil = admin.settings("repo-config-get", "evil-app", "")
+    rc_evil_keys = {k["key"]: k for k in rc_evil["keys"]}
+    assert rc_evil_keys["prompts.review"]["source"] != "you" and "SECRET" not in str(rc_evil_keys["prompts.review"]), rc_evil_keys["prompts.review"]
+    with pytest.raises(ValueError, match="bad repo key"):
+        prompt_store._prompt_stem("..")
+    assert prompt_store._repo_lookup_keys("acme//app") == []
+
+    # repo-remove on a qualified org/repo purges its qualified prompts, agents.json, and autorun without affecting other orgs
     admin.settings("prompt-set", "other/app/ci", "Other CI")
+    admin.settings("prompt-agent-set", "other/app/ci", json.dumps({"model": "claude-opus-5-5"}))
     admin.settings("autorun-set", "other/app", json.dumps({"ci": 0}))
     rm = admin.settings("repo-remove", "acme/app", "")
     assert rm.get("ok") is True and set(rm["removed_config"]) >= {"autorun", "prompts"}, rm
     assert not prompt_store.own_prompt("acme/app", "ci").exists()
+    assert not prompt_store._agents_file("acme/app").exists()
     assert prompt_store.own_prompt("other/app", "ci").exists()
+    assert prompt_store._agents_file("other/app").exists()
     assert "acme/app" not in prompt_store.autorun() and "other/app" in prompt_store.autorun()
 
     for bad_prompt in ("review", "acme/app/nope", "acme/../app/review", "../app/review", "./review", ".hidden/review"):
         assert "error" in admin.settings("prompt-get", bad_prompt, ""), bad_prompt
 
 
-def test_settings_memory_rejects_case_insensitive_index_name(gl_home):
-    """memory-set and memory-delete reject any case variant of MEMORY so case-insensitive filesystems cannot clobber MEMORY.md."""
+def test_settings_memory_rejects_case_insensitive_index_name(gl_home, monkeypatch):
+    """memory-set, memory-delete, memory-list, and ws_state.sync_memory protect and exclude MEMORY.md case-insensitively."""
+    import ws_state
     from dash_rpc import admin
 
     mem = gl_home / "memory"
@@ -1094,3 +1226,17 @@ def test_settings_memory_rejects_case_insensitive_index_name(gl_home):
 
     ok = admin.settings("memory-set", "my-memory", "---\ndescription: Valid note\n---\nHello", source=src)
     assert "error" not in ok and sorted(n["name"] for n in ok["notes"]) == ["alpha", "my-memory"]
+
+    # Mixed-case Memory.md on disk (in its own dir so it runs cleanly on case-insensitive macOS APFS too) is excluded by both memory-list and sync_memory
+    mixed_mem = gl_home / "memory-mixed"
+    mixed_mem.mkdir()
+    (mixed_mem / "Memory.md").write_text("- [beta](beta.md) — Index entry\n")
+    (mixed_mem / "beta.md").write_text("---\ndescription: Beta note\n---\nSearchable body\n")
+    mixed_listed = admin.settings("memory-list", "-", "", source=DashDataSource(MEMORY=mixed_mem))
+    assert [n["name"] for n in mixed_listed["notes"]] == ["beta"], mixed_listed
+
+    monkeypatch.setattr(ws_state, "MEMORY", mixed_mem)
+    with ws_state.index(gl_home / "mem-test.sqlite") as db:
+        ws_state.sync_memory(db)
+        indexed = [r[0] for r in db.execute("SELECT id FROM docs WHERE kind = 'note'").fetchall()]
+    assert indexed == ["note:beta.md"], indexed

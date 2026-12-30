@@ -49,17 +49,36 @@ def _handle_prompt(op: str, arg: str, stdin: str, *, lifecycle_key_fn=_repo_key)
         f.unlink(missing_ok=True)
     elif op != "prompt-get":
         return {"error": f"no op {op}"}
+    own = f.exists()
     c = prompt_store.prompt_agents(stem).get(kind)
     c = c if isinstance(c, dict) else {}
-    return {
+    fb_keys = prompt_store._repo_lookup_keys(repo)[1:]
+    fb_prompt = next(((k, pf) for k in fb_keys if (pf := prompt_store.own_prompt(k, kind)).exists()), None) if not own else None
+    fb_agent = (
+        next(
+            ((k, entry) for k in fb_keys if isinstance(entry := prompt_store.prompt_agents(k).get(kind), dict) and prompt_store.pick_of(entry)),
+            None,
+        )
+        if not prompt_store.pick_of(c)
+        else None
+    )
+    out: dict[str, Any] = {
         "kind": kind,
-        "text": f.read_text() if f.exists() else "",
+        "text": f.read_text() if own else "",
         "default": greenlight.repo_prompt(repo, kind) or (prompt_store.PROMPTS / f"{kind}.md").read_text().strip(),
-        "own": f.exists(),
+        "own": own,
         "vars": prompt_store.COMMON + prompt_store.KINDS[kind],
         "model": str(c.get("model") or ""),
         "effort": str(c.get("effort") or ""),
     }
+    if fb_prompt:
+        out["inherited_from"] = fb_prompt[0]
+        out["inherited_text"] = fb_prompt[1].read_text()
+    if fb_agent:
+        out["inherited_agent_from"] = fb_agent[0]
+        out["inherited_model"] = str(fb_agent[1].get("model") or "")
+        out["inherited_effort"] = str(fb_agent[1].get("effort") or "")
+    return out
 
 
 def _handle_autorun(op: str, arg: str, stdin: str, *, lifecycle_key_fn=_repo_key) -> dict[str, Any]:
@@ -204,8 +223,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         doc = greenlight.lifecycle_doc(proj or arg)
     except (OSError, ValueError):
         doc = {"options": {}, "source": ""}
-    short = (proj or arg).rsplit("/", 1)[-1]
-    prompt_keys = list(dict.fromkeys(k for k in (proj, arg, short) if k and not k.startswith(("/", "~"))))
+    prompt_keys = prompt_store._repo_lookup_keys(arg, proj)
     own_prompts = {
         k: txt
         for k in prompt_store.KINDS
@@ -221,8 +239,13 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         if rel.startswith(prefix) and rel.endswith(".md") and text.strip()
     }
     ar = prompt_store.autorun()
-    ar_keys = (proj, arg, Path(main).name if main and "/" in arg else "", short)
-    ar_own = next((ar[k] for k in ar_keys if k and k in ar), None)
+    main_name = Path(main).name if main and "/" in arg else ""
+    ar_keys = list(dict.fromkeys([
+        *(k for k in prompt_keys if "/" in k),
+        *(prompt_store._repo_lookup_keys(main_name) if main_name else ()),
+        *(k for k in prompt_keys if "/" not in k),
+    ]))
+    ar_own = next((ar[k] for k in ar_keys if k in ar), None)
     out = repo_config.explain(
         main, proj, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
         opts_whole=greenlight.own_options(doc),

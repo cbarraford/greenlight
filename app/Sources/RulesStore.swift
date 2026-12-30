@@ -133,6 +133,11 @@ final class RulesStore: ObservableObject {
     @Published var reviewVars = [String]()
     @Published var promptModel = ""  // the agent and model this kind's button runs on ("" = the default agent); dash.py's prompts/<repo>/agents.json
     @Published var promptEffort = ""
+    @Published var reviewInheritedFrom = ""  // read-only legacy bare fallback when a qualified org/repo has no explicit prompt override
+    @Published var reviewInheritedText = ""
+    @Published var promptInheritedAgentFrom = ""  // read-only legacy bare fallback when a qualified org/repo has no explicit agent pick
+    @Published var promptInheritedModel = ""
+    @Published var promptInheritedEffort = ""
     @Published var kind = "review"
     static let kinds = [("review", "Review"), ("verify", "Verify"), ("threads", "Resolve threads"), ("ci", "Fix CI"), ("conflicts", "Fix conflicts")]
     @Published var autoKinds = [(kind: String, when: String, gates: [String])]()  // Auto-run: dash.py's AUTO, and this repo's {kind: gate}
@@ -213,11 +218,12 @@ final class RulesStore: ObservableObject {
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
     private enum InvalidRepoReason: Hashable {
-        case badName, nameTooLong, dotDot, pathTooLong, badParent
+        case badName, leadingDot, nameTooLong, dotDot, pathTooLong, badParent
 
         func clause(plural: Bool) -> String {
             switch self {
             case .badName: return "folder names must be letters, digits and ._- only"
+            case .leadingDot: return "folder names starting with “.” aren’t supported"
             case .nameTooLong: return plural ? "folder names over 100 characters aren’t supported" : "the folder name is over 100 characters"
             case .dotDot: return "paths with “..” aren’t supported"
             case .pathTooLong: return plural ? "paths over 301 characters aren’t supported" : "the path is over 301 characters"
@@ -230,8 +236,9 @@ final class RulesStore: ObservableObject {
         let name = repoFolderName(path)
         let validNameChars = path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]+\z"#, options: .regularExpression) != nil
         if !validNameChars { return (name, .badName) }
-        if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
         if path.contains("..") { return (path, .dotDot) }
+        if name.hasPrefix(".") { return (name, .leadingDot) }
+        if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
         if path.unicodeScalars.count > 301 { return (path, .pathTooLong) }
         return (path, .badParent)
     }
@@ -241,7 +248,7 @@ final class RulesStore: ObservableObject {
         switch reason {
         case .badName: return "Greenlight needs a folder name of letters, digits and ._- only."
         case .nameTooLong: return "Greenlight needs a folder name of 100 characters or fewer."
-        case .dotDot, .pathTooLong, .badParent: return "Greenlight can’t open \(label): \(reason.clause(plural: false))."
+        case .leadingDot, .dotDot, .pathTooLong, .badParent: return "Greenlight can’t open \(label): \(reason.clause(plural: false))."
         }
     }
     /// One or more skipped invalid repos grouped by their exact reason, so a bad folder name isn't lumped with bad paths.
@@ -319,7 +326,8 @@ final class RulesStore: ObservableObject {
             names.append(n)
         }
         for checkout in (payload["registered"] as? [String]) ?? [] where !checkout.isEmpty {
-            guard let n = checkout.split(separator: "/").last.map(String.init), !n.isEmpty else { continue }
+            let n = repoFolderName(checkout)
+            guard !n.isEmpty else { continue }
             if local { if localRepoCheckouts[n] == nil { localRepoCheckouts[n] = checkout } }
             else if repoCheckouts[n] == nil { repoCheckouts[n] = checkout }
             names.append(n)
@@ -431,6 +439,8 @@ final class RulesStore: ObservableObject {
     }
     private func clearPrompt() {
         review = ""; reviewDefault = ""; reviewOwn = false; promptModel = ""; promptEffort = ""; promptFor = ""
+        reviewInheritedFrom = ""; reviewInheritedText = ""
+        promptInheritedAgentFrom = ""; promptInheritedModel = ""; promptInheritedEffort = ""
         promptLoading = ""
     }
     private func getLifecycle(_ r: String, _ seq: Int, clearOnChange: Bool = false) {
@@ -657,6 +667,11 @@ final class RulesStore: ObservableObject {
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
+        reviewInheritedFrom = j["inherited_from"] as? String ?? ""
+        reviewInheritedText = j["inherited_text"] as? String ?? ""
+        promptInheritedAgentFrom = j["inherited_agent_from"] as? String ?? ""
+        promptInheritedModel = j["inherited_model"] as? String ?? ""
+        promptInheritedEffort = j["inherited_effort"] as? String ?? ""
         promptFor = "\(repo)/\(kind)"; savedPrompt = promptNow
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
@@ -669,7 +684,10 @@ final class RulesStore: ObservableObject {
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
-                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
+                if self.kind == k {
+                    let inheritedFrom = (j["inherited_from"] as? String) ?? ""
+                    self.status = own ? "Saved the prompt." : inheritedFrom.isEmpty ? "Using the default prompt." : "Cleared this repo’s prompt; still inheriting from \(inheritedFrom)."
+                }
                 if self.kind == k && !self.promptLoaded { self.getPrompt(); return }  // see reloadLifecycle
                 let edited = self.kind == k && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)

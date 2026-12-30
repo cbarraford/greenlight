@@ -96,17 +96,16 @@ def task(op: str, arg: str, stdin: str, *, source: DashDataSource | None = None)
 
 def _lifecycle_key(arg: str) -> str | None:
     """Validate a lifecycle repo or org/repo arg and return its safe filename stem, or None."""
-    if not arg or len(arg) > 100 or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", arg):
-        return None
-    parts = arg.split("/")
-    if any(p.startswith(".") for p in parts):
-        return None
-    return "__".join(parts)
+    import dash_settings  # noqa: PLC0415
+
+    return dash_settings._repo_key(arg)
 
 
 def _legacy_dot_repo(arg: str) -> bool:
     """True for a non-traversal dot-prefixed repo name (e.g. '.dotfiles') that may already be in repos.json."""
-    if not arg or len(arg) > 100 or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", arg):
+    import dash_settings  # noqa: PLC0415
+
+    if not arg or len(arg) > 100 or not dash_settings._REPO_KEY_RE.fullmatch(arg):
         return False
     parts = arg.split("/")
     return any(p.startswith(".") for p in parts) and all(p not in (".", "..") for p in parts)
@@ -415,7 +414,7 @@ def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
     if not isinstance(o, dict):
         return "bad request"
     forge_path = str(o.get("path") or "").strip()
-    if forge_path and not (_lifecycle_key(forge_path) or (not stem and _legacy_dot_repo(forge_path))):
+    if forge_path and not (_lifecycle_key(forge_path) or _legacy_dot_repo(forge_path)):
         return "bad repo path"
     checkout = str(o.get("checkout") or "").strip()
     if checkout and (not checkout.startswith(("/", "~/")) or ".." in checkout.split("/")):
@@ -440,10 +439,24 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
         )
     except RuntimeError as e:
         return {"error": str(e)}
-    if not stem and not match:
-        return {"error": "bad repo"}
+    matched_fp = ade_basement._forge_path(match) if match else ""
+    if not stem:
+        from _gl import repo_config  # noqa: PLC0415
+
+        if not match or not (
+            ("/" not in arg and arg in (repo_config.repo_name(match), Path(match).name))
+            or _remote_matches_remove(matched_fp, arg, None)
+        ):
+            return {"error": "bad repo"}
     if not forge_path and match:
-        forge_path = ade_basement._forge_path(match)
+        forge_path = matched_fp
+    purge_arg, purge_stem = arg, stem
+    if not stem and match and arg == ".bare" and Path(match).name == ".bare":
+        from _gl import repo_config  # noqa: PLC0415
+
+        canonical = repo_config.repo_name(match)
+        if canonical_stem := _lifecycle_key(canonical):
+            purge_arg, purge_stem = canonical, canonical_stem
     unregistered = []
     if match:
         ade_basement.forget(match)
@@ -451,12 +464,12 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
     purge_main = (
         match
         or (os.path.expanduser(checkout) if checkout else None)
-        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or arg)
+        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or purge_arg)
     )
-    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source, main=purge_main)
+    removed_config = _purge_repo_config(purge_arg, purge_stem, forge_path or None, source=source, main=purge_main)
     cur_ade = _ade_name()
     checkouts = unregistered or ([checkout] if checkout else [])
-    still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)
+    still_in_ade = _repo_still_in_ade(purge_arg, forge_path or None, checkouts)
     note = ""
     if still_in_ade:
         note = (
