@@ -852,12 +852,13 @@ def _shared_remote_config(repo):
                 and git(repo, "config", "--local", "--no-includes", "--bool", "extensions.worktreeConfig") != "false")
 
 
-def _repo_listing(repo, *, include_project_id=False):
+def _display_listing(repo):
     """Git already gives branch and checkout identity in one call per repository.
 
     Only standard local checkouts use this shortcut. Anything ambiguous (bare repos,
-    prunable/moved checkouts, crossed pointers, GIT_DIR overrides, or conditional/per-worktree
-    Git remote config when projectId is requested) falls back to git_info below.
+    prunable/moved checkouts, crossed pointers, or GIT_DIR overrides) falls back to
+    git_info below. Remote/projectId resolution is deferred to _attach_project_ids so
+    display listings, terminals(), and scoped scans never touch unrelated repos' remotes.
     """
     raw = git(repo, "worktree", "list", "--porcelain", "-z")
     if not raw.endswith("\0"):  # older Git or a failed read
@@ -882,17 +883,7 @@ def _repo_listing(repo, *, include_project_id=False):
         if path != main and not _linked_checkout(path, main):
             continue
         infos[path] = {"path": path, "branch": branch, "repoId": main, "repo": rname, "isMainWorktree": path == main}
-    if include_project_id and infos:
-        if any(p != main for p in infos) and not _shared_remote_config(main):
-            return visible, {}
-        pid = ade_common.project_id(ade_common.base_remote(main, git_fn=git)[1])
-        for info in infos.values():
-            info["projectId"] = pid
     return visible, infos
-
-
-def _display_listing(repo):
-    return _repo_listing(repo, include_project_id=False)
 
 
 def _git_pointer(path: Path) -> str:
@@ -936,16 +927,16 @@ def _pane_cwds(ps):
 
 
 def _repo_sources(cwds):
-    """Full metadata for scans and the project picker, including effective per-worktree remotes."""
+    """Full metadata for the project picker, including effective per-worktree remotes."""
     infos = dict(zip(cwds, _map_bounded(git_info, cwds), strict=True))
     roots = dict.fromkeys([*saved(), *(info.get("repoId") for info in infos.values())])
     return [r for r in roots if r], infos
 
 
 def _scan_repo_paths(cwds):
-    """Worktree paths and full git metadata for scans, reusing per-repo listings when remotes are shared."""
+    """Worktree paths and checkout metadata for scans, deferring remote/projectId lookup until scope is known."""
     roots = dict.fromkeys(r for r in saved() if r)
-    listings = _map_bounded(lambda r: _repo_listing(r, include_project_id=True), roots)
+    listings = _map_bounded(_display_listing, roots)
     known = {p for _, infos in listings for p in infos}
     unknown = [cwd for cwd in cwds if cwd not in known and os.path.realpath(cwd) not in known]
     cwd_infos = dict(zip(unknown, _map_bounded(git_info, unknown), strict=True))
@@ -953,12 +944,42 @@ def _scan_repo_paths(cwds):
         seen_roots = set(roots) | {os.path.realpath(r) for r in roots} | {
             info["repoId"] for _, infos in listings for info in infos.values() if info.get("repoId")
         }
-        extra = dict.fromkeys(r for info in cwd_infos.values() if (r := info.get("repoId")) and r not in seen_roots)
+        extra = dict.fromkeys(
+            r for info in cwd_infos.values()
+            if (r := info.get("repoId")) and r not in seen_roots and os.path.realpath(r) not in seen_roots
+        )
         if extra:
-            listings.extend(_map_bounded(lambda r: _repo_listing(r, include_project_id=True), extra))
+            listings.extend(_map_bounded(_display_listing, extra))
     paths = list(dict.fromkeys(p for group, _ in listings for p in group))
     infos = {**cwd_infos, **{p: info for _, repo_infos in listings for p, info in repo_infos.items()}}
     return paths, infos
+
+
+def _attach_project_ids(scan_paths, cwd_infos, shared_cache):
+    """Populate projectId once per in-scope repo whose remotes are shared; drop non-shared repos for git_info fallback."""
+    by_root: dict[str, list[str]] = {}
+    for p in scan_paths:
+        info = cwd_infos.get(p)
+        if info and "projectId" not in info and (root := info.get("repoId")):
+            by_root.setdefault(root, []).append(p)
+    if not by_root:
+        return
+
+    def _resolve(item):
+        root, group = item
+        if any(p != root for p in group):
+            shared = shared_cache[root] if root in shared_cache else _shared_remote_config(root)
+            if not shared:
+                return False, group, None
+        return True, group, ade_common.project_id(ade_common.base_remote(root, git_fn=git)[1])
+
+    for ok, group, pid in _map_bounded(_resolve, by_root.items()):
+        if not ok:
+            for p in group:
+                cwd_infos.pop(p, None)
+        else:
+            for p in group:
+                cwd_infos[p]["projectId"] = pid
 
 
 def _collect_repo_paths(ps, *, display=False):
@@ -1019,7 +1040,7 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
     return ags, live_mine
 
 
-def _scan_paths(paths, cwd_infos, target):
+def _scan_paths(paths, cwd_infos, target, *, shared_cache=None):
     if target is None:
         return paths
     matches = [p for p in paths if os.path.realpath(p) == target]
@@ -1029,7 +1050,12 @@ def _scan_paths(paths, cwd_infos, target):
     info = cwd_infos.get(path) or git_info(path)
     cwd_infos[path] = info
     root = info.get("repoId")
-    if not root or root not in paths or not _shared_remote_config(root):
+    if not root or root not in paths:
+        return paths
+    shared = _shared_remote_config(root)
+    if shared_cache is not None:
+        shared_cache[root] = shared
+    if not shared:
         return paths
     return [p for p in paths if p in (root, path)]
 
@@ -1076,7 +1102,10 @@ def _worktrees(target=None, *, display=False, with_pane_states=False, with_termi
     ps, g = panes(), goals()
     paths, cwd_infos = _collect_repo_paths(ps, display=display)
     pm = _path_map(paths)
-    scan_paths = _scan_paths(paths, cwd_infos, target)
+    shared_cache: dict[str, bool] = {}
+    scan_paths = _scan_paths(paths, cwd_infos, target, shared_cache=shared_cache)
+    if not display:
+        _attach_project_ids(scan_paths, cwd_infos, shared_cache)
     owned, owned_panes, skipped_keys = _group_owned_panes(ps, pm, set(scan_paths))
     if skipped_keys:
         # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
@@ -1854,11 +1883,58 @@ def session_subscription(session, name=None, *, strict=False):
     return value
 
 
-def _parse_session_env(lines):
-    """Parse `tmux show-environment` lines into {var: value} where `-VAR` maps to ''."""
-    env = {line[1:]: "" for line in lines if line.startswith("-")}
-    env.update(line.split("=", 1) for line in lines if "=" in line)
-    return env
+def _consume_line_end(raw: str, pos: int) -> int | None:
+    """Advance past an optional trailing newline, or return None if extra non-newline chars follow."""
+    if pos == len(raw):
+        return pos
+    return pos + 1 if raw[pos] == "\n" else None
+
+
+def _read_shell_quoted(raw: str, pos: int) -> tuple[str | None, int]:
+    """Read a `tmux show-environment -s` double-quoted value starting after the opening quote."""
+    n = len(raw)
+    buf: list[str] = []
+    while pos < n:
+        ch = raw[pos]
+        if ch == "\\" and pos + 1 < n:
+            nxt = raw[pos + 1]
+            buf.append(nxt if nxt in ('"', "\\") else f"\\{nxt}")
+            pos += 2
+        elif ch == '"':
+            return "".join(buf), pos + 1
+        else:
+            buf.append(ch)
+            pos += 1
+    return None, pos
+
+
+def _parse_shell_env_block(raw: str, pos: int, stop: str | None) -> tuple[dict[str, str] | None, int]:
+    """Parse one session's `tmux show-environment -s` output starting at `pos` until `stop` or EOF."""
+    env: dict[str, str] = {}
+    while pos < len(raw):
+        if stop is not None and raw.startswith(stop, pos):
+            return env, pos
+        if raw.startswith("unset ", pos):
+            end = raw.find(";", pos + 6)
+            name = raw[pos + 6:end] if end > pos + 6 else ""
+            next_pos = _consume_line_end(raw, end + 1) if name and "\n" not in name else None
+            if next_pos is None:
+                return None, pos
+            env[name], pos = "", next_pos
+            continue
+        eq = raw.find('="', pos)
+        name = raw[pos:eq] if eq > pos else ""
+        if not name or "\n" in name:
+            return None, pos
+        val, i = _read_shell_quoted(raw, eq + 2)
+        tail = f"; export {name};"
+        if val is None or not raw.startswith(tail, i):
+            return None, pos
+        next_pos = _consume_line_end(raw, i + len(tail))
+        if next_pos is None:
+            return None, pos
+        env[name], pos = val, next_pos
+    return (None, pos) if stop is not None else (env, pos)
 
 
 def _sub_from_env(env, name):
@@ -1873,28 +1949,29 @@ def _sub_from_env(env, name):
 
 def _fetch_session_env_chunk(chunk):
     """Fetch tmux session environments for `chunk` in one IPC round-trip; {} if any session vanished or output didn't match."""
-    marker = f"__GL_ENV_{SEP}__"
+    marker = f"__GL_ENV_{secrets.token_hex(16)}__"
     args: list[str] = []
     for s in chunk:
         if args:
             args.append(";")
-        args.extend(["display-message", "-p", "-t", f"={s}", f"{marker}{s}", ";", "show-environment", "-t", f"={s}"])
+        args.extend(["display-message", "-p", "-t", f"={s}", f"{marker}{s}", ";", "show-environment", "-s", "-t", f"={s}"])
     try:
         raw = tmux(*args)
     except (RuntimeError, subprocess.TimeoutExpired):
         return {}
-    chunk_set = set(chunk)
-    blocks: dict[str, list[str]] = {}
-    cur: str | None = None
-    for line in raw.splitlines():
-        if line.startswith(marker) and (sess := line[len(marker):]) in chunk_set:
-            cur = sess
-            blocks[cur] = []
-        elif cur is not None:
-            blocks[cur].append(line)
-    if set(blocks) != chunk_set:
-        return {}
-    return {s: _parse_session_env(lines) for s, lines in blocks.items()}
+    out: dict[str, dict[str, str]] = {}
+    pos = 0
+    for idx, s in enumerate(chunk):
+        hdr = f"{marker}{s}"
+        next_pos = _consume_line_end(raw, pos + len(hdr)) if raw.startswith(hdr, pos) else None
+        if next_pos is None:
+            return {}
+        stop = f"{marker}{chunk[idx + 1]}" if idx + 1 < len(chunk) else None
+        env, pos = _parse_shell_env_block(raw, next_pos, stop)
+        if env is None:
+            return {}
+        out[s] = env
+    return out if pos == len(raw) else {}
 
 
 def _batch_session_subscriptions(pairs):

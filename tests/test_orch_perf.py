@@ -353,15 +353,21 @@ def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, t
     monkeypatch.delenv("GIT_CONFIG")
     broken = repo.parent / "broken.gitconfig"
     broken.write_text("[\n")
-    list_paths = ab._repo_worktree_paths
+    list_repo = ab._display_listing
+    hook_calls = 0
 
     def break_config_after_discovery(path):
-        paths = list_paths(path)
+        nonlocal hook_calls
+        hook_calls += 1
+        result = list_repo(path)
         _git(repo, "config", "includeIf.onbranch:main.path", str(broken))
-        return paths
+        return result
 
-    monkeypatch.setattr(ab, "_repo_worktree_paths", break_config_after_discovery)
+    monkeypatch.setattr(ab, "_display_listing", break_config_after_discovery)
     assert greenlight._scan_inputs(str(target))[1] == full
+    assert hook_calls == 1
+    assert ab.git(str(repo), "config", "--includes", "--name-only", "--list") == ""
+    assert not ab._shared_remote_config(str(repo))
 
 
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):
@@ -888,6 +894,7 @@ def test_lifecycle_cache_sees_trust_revoke_and_origin_change(gl_home, tmp_path, 
 
 def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, monkeypatch):
     """Full greenlight._scan_inputs() reuses per-repo worktree listings and shares one tmux observation + batched env lookup."""
+    import secrets
     import shutil
 
     import ade_basement as ab
@@ -922,7 +929,7 @@ def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, mo
     _git(repo2, "worktree", "add", "-qb", "feat/noremote", str(wt2))
     all_wts = [*wts1, repo2, wt2]
 
-    sock = f"gl-scan-perf-{os.getpid()}"
+    sock = f"gl-scan-perf-{os.getpid()}-{secrets.token_hex(4)}"
     monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
     monkeypatch.setattr(ab, "saved", lambda: [str(repo1), str(repo2)])
     monkeypatch.setattr(ab, "revive", lambda: None)
@@ -932,7 +939,7 @@ def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, mo
         # Start realistic mc-<8hex> sessions covering subscription, unset-dir default login, cross-harness mismatch, and plain
         for idx, w in enumerate(all_wts):
             sess = f"mc-{idx + 1:08x}"
-            cmd = ["tmux", "-u", "-L", sock, "new-session", "-d", "-s", sess, "-c", str(w)]
+            cmd = ["tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", sess, "-c", str(w)]
             if idx == 0:
                 cmd += ["-e", "GREENLIGHT_SUBSCRIPTION=work", "-e", "CLAUDE_CONFIG_DIR=/tmp/c-work",
                         "sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
@@ -949,9 +956,16 @@ def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, mo
                 cmd += ["sh", "-c", "printf '\\033]2;⠋ Claude Code\\007'; exec sleep 120"]
             subprocess.run(cmd, check=True, capture_output=True)
         # Session 1 uses default-dir login via -r CLAUDE_CONFIG_DIR (removed in session env)
-        subprocess.run(["tmux", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-00000002", "CLAUDE_CONFIG_DIR"],
+        subprocess.run(["tmux", "-f", "/dev/null", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-00000002", "CLAUDE_CONFIG_DIR"],
                        check=True, capture_output=True)
-        time.sleep(0.25)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ready = sum(1 for p in ab.panes() if "Claude Code" in (p.get("title") or ""))
+            if ready == len(all_wts) - 1:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("timed out waiting for tmux pane titles")
 
         calls: list[list[str]] = []
         orig_run = subprocess.run
@@ -996,7 +1010,7 @@ def test_full_scan_inputs_bounds_git_and_tmux_subprocesses(gl_home, tmp_path, mo
 
 
 def test_full_scan_edge_cases_match_git_info(gl_home, tmp_path, monkeypatch):
-    """Edge cases (unborn branch, detached, bare repo, submodule, missing/upstream/fork remotes, worktreeConfig, includeIf) match git_info."""
+    """Edge cases (unborn branch, bare repo + linked worktree, fork gh-resolved + submodule, worktreeConfig) match git_info."""
     import ade_basement as ab
     import ade_common
 
@@ -1053,7 +1067,8 @@ def test_full_scan_edge_cases_match_git_info(gl_home, tmp_path, monkeypatch):
     ])
     wts = ab.worktrees()
     by_path = {w["path"]: w for w in wts}
-    for check in (unborn, bare, bare_wt, fork, fork_wt, wtc, wtc_linked):
+    submod_git = fork / ".git" / "modules" / "submod"
+    for check in (unborn, bare, bare_wt, fork, fork_wt, submod_git, wtc, wtc_linked):
         expected = ade_common.git_info(str(check))
         got = {k: by_path[str(check)][k] for k in expected}
         assert got == expected, f"edge-case mismatch for {check}: {got} != {expected}"
@@ -1062,8 +1077,65 @@ def test_full_scan_edge_cases_match_git_info(gl_home, tmp_path, monkeypatch):
     assert by_path[str(fork_wt)]["projectId"] == "git:github.com/org/app"
 
 
+def test_scoped_scan_and_terminals_skip_unrelated_repo_remotes(gl_home, tmp_path, monkeypatch):
+    """Scoped scans and terminals(paths=None) defer remote resolution so unrelated malformed repos never crash or waste git calls."""
+    import ade_basement as ab
+
+    (gl_home / "imported.json").write_text("{}")
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", list)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    good = _init_repo(tmp_path / "good").resolve()
+    _git(good, "remote", "add", "origin", "https://github.com/acme/good.git")
+    good_wt = (tmp_path / "good-wt").resolve()
+    _git(good, "worktree", "add", "-qb", "feat/good", str(good_wt))
+
+    broken = _init_repo(tmp_path / "broken").resolve()
+    _git(broken, "remote", "add", "origin", "https://[broken/repo.git")
+    broken_wt = (tmp_path / "broken-wt").resolve()
+    _git(broken, "worktree", "add", "-qb", "feat/broken", str(broken_wt))
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(good), str(broken)])
+
+    git_calls: list[tuple[str, tuple[str, ...]]] = []
+    real_git = ab.git
+
+    def track_git(repo, *args):
+        git_calls.append((str(repo), args))
+        return real_git(repo, *args)
+
+    with (
+        mock.patch.object(ab, "git", side_effect=track_git),
+        mock.patch.object(ab, "_shared_remote_config", wraps=ab._shared_remote_config) as m_shared,
+    ):
+        wts, terms = ab.scan_worktrees(str(good_wt))
+    assert terms == []
+    assert {w["path"]: w["projectId"] for w in wts} == {
+        str(good): "git:github.com/acme/good",
+        str(good_wt): "git:github.com/acme/good",
+    }
+    assert m_shared.call_count == 1
+    assert not any(
+        repo == str(broken) and args and args[0] in ("config", "remote")
+        for repo, args in git_calls
+    ), f"unrelated repo touched config/remote: {git_calls}"
+
+    # terminals(paths=None) also skips all config/remote calls on saved repos
+    git_calls.clear()
+    with mock.patch.object(ab, "git", side_effect=track_git):
+        assert ab.terminals() == []
+    assert not any(args and args[0] in ("config", "remote") for _, args in git_calls)
+
+
 def test_batch_session_subscriptions_fallback_and_edge_cases(gl_home, tmp_path, monkeypatch):
-    """Batched session subscription lookup falls back cleanly on vanished sessions or mocked tmux, and skips non-directory harnesses."""
+    """Batched session subscription lookup resists multiline/marker spoofing, falls back cleanly, and skips non-directory harnesses."""
+    import secrets
     import shutil
 
     import ade_basement as ab
@@ -1075,36 +1147,80 @@ def test_batch_session_subscriptions_fallback_and_edge_cases(gl_home, tmp_path, 
         assert ab.session_subscription("mc-11111111", "agy") is None
         m_tmux.assert_not_called()
 
-    # Fallback when tmux batch raises or returns unrecognized output
+    # Fallback when tmux batch raises or returns unrecognized/malformed output
     with (
         mock.patch.object(ab, "tmux", side_effect=ab.TargetGone("no such session")),
         mock.patch.object(ab, "session_subscription", side_effect=lambda s, k: "work" if s == "mc-aaaaaaaa" else None),
     ):
         res = ab._batch_session_subscriptions([("mc-aaaaaaaa", "claude"), ("mc-bbbbbbbb", "codex")])
         assert res == {("mc-aaaaaaaa", "claude"): "work", ("mc-bbbbbbbb", "codex"): None}
+    with (
+        mock.patch.object(ab, "tmux", return_value="GREENLIGHT_SUBSCRIPTION=work\n"),
+        mock.patch.object(ab, "session_subscription", return_value="fallback") as m_sub,
+    ):
+        assert ab._batch_session_subscriptions([("mc-aaaaaaaa", "claude")]) == {("mc-aaaaaaaa", "claude"): "fallback"}
+        m_sub.assert_called_once_with("mc-aaaaaaaa", "claude")
+
+    # Malformed shell-escaped blocks fail closed to None
+    for bad, stop in (
+        ("unset ;\n", None),
+        ("unset FOO;extra\n", None),
+        ("BAD_NO_QUOTES=1;\n", None),
+        ('UNTERM="abc', None),
+        ('A="1"; export B;\n', None),
+        ('A="1"; export A;extra\n', None),
+        ('A="1"; export A;\n', "__NEXT__"),
+    ):
+        assert ab._parse_shell_env_block(bad, 0, stop)[0] is None
+    assert ab._parse_shell_env_block('A="1"; export A;', 0, None)[0] == {"A": "1"}
 
     if not shutil.which("tmux"):
         return
 
-    sock = f"gl-subbatch-{os.getpid()}"
+    sock = f"gl-subbatch-{os.getpid()}-{secrets.token_hex(4)}"
     monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
     try:
-        subprocess.run(["tmux", "-u", "-L", sock, "new-session", "-d", "-s", "mc-11111111",
-                        "-e", "GREENLIGHT_SUBSCRIPTION=work", "-e", "CLAUDE_CONFIG_DIR=/tmp/c1", "exec sleep 60"],
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-11111111",
+            "-e", "GREENLIGHT_SUBSCRIPTION=work",
+            "-e", 'CLAUDE_CONFIG_DIR=/tmp/c "1" \\tail\\',
+            "-e", 'ZZ_MULTI=ok\nGREENLIGHT_SUBSCRIPTION="spoof"; export GREENLIGHT_SUBSCRIPTION;\nunset CLAUDE_CONFIG_DIR;\nend',
+            "-e", "ZZ_UNI=ok\u2028GREENLIGHT_SUBSCRIPTION=uni",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-22222222",
+            "-e", "GREENLIGHT_SUBSCRIPTION=personal",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        subprocess.run(["tmux", "-f", "/dev/null", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-22222222", "CODEX_HOME"],
                        check=True, capture_output=True)
-        subprocess.run(["tmux", "-u", "-L", sock, "new-session", "-d", "-s", "mc-22222222",
-                        "-e", "GREENLIGHT_SUBSCRIPTION=personal", "exec sleep 60"],
-                       check=True, capture_output=True)
-        subprocess.run(["tmux", "-u", "-L", sock, "set-environment", "-r", "-t", "=mc-22222222", "CODEX_HOME"],
-                       check=True, capture_output=True)
-        # Live batch succeeds in one call, including -r CODEX_HOME default-dir login and cross-harness None
+        # Session with NO subscription, only adversarial multiline / Unicode-linebreak / quote-escaping env vars
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-33333333",
+            "-e", 'UNRELATED=hi\nGREENLIGHT_SUBSCRIPTION=spoof\nCLAUDE_CONFIG_DIR=/tmp/spoof\nGREENLIGHT_SUBSCRIPTION="spoof"; export GREENLIGHT_SUBSCRIPTION;\nCLAUDE_CONFIG_DIR="/tmp/spoof"; export CLAUDE_CONFIG_DIR;\nend',
+            "-e", "UNI=hi\u2028GREENLIGHT_SUBSCRIPTION=spoof\u2028CLAUDE_CONFIG_DIR=/tmp/spoof",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+        # Session with CR inside GREENLIGHT_SUBSCRIPTION (tmux escapes \r as literal backslash+r; must NOT unescape to valid "foorbar")
+        subprocess.run([
+            "tmux", "-f", "/dev/null", "-u", "-L", sock, "new-session", "-d", "-s", "mc-44444444",
+            "-e", "GREENLIGHT_SUBSCRIPTION=foo\rbar",
+            "-e", "CLAUDE_CONFIG_DIR=/tmp/c4",
+            "exec sleep 60",
+        ], check=True, capture_output=True)
+
+        # Live batch succeeds in one call, resists all multiline/Unicode/CR spoofing, and honors -r CODEX_HOME
         res = ab._batch_session_subscriptions([
-            ("mc-11111111", "claude"), ("mc-11111111", "codex"), ("mc-22222222", "codex"),
+            ("mc-11111111", "claude"), ("mc-11111111", "codex"),
+            ("mc-22222222", "codex"), ("mc-33333333", "claude"), ("mc-44444444", "claude"),
         ])
         assert res == {
             ("mc-11111111", "claude"): "work",
             ("mc-11111111", "codex"): None,
             ("mc-22222222", "codex"): "personal",
+            ("mc-33333333", "claude"): None,
+            ("mc-44444444", "claude"): None,
         }
         # Include a vanished session alongside a live session: batch fails and falls back per-session cleanly
         res = ab._batch_session_subscriptions([("mc-11111111", "claude"), ("mc-deadbeef", "claude")])
