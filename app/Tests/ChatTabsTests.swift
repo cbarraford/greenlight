@@ -498,9 +498,6 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let dwimExec = DwimTabExec()
     let dwimCore = Core(session: 9, executor: dwimExec)
     dwimCore.addTab(title: "DwimTab")  // activeTabID = tab-1
-    let origGrace = DwimStore.launchGrace
-    DwimStore.launchGrace = 0.05
-    defer { DwimStore.launchGrace = origGrace }
     var applyCalls = 0
     var delayedPlanDone: ((RPCResult) -> Void)?
     dwimExec.planHandler = { _, done in delayedPlanDone = done }
@@ -511,7 +508,9 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     dwimCore.dwim("start ws-1", source: "chat") { _ in }
     dwimCore.switchTab(to: "main")  // switch away BEFORE plan returns and during launch grace
     delayedPlanDone?(RPCResult(stdout: #"{"route":"direct","verb":"launch","launch":true,"toast":"Launched ws-1","actions":[{"verb":"launch"}]}"#, stderrTail: "", exitCode: 0))
-    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    let graceEnd = Date().addingTimeInterval(DwimStore.launchGrace + 5)
+    while applyCalls == 0 && Date() < graceEnd { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     let tab1Msgs = dwimCore.tabStates[dwimCore.tabStateKey("tab-1", on: dwimCore.chatHost)]?.msgs ?? []
     check("DWIM delayed plan + launch after tab switch runs apply once and delivers exact completion to tab-1, not main",
           applyCalls == 1

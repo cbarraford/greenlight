@@ -66,9 +66,9 @@ private struct Talk: View {
     private struct TabState {
         var lines: [ChatLine]?
         var etag: String?
-        var updated: Date?
+        var updated: Date?      // when they were last known to be right
         var note: String?
-        var going: Saying?
+        var going: Saying?      // on its way
         var deciding = false
     }
 
@@ -86,7 +86,7 @@ private struct Talk: View {
     @State private var voice: String?       // the Live Chat provider this host is set up with
     @State private var dialing = false
     @State private var call: Call?
-    @State private var queued: String?      // said in Live Chat while Chief is still on the last one
+    @State private var queued: String?      // said while Chief was still on something else
     @State private var mine: String?        // what this phone asked last in the call: only its answer is read out
     @State private var mineTab: String?     // which tab `mine` was asked in
     @State private var tries = 0            // goes up with each: the same one sent again may be over before the screen is drawn

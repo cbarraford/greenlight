@@ -82,8 +82,7 @@ CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
 CHIEF_PATH = re.compile(r"/v1/chief/(send|decide|stop|clear)")
 CHIEF_TAB_PATH = re.compile(r"/v1/chief/tabs/([^/]+)")
 TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
-STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200,
-          "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
+STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
 
 
 def _section() -> dict[str, Any]:
