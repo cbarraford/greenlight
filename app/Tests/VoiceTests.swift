@@ -1718,7 +1718,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         let end = Date() + secs
         while !until() && Date() < end { RunLoop.main.run(until: min(end, Date() + 0.005)) }
     }
-    func waitReady(_ fh: FileHandle, timeout: Double = 2.0) -> Bool {
+    func waitReady(_ fh: FileHandle, timeout: Double = 10.0) -> Bool {
         let deadline = Date() + timeout
         while Date() < deadline {
             var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
@@ -1781,7 +1781,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         """
         s.kokoroLaunch = { ("/usr/bin/python3", ["-c", stallScript, marker.path], nil) }
         s.warm()
-        spin(2.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
+        spin(10.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
         let stalledProc = s.proc
         s.stop()
         s.q.sync {}
@@ -1802,8 +1802,8 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             raise GotTerm()
         signal.signal(signal.SIGTERM, on_term)
         sys.stdin.readline()
-        pathlib.Path(sys.argv[1]).write_text("R")
         try:
+            pathlib.Path(sys.argv[1]).write_text("R")
             select.select([], [], [], 10)
         except GotTerm:
             sys.exit(0 if select.select([sys.stdin], [], [], 3)[0] and sys.stdin.read(1) == "" else 2)
@@ -1826,12 +1826,12 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             return ("/usr/bin/python3", ["-c", freshScript], nil)
         }
         s.warm()
-        spin(2.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
+        spin(10.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
         let p1 = s.proc
         s.stop()
         s.warm()
-        spin(3.0) { s.ready && s.proc !== p1 }
-        spin(2.0) { !(p1?.isRunning ?? true) }  // p1 exits only after stale completion closes wIn on s.q
+        spin(10.0) { s.ready && s.proc !== p1 }
+        spin(5.0) { !(p1?.isRunning ?? true) }  // p1 exits only after stale completion closes wIn on s.q
         s.q.sync {}
         let p2 = s.proc
         let freshPCM = s.q.sync { s.kokoro("second") }

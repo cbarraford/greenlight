@@ -210,6 +210,11 @@ final class Speech {
                 launch = (uv, ["run", "-q", script], NSHomeDirectory() + "/Library/Logs/Greenlight-kokoro.log")
             }
             let p = Process(), i = Pipe(), o = Pipe()
+            // Keep parent pipe ends out of child processes (e.g. a second warm() launched before a stale one closes wIn).
+            for h in [i.fileHandleForWriting, o.fileHandleForReading] {
+                let fd = h.fileDescriptor
+                if fd >= 0 { _ = fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC) }
+            }
             p.executableURL = URL(fileURLWithPath: launch.executable)
             p.arguments = launch.arguments
             p.standardInput = i; p.standardOutput = o
