@@ -448,3 +448,61 @@ def test_suggest_facts_gathers_sources_in_parallel(gl_home):
             mock.patch.object(dash.greenlight, "verify_status", side_effect=lambda *a: _wait({"verdict": "fail"})):
         out = dash.suggest_facts(puck)
     assert out["mr_live"]["pipeline"] == "failed" and out["verify"]["verdict"] == "fail"
+
+
+def test_suggest_key_and_cache_isolate_same_name_across_repos(gl_home, tmp_path):
+    """Two repos sharing a workspace name produce distinct suggest_keys and never bleed cached or stale prompts."""
+    dir_a, dir_b = tmp_path / "first" / "fix-ci", tmp_path / "second" / "fix-ci"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    row_a = _row(id="wa", name="fix-ci", project="org/first", path=str(dir_a))
+    row_b = _row(id="wb", name="fix-ci", project="org/second", path=str(dir_b))
+    key_a = dash.suggest_key(row_a, None, "", None)
+    key_b = dash.suggest_key(row_b, None, "", None)
+    assert key_a != key_b
+
+    puck_a = _puck(name="fix-ci", project="org/first", path=str(dir_a), sig="same-sig", suggest_key=key_a)
+    with mock.patch.object(dash, "snapshot", return_value={"pucks": [puck_a]}), \
+            mock.patch.object(dash, "suggest_facts", return_value={}), \
+            mock.patch.object(dash, "ask", return_value="Run FIRST\nPrompt for first only"):
+        out_a = dash.suggest("fix-ci")
+    assert out_a["key"] == key_a and out_a["prompt"] == "Prompt for first only"
+    cached = json.loads((dash.DASH / "suggest" / "fix-ci.json").read_text())
+    assert cached["path"] == str(dir_a) and cached["project"] == "org/first"
+
+    # After A is removed and B is scanned (even with an identical sig), B gets neither suggestion nor suggestion_stale from A.
+    fields_b = dash.suggestion_fields("fix-ci", row_b, None, "", None, "same-sig")
+    assert fields_b == {"suggest_key": key_b, "suggestion": None}
+
+    # Moving A's cache to prev/ still must not surface A's prompt as suggestion_stale on B.
+    dash._clear_suggest_cache("fix-ci")
+    assert "suggestion_stale" not in dash.suggestion_fields("fix-ci", row_b, None, "", None, "same-sig")
+
+    # Even if an old/tampered cache shares B's key while tagged with A's path, fast cache and direct suggest reject it.
+    (gl_home / "last.json").write_text(json.dumps({"ts": 100, "rows": [row_b]}))
+    dash.clear_caches()
+    _cache("fix-ci", key=key_b, sig="same-sig", path=str(dir_a), project="org/first",
+           label="Run FIRST", prompt="Prompt for first only", advice="", ok=True)
+    puck_b = _puck(name="fix-ci", project="org/second", path=str(dir_b), sig="same-sig", suggest_key=key_b)
+    with mock.patch.object(dash, "snapshot", return_value={"pucks": [puck_b]}), \
+            mock.patch.object(dash, "suggest_facts", return_value={}), \
+            mock.patch.object(dash, "ask", return_value="Run SECOND\nPrompt for second only"):
+        out_b = dash.suggest("fix-ci")
+    assert out_b["label"] == "Run SECOND" and out_b["prompt"] == "Prompt for second only"
+
+    # Keyless legacy migration writes only the key and subsequent cache hits never stamp unverified path/project.
+    (gl_home / "last.json").unlink()
+    dash.clear_caches()
+    legacy = _cache("fix-ci", sig="same-sig", label="Legacy", prompt="Legacy prompt", advice="", ok=True)
+    with mock.patch.object(dash, "snapshot", return_value={"pucks": [puck_b]}), \
+            mock.patch.object(dash, "ask", side_effect=AssertionError("should migrate keyless cache")):
+        dash.suggest("fix-ci")
+    migrated = json.loads(legacy.read_text())
+    assert migrated["key"] == key_b and "path" not in migrated and "project" not in migrated
+    with mock.patch.object(dash, "snapshot", return_value={"pucks": [puck_b]}), \
+            mock.patch.object(dash, "ask", side_effect=AssertionError("should hit keyed cache")):
+        dash.suggest("fix-ci")
+    after_hit = json.loads(legacy.read_text())
+    assert after_hit["key"] == key_b and "path" not in after_hit and "project" not in after_hit
+
+

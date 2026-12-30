@@ -13851,6 +13851,145 @@ test("same-named workspace callbacks handle host twins with distinct paths, cros
   assert.equal(lateRes.afterLateRan, "Fix B prompt", "late pathed mc.ran for removed Repo A preserves surviving Repo B");
 });
 
+test("same-named workspaces block delayed name-only replies across ownership changes and preserve card keyboard focus", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const sharedKey = "f85568d6a906";
+  const repoA = mkDupNoMoves("org/first", "/org/first/fix-ci", 101, "First repo PR", "needs", "success", {
+    sig: "sig-first", suggest_key: sharedKey,
+  });
+  const repoB = mkDupNoMoves("org/second", "/org/second/fix-ci", 202, "Second repo PR", "needs", "success", {
+    sig: "sig-second", suggest_key: sharedKey,
+  });
+
+  // 1. A alone -> hover A to ask -> add B with same name and suggest_key -> remove A -> hover B -> deliver A's delayed name-only reply.
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA]});
+  await page.locator(".cell[data-name='fix-ci']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  assert.equal((await posts(page, "suggest")).length, 1, "hovering A alone starts a suggest request");
+
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 1, scanned: now + 1, pucks: [repoA, repoB]});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 2, scanned: now + 2, pucks: [repoB]});
+
+  await page.locator(".cell[data-name='fix-ci']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  assert.deepEqual(await posts(page, "suggest"), [], "B with a previously shared suggest_key must not fire an ambiguous name-only suggest");
+  assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"), "B shows unavailable notice for shared key");
+
+  await page.evaluate(k => mc.suggest({name: "fix-ci", sig: "sig-first", key: k, label: "Run FIRST", prompt: "Prompt for first only"}, ""), sharedKey);
+  const afterDelayed = await page.textContent("#hcard");
+  assert.ok(!afterDelayed.includes("Run FIRST"), `B must not show A's delayed Run FIRST button, got: ${afterDelayed}`);
+  assert.equal(await page.$("#hcard .btn.nx"), null, "delayed name-only reply for shared key must not arm B's Next step button");
+  assert.deepEqual(await posts(page, "run"), [], "delayed name-only reply must never post a run");
+
+  // Un-pathed snapshot suggestion carrying the shared key is also blocked, as is a wrong-project reply or wrong-project snapshot suggestion.
+  await page.evaluate(k => mc.suggest({name: "fix-ci", project: "org/first", sig: "sig-first", key: k, label: "Run FIRST", prompt: "Prompt for first only"}, ""), sharedKey);
+  assert.equal(await page.$("#hcard .btn.nx"), null, "project-qualified reply for org/first must never arm org/second");
+  await page.evaluate(s => mc.update(s), {ts: now + 3, scanned: now + 3, pucks: [{...repoB, suggestion: {label: "Run FIRST", prompt: "Prompt for first only"}}]});
+  assert.equal(await page.$("#hcard .btn.nx"), null, "un-pathed snapshot suggestion for shared key must be rejected");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.1, scanned: now + 3.1, pucks: [{...repoB, suggestion: {label: "Run FIRST", prompt: "Prompt for first only", path: "/org/second/fix-ci", project: "org/first"}}]});
+  assert.equal(await page.$("#hcard .btn.nx"), null, "snapshot suggestion with mismatched project must be rejected even when paths match");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.15, scanned: now + 3.15, pucks: [{...repoB, _runHost: "h2", suggestion: {label: "Run FIRST", prompt: "Prompt for first only", path: "/org/second/fix-ci", host: "h1"}}]});
+  assert.equal(await page.$("#hcard .btn.nx"), null, "snapshot suggestion with mismatched host must be rejected even when paths match");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.16, scanned: now + 3.16, pucks: [repoB]});
+  await page.evaluate(k => mc.suggest({name: "fix-ci", path: "/org/second/fix-ci", key: k, label: "Run SECOND", prompt: "Prompt for second"}, ""), sharedKey);
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run SECOND", "pathed reply for B arms B's button");
+  await page.click("#hcard .btn.nx");
+  const runB = (await posts(page, "run")).pop();
+  assert.equal(runB?.path, "/org/second/fix-ci", "B click targets /org/second/fix-ci");
+  assert.equal(runB?.prompt, "Prompt for second", "B click sends B's prompt");
+
+  // Eviction of 500+ unrelated keys must preserve ownership for an in-flight request (A hovered -> 520 unrelated keys -> B arrives -> A delayed reply rejected).
+  const evA = mkDupNoMoves("org/ev1", "/org/ev1/ev-ws", 311, "Ev1", "needs", "success", {name: "ev-ws", sig: "ev1", suggest_key: "ev-shared"});
+  const evB = mkDupNoMoves("org/ev2", "/org/ev2/ev-ws", 312, "Ev2", "needs", "success", {name: "ev-ws", sig: "ev2", suggest_key: "ev-shared"});
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.5, scanned: now + 3.5, pucks: [evA]});
+  await page.locator(".cell[data-name='ev-ws']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#311"), null, {timeout: 3000});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(([ts, b]) => {
+    const filler = Array.from({length: 520}, (_, i) => ({
+      ...b, name: `churn-${i}`, path: `/org/churn/churn-${i}`, project: `org/churn-${i}`, sig: `cs-${i}`, suggest_key: `ck-${i}`,
+    }));
+    mc.update({ts, scanned: ts, pucks: filler});
+    for (let i = 0; i < 210; i++) suggestCon(filler[i]);
+    mc.update({ts: ts + 0.05, scanned: ts + 0.05, pucks: filler.slice(210)});
+    mc.update({ts: ts + 0.1, scanned: ts + 0.1, pucks: [b]});
+    mc.suggest({name: "ev-ws", sig: "ev1", key: "ev-shared", label: "Run EV1", prompt: "Ev1 only"}, "");
+  }, [now + 3.6, evB]);
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "in-flight ownership survives >200 pending requests and >500-key churn");
+
+  // Direct A -> B swap without A+B coexisting also blocks delayed name-only replies under a shared key.
+  const directA = mkDupNoMoves("org/alpha", "/org/alpha/dup-swap", 301, "Alpha", "needs", "success", {name: "dup-swap", sig: "sa", suggest_key: "shared-direct"});
+  const directB = mkDupNoMoves("org/beta", "/org/beta/dup-swap", 302, "Beta", "needs", "success", {name: "dup-swap", sig: "sb", suggest_key: "shared-direct"});
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 4, scanned: now + 4, pucks: [directA]});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 5, scanned: now + 5, pucks: [directB]});
+  await page.evaluate(() => mc.suggest({name: "dup-swap", sig: "sa", key: "shared-direct", label: "Run ALPHA", prompt: "Alpha only"}, ""));
+  const directLeak = await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null);
+  assert.equal(directLeak, null, "direct A -> B ownership swap must reject delayed name-only reply under shared key");
+
+  // 2. Keyboard focus on View request survives unchanged refresh AND removal of its namesake, and Escape returns to the hex.
+  const distA = mkDupNoMoves("org/first", "/org/first/focus-ws", 401, "First focus", "ci", "failed", {name: "focus-ws", sig: "fa", suggest_key: "key-focus-a"});
+  const distB = mkDupNoMoves("org/second", "/org/second/focus-ws", 402, "Second focus", "needs", "success", {name: "focus-ws", sig: "fb", suggest_key: "key-focus-b"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 10, scanned: now + 10, pucks: [distA, distB]});
+  const cells = page.locator(".cell[data-name='focus-ws']");
+  const order = await page.$$eval(".cell[data-name='focus-ws']", es => es.map(e => ({project: e._p.project, iid: e._p.mr.iid})));
+  const idxB = order.findIndex(o => o.project === "org/second");
+
+  await page.keyboard.press("Tab");
+  await cells.nth(idxB).focus();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#402"), null, {timeout: 3000});
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Open terminal", "first Tab enters Open terminal");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "View request", "second Tab focuses View request");
+
+  // Unchanged refresh preserves focus on View request.
+  await page.evaluate(s => mc.update(s), {ts: now + 11, scanned: now + 11, pucks: [distA, distB]});
+  assert.equal(await page.evaluate(() => document.activeElement?.closest("#hcard") && document.activeElement.textContent), "View request", "unchanged refresh keeps focus on View request");
+
+  // Removing only its namesake rebuilds #hcard (dropping .he.nx) while keeping focus on View request so Escape returns to the hex.
+  await page.evaluate(s => mc.update(s), {ts: now + 12, scanned: now + 12, pucks: [distB]});
+  assert.equal(await page.$("#hcard .he.nx"), null, "rebuilt card drops duplicate unavailable notice after namesake leaves");
+  const afterRemoveFocus = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    inCard: !!document.activeElement?.closest("#hcard"),
+    text: document.activeElement?.textContent,
+  }));
+  assert.deepEqual(afterRemoveFocus, {tag: "BUTTON", inCard: true, text: "View request"}, "removing namesake keeps focus on View request instead of BODY");
+
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#hcard"), null, "Escape closes rebuilt #hcard");
+  const escapedToHex = await page.evaluate(() => document.activeElement?.classList.contains("cell") && document.activeElement?._p?.project === "org/second");
+  assert.equal(escapedToHex, true, "Escape returns focus to the surviving hex");
+
+  // Focus on Open terminal inside .he.nx stays inside #hcard when namesake leaves (and Escape still returns to the hex), and Log tab keeps focus on Enter.
+  await page.evaluate(s => { ui.sug = {}; mc.update(s) }, {ts: now + 13, scanned: now + 13, pucks: [distA, distB]});
+  await page.keyboard.press("Tab");
+  await cells.nth(idxB).focus();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#402"), null, {timeout: 3000});
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Open terminal");
+  await page.evaluate(s => mc.update(s), {ts: now + 14, scanned: now + 14, pucks: [distB]});
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#hcard") && !document.activeElement.disabled), true, "removing namesake while focused on .he.nx button keeps focus on an enabled control in #hcard");
+  await page.locator("#hcard [role='tab']:has-text('Log')").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("role") === "tab" && document.activeElement?.getAttribute("aria-selected") === "true"), true, "Enter on Log tab keeps focus on selected tab");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("cell") && document.activeElement?._p?.project === "org/second"), true, "Escape after Log tab returns focus to the hex");
+
+  // relabelCard on a stuck multi-button .nx container preserves focus on Reset instead of jumping to Ask Chief.
+  const stuckOnly = {...distB, attempts: {stuck: true, count: 3, reason: "3 failed"}};
+  await page.evaluate(s => { ui.sug = {}; mc.update(s) }, {ts: now + 15, scanned: now + 15, pucks: [stuckOnly]});
+  await page.keyboard.press("Tab");
+  await page.locator(".cell[data-name='focus-ws']").focus();
+  await page.waitForSelector("#hcard .also button:has-text('Reset')");
+  await page.locator("#hcard .also button:has-text('Reset')").focus();
+  await page.evaluate(() => mc.suggest({name: "focus-ws", key: "key-focus-b", label: "Try new fix", prompt: "Try another fix"}, ""));
+  assert.equal(await page.evaluate(() => document.activeElement?.closest("#hcard") && document.activeElement.textContent), "Reset", "relabelCard keeps focus on Reset inside multi-button .mvs.nx");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

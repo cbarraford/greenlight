@@ -2461,6 +2461,9 @@ function relift(){
   ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
   const rm = new Map(), sm = new Map(), rbk = new Map(), sbk = new Map(), tm = new Map(), dup = new Set(), nc = new Map(), reposByName = new Map();
+  if (!ui.sugKeyOwners) ui.sugKeyOwners = new Map();
+  if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+  const liveSugKeys = new Set();
   for (const p of ui.raw.pucks) {
     if (!rm.has(p.name)) rm.set(p.name, p);
     const k = wsKey(p); if (!rbk.has(k)) rbk.set(k, p);
@@ -2472,8 +2475,25 @@ function relift(){
     let rs = reposByName.get(p.name);
     if (!rs) reposByName.set(p.name, rs = new Set());
     rs.add(rk);
+    const sk = skey(p);
+    if (p.name && sk) {
+      const ok = JSON.stringify([p.name, sk]);
+      liveSugKeys.add(ok);
+      let owners = ui.sugKeyOwners.get(ok);
+      if (owners) { ui.sugKeyOwners.delete(ok); ui.sugKeyOwners.set(ok, owners) }
+      else ui.sugKeyOwners.set(ok, owners = new Map());
+      owners.set(k, {repo: rk, path: p.path || "", host: p._runHost || ""});
+    }
     const q = sm.get(p.name); if (q && fsTwin(p) !== fsTwin(q)) dup.add(p.name); else if (!q || fsStand(p) > fsStand(q)) sm.set(p.name, p);
   }  // a name is its workspace's best copy: the one its row shows
+  if (ui.sugKeyOwners.size > 500) {
+    for (const [ek, ev] of ui.sugKeyOwners) {
+      if (ui.sugKeyOwners.size <= 500) break;
+      if (liveSugKeys.has(ek) || ui.sugPendingKeys.has(ek)) continue;
+      if (new Set([...ev.values()].map(o => o.repo)).size > 1) continue;
+      ui.sugKeyOwners.delete(ek);
+    }
+  }
   const dupRepo = new Set();
   for (const [n, rs] of reposByName) if (rs.size > 1) dupRepo.add(n);
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
@@ -9253,12 +9273,7 @@ function hoverCard(p, tab = "overview"){
   const swapTab = next => () => {
     ui.cardTab = next;
     const old = document.getElementById("hcard"); if (!old) return;
-    const fresh = hoverCard(cardPuck(old) || p, next);
-    fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-    fresh.addEventListener("mouseleave", leaveCard);
-    old.replaceWith(fresh);
-    const r = fresh.getBoundingClientRect();
-    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+    replaceCard(old, hoverCard(cardPuck(old) || p, next));
   };
   const tabs = h("div", {class: "hctabs", role: "tablist", "aria-label": "Card view"},
     h("button", {type: "button", role: "tab", "aria-selected": String(tab !== "log"), onclick: swapTab("overview")}, "Overview"),
@@ -9314,7 +9329,34 @@ function agentBusy(p){
 function cardSyncSig(p){
   const busy = !!(agentBusy(p) || isActing(p));
   const stuck = !!(p.attempts && p.attempts.stuck && !busy);
-  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}|${dupRepoName(p.name)}`;
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}|${dupSuggest(p)}`;
+}
+function matchFocusIn(focused, root){
+  const list = [...(root.matches?.("button:not([disabled]),a[href]") ? [root] : []), ...root.querySelectorAll("button:not([disabled]),a[href]")];
+  return list.find(el => focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent)
+    || (focused.getAttribute?.("role") === "tab" && list.find(el => el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") === "true"))
+    || (focused.classList?.contains("sttog") && list.find(el => el.classList.contains("sttog")))
+    || (focused.closest?.(".nx") && list.find(el => el.closest?.(".nx")))
+    || list[0] || null;
+}
+function replaceCard(old, fresh, reposition = false){
+  const focused = document.activeElement, hadFocus = !!focused && old.contains(focused);
+  const match = hadFocus ? matchFocusIn(focused, fresh) : null;
+  fresh.style.animation = "none";
+  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
+  fresh.addEventListener("mouseleave", leaveCard);
+  old.replaceWith(fresh);
+  if (reposition) orphanCard();
+  else {
+    const r = fresh.getBoundingClientRect();
+    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+  }
+  if (hadFocus) {
+    const hex = cardHex(fresh);
+    const dest = match || hex;
+    if (dest === hex && hex) { ui.cardBack = true; hex.focus({preventScroll: true}); ui.cardBack = false }
+    else if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+  }
 }
 function syncCard(){
   const old = document.getElementById("hcard");
@@ -9323,16 +9365,13 @@ function syncCard(){
   if (!p) return hideCard();
   const sig = cardSyncSig(p);
   if (old._syncSig === sig) return;
-  const fresh = hoverCard(p, old.dataset.tab || "overview");
-  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-  fresh.addEventListener("mouseleave", leaveCard);
-  old.replaceWith(fresh);
+  replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
   const s0 = sugOf(p) || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
-  if (!say && dupRepoName(p.name) && !sg.prompt) return null;
+  if (!say && dupSuggest(p) && !sg.prompt) return null;
   // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
   if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
@@ -9551,7 +9590,7 @@ function ciActions(p, page){
 }
 function nextBtn(p, page = false){
   if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
-  const dup = dupRepoName(p.name);
+  const dup = dupSuggest(p);
   if (!dup) suggestCon(p);  // normally already written or on its way; the app never asks twice at once
   const s0 = sugOf(p), sg = s0?.sig === skey(p) ? s0 : {}, hasPrompt = !sg.stale && !!sg.prompt;
   const ready = !sg.stale && !!(sg.prompt || (!dup && sg.error)), mv = p.life && p.life.suggestion || {};
@@ -9592,13 +9631,21 @@ const actionPuck = name => {
 };
 function relabelCard(name){  // the open card's button now says what it will send
   const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && cardPuck(card);
-  const update = (el, fresh) => {
-    if (!fresh) return el.remove();
-    const focused = document.activeElement === el;
+  const update = (el, fresh, host) => {
+    const focused = document.activeElement, hadFocus = !!focused && el.contains(focused);
+    if (!fresh) {
+      el.remove();
+      const dest = hadFocus && host ? matchFocusIn(focused, host) : null;
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+      return;
+    }
     el.replaceWith(fresh);
-    if (focused) fresh.focus({preventScroll:true});
+    if (hadFocus) {
+      const dest = matchFocusIn(focused, fresh) || (host && matchFocusIn(focused, host));
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+    }
   };
-  if (p) update(b, nextBtn(p));
+  if (p) update(b, nextBtn(p), card);
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
   const pp = wp && actionPuck(name);
   if (pp) update(wp, nextBtn(pp, true));
@@ -9630,7 +9677,7 @@ function nextStep(target){
   const targetSig = nextTarget(p), sg = sugOf(p), ak = wsKey(p);
   if (!name || !targetSig || isActing(p) || ui.autorun.has(ak)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
-  if (dupRepoName(name)) return;
+  if (dupSuggest(p)) return;
   if (sg?.error) delSug(p);
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
@@ -9720,15 +9767,7 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
 function refreshActionCard(refreshed){
   const card = cardEl(), current = cardPuck(card);
   if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
-    const fresh = hoverCard(current, card.dataset.tab);
-    fresh.style.animation = "none";
-    fresh.addEventListener("mouseleave", leaveCard);
-    const focused = document.activeElement;
-    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
-      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
-    card.replaceWith(fresh);
-    orphanCard();
-    if (match) { match.focus({preventScroll:true}); clearTimeout(hcT) }
+    replaceCard(card, hoverCard(current, card.dataset.tab), true);
   }
 }
 const hoverThumbs = new Map();
@@ -10003,6 +10042,20 @@ function dupRepoName(name){
   }
   return false;
 }
+function suggestKeyRepos(name, key, filter){
+  const seen = name && key && ui.sugKeyOwners?.get(JSON.stringify([name, key]));
+  if (!seen) return 0;
+  const repos = new Set();
+  for (const o of seen.values()) {
+    if (filter?.path && o.path !== filter.path) continue;
+    if (filter?.host && o.host && o.host !== filter.host) continue;
+    if (filter?.project && o.repo !== filter.project) continue;
+    repos.add(o.repo);
+  }
+  return repos.size;
+}
+const sharedSuggestKey = (p, key = p && skey(p)) => !!(p && suggestKeyRepos(p.name, key) > 1);
+const dupSuggest = p => !!(p && (dupRepoName(p.name) || sharedSuggestKey(p)));
 function sugOf(p){
   if (!p) return undefined;
   const k = wsKey(p);
@@ -10028,10 +10081,15 @@ function delSug(p){
 function suggestCon(target, retry){
   const p = typeof target === "string" ? actionPuck(target) : livePuck(target) || target;
   const name = typeof target === "string" ? target : p?.name;
-  if (!p || !name || dupRepoName(name)) return;
+  if (!p || !name || dupSuggest(p)) return;
   const sg = sugOf(p);
   if (sg && (sg.loading || sg.sig === skey(p))) return;
-  setSug(p, {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), name, loading: true, sig: skey(p)});  // the last one stays up, greyed, meanwhile
+  const sk = skey(p);
+  if (sk) {
+    if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+    ui.sugPendingKeys.add(JSON.stringify([name, sk]));
+  }
+  setSug(p, {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), name, loading: true, sig: sk});  // the last one stays up, greyed, meanwhile
   post({cmd: "suggest", name, retry});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
@@ -10831,8 +10889,13 @@ function parkTs(snap, host){ return (arr(snap.halves).find(x => x.host === host)
 function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
     const sg = sugOf(p), k = skey(p), old = !p.suggestion && p.suggestion_stale;
-    const dup = dupRepoName(p.name);
-    const dupBlocked = dup && (!p.suggestion?.path || p.suggestion.path !== p.path);
+    const sProj = p.suggestion?.project || p.suggestion?.repo;
+    const sugMismatch = !!(p.suggestion && ((p.suggestion.path && p.suggestion.path !== p.path)
+      || (sProj && sProj !== repoId(p))
+      || (p.suggestion.host && p._runHost && p.suggestion.host !== p._runHost)));
+    const dup = dupSuggest(p);
+    const dupBlocked = sugMismatch || (dup && (!p.suggestion?.path
+      || suggestKeyRepos(p.name, k, {path: p.suggestion.path, host: p.suggestion.host || p._runHost, project: sProj}) > 1));
     if (p.suggestion && !dupBlocked && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { setSug(p, {name: p.name, sig: k, ...p.suggestion}); relabelCard(p.name) }
     else if (old && !dup && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
       setSug(p, {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})});  // the last step, greyed until the new one lands
@@ -11052,15 +11115,18 @@ window.mc = {
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
   suggest(r, ticket, displaced = []){
-    const name = r.name, key = r.key || r.sig;
+    const name = r.name, key = r.key || r.sig, rProj = r.project || r.repo;
+    if (name && key && ui.sugPendingKeys) ui.sugPendingKeys.delete(JSON.stringify([name, key]));
     const matches = arr(ui.snap?.pucks).filter(x => x.name === name
       && (!r.path || x.path === r.path)
+      && (!rProj || repoId(x) === rProj)
       && (!r.host || !x._runHost || x._runHost === r.host));
     let pendKey = null, pending = null, exactTicket = false;
     for (const [ak, entry] of ui.autorun) {
       if (entry.name !== name) continue;
       const owner = ui.puckByKey?.get(ak);
       if (r.path && owner?.path !== r.path) continue;
+      if (rProj && owner && repoId(owner) !== rProj) continue;
       if (r.host && owner?._runHost && owner._runHost !== r.host) continue;
       if (ticket && entry.retry === ticket) { pendKey = ak; pending = entry; exactTicket = true; break }
       if (displaced.includes(entry.retry)) { pendKey = ak; pending = entry; exactTicket = true }
@@ -11068,7 +11134,8 @@ window.mc = {
     }
     const pendOwner = pending && ui.puckByKey?.get(pendKey);
     const sameKey = key ? matches.filter(x => skey(x) === key) : [];
-    const ambiguous = matches.length > 1 && new Set(sameKey.map(repoId)).size > 1;
+    const ambiguous = (matches.length > 1 && new Set(sameKey.map(repoId)).size > 1)
+      || (!!key && suggestKeyRepos(name, key, {path: r.path, host: r.host, project: rProj}) > 1);
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
     let p = null;
     if (matches.length) {
@@ -11249,12 +11316,7 @@ window.mc = {
     const old = document.getElementById("hcard");
     if (old && old.dataset.name === r.name) {
       const p = cardPuck(old);
-      if (p) {
-        const fresh = hoverCard(p, old.dataset.tab || "overview");
-        fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-        fresh.addEventListener("mouseleave", leaveCard);
-        old.replaceWith(fresh);
-      }
+      if (p) replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
     }
   },
   rescanned(code){
