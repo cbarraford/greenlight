@@ -92,6 +92,12 @@ import XCTest
         XCTAssertNil(installed, "the widget is still on the Home Screen")
     }
 
+    /// Stays in the app until iOS has drawn the widgets it was asked for. Of several requests in a few seconds it draws the first and holds
+    /// the rest back: they went out some 6 s later with the app still on screen, and not at all in the minute after it had left.
+    func stayForRedraws() {
+        RunLoop.current.run(until: .now + 10)
+    }
+
     func press(_ b: XCUIElement, line: UInt = #line) {
         XCTAssertTrue(b.comes(15), "\(b) never showed\n\(phone.debugDescription)", line: line)
         b.tap()
@@ -171,9 +177,11 @@ import XCTest
         press(widget("1 needs you, 1 crashed"))  // the counts belong to no workspace
         title("Center")
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        stayForRedraws()  // the app was opened three times in a few seconds
 
         try host("board", ["name": "crowded"])
         see(app.buttons.matching(NSPredicate(format: "label CONTAINS 'extra-12'")).firstMatch)
+        stayForRedraws()
         XCUIDevice.shared.press(.home)
         see(widget("Showing 14 of 19"), 60)
         snap("center-home-large-crowded")
@@ -182,6 +190,7 @@ import XCTest
         press(widget("Showing 14 of 19"))
         title("Center")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'extra-12'")).firstMatch.goes(15))
+        stayForRedraws()
         XCUIDevice.shared.press(.home)
         see(widget("Nothing going on"), 60)
         snap("center-home-large-empty")
