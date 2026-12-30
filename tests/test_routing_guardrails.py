@@ -1515,6 +1515,34 @@ echo "Logged in using ChatGPT" >&2
     assert harness.unavailable("codex") is None
 
 
+def test_codex_api_key_allows_headless_but_not_interactive_launches(stock_agents, synthetic_controls, monkeypatch):
+    import auto
+    import bughunt
+    import bughunt_quality
+
+    (stock_agents / "claude").unlink()
+    (stock_agents / ".codex/auth.json").unlink()
+    (stock_agents / "codex").write_text("""#!/bin/sh
+[ "$*" = "login status" ] && exit 1
+echo "codex exec ok"
+""")
+    monkeypatch.setenv("CODEX_API_KEY", "sk-codex-headless")
+    # Headless callers (auto, bughunt, review) accept CODEX_API_KEY without auth.json
+    assert bughunt._probe_agent_auth("codex") == (True, "installed+auth")
+    assert bughunt.agent_candidates(["codex"], "bughunt") == [("codex", None, None)]
+    assert bughunt_quality.pick_cross_model_reviewer("claude", ["codex"]) == ("codex", True)
+    auto.save({"job": {"schedule": "* * * * *", "prompt": "check", "provider": "codex"}})
+    auto.execute("job")
+    rec = json.loads((auto.DIR / "runs.jsonl").read_text())
+    assert (rec["engine"], rec["status"]) == ("codex", "ok")
+    # Interactive callers (orchestrate dispatch, lifecycle pick-reviewer) still require auth.json or keyring login
+    assert bughunt.agent_candidates(["codex"], "lifecycle") == []
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws")) == ("agy", "")
+    assert launched == [("agy", None)]
+
+
 def test_nightly_reviewer_allows_slow_claude_login(stock_agents, monkeypatch):
     import bughunt_quality
 

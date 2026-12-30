@@ -125,14 +125,14 @@ def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch,
 # ---------------------------------------------------------------------------
 
 def test_pick_cross_model_reviewer_swaps_codex_and_claude(synthetic_controls, monkeypatch, gl_home):
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     assert bq.pick_cross_model_reviewer("claude", agents=["claude", "codex"]) == ("codex", True)
     assert bq.pick_cross_model_reviewer("codex", agents=["claude", "codex"]) == ("claude", True)
     assert bq.pick_cross_model_reviewer("claude-code", agents=["claude", "codex"]) == ("codex", True)
 
 
 def test_pick_cross_model_reviewer_falls_back_when_single_or_unavailable(monkeypatch, gl_home):
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "claude" else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng == "claude" else "missing")
     assert bq.pick_cross_model_reviewer("claude", agents=["claude", "codex"]) == ("claude", False)
     assert bq.pick_cross_model_reviewer("claude", agents=["claude"]) == ("claude", False)
 
@@ -186,7 +186,7 @@ def _make_patch_repo(git_repo, name: str, rel_file: str, content: str) -> Path:
 
 def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-pass", "scripts/foo.py", "def fix():\n    return 42\n")
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     seen_calls: list[dict] = []
@@ -245,7 +245,7 @@ def test_review_falls_back_across_multiple_subscription_caps(synthetic_controls,
 
 def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-app", "app/dashboard.html", "<div>fixed</div>\n")
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     # Missing ux_craft -> demoted
@@ -274,7 +274,7 @@ def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_
 
 def test_review_and_grade_patch_repair_and_demote_thresholds(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-thresh", "scripts/foo.py", "def fix():\n    return 1\n")
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
     finding = {"title": "Bug", "oracle": "python_exception", "summary": "Boom", "where": "scripts/foo.py"}
 
@@ -330,7 +330,7 @@ def test_review_and_grade_patch_fail_closed_on_critical_contract(git_repo, monke
     assert res["gates_failed"] >= 1
     assert not called
     # The label names the reviewer that would run, not an unready configured harness.
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "claude" else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng == "claude" else "missing")
     fallbacks: list[tuple] = []
     monkeypatch.setattr(harness, "_emit_fallback", lambda *args: fallbacks.append(args))
     res_missing = bq.review_and_grade_patch(wt, "base-ref", finding, "claude", runner=should_not_run, agents=["claude", "codex"])
@@ -565,7 +565,7 @@ def test_render_nightly_html_escapes_xss_and_strips_pii(tmp_path, gl_home):
 
 
 def test_cli_pick_reviewer_and_reap(synthetic_controls, monkeypatch, capsys, gl_home):
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "codex" else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng == "codex" else "missing")
     assert bq.main(["pick-reviewer", "claude"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out == {"reviewer": "codex", "cross_model": True}
@@ -689,7 +689,7 @@ def test_review_verdict_precedence_nan_scores_agy_ndjson_and_base_ref(git_repo, 
 
     # agy stream-json NDJSON output is unwrapped via harness.answer before JSON parsing
     wt = _make_patch_repo(git_repo, "rev-agy", "scripts/foo.py", "def ok():\n    return 1\n")
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "agy") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "agy") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
     review_json = json.dumps({
         "verdict": "pass",

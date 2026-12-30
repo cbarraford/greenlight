@@ -73,7 +73,7 @@ def test_argv_bypass_and_interactive(harness_env):
     assert harness.argv("pi", "x", effort="max", sid="u1", stream=True)[0] == [
         "pi", "-p", "--mode", "json", "--thinking", "xhigh", "--session", "u1",
     ]
-    assert harness.interactive("opencode", "go") == ["opencode", "--auto", "--prompt=go"]
+    assert harness.interactive("opencode", "go") == ["opencode", "--auto", "--prompt", "go"]
     assert harness.interactive("pi", "") == ["pi"]
 
 
@@ -145,15 +145,15 @@ def test_interactive_carries_headless_permissions(harness_env):
     harness_env.update(claude={"bypass": True}, codex={"bypass": True}, agy={"bypass": True, "model": "gemini-4-neon-high"})
     assert harness.interactive("claude", "go") == ["claude", "--permission-mode", "bypassPermissions", *harness.ask_hook("claude"), "--", "go"]
     assert harness.interactive("codex", "go") == ["codex", "--dangerously-bypass-approvals-and-sandbox", "--", "go"]
-    assert harness.interactive("agy", "go") == ["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--prompt-interactive=go"]
+    assert harness.interactive("agy", "go") == ["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "-i", "go"]
     cmd = harness.interactive("agy", "go", cwd="/w/ws-1")
-    assert cmd[:2] == ["agy", "--dangerously-skip-permissions"] and cmd[-1] == "--prompt-interactive=go", cmd
+    assert cmd[:2] == ["agy", "--dangerously-skip-permissions"] and cmd[-2:] == ["-i", "go"], cmd
     assert json.loads(cmd[cmd.index("--settings") + 1]) == {"trustedWorkspaces": ["/w/ws-1"]}
     assert harness.interactive("codex", "go", cwd="/w/ws.1") == [
         "codex", "--dangerously-bypass-approvals-and-sandbox", "-c", 'projects={"/w/ws.1"={trust_level="trusted"}}', "--", "go"]
     assert harness.interactive("claude", "go", cwd="/w/ws-1") == harness.interactive("claude", "go")  # no session-only trust
     harness_env["agy"] = {"bypass": "yes"}  # strict True only, as headless
-    assert harness.interactive("agy", "go", cwd="/w/ws-1") == ["agy", "--mode", "accept-edits", "--prompt-interactive=go"]
+    assert harness.interactive("agy", "go", cwd="/w/ws-1") == ["agy", "--mode", "accept-edits", "-i", "go"]
     assert harness.interactive("pi", "go") == ["pi", "--", "go"]  # no gate either way
 
 
@@ -206,7 +206,7 @@ def test_gemini_argv_and_interactive(harness_env):
     )
     harness_env.update(gemini={"bypass": True})
     assert harness.argv("gemini", "x")[0] == ["gemini", "--approval-mode", "yolo", "--skip-trust"]
-    assert harness.interactive("gemini", "go") == ["gemini", "--approval-mode", "yolo", "--skip-trust", "--prompt-interactive=go"]
+    assert harness.interactive("gemini", "go") == ["gemini", "--approval-mode", "yolo", "--skip-trust", "-i", "go"]
     assert harness.interactive("gemini", "") == ["gemini", "--approval-mode", "yolo", "--skip-trust"]
 
 
@@ -430,14 +430,14 @@ def test_harness_default_model(harness_env):
 
 
 def test_canonical_interactive_and_failover(harness_env, monkeypatch):
-    # agy uses --prompt-interactive= for interactive prompts; antigravity alias normalizes to agy; configured default models pass through
+    # agy uses -i for interactive prompts; antigravity alias normalizes to agy; configured default models pass through
     assert harness.canonical("antigravity") == "agy" and harness.canonical("Claude") == "claude"
-    assert harness.interactive("agy", "ship it") == ["agy", "--mode", "accept-edits", "--prompt-interactive=ship it"]
-    assert harness.interactive("antigravity", "ship it") == ["agy", "--mode", "accept-edits", "--prompt-interactive=ship it"]
+    assert harness.interactive("agy", "ship it") == ["agy", "--mode", "accept-edits", "-i", "ship it"]
+    assert harness.interactive("antigravity", "ship it") == ["agy", "--mode", "accept-edits", "-i", "ship it"]
     assert harness.interactive("codex", "ship it") == ["codex", "-c", "sandbox_mode=workspace-write", "--", "ship it"]
     harness_env["agy"] = {"model": "gemini-4-neon-high"}
     harness_env["codex"] = {"model": "gpt-6-luna"}
-    assert harness.interactive("agy", "hi") == ["agy", "--mode", "accept-edits", "--model", "gemini-4-neon-high", "--prompt-interactive=hi"]
+    assert harness.interactive("agy", "hi") == ["agy", "--mode", "accept-edits", "--model", "gemini-4-neon-high", "-i", "hi"]
     assert harness.interactive("codex", "hi") == ["codex", "-c", "sandbox_mode=workspace-write", "-m", "gpt-6-luna", "--", "hi"]
     assert harness.interactive("agy", "") == ["agy", "--mode", "accept-edits", "--model", "gemini-4-neon-high"]
 
@@ -1818,32 +1818,44 @@ def test_codex_unavailable_checks_codex_api_key_not_openai_api_key(harness_env, 
 
     monkeypatch.setattr(harness.subprocess, "run", fake_probe)
 
-    # OPENAI_API_KEY does not authenticate headless codex exec; without auth.json or login, unavailable returns "auth"
+    # OPENAI_API_KEY authenticates neither interactive codex nor headless codex exec
     monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
     assert harness.unavailable("codex") == "auth"
-    assert len(probes) == 1
+    assert harness.unavailable("codex", headless=True) == "auth"
+    assert len(probes) == 2
 
-    # Blank CODEX_API_KEY does not count as authenticated
+    # Blank CODEX_API_KEY does not count as authenticated in either mode
     monkeypatch.setenv("CODEX_API_KEY", "   ")
     assert harness.unavailable("codex") == "auth"
+    assert harness.unavailable("codex", headless=True) == "auth"
 
-    # CODEX_API_KEY authenticates codex without needing auth.json or a login status probe
+    # CODEX_API_KEY authenticates headless codex exec without auth.json/probe,
+    # but interactive codex TUI ignores CODEX_API_KEY and must still return "auth"
     probes.clear()
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("CODEX_API_KEY", "sk-codex-key")
-    assert harness.unavailable("codex") is None
+    assert harness.unavailable("codex", headless=True) is None
     assert probes == []
+    assert harness.unavailable("codex") == "auth"
+    assert len(probes) == 1
+    chain = [("codex", None, None)]
+    assert harness.eligible(chain)[0] == []
+    assert harness.eligible(chain, headless=True)[0] == chain
+    assert harness.subscription_eligible(chain)[0] == []
+    assert harness.subscription_eligible(chain, headless=True)[0] == chain
 
-    # Saved auth.json OPENAI_API_KEY (written by `codex login --with-api-key`) still works when CODEX_API_KEY is unset
+    # Saved auth.json OPENAI_API_KEY (written by `codex login --with-api-key`) authenticates both modes
+    probes.clear()
     monkeypatch.delenv("CODEX_API_KEY", raising=False)
     (codex_home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-saved"}))
     assert harness.unavailable("codex") is None
+    assert harness.unavailable("codex", headless=True) is None
     assert probes == []
 
 
-def test_interactive_protects_dash_prefixed_prompts(harness_env):
-    for prompt in ("- Fix bug", "--help", "--dangerously-skip-permissions", "- item 1\n- a=b"):
+def test_interactive_protects_dash_prefixed_and_quoted_prompts(harness_env):
+    for prompt in ("- Fix bug", "--help", "--dangerously-skip-permissions", "- item 1\n- a=b", '-"foo"', "-'foo'"):
         assert harness.interactive("opencode", prompt)[-1] == f"--prompt={prompt}"
         assert harness.interactive("gemini", prompt)[-1] == f"--prompt-interactive={prompt}"
         assert harness.interactive("agy", prompt)[-1] == f"--prompt-interactive={prompt}"
@@ -1851,5 +1863,14 @@ def test_interactive_protects_dash_prefixed_prompts(harness_env):
         for name in ("opencode", "gemini", "agy", "antigravity"):
             cmd = harness.interactive(name, prompt)
             assert prompt not in cmd, (name, cmd)
+        for name in ("claude", "codex", "pi"):
+            assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+    # Non-dash prompts stay separate tokens so yargs-based CLIs (opencode, gemini) preserve matching outer quotes
+    for prompt in ('"go"', "'go'", '""', "''", '"-foo"', "'--help'", '"a" "b"'):
+        assert harness.interactive("opencode", prompt)[-2:] == ["--prompt", prompt]
+        assert harness.interactive("gemini", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("agy", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("antigravity", prompt)[-2:] == ["-i", prompt]
         for name in ("claude", "codex", "pi"):
             assert harness.interactive(name, prompt)[-2:] == ["--", prompt]

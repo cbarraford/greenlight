@@ -498,7 +498,7 @@ def _run_candidates(a, log):
     import subscriptions  # noqa: PLC0415 - fallback stays on the provider while another plan has quota
 
     chain = _auto_chain(a)
-    candidates, skips = harness.subscription_eligible(chain, record=True)
+    candidates, skips = harness.subscription_eligible(chain, record=True, headless=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
     rec = {"status": "failed", "engine": chain[0][0], "summary": harness.none_ready(skips)}
