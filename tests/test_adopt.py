@@ -909,7 +909,10 @@ def test_a_down_github_server_is_not_asked_for_every_repo(gl_home, monkeypatch):
 def test_a_failed_rename_lookup_keeps_dismissals_and_seen(gl_home, monkeypatch):
     """Both searches answer, then every rename lookup times out: neither the clones asked nor the one skipped
     after them can be matched to its open PR, so what was dismissed or seen there stays."""
-    repos = {f"old/{n}": {"id": f"r-{n}", "path": f"/w/{n}", "forge": "github"} for n in ("a", "a2", "b")}
+    repos = {
+        **{f"old/{n}": {"id": f"r-{n}", "path": f"/w/{n}", "forge": "github"} for n in ("a", "a2", "b")},
+        "other/c": {"id": "r-c", "path": "/w/c", "forge": "gitlab"},
+    }
     pr = {"key": "new/b!7", "project": "new/b", "project_id": None, "iid": 7, "forge": "github", "title": "t",
           "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
           "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/new/b/pull/7"}
@@ -1631,3 +1634,341 @@ def test_partial_roles_preserves_dismissed_on_apply(gl_home, monkeypatch):
     assert set(p_full["pruned"]) == {"acme/widgets!21"}
     adopt.apply(p_full)
     assert set(json.loads(adopt.DISMISSED.read_text())) == {"acme/widgets!20"}
+
+
+def test_unobserved_projects_preserve_dismissals_on_apply(gl_home, tmp_path, monkeypatch, capsys):
+    """Moving or unregistering a checkout makes its project unobserved: apply preserves its dismissals and seen state."""
+    import sys
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    checkout = tmp_path / "app"
+    moved = tmp_path / "app-moved"
+    sh("git", "init", "-q", "-b", "main", str(checkout))
+    sh("git", "remote", "add", "origin", "https://github.com/org/app.git", cwd=checkout)
+
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-app", "path": str(checkout), "gitRemoteIdentity": {"canonicalKey": "github.com/org/app"}},
+    ]})
+    (gl_home / "last.json").write_text(json.dumps({"ts": NOW, "rows": []}))
+    monkeypatch.setattr(adopt.time, "time", lambda: NOW)
+
+    pr42 = {
+        "number": 42, "title": "Open PR", "isDraft": False, "isCrossRepository": False,
+        "headRefName": "feat-42", "headRefOid": "a" * 40, "updatedAt": "2033-05-18T02:00:00Z",
+        "url": "https://github.com/org/app/pull/42", "author": {"login": "octo"},
+        "repository": {"nameWithOwner": "org/app"}, "headRepository": {"nameWithOwner": "org/app"},
+        "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+    }
+    gh_calls: list[tuple] = []
+
+    def fake_gh(*a):
+        gh_calls.append(a)
+        q = " ".join(a)
+        nodes = [pr42] if "author:@me" in q else []
+        return {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes}}}
+
+    monkeypatch.setattr(greenlight, "gh", fake_gh)
+
+    # 1. Dismiss PR #42, temporarily move the only checkout, run real CLI `apply --json --cap 0`
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "dismiss", "org/app!42"])
+    adopt.main()
+    adopt.save(adopt.STATE_FILE, {"seen": {"org/app!41": {"id": "w41", "name": "ws41"}}})
+
+    checkout.rename(moved)
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "apply", "--json", "--cap", "0"])
+    adopt.main()
+    assert json.loads(capsys.readouterr().out) == []
+    assert gh_calls == [], f"no forge should be queried when no checkouts exist: {gh_calls}"
+    assert "org/app!42" in json.loads(adopt.DISMISSED.read_text())
+    assert "org/app!41" in json.loads(adopt.STATE_FILE.read_text())["seen"]
+
+    # Restore checkout: PR #42 is still dismissed (skip: tombstoned, never create)
+    moved.rename(checkout)
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "scan", "--json"])
+    adopt.main()
+    scanned = json.loads(capsys.readouterr().out)
+    assert [(i["key"], i["verdict"]) for i in scanned] == [("org/app!42", "skip")]
+    assert "tombstoned" in scanned[0]["reason"]
+
+    # 2. One of two GitHub repos moved: observed repo's closed dismissal prunes, moved repo's open dismissal stays
+    other = tmp_path / "other"
+    sh("git", "init", "-q", "-b", "main", str(other))
+    sh("git", "remote", "add", "origin", "https://github.com/org/other.git", cwd=other)
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-app", "path": str(checkout), "gitRemoteIdentity": {"canonicalKey": "github.com/org/app"}},
+        {"id": "r-other", "path": str(other), "gitRemoteIdentity": {"canonicalKey": "github.com/org/other"}},
+    ]})
+    adopt.save(adopt.DISMISSED, {
+        "org/app!42": {"ts": NOW - 60, "why": "ignored"},     # open, checkout moved -> unobserved, must survive
+        "org/other!9": {"ts": NOW - 60, "why": "ignored"},   # closed, checkout present -> observed, must prune
+    })
+    checkout.rename(moved)
+    try:
+        p = adopt.plan([], NOW - 10, cap=0, now=NOW)
+        adopt.apply(p)
+        after = json.loads(adopt.DISMISSED.read_text())
+        assert set(after) == {"org/app!42"}, after
+    finally:
+        moved.rename(checkout)
+
+
+def test_github_search_pagination_and_incomplete_preserves_dismissals(gl_home, monkeypatch):
+    """GitHub search paginates past 100 PRs and preserves dismissals when pagination is incomplete or truncated."""
+    def pr_node(n, repo="org/app"):
+        return {
+            "number": n, "title": f"PR {n}", "isDraft": False, "isCrossRepository": False,
+            "headRefName": f"b-{n}", "headRefOid": f"{n:040x}", "updatedAt": "2033-05-18T02:00:00Z",
+            "url": f"https://github.com/{repo}/pull/{n}", "author": {"login": "octo"},
+            "repository": {"nameWithOwner": repo}, "headRepository": {"nameWithOwner": repo},
+            "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        }
+
+    repos = {"org/app": {"id": "r1", "path": "/w/app", "forge": "github"}}
+    monkeypatch.setattr(adopt, "repo_map", lambda: repos)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+
+    # 1. 101 open authored PRs across 2 GraphQL cursor pages: PR #101 is discovered and its dismissal survives apply()
+    page1 = [pr_node(i) for i in range(1, 101)]
+    page2 = [pr_node(101)]
+    gh_calls: list[tuple] = []
+
+    def fake_gh_paginated(*a):
+        gh_calls.append(a)
+        q = next((x for x in a if x.startswith("q=")), "")
+        after = next((x.removeprefix("after=") for x in a if x.startswith("after=")), None)
+        if "review-requested:@me" in q:
+            return {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        if after is None:
+            return {"data": {"viewer": {"login": "octo"}, "search": {
+                "issueCount": 101, "pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": page1}}}
+        assert after == "c1", after
+        return {"data": {"viewer": {"login": "octo"}, "search": {
+            "issueCount": 101, "pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": page2}}}
+
+    monkeypatch.setattr(greenlight, "gh", fake_gh_paginated)
+    adopt.save(adopt.DISMISSED, {
+        "org/app!101": {"ts": NOW - 60, "why": "ignored"},   # open on page 2 -> must survive
+        "org/app!999": {"ts": NOW - 60, "why": "ignored"},   # closed -> must prune
+    })
+    p = adopt.plan([], NOW - 10, cap=0, now=NOW)
+    assert len(p["items"]) == 101
+    assert _verdicts(p)["101"] == ("skip", "tombstoned")
+    assert set(p["pruned"]) == {"org/app!999"}
+    adopt.apply(p)
+    assert set(json.loads(adopt.DISMISSED.read_text())) == {"org/app!101"}
+    assert any("after=c1" in c for c in gh_calls)
+
+    # 2. Truncated / incomplete searches (omitted pageInfo on 100 nodes, issueCount > fetched, missing/repeating cursor,
+    #    GraphQL errors, or null node) must preserve dismissals so PR #101 is never un-ignored when moved onto page 1
+    incomplete_responses = [
+        {"data": {"viewer": {"login": "octo"}, "search": {"nodes": page1}}},  # no pageInfo on full 100-node page
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 101, "pageInfo": {"hasNextPage": False}, "nodes": page1}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 101, "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": page1}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 200, "pageInfo": {"hasNextPage": True, "endCursor": "dup"}, "nodes": [pr_node(1)]}}},
+        {"errors": [{"message": "partial"}], "data": {"viewer": {"login": "octo"}, "search": {"issueCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [pr_node(1)]}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": [pr_node(1), None]}}},
+    ]
+    for resp in incomplete_responses:
+        adopt.save(adopt.DISMISSED, {"org/app!101": {"ts": NOW - 60, "why": "ignored"}})
+        monkeypatch.setattr(greenlight, "gh", lambda *a, resp=resp: (
+            resp if "author:@me" in " ".join(a)
+            else {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        ))
+        p_inc = adopt.plan([], NOW - 10, cap=0, now=NOW)
+        assert p_inc["pruned"] == {}, resp
+        adopt.apply(p_inc)
+        assert "org/app!101" in json.loads(adopt.DISMISSED.read_text()), resp
+
+    # Moving PR #101 onto page 1 after an incomplete apply still keeps it tombstoned (never create)
+    monkeypatch.setattr(greenlight, "gh", lambda *a: {
+        "data": {"viewer": {"login": "octo"}, "search": {
+            "issueCount": 1 if "author:@me" in " ".join(a) else 0,
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [pr_node(101)] if "author:@me" in " ".join(a) else [],
+        }}
+    })
+    p_after = adopt.plan([], NOW - 10, cap=10, now=NOW)
+    assert _verdicts(p_after) == {"101": ("skip", "tombstoned")}
+
+    # 3. Overlapping pages (cursor drift repeats PR #100 on page 2 instead of #101): unique count < issueCount -> incomplete
+    adopt.save(adopt.DISMISSED, {"org/app!101": {"ts": NOW - 60, "why": "ignored"}})
+
+    def fake_gh_overlap(*a):
+        q = next((x for x in a if x.startswith("q=")), "")
+        after = next((x.removeprefix("after=") for x in a if x.startswith("after=")), None)
+        if "review-requested:@me" in q:
+            return {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        if after is None:
+            return {"data": {"viewer": {"login": "octo"}, "search": {
+                "issueCount": 101, "pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": page1}}}
+        return {"data": {"viewer": {"login": "octo"}, "search": {
+            "issueCount": 101, "pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": [pr_node(100)]}}}
+
+    monkeypatch.setattr(greenlight, "gh", fake_gh_overlap)
+    p_ov = adopt.plan([], NOW - 10, cap=0, now=NOW)
+    assert p_ov["pruned"] == {} and "org/app!101" in p_ov["dismissed"]
+    adopt.apply(p_ov)
+    assert "org/app!101" in json.loads(adopt.DISMISSED.read_text())
+
+    # 3b. Changing issueCount across pages (102 -> 101 drop skips PR #101 under offset cursor drift) -> incomplete
+    adopt.save(adopt.DISMISSED, {"org/app!101": {"ts": NOW - 60, "why": "ignored"}})
+
+    def fake_gh_count_drop(*a):
+        q = next((x for x in a if x.startswith("q=")), "")
+        after = next((x.removeprefix("after=") for x in a if x.startswith("after=")), None)
+        if "review-requested:@me" in q:
+            return {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        if after is None:
+            return {"data": {"viewer": {"login": "octo"}, "search": {
+                "issueCount": 102, "pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": page1}}}
+        return {"data": {"viewer": {"login": "octo"}, "search": {
+            "issueCount": 101, "pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": [pr_node(102)]}}}
+
+    monkeypatch.setattr(greenlight, "gh", fake_gh_count_drop)
+    p_drop = adopt.plan([], NOW - 10, cap=0, now=NOW)
+    assert p_drop["pruned"] == {} and "org/app!101" in p_drop["dismissed"]
+    adopt.apply(p_drop)
+    assert "org/app!101" in json.loads(adopt.DISMISSED.read_text())
+
+    # 4. Self-hosted GitHub Enterprise also propagates incomplete pagination
+    host = "ghe.corp.example"
+    monkeypatch.setattr(adopt, "repo_map", lambda: {"corp/app": {"id": "r-ghe", "path": "/w/ghe", "forge": "github", "host": host}})
+    adopt.save(adopt.DISMISSED, {"corp/app!101": {"ts": NOW - 60, "why": "ignored"}})
+    monkeypatch.setattr(greenlight, "gh", lambda *a: (
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 101, "pageInfo": {"hasNextPage": False}, "nodes": [pr_node(1, "corp/app")]}}}
+        if "author:@me" in " ".join(a)
+        else {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+    ))
+    p_ghe = adopt.plan([], NOW - 10, cap=0, now=NOW)
+    assert p_ghe["pruned"] == {} and "corp/app!101" in p_ghe["dismissed"]
+
+
+def test_reused_no_upstream_branch_clears_stale_tracking_keeps_untrusted(gl_home, tmp_path, monkeypatch):
+    """Reusing an idle local branch tracking origin/main for a no-upstream fork PR clears @{u} while keeping greenlightUntrusted."""
+    import worktree_trust
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    g = tmp_path / "git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(g / "upstream.git"))
+    sh("git", "clone", "-q", str(g / "upstream.git"), str(g / "seed"))
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base", cwd=g / "seed")
+    c_main = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/main", cwd=g / "seed")
+
+    # Fork PR head is a descendant of c_main, pushed only to refs/pull/42/head
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "fork-pr", cwd=g / "seed")
+    c_fork = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/pull/42/head", cwd=g / "seed")
+
+    sh("git", "clone", "-q", str(g / "upstream.git"), str(g / "direct"))
+    direct = g / "direct"
+
+    # Idle local branch `old` at ancestor c_main tracking origin/main
+    sh("git", "branch", "--track", "old", "origin/main", cwd=direct)
+    assert sh("git", "rev-parse", "--symbolic-full-name", "old@{u}", cwd=direct) == "refs/remotes/origin/main"
+
+    cand = {
+        "role": "author", "fork": True, "source_branch": "old", "iid": 42, "forge": "github", "sha": c_fork,
+        "title": "Fork PR from old", "project": "org/repo",
+        "repo": {"id": str(direct), "path": str(direct), "forge": "github"},
+    }
+
+    # If creation fails, `old` is restored with its original tracking config untouched
+    with mock.patch.object(greenlight, "orca", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError, match="boom"):
+        adopt.create(cand)
+    assert sh("git", "rev-parse", "refs/heads/old", cwd=direct) == c_main
+    assert sh("git", "rev-parse", "--symbolic-full-name", "old@{u}", cwd=direct) == "refs/remotes/origin/main"
+
+    def fake_orca(*args):
+        name = args[args.index("--name") + 1]
+        b = args[args.index("--base-branch") + 1]
+        dest = g / f"wt-{name}"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", name, str(dest), b, cwd=direct)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    out = adopt.create(cand)
+    assert out["branch"] == "old"
+    assert sh("git", "rev-parse", "HEAD", cwd=out["path"]) == c_fork
+    # Stale origin/main tracking is cleared
+    assert subprocess.run(["git", "-C", out["path"], "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True).returncode != 0
+    assert subprocess.run(["git", "-C", out["path"], "config", "branch.old.remote"], capture_output=True, text=True).stdout.strip() == ""
+    assert subprocess.run(["git", "-C", out["path"], "config", "branch.old.merge"], capture_output=True, text=True).stdout.strip() == ""
+    # Untrusted flag and worktree trust verdict are preserved
+    assert sh("git", "config", "branch.old.greenlightUntrusted", cwd=out["path"]) == "true"
+    assert worktree_trust.is_untrusted_checkout(out["path"]) is True
+
+    # Diverged idle local branch `div` tracking origin/main is untouched; new `div-2` has no tracking & is untrusted
+    sh("git", "checkout", "-q", "-b", "div", "--track", "origin/main", cwd=direct)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "local-wip", cwd=direct)
+    c_div = sh("git", "rev-parse", "HEAD", cwd=direct)
+    sh("git", "checkout", "-q", "main", cwd=direct)
+    out_div = adopt.create(cand | {"source_branch": "div"})
+    assert out_div["branch"] == "div-2"
+    assert sh("git", "rev-parse", "refs/heads/div", cwd=direct) == c_div
+    assert sh("git", "rev-parse", "--symbolic-full-name", "div@{u}", cwd=direct) == "refs/remotes/origin/main"
+    assert subprocess.run(["git", "-C", out_div["path"], "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True).returncode != 0
+    assert worktree_trust.is_untrusted_checkout(out_div["path"]) is True
+
+    # Dangling remote-only config (without merge) is also cleared by ensure_branch(..., upstream=None)
+    sh("git", "config", "branch.old.remote", "origin", cwd=out["path"])
+    assert adopt.ensure_branch(out["path"], "old", None) == "old"
+    assert subprocess.run(["git", "-C", out["path"], "config", "branch.old.remote"], capture_output=True, text=True).stdout.strip() == ""
+    assert sh("git", "config", "branch.old.greenlightUntrusted", cwd=out["path"]) == "true"
+
+    # Held .git/config.lock must fail loudly instead of silently leaving stale tracking behind
+    sh("git", "config", "branch.old.remote", "origin", cwd=out["path"])
+    sh("git", "config", "branch.old.merge", "refs/heads/main", cwd=out["path"])
+    lock_file = direct / ".git" / "config.lock"
+    lock_file.write_text("")
+    try:
+        with pytest.raises(RuntimeError, match="config --unset-all"):
+            adopt.ensure_branch(out["path"], "old", None)
+    finally:
+        lock_file.unlink(missing_ok=True)
+    assert adopt.ensure_branch(out["path"], "old", None) == "old"
+    assert subprocess.run(["git", "-C", out["path"], "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True).returncode != 0
+
+    # When ensure_branch() switches from Orca's initial branch (`sw-2`) to an unflagged existing ancestor `sw`,
+    # the final branch `sw` must be flagged BEFORE switching (surviving even a subsequent _unset_config failure)
+    tmp_sw = g / "wt-sw-busy"
+    sh("git", "worktree", "add", "-q", "--track", "-b", "sw", str(tmp_sw), "origin/main", cwd=direct)
+
+    def fake_orca_switch(*args):
+        b = args[args.index("--base-branch") + 1]
+        dest = g / "wt-sw-2"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", "sw-2", str(dest), b, cwd=direct)
+        sh("git", "worktree", "remove", "--force", str(tmp_sw), cwd=direct)  # `sw` becomes free before ensure_branch
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca_switch)
+    out_sw = adopt.create(cand | {"source_branch": "sw"})
+    assert out_sw["branch"] == "sw"
+    assert sh("git", "rev-parse", "HEAD", cwd=out_sw["path"]) == c_fork
+    assert subprocess.run(["git", "-C", out_sw["path"], "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True).returncode != 0
+    assert sh("git", "config", "branch.sw.greenlightUntrusted", cwd=out_sw["path"]) == "true"
+    assert worktree_trust.is_untrusted_checkout(out_sw["path"]) is True
+
+    # Failure in _unset_config() after an alternate-branch switch must still leave the switched branch flagged untrusted
+    tmp_sw2 = g / "wt-swfail-busy"
+    sh("git", "worktree", "add", "-q", "--track", "-b", "swfail", str(tmp_sw2), "origin/main", cwd=direct)
+
+    def fake_orca_switch_fail(*args):
+        b = args[args.index("--base-branch") + 1]
+        dest = g / "wt-swfail-2"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", "swfail-2", str(dest), b, cwd=direct)
+        sh("git", "worktree", "remove", "--force", str(tmp_sw2), cwd=direct)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca_switch_fail)
+    with mock.patch.object(adopt, "_unset_config", side_effect=RuntimeError("config locked")), \
+            pytest.raises(RuntimeError, match="config locked"):
+        adopt.create(cand | {"source_branch": "swfail"})
+    assert sh("git", "rev-parse", "refs/heads/swfail", cwd=direct) == c_fork
+    assert sh("git", "config", "branch.swfail.greenlightUntrusted", cwd=direct) == "true"

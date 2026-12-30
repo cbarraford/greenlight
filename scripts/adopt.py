@@ -194,9 +194,11 @@ def cand(m, me=None):
     return out
 
 
-GH_SEARCH = """query($q: String!) {
+GH_SEARCH = """query($q: String!, $after: String) {
   viewer { login }
-  search(type: ISSUE, first: 100, query: $q) {
+  search(type: ISSUE, first: 100, after: $after, query: $q) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
         number title isDraft isCrossRepository headRefName headRefOid updatedAt url
@@ -210,6 +212,8 @@ GH_SEARCH = """query($q: String!) {
   }
 }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
+GH_PAGE_SIZE = 100
+GH_MAX_PAGES = 10
 GH_RENAMED_TTL = 86400
 SERVER_DOWN = 2  # rename lookups in a row without an answer
 INTERVAL_GRACE_S = 120
@@ -244,18 +248,86 @@ def _gh_cand_extra(p, viewer_login):
     return extra
 
 
+def _gh_cand(p, role, viewer_login):
+    return {
+        "key": f"{p['repository']['nameWithOwner']}!{p['number']}",
+        "project": p["repository"]["nameWithOwner"],
+        "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"],
+        "source_branch": p["headRefName"], "draft": p["isDraft"],
+        "role": "author" if role == "author" else "review",
+        "author": (p["author"] or {}).get("login"),
+        "fork": bool(p.get("isCrossRepository")),
+        "head_repo": greenlight._forge.gh_head_repo(p),
+        "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"],
+        **_gh_cand_extra(p, viewer_login),
+    }
+
+
+def _gh_next_cursor(search, page, seen_cursors, nodes, unique_count):
+    """-> (next_cursor_or_None, complete) from one GitHub GraphQL search page."""
+    page_info = search.get("pageInfo")
+    if isinstance(page_info, dict) and page_info.get("hasNextPage"):
+        end_cursor = page_info.get("endCursor")
+        if not isinstance(end_cursor, str) or not end_cursor or end_cursor in seen_cursors or page + 1 >= GH_MAX_PAGES:
+            return None, False
+        return end_cursor, True
+    if (not isinstance(page_info, dict) or page_info.get("hasNextPage") is not False) and len(nodes) >= GH_PAGE_SIZE:
+        return None, False
+    issue_count = search.get("issueCount")
+    if isinstance(issue_count, int) and not isinstance(issue_count, bool) and issue_count > unique_count:
+        return None, False
+    return None, True
+
+
+def _gh_cands_pages(role, host=""):
+    """-> (candidates, complete) for one GitHub role/host, paginating through search results."""
+    out: list[dict] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_keys: set[str] = set()
+    first_count: int | None = None
+    complete = True
+    for page in range(GH_MAX_PAGES):
+        args = ["api", *(["--hostname", host] if host else []), "graphql",
+                "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}"]
+        if cursor:
+            args += ["-f", f"after={cursor}"]
+        d = greenlight.gh(*args, "-f", f"query={GH_SEARCH}")
+        if d.get("errors"):
+            complete = False
+        data = d.get("data") or {}
+        viewer_login = (data.get("viewer") or {}).get("login")
+        search = data.get("search")
+        if not isinstance(search, dict):
+            return out, False
+        nodes = search.get("nodes")
+        if not isinstance(nodes, list):
+            return out, False
+        raw_ic = search.get("issueCount")
+        ic = raw_ic if isinstance(raw_ic, int) and not isinstance(raw_ic, bool) else None
+        if page == 0:
+            first_count = ic
+        elif ic != first_count:
+            complete = False
+        for p in nodes:
+            if p:
+                c = _gh_cand(p, role, viewer_login)
+                seen_keys.add(c["key"].lower())
+                out.append(c)
+            else:
+                complete = False
+        cursor, page_ok = _gh_next_cursor(search, page, seen_cursors, nodes, len(seen_keys))
+        complete = complete and page_ok
+        if not cursor:
+            break
+        seen_cursors.add(cursor)
+    return out, complete
+
+
 def gh_cands(role, host=""):
     """Open PRs I wrote or was asked to review, in cand()'s shape. The key keeps `!` like GitLab's (adopt.json,
     dismissed.json and greenlight's rows all use <project>!<n>)."""
-    d = greenlight.gh("api", *(["--hostname", host] if host else []), "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
-    data = d.get("data") or {}
-    viewer_login = (data.get("viewer") or {}).get("login")
-    return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
-             "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
-             "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
-             "fork": bool(p.get("isCrossRepository")), "head_repo": greenlight._forge.gh_head_repo(p),
-             "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"], **_gh_cand_extra(p, viewer_login)}
-            for p in data["search"]["nodes"] if p]
+    return _gh_cands_pages(role, host)[0]
 
 
 def _renamed_cache_file() -> Path:
@@ -359,15 +431,15 @@ def _roles():
 
 
 def _hosted(forge, host, role):
-    """One self-hosted server's candidates, or None when it didn't answer (a VPN that's down mustn't stop the others)."""
+    """One self-hosted server's candidates, or (None, False) when it didn't answer (a VPN that's down mustn't stop the others)."""
     try:
-        out = gh_cands(role, host) if forge == "github" else gl_cands(role, host)
+        out, ok = _gh_cands_pages(role, host) if forge == "github" else (gl_cands(role, host), True)
     except Exception as e:  # noqa: BLE001
         print(greenlight.scan_cause(e, greenlight.scan_failure(e), f"adopt: {host} didn't answer"), file=sys.stderr)
-        return None
+        return None, False
     for c in out:
         c["host"] = host
-    return out
+    return out, ok
 
 
 def _add_blocked(seen, blocks, down):
@@ -401,28 +473,36 @@ def _add_blocked(seen, blocks, down):
 
 def candidates(forges=("gitlab", "github"), hosts=()):
     """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
-    blocking scan, all roles, and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its
-    reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab (and vice versa).
-    `hosts`: (forge, host) of each self-hosted server."""
+    blocking scan, all roles, every search page, and every self-hosted server answered). Each MR I'm blocking carries
+    c["block"] = its reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab
+    (and vice versa). `hosts`: (forge, host) of each self-hosted server."""
     seen: dict = {}
     roles, roles_ok = _parse_roles()
     down: set[tuple[str, str]] = set()
+    pages_ok = True
     for r in roles:
-        for c in (gl_cands(r) if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
-            seen.setdefault((c["forge"], "", c["key"].lower()), c)
+        if "gitlab" in forges:
+            for c in gl_cands(r):
+                seen.setdefault((c["forge"], "", c["key"].lower()), c)
+        if "github" in forges:
+            gh_got, gh_ok = _gh_cands_pages(r)
+            pages_ok = pages_ok and gh_ok
+            for c in gh_got:
+                seen.setdefault((c["forge"], "", c["key"].lower()), c)
         for forge, host in hosts:
             if (forge, host) in down:
                 continue
-            got = _hosted(forge, host, r)
+            got, got_ok = _hosted(forge, host, r)
             if got is None:
                 down.add((forge, host))
                 continue
+            pages_ok = pages_ok and got_ok
             for c in got:
                 seen.setdefault((c["forge"], host, c["key"].lower()), c)
     has_gitlab = "gitlab" in forges or any(f == "gitlab" for f, _ in hosts)
     blocks = blocking.blocks() if has_gitlab else {}
     _add_blocked(seen, blocks, down)
-    complete = blocks is not None and roles_ok and len(roles) == len(ROLES) and not down
+    complete = blocks is not None and roles_ok and len(roles) == len(ROLES) and not down and pages_ok
     return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), complete
 
 
@@ -724,12 +804,14 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
                       + "; ".join(f"{i['key']} ({i['reason']})" for i in busy) + "\nOptions: free the branches | leave them"))
     cleared = {i["key"] for i in items if i.get("cleared")}
 
-    def _keep_ambig(k):
-        return k.split("!", 1)[0] in preserve_projs
+    observed_projs = repos.keys() - preserve_projs
 
-    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
+    def _keep_unobserved(k):
+        return k.split("!", 1)[0] not in observed_projs
+
+    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_unobserved(k)) and k not in cleared}
     pruned = {k: v for k, v in dismissed_before.items() if k not in dismissed}
-    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_ambig(k))}
+    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_unobserved(k))}
     seen = {**kept_seen, **cur}
     return {"items": items, "create": create, "dismissed": dismissed, "pruned": pruned, "seen": seen, "pings": pings}
 
@@ -779,7 +861,27 @@ def _prepare_branch(path, want, base):
     return f"{want}-{n}", None
 
 
-def ensure_branch(path, want, upstream=None):
+def _unset_config(path, key):
+    """Unset git config `key`; exit code 5 (key absent) is ok, any other failure (e.g. config.lock) raises."""
+    p = subprocess.run(["git", "-C", path, "config", "--unset-all", "--", key], capture_output=True, text=True, timeout=60)
+    if p.returncode not in (0, 5):
+        raise RuntimeError(f"git config --unset-all {key}: {(p.stderr or p.stdout).strip()[:300]}")
+
+
+def _flag_and_switch(path, want, *, create_new, untrusted):
+    """Switch to `want` (`-c` when new, `-C` when moving an ancestor), flagging it untrusted first if required."""
+    import harness  # noqa: PLC0415
+
+    flagged = bool(untrusted and harness.flag_untrusted_branch(path, want))
+    try:
+        git(path, "switch", "-c" if create_new else "-C", want)
+    except Exception:
+        if flagged and create_new:
+            harness.unflag_missing_branch(path, want)
+        raise
+
+
+def ensure_branch(path, want, upstream=None, *, untrusted=False):
     """Put the new worktree on local branch `want` (Orca may pick `<name>-2`), tracking upstream."""
     if not _valid_branch(want):
         raise ValueError(f"invalid branch name: {want!r}")
@@ -789,10 +891,10 @@ def ensure_branch(path, want, upstream=None):
     if cur != want:
         exists = git(path, "rev-parse", "--verify", "-q", f"refs/heads/{want}", check=False)
         if not exists:
-            git(path, "switch", "-c", want)
+            _flag_and_switch(path, want, create_new=True, untrusted=untrusted)
         elif subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", f"refs/heads/{want}", "HEAD"],
                             capture_output=True, text=True, timeout=60).returncode == 0:
-            git(path, "switch", "-C", want)  # want is behind HEAD: moving it loses nothing
+            _flag_and_switch(path, want, create_new=False, untrusted=untrusted)  # want is behind HEAD: moving it loses nothing
         else:
             want = cur  # a diverged local branch of that name: leave it alone, keep Orca's
         if cur and cur != want:
@@ -803,6 +905,9 @@ def ensure_branch(path, want, upstream=None):
         except RuntimeError:  # a single-branch clone: git won't track what origin's refspec doesn't fetch, so say it in config
             git(path, "config", f"branch.{want}.remote", "origin")
             git(path, "config", f"branch.{want}.merge", f"refs/heads/{upstream}")
+    else:
+        for key in (f"branch.{want}.remote", f"branch.{want}.merge"):
+            _unset_config(path, key)
     return want
 
 
@@ -883,7 +988,7 @@ def create(c):
     wt = (res.get("worktree") or res)
     if wt.get("path") and untrusted:
         harness.mark_untrusted_worktree(wt["path"])
-    branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
+    branch = ensure_branch(wt["path"], want, upstream, untrusted=untrusted) if wt.get("path") else None
     return {"path": wt.get("path"), "branch": branch, **({"setup_error": str(res["error"])[-300:]} if res.get("error") else {})}
 
 
