@@ -254,6 +254,7 @@ _MERGE_GUARDS = {
     "full send checks": ("if not checks or not gl._full_send_is_member(ws):", "if not gl._full_send_is_member(ws):"),
     "full send base": ('if not default or mr.get("target_branch") != default:', "if False:"),
     "full send trust": ("    return not held\n", "    return True\n"),
+    "full send approved config": ("held = snap and not ok and (", "held = snap and ("),
     "full send trust, doc": ('(snap.get("lifecycle") or trust_mod.LIFECYCLE) in (snap.get("files") or {})', "False"),
     "full send trust, knobs": ('(snap.get("config") or {}).get("lifecycle")', "False"),
     "human approval": ("if not gl.repo_human_approval(opts) or set(", "if True or set("),
@@ -279,7 +280,8 @@ def test_removing_any_one_merge_guard_is_caught(monkeypatch: pytest.MonkeyPatch,
     exec(compile(src.replace(code, without), str(path), "exec"), broken.__dict__)  # noqa: S102 - our own source, one guard out
     monkeypatch.setattr(prop_suites, "evaluator", broken)
     for seed in range(fuzz_backend.SMOKE_SEEDS):
-        assert not prop_suites.check_evaluator_invariants(seed=seed, scale="fast")[0].passed, seed
+        rep = prop_suites.check_evaluator_invariants(seed=seed, scale="fast")[0]
+        assert rep.failure is not None and rep.failure.error.startswith("AssertionError"), (seed, rep.failure)
 
 
 def test_orchestrator_fullsend_parking_state_machine_invariants() -> None:

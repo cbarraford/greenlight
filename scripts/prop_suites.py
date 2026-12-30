@@ -135,15 +135,15 @@ class _StubDecide:
 class _StubTrust:
     LIFECYCLE = ".greenlight/lifecycle.md"
 
-    def __init__(self, unapproved: str = "") -> None:
-        self._unapproved = unapproved
+    def __init__(self, custom: str, approved: bool) -> None:
+        self._custom, self._approved = custom, approved
 
     def trusted(self, _main: Any) -> tuple[Any, bool]:
         snap = {
-            "files": {self.LIFECYCLE: "changed"} if self._unapproved == "doc" else {},
-            "config": {"lifecycle": {"auto_merge": True}} if self._unapproved == "knobs" else {},
+            "files": {self.LIFECYCLE: "changed"} if self._custom == "doc" else {},
+            "config": {"lifecycle": {"auto_merge": True}} if self._custom == "knobs" else {},
         }
-        return snap, not self._unapproved
+        return snap, self._approved
 
 
 class _StubFullsend:
@@ -171,7 +171,7 @@ class _StubEvaluatorGL:
         self.cfg = cfg
         self._mods: dict[str, Any] = {
             "decide": _StubDecide(),
-            "trust": _StubTrust(cfg["unapproved_config"]),
+            "trust": _StubTrust(cfg["custom_config"], cfg["config_approved"]),
             "fullsend": _StubFullsend(cfg.get("peer_hold", "")),
             "yolo": _StubYolo(cfg["yolo_assumed"]),
         }
@@ -333,7 +333,8 @@ def _evaluator_case_gen() -> pc.Gen[dict[str, Any]]:
         "human_approval": pc.sampled_from(("false", "true", "")),  # "": the repo doesn't say, so approval is wanted
         "automerge": pc.booleans(),
         "has_check": pc.booleans(0.8),  # the lifecycle has a step beyond the forge's own checks (`verified`)
-        "unapproved_config": pc.sampled_from(("", "doc", "knobs")),
+        "custom_config": pc.sampled_from(("", "doc", "knobs")),  # what the repo's own config changes about the lifecycle
+        "config_approved": pc.booleans(0.8),
         "audit_ok": pc.booleans(),
         "audit_pending": pc.booleans(0.2),
         "yolo_assumed": pc.booleans(0.2),  # YOLO used up every try at a failed audit
@@ -369,7 +370,8 @@ _ELIGIBLE: dict[str, Any] = {
     "human_approval": "true",
     "automerge": False,
     "has_check": True,
-    "unapproved_config": "",
+    "custom_config": "",
+    "config_approved": True,
     "audit_ok": True,
     "audit_pending": False,
     "yolo_assumed": False,
@@ -382,8 +384,8 @@ _ELIGIBLE: dict[str, Any] = {
 _FULL_SEND_FAULTS: tuple[dict[str, Any], ...] = (
     {"full_send": False},
     {"has_check": False},
-    {"unapproved_config": "doc"},
-    {"unapproved_config": "knobs"},
+    {"custom_config": "doc", "config_approved": False},
+    {"custom_config": "knobs", "config_approved": False},
     {"target_branch": "feat-base", "merge_any_base": True},
 )
 # Every way `merge_approval` reaches `audited_merge`: (what opens the route, what closes only that route).
@@ -391,10 +393,10 @@ _MERGE_ROUTES: tuple[tuple[dict[str, Any], tuple[dict[str, Any], ...]], ...] = (
     ({"human_approval": "false", "auto_merge": True}, ({"auto_merge": False}, {"human_approval": "true"})),
     ({"approved_by": ["alice"], "auto_merge": True, "forge": "gitlab"},
      ({"auto_merge": False}, {"approved_by": []}, {"approved_by": ["octo"]}, {"approved_by": ["review-bot"]})),
-    ({"human_approval": "false", "full_send": True}, _FULL_SEND_FAULTS),
-    ({"approved_by": ["alice"], "full_send": True}, (*_FULL_SEND_FAULTS, {"approved_by": ["review-bot"]})),
+    ({"human_approval": "false", "full_send": True, "config_approved": False}, _FULL_SEND_FAULTS),  # nothing custom to approve
+    ({"approved_by": ["alice"], "full_send": True, "custom_config": "doc"}, (*_FULL_SEND_FAULTS, {"approved_by": ["review-bot"]})),
     ({"automerge": True, "auto_merge": True}, ({"automerge": False}, {"auto_merge": False}, {"has_check": False})),
-    ({"human_approval": "", "full_send": True},
+    ({"human_approval": "", "full_send": True, "custom_config": "knobs"},
      (*_FULL_SEND_FAULTS, {"human_approval": "true"}, {"approvals_required": 1, "approved_by": ["review-bot"]})),
     ({"human_approval": "false", "auto_merge": True, "audit_ok": False, "yolo_assumed": True}, ({"yolo_assumed": False},)),
 )
@@ -500,9 +502,8 @@ def _build_eval_inputs(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
 
 def _merge_route_open(case: dict[str, Any]) -> bool:
     """Whether the repo's options, approvals or Full send let Greenlight take this merge without asking."""
-    full_send = (
-        case["full_send"] and case["has_check"] and not case["unapproved_config"] and case["target_branch"] == "main"
-    )
+    trusted = case["config_approved"] or not case["custom_config"]
+    full_send = case["full_send"] and case["has_check"] and trusted and case["target_branch"] == "main"
     if case["human_approval"] == "false" or "alice" in case["approved_by"]:
         return bool(case["auto_merge"] or full_send)
     nobody_must_approve = case["human_approval"] == "" and not case["approvals_required"]
