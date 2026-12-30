@@ -10,6 +10,8 @@ struct Glance: Hashable {
     var count: Int?     // nil: no host has ever answered
     var about: String?
     var asOf: Date?     // the oldest part's time, when a host isn't answering now
+    var silent: [String] = []  // the hosts that aren't answering now, by name
+    var checked: Date?  // when every host last answered
 
     /// `was`: what each host last said. `now`: the hosts asked just now, nil for one that didn't answer.
     static func look(_ now: [(host: Host, questions: [Question]?)], was: [String: Known], at: Date = .now) -> (glance: Glance, known: [String: Known]) {
@@ -18,13 +20,14 @@ struct Glance: Hashable {
             if let open {
                 let first = open.min { $0.asked < $1.asked }
                 known[host.device] = Known(count: open.count, about: first?.about, asked: first?.asked ?? 0, at: at)  // not .infinity: JSON has none, and the widget keeps this in a file
-            } else if let old = was[host.device] {
-                known[host.device] = old
-                glance.asOf = min(glance.asOf ?? old.at, old.at)
             } else {
-                glance.asOf = glance.asOf ?? at
+                glance.silent.append(host.name)
+                known[host.device] = was[host.device]
+                let from = was[host.device]?.at ?? at
+                glance.asOf = min(glance.asOf ?? from, from)
             }
         }
+        if glance.paired, glance.silent.isEmpty { glance.checked = at }
         glance.add(known)
         return (glance, known)
     }
@@ -50,17 +53,30 @@ struct Glance: Hashable {
         about = known.values.filter { $0.count > 0 }.min { $0.asked < $1.asked }?.about
     }
 
+    /// Nothing is open as far as it knows, but a host that isn't answering could need you. iOS shows this; it never sends a notification.
+    var unsure: Bool { count == 0 && asOf != nil }
+
     var words: String {
         guard paired else { return "Pair a host" }
         guard let count else { return "Can't reach your host" }
+        if unsure { return "Can't promise quiet" }
         return count == 0 ? "Nothing needs you" : count == 1 ? "1 answer needed" : "\(count) answers needed"
     }
     var detail: String? {
         if !paired { return "Open Greenlight to start" }
         if count == nil { return "Check that Tailscale is on" }
-        if let asOf { return "As of \(asOf.formatted(date: Calendar.current.isDateInToday(asOf) ? .omitted : .abbreviated, time: .shortened))" }
-        return about.map { "\($0) is waiting" }
+        if unsure, let first = silent.first { return silent.count == 1 ? "No answer from \(first)" : "No answer from \(silent.count) hosts" }
+        if let asOf {  // the time first, so a long goal can't cut it off, and apart: it's the oldest host's, not when this question came
+            let old = "As of \(Self.time(asOf))"
+            return about.flatMap { silent.isEmpty ? nil : "\(old). \($0) is waiting" } ?? old
+        }
+        return about.map { "\($0) is waiting" } ?? checked.map { "Checked at \(Self.time($0))" }
     }
+    private static func time(_ d: Date) -> String {
+        d.formatted(date: Calendar.current.isDateInToday(d) ? .omitted : .abbreviated, time: .shortened)
+    }
+    /// "check": it's quiet. "needs-fill": it isn't. "alert": it can't say.
+    var icon: String { count == nil || unsure ? "alert" : count == 0 ? "check" : "needs-fill" }
 }
 
 /// The widget at each size it comes in.
@@ -73,7 +89,7 @@ struct Face: View {
         case .accessoryCircular:
             ZStack {
                 AccessoryWidgetBackground()
-                if let n = glance.count, n > 0 { Text("\(n)").type(DS.TypeRole.titleLg) } else { Icon(glance.count == 0 ? "check" : "alert", 20) }
+                if let n = glance.count, n > 0 { Text("\(n)").type(DS.TypeRole.titleLg) } else { Icon(glance.icon, 20) }
             }
             .accessibilityElement()
             .accessibilityLabel(glance.words)
@@ -85,7 +101,7 @@ struct Face: View {
     private func lines(_ gap: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: gap) {
             if family == .systemSmall {
-                Icon(glance.count == 0 ? "check" : glance.count == nil ? "alert" : "needs-fill").foregroundStyle(glance.count == 0 ? Color.goInk : glance.count == nil ? .muted : .needs)
+                Icon(glance.icon).foregroundStyle(glance.icon == "check" ? Color.goInk : glance.icon == "alert" ? .muted : .needs)
             }
             Text(glance.words).type(DS.TypeRole.titleSm).foregroundStyle(family == .systemSmall ? Color.ink : .primary)
             if let detail = glance.detail {
