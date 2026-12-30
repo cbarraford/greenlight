@@ -273,7 +273,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if lines?.isEmpty == false { Button("Start over") { clearingTab = selectedTab }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
+            if lines?.isEmpty == false { Button("Start over") { clearingTab = selectedTab }.buttonStyle(.ds(.quiet)).fixedSize(horizontal: false, vertical: true).disabled(running != nil || busy) }  // big words wrap: the tab strip below must not take their second line
             if voice != nil, host.trouble == nil {
                 Button { dialing = true } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize().disabled(dialing)
             }
