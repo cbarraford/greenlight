@@ -45,10 +45,14 @@ def gemini_setup(lines: Sequence[object]) -> bool:
 class GeminiAdapter(BaseAdapter):
     """Behavioral adapter for Gemini CLI."""
 
-    name = "gemini"
-    command_names = ("gemini",)
-    command_prefixes = ("gemini-",)
-    prompts = GEMINI_PROMPTS
+    name: str = "gemini"
+    # Gemini CLI sets dynamic status titles (Ready: ◇, Working: ✦, Action Required: ✋, Silent Working: ⏲)
+    # or static `Gemini CLI (<dir>)` while running under `node` on macOS/npm installs.
+    title_glyphs: tuple[str, ...] = ("◇", "✦", "✋", "⏲")
+    title_prefixes: tuple[str, ...] = ("Gemini CLI (",)
+    command_names: tuple[str, ...] = ("gemini",)
+    command_prefixes: tuple[str, ...] = ("gemini-",)
+    prompts: tuple[tuple[str, str, str], ...] = GEMINI_PROMPTS
 
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str

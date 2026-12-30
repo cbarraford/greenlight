@@ -134,6 +134,23 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     assert harnesses.identify_agent("", "pi") == "pi"
     assert harnesses.identify_agent("bash", "zsh") is None
 
+    # Gemini CLI 0.74.1 runs under `node` and communicates state via its title glyph or static prefix
+    for title in (
+        "◇  Ready (repo)",
+        "✦  Working… (repo)",
+        "✦  Analyzing tests (repo)",
+        "✋  Action Required (repo)",
+        "⏲  Working… (repo)",
+        "Gemini CLI (repo)",
+    ):
+        assert harnesses.identify_agent(title, "node") == "gemini", title
+        assert harnesses.identify_agent(title) == "gemini", title
+    # Explicit harness command wins over a stale title from another harness
+    assert harnesses.identify_agent("◇  Ready (repo)", "codex") == "codex"
+    # Plain node processes must never be misidentified as Gemini
+    for title in ("", "node", "vite", "npm run dev", "host.local", "Gemini notes"):
+        assert harnesses.identify_agent(title, "node") is None, title
+
     # All prompts aggregated
     prompts = harnesses.all_prompts()
     assert any(h == "claude" for h, _, _ in prompts)

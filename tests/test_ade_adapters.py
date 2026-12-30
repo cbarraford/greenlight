@@ -768,6 +768,74 @@ def test_basement_pane_states():
     }
 
 
+def test_basement_detects_gemini_node_panes_and_ignores_plain_node(tmp_path):
+    """Gemini CLI 0.74.1 runs under `node` with status-glyph titles; plain `node` panes stay non-agents."""
+    trust_screen = "\n".join([
+        " ╭──────────────────────────────────────────────────────────────────────────╮",
+        " │ Do you trust the files in this folder?                                   │",
+        " │ ● 1. Trust folder (repo)                                                 │",
+        " │   2. Don't trust                                                         │",
+        " ╰──────────────────────────────────────────────────────────────────────────╯",
+    ])
+    signin_screen = "\n".join([
+        "╭────────────────────────────────────────────────────────────────────────────╮",
+        "│ ? Get started                                                              │",
+        "│ How would you like to authenticate for this project?                       │",
+        "│ ● 1. Sign in with Google                                                   │",
+        "│   2. Use Gemini API Key                                                    │",
+        "│ (Use Enter to select)                                                      │",
+        "│ Terms of Services and Privacy Notice for Gemini CLI                        │",
+        "│ https://geminicli.com/docs/resources/tos-privacy/                          │",
+        "╰────────────────────────────────────────────────────────────────────────────╯",
+    ])
+    idle_screen = "╭──────────────────────────────╮\n│ > Type your message          │\n╰──────────────────────────────╯\n"
+
+    assert ade_basement.state("◇  Ready (repo)", trust_screen.splitlines(), "node") == "waiting"
+    assert ade_basement.state("◇  Ready (repo)", signin_screen.splitlines(), "node") == "waiting"
+    assert ade_basement.state("◇  Ready (repo)", idle_screen.splitlines(), "node") == "done"
+    assert ade_basement.state("✦  Working… (repo)", [], "node") == "working"
+    assert ade_basement.state("⏲  Working… (repo)", [], "node") == "working"
+    assert ade_basement.state("✋  Action Required (repo)", [], "node") == "waiting"
+    assert ade_basement.state("Gemini CLI (repo)", trust_screen.splitlines(), "node") == "waiting"
+    assert ade_basement.state("node", ["listening on :3000"], "node") is None
+    assert ade_basement.state("vite", ["VITE v5 ready"], "node") is None
+
+    rows = "\n".join([
+        "\t".join(["%1", "mc-gem-trust", "/w/feat-1", "◇  Ready (feat-1)", "1700001", "node"]),
+        "\t".join(["%2", "mc-gem-auth", "/w/widgets", "◇  Ready (widgets)", "1700002", "node"]),
+        "\t".join(["%3", "mc-gem-work", "/w/widgets", "✦  Working… (widgets)", "1700003", "node"]),
+        "\t".join(["%4", "mc-vite", "/w/widgets", "vite", "1700004", "node"]),
+    ])
+    screens = {"%1": trust_screen, "%2": signin_screen, "%3": ""}
+
+    def fake_tmux(*args):
+        if args[:2] == ("list-panes", "-a"):
+            return rows
+        if args[0] == "capture-pane":
+            return screens.get(args[-1], "")
+        return ""
+
+    with (
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "repos.json"),
+        mock.patch("ade_common.GOALS", tmp_path / "goals.json"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets\nworktree /w/feat-1\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+    ):
+        ps = ade_basement.pane_states()
+        assert ps == {
+            "mc-gem-trust": {"state": "waiting", "title": "◇  Ready (feat-1)"},
+            "mc-gem-auth": {"state": "waiting", "title": "◇  Ready (widgets)"},
+            "mc-gem-work": {"state": "working", "title": "✦  Working… (widgets)"},
+        }
+        wts = {w["path"]: w for w in ade_basement.call("worktree", "ps")["worktrees"]}
+        feat_ag = wts["/w/feat-1"]["agents"][0]
+        assert feat_ag["agentType"] == "gemini" and feat_ag["state"] == "waiting"
+        assert feat_ag["asking"]["agent"] == "gemini" and feat_ag["asking"]["kind"] == "trust"
+        widget_handles = {a["handle"]: (a["agentType"], a["state"]) for a in wts["/w/widgets"]["agents"]}
+        assert widget_handles == {"%2": ("gemini", "waiting"), "%3": ("gemini", "working")}
+
+
 # ---------------------------------------------------------------------------
 # ade_t3
 # ---------------------------------------------------------------------------
