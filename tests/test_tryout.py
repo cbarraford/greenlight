@@ -2713,3 +2713,217 @@ def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_
     with mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [{"name": "lint", "ok": True}], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}):
         orphan_res = tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], require=True, out_dir=str(tmp_path / "g-orphan"))
     assert orphan_res["ok"] is True and orphan_res["revision_verified"] is False
+
+
+def _init_py_recording_repo(tmp_path: Path, name: str) -> tuple[Path, list[str], str, str, Path]:
+    repo = tmp_path / name
+    repo.mkdir()
+    ran_log = tmp_path / f"{name}-ran.log"
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-qb", "main"], check=True)
+    (repo / "Makefile").write_text(
+        f"lint:\n\t@echo lint >> \"{ran_log}\"\n"
+        f"test-py:\n\t@echo test-py >> \"{ran_log}\"\n",
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    base_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "checkout", "-qb", "feat"], check=True)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "core.py").write_text("VALUE = 1\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "add python"], check=True)
+    head_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    return repo, git, base_sha, head_sha, ran_log
+
+
+def test_prebake_requires_authoritative_remote_target_ref(isolated_env, tmp_path):
+    """prebake_tryout never falls back to a bare local branch/tag, shadowed short name, or cross-remote
+    symref when the authoritative remote tracking ref is absent, and disambiguates when a local tag
+    shadows a real remote ref."""
+    _, _, _, _, _, orchestrate, _ = isolated_env
+    repo, git, base_sha, head_sha, ran_log = _init_py_recording_repo(tmp_path, "prebake-ref-repo")
+
+    # Local branch `release`, tag `rc-v1`, local branch `origin/release`, and tag `origin/rc-v1` all at HEAD,
+    # with NO refs/remotes/origin/release or refs/remotes/origin/rc-v1.
+    subprocess.run([*git, "branch", "release", head_sha], check=True)
+    subprocess.run([*git, "tag", "rc-v1", head_sha], check=True)
+    subprocess.run([*git, "branch", "origin/release", head_sha], check=True)
+    subprocess.run([*git, "tag", "origin/rc-v1", head_sha], check=True)
+
+    for target in ("release", "rc-v1", ""):
+        row = {"path": str(repo), "id": "ws", "project": "owner/repo",
+               "mr": {"sha": head_sha, "target_branch": target}}
+        assert orchestrate.prebake_tryout(row) is None
+    assert not ran_log.exists()
+
+    # Fork clone (upstream has gh-resolved=base): origin/release at HEAD, a cross-remote symref
+    # refs/remotes/upstream/release -> refs/remotes/origin/release, and a tag literally named
+    # refs/remotes/upstream/release never satisfy missing upstream/release.
+    subprocess.run([*git, "remote", "add", "origin", "https://github.com/you/app.git"], check=True)
+    subprocess.run([*git, "remote", "add", "upstream", "https://github.com/org/app.git"], check=True)
+    subprocess.run([*git, "config", "remote.upstream.gh-resolved", "base"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/release", head_sha], check=True)
+    fork_row = {"path": str(repo), "id": "ws", "project": "org/app",
+                "mr": {"sha": head_sha, "target_branch": "release"}}
+    assert orchestrate.prebake_tryout(fork_row) is None
+    subprocess.run([*git, "tag", "refs/remotes/upstream/release", head_sha], check=True)
+    assert orchestrate.prebake_tryout(fork_row) is None
+    subprocess.run([*git, "tag", "-d", "refs/remotes/upstream/release"], check=True)
+    subprocess.run([*git, "symbolic-ref", "refs/remotes/upstream/release", "refs/remotes/origin/release"], check=True)
+    assert orchestrate.prebake_tryout(fork_row) is None
+    subprocess.run([*git, "symbolic-ref", "-d", "refs/remotes/upstream/release"], check=True)
+    assert not ran_log.exists()
+
+    # Once the authoritative remote ref exists 1 Python commit behind — even shadowed by a local tag at HEAD —
+    # prebake resolves refs/remotes/upstream/release, classifies python, and runs both lint and test-py.
+    subprocess.run([*git, "update-ref", "refs/remotes/upstream/release", base_sha], check=True)
+    subprocess.run([*git, "tag", "upstream/release", head_sha], check=True)
+    res = orchestrate.prebake_tryout(fork_row)
+    assert res is not None
+    assert res["plan"]["base"] == "refs/remotes/upstream/release"
+    assert res["plan"]["tier"] == "python"
+    assert res["bundle"]["ok"] is True
+    assert res["bundle"]["revision_verified"] is True
+    assert set(ran_log.read_text().splitlines()) == {"lint", "test-py"}
+
+
+def test_default_base_prefers_configured_remote_defaults_over_origin_main(isolated_env, tmp_path, capsys):
+    """Omitted --base checks configured defaults (fork gh-resolved=base, origin/HEAD) before origin/main,
+    fails closed on dangling/cross-remote HEAD or explicit blank --base, and honors explicit refs."""
+    _, vg, tryout, *_ = isolated_env
+
+    # Case 1: Fork clone where origin/main is at HEAD and upstream/main (gh-resolved=base) is 1 Python commit behind.
+    fork_repo, fgit, fbase, fhead, fran = _init_py_recording_repo(tmp_path, "fork-default")
+    subprocess.run([*fgit, "remote", "add", "origin", "https://github.com/you/app.git"], check=True)
+    subprocess.run([*fgit, "remote", "add", "upstream", "https://github.com/org/app.git"], check=True)
+    subprocess.run([*fgit, "config", "remote.upstream.gh-resolved", "base"], check=True)
+    subprocess.run([*fgit, "update-ref", "refs/remotes/origin/main", fhead], check=True)
+    # Before upstream/* is fetched, omitted base fails closed rather than silently using origin/main at HEAD.
+    with pytest.raises(ValueError, match="default git base ref"):
+        vg.resolve_base_ref(fork_repo)
+    assert tryout.main(["plan", "--cwd", str(fork_repo)]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Discovery errors (e.g., git timeout in default_branch_refs) fail closed instead of falling back to origin.
+    import ade_common
+    with mock.patch.object(ade_common, "default_branch_refs", side_effect=subprocess.TimeoutExpired(["git"], 30)):
+        with pytest.raises(subprocess.TimeoutExpired):
+            vg.resolve_base_ref(fork_repo)
+        assert tryout.main(["plan", "--cwd", str(fork_repo)]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Cross-remote upstream/HEAD -> refs/remotes/origin/main and chained upstream/HEAD -> origin/release -> upstream/main
+    # both fail closed even when upstream/main exists.
+    subprocess.run([*fgit, "update-ref", "refs/remotes/upstream/main", fbase], check=True)
+    subprocess.run([*fgit, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/origin/main"], check=True)
+    with pytest.raises(ValueError, match="upstream/HEAD"):
+        vg.resolve_base_ref(fork_repo)
+    subprocess.run([*fgit, "symbolic-ref", "refs/remotes/origin/release", "refs/remotes/upstream/main"], check=True)
+    subprocess.run([*fgit, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/origin/release"], check=True)
+    with pytest.raises(ValueError, match="upstream/HEAD"):
+        vg.resolve_base_ref(fork_repo)
+    subprocess.run([*fgit, "symbolic-ref", "refs/remotes/upstream/alias", "refs/remotes/upstream/main"], check=True)
+    subprocess.run([*fgit, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/alias"], check=True)
+    with pytest.raises(ValueError, match="upstream/HEAD"):
+        vg.resolve_base_ref(fork_repo)
+    for sym in ("refs/remotes/upstream/HEAD", "refs/remotes/origin/release", "refs/remotes/upstream/alias"):
+        subprocess.run([*fgit, "symbolic-ref", "-d", sym], check=True)
+
+    assert vg.resolve_base_ref(fork_repo) == "upstream/main"
+    assert vg.main(["classify", "--cwd", str(fork_repo)]) == 0
+    cl = json.loads(capsys.readouterr().out)
+    assert cl["tier"] == "python" and "test-py" in cl["required_gates"]
+    assert tryout.main(["plan", "--cwd", str(fork_repo)]) == 0
+    pl = json.loads(capsys.readouterr().out)
+    assert pl["base"] == "upstream/main" and pl["tier"] == "python" and "test-py" in pl["required_gates"]
+    assert tryout.main(["run", "--cwd", str(fork_repo), "--host", "local", "--require", "--no-cache", "--out", str(tmp_path / "fork-out")]) == 0
+    run_res = json.loads(capsys.readouterr().out)
+    assert run_res["tier"] == "python" and run_res["revision_verified"] is True
+    assert set(fran.read_text().splitlines()) == {"lint", "test-py"}
+    # Explicit --base origin/main still honors the caller's explicit choice.
+    assert vg.resolve_base_ref(fork_repo, "origin/main") == "origin/main"
+
+    # Explicit blank/whitespace --base is rejected (never treated as omitted or enabling gates-only fallback).
+    for blank in ("", "   "):
+        with pytest.raises(ValueError, match="invalid git base ref"):
+            vg.resolve_base_ref(fork_repo, blank)
+        with pytest.raises(ValueError, match="invalid git base ref"):
+            vg.diff_files_git(fork_repo, base=blank)
+        with pytest.raises(ValueError, match="invalid git base ref"):
+            tryout.make_plan(fork_repo, base=blank, runnable=True)
+        with pytest.raises(ValueError, match="invalid git base ref"):
+            tryout.run_tryout(cwd=fork_repo, host="local", base=blank, gates_override=["lint"], out_dir=str(tmp_path / "blank-out"))
+        assert tryout.main(["plan", "--cwd", str(fork_repo), "--base", blank]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert tryout.main(["run", "--cwd", str(fork_repo), "--base", blank, "--gates", "lint"]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert vg.main(["classify", "--cwd", str(fork_repo), "--base", blank]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Case 2: Non-fork repo with origin/HEAD -> origin/master 1 Python commit behind and origin/main at HEAD.
+    head_repo, hgit, hbase, hhead, hran = _init_py_recording_repo(tmp_path, "origin-head-master")
+    # Dangling, cyclic, and direct non-symbolic origin/HEAD all fail closed instead of falling through to origin/main.
+    subprocess.run([*hgit, "update-ref", "refs/remotes/origin/main", hhead], check=True)
+    subprocess.run([*hgit, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"], check=True)
+    with pytest.raises(ValueError, match="origin/HEAD"):
+        vg.resolve_base_ref(head_repo)
+    assert tryout.main(["plan", "--cwd", str(head_repo)]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert vg.main(["classify", "--cwd", str(head_repo)]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    # Cyclic origin/HEAD -> origin/loop -> origin/HEAD and self-cycle fail closed.
+    subprocess.run([*hgit, "symbolic-ref", "refs/remotes/origin/loop", "refs/remotes/origin/HEAD"], check=True)
+    subprocess.run([*hgit, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/loop"], check=True)
+    with pytest.raises(ValueError, match="origin/HEAD"):
+        vg.resolve_base_ref(head_repo)
+    subprocess.run([*hgit, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/HEAD"], check=True)
+    with pytest.raises(ValueError, match="origin/HEAD"):
+        vg.resolve_base_ref(head_repo)
+    subprocess.run([*hgit, "symbolic-ref", "-d", "refs/remotes/origin/loop"], check=True)
+    subprocess.run([*hgit, "symbolic-ref", "-d", "refs/remotes/origin/HEAD"], check=True)
+    # Direct non-symbolic refs/remotes/origin/HEAD pointing to a commit, tree, blob, or missing object fails closed.
+    tree_oid = subprocess.check_output([*hgit, "rev-parse", "HEAD^{tree}"], text=True).strip()
+    blob_oid = subprocess.check_output([*hgit, "rev-parse", "HEAD:scripts/core.py"], text=True).strip()
+    for direct_oid in (hhead, tree_oid, blob_oid):
+        subprocess.run([*hgit, "update-ref", "--no-deref", "refs/remotes/origin/HEAD", direct_oid], check=True)
+        with pytest.raises(ValueError, match="origin/HEAD"):
+            vg.resolve_base_ref(head_repo)
+        subprocess.run([*hgit, "update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"], check=True)
+    bad_head = head_repo / ".git" / "refs" / "remotes" / "origin" / "HEAD"
+    bad_head.parent.mkdir(parents=True, exist_ok=True)
+    bad_head.write_text("a" * 40 + "\n")
+    with pytest.raises(ValueError, match="origin/HEAD"):
+        vg.resolve_base_ref(head_repo)
+    bad_head.unlink()
+    # A local tag named refs/remotes/origin/HEAD does NOT count as a configured remote HEAD.
+    subprocess.run([*hgit, "tag", "refs/remotes/origin/HEAD", hhead], check=True)
+    assert vg.resolve_base_ref(head_repo) == "origin/main"
+    subprocess.run([*hgit, "tag", "-d", "refs/remotes/origin/HEAD"], check=True)
+    subprocess.run([*hgit, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"], check=True)
+
+    # Once origin/master is fetched, origin/HEAD -> origin/master wins over origin/main at HEAD.
+    subprocess.run([*hgit, "update-ref", "refs/remotes/origin/master", hbase], check=True)
+    subprocess.run([*hgit, "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+    # Explicit --base origin/main fails closed when origin/main does not exist (even though origin/master does).
+    with pytest.raises(ValueError, match="origin/main"):
+        vg.resolve_base_ref(head_repo, "origin/main")
+    assert tryout.main(["plan", "--cwd", str(head_repo), "--base", "origin/main"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    # Adding origin/main at HEAD must not mask origin/HEAD -> origin/master when --base is omitted.
+    subprocess.run([*hgit, "update-ref", "refs/remotes/origin/main", hhead], check=True)
+    assert vg.resolve_base_ref(head_repo) == "origin/master"
+    assert vg.main(["classify", "--cwd", str(head_repo)]) == 0
+    cl2 = json.loads(capsys.readouterr().out)
+    assert cl2["tier"] == "python" and "test-py" in cl2["required_gates"]
+    assert tryout.main(["plan", "--cwd", str(head_repo)]) == 0
+    pl2 = json.loads(capsys.readouterr().out)
+    assert pl2["base"] == "origin/master" and pl2["tier"] == "python" and "test-py" in pl2["required_gates"]
+    assert tryout.main(["run", "--cwd", str(head_repo), "--host", "local", "--require", "--no-cache", "--out", str(tmp_path / "head-out")]) == 0
+    run_res2 = json.loads(capsys.readouterr().out)
+    assert run_res2["tier"] == "python" and run_res2["revision_verified"] is True
+    assert set(hran.read_text().splitlines()) == {"lint", "test-py"}
+    # Shadowing origin/master with a local tag at HEAD still disambiguates to refs/remotes/origin/master.
+    subprocess.run([*hgit, "tag", "origin/master", hhead], check=True)
+    assert vg.resolve_base_ref(head_repo) == "refs/remotes/origin/master"
+    assert vg.diff_files_git(head_repo) == ["scripts/core.py"]

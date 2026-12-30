@@ -5,9 +5,9 @@ short fuzz soaks, and graded verification dossiers on a Mac server (e.g. `mini`)
     tryout.py doctor [--host HOST] [--json]                     check host health, RAM, disk, WindowServer, and tools
     tryout.py status [--host HOST] [--json]                     check slot lock state, mirrors, and disk usage
     tryout.py gc [--host HOST] [--max-age-hours 24] [--json]    prune stale mirrors, artifacts, and dead locks
-    tryout.py plan [--cwd P] [--base origin/main] [--json]      classify diff, list required gates/tiers/scenarios
+    tryout.py plan [--cwd P] [--base REF] [--json]              classify diff, list required gates/tiers/scenarios
     tryout.py run [--cwd P] [--host HOST] [--tier auto|...]     run try-out gates, pull artifacts, optionally grade & record
-                  [--base origin/main] [--fuzz] [--screenshots] [--compare-base] [--grade] [--record project#iid]
+                  [--base REF] [--fuzz] [--screenshots] [--compare-base] [--grade] [--record project#iid]
 
 Stdlib only, Python 3.10+. Reuses SSH ControlMaster multiplexing and atomic slot locks so an 8 GB Mac mini
 queues concurrent PRs cleanly instead of thrashing memory or filling disk.
@@ -2155,16 +2155,18 @@ def select_remote_host(
 
 # ---- High-level plan & run orchestration ----
 
-def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", *, runnable: bool = False) -> dict[str, Any]:
+def make_plan(cwd: str | Path = ".", base: str | None = None, host: str = "", *, runnable: bool = False) -> dict[str, Any]:
     """What this diff needs. `runnable` leaves out the make targets the repo doesn't have: running one only fails, and the
     grade still asks for it (or for web_env.py's evidence). It asks make, so only for a checkout whose gates you run anyway."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     try:
         resolved_base = verify_grade.resolve_base_ref(root, base)
+        diff_base: str | None = resolved_base
     except ValueError:
-        resolved_base = base
-    files = verify_grade.diff_files_git(root, base=resolved_base)
+        resolved_base = base or ""
+        diff_base = base
+    files = verify_grade.diff_files_git(root, base=diff_base)
     info = verify_grade.classify_diff(files)
     info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, resolved_base)  # green gates can't miss a deleted test
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
@@ -2599,7 +2601,7 @@ def _resolve_infrastructure(bundle, pending, root, sha, cfg, reuse_ci, shots=Fal
 def run_tryout(
     cwd: str | Path = ".",
     host: str = "",
-    base: str = "origin/main",
+    base: str | None = None,
     tier_override: str = "auto",
     gates_override: list[str] | None = None,
     want_fuzz: bool = False,
@@ -2623,7 +2625,7 @@ def run_tryout(
     try:
         plan = make_plan(root, base=base, host=host, runnable=True)
     except (ValueError, RuntimeError):
-        if gates_override is None or base != verify_grade.DEFAULT_BASE or do_grade or record_target:
+        if gates_override is None or base is not None or do_grade or record_target:
             raise
         base_unavailable = True
         sc = lifestage.scenarios_for({"path": str(root)})
@@ -2633,12 +2635,12 @@ def run_tryout(
             "tests_only": False,
             "cwd": str(root),
             "sha": _git_head(root),
-            "base": base,
+            "base": "",
             "host": _resolve_host(host, cfg, any(g in MAC_ONLY_GATES for g in gates_override)),
             "files": [],
             "scenarios": (sc or {}).get("items") or [],
         }
-    eff_base = str(plan.get("base") or base)
+    eff_base = str(plan.get("base") or base or "")
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
@@ -3202,7 +3204,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_pl = sub.add_parser("plan")
     p_pl.add_argument("--cwd", default=".")
-    p_pl.add_argument("--base", default="origin/main")
+    p_pl.add_argument("--base", default=None)
     p_pl.add_argument("--host", default="")
     p_pl.add_argument("--json", action="store_true")
 
@@ -3213,7 +3215,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run")
     p_run.add_argument("--cwd", default=".")
     p_run.add_argument("--host", default="")
-    p_run.add_argument("--base", default="origin/main")
+    p_run.add_argument("--base", default=None)
     p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "ios", "swift", "macos", "full", "docs"))
     p_run.add_argument("--gates", default=None, help="Comma-separated gate names (overrides diff-inferred gates)")
     p_run.add_argument("--fuzz", action="store_true", help="Include short bughunt fuzz soak on macOS")

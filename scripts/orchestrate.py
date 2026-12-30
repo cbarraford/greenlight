@@ -1059,6 +1059,7 @@ def prebake_tryout(r):
     try:
         import local_gates  # noqa: PLC0415
         import tryout  # noqa: PLC0415
+        import verify_grade  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return _prebake_void(worker, "head_moved")
         if local_gates.dirty(path) is not False:
@@ -1067,17 +1068,15 @@ def prebake_tryout(r):
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
         if TICK_LOCK_FD is None and budget < 30:
             return None
-        target = mr.get("target_branch") or ""
+        target = str(mr.get("target_branch") or "").strip()
         if target:
-            target_cands = [*greenlight.ade_common.target_refs(path, target), target]
-            base = next(
-                (ref for ref in target_cands
-                 if ref and not ref.startswith("-")
-                 and (local_gates._git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip()),
-                None,
-            )
+            rem = greenlight.ade_common.base_remote_name(path)
+            base = verify_grade.resolve_remote_ref(path, greenlight.ade_common.target_ref(path, target), remote=rem)
         else:
-            base = local_gates.base_ref(path)
+            try:
+                base = verify_grade.resolve_base_ref(path)
+            except ValueError:
+                base = None
         if not base:
             return None
         plan = tryout.make_plan(path, base=base)

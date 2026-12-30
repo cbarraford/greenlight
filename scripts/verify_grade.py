@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Graded verification rubric, diff-driven tier classifier, PNG diff, and HTML dossier renderer.
 
-    verify_grade.py classify [--base origin/main] [--files F...] [--json]
+    verify_grade.py classify [--base REF] [--files F...] [--json]
     verify_grade.py grade <bundle.json> [--out report.json] [--json]
     verify_grade.py diff-png <base.png> <head.png> [--json]
 
@@ -308,36 +308,155 @@ def _git_ref_exists(root: str, ref: str) -> bool:
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
-def _default_base_candidates(root: str) -> list[str]:
-    """Remote-tracking default-branch candidates, preferring a fork's base remote before origin."""
+def _git_symbolic_full_name(root: str, ref: str) -> str:
+    if not ref or ref.startswith("-"):
+        return ""
+    p = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--symbolic-full-name", "--verify", "-q", ref],
+        capture_output=True, text=True, timeout=15,
+    )
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _git_exact_ref_oid(root: str, full_ref: str) -> str:
+    """Return the exact object id for a full refname (`refs/...`) via `show-ref --verify`, or '' if absent."""
+    if not full_ref.startswith("refs/"):
+        return ""
+    p = subprocess.run(
+        ["git", "-C", root, "show-ref", "--verify", full_ref],
+        capture_output=True, text=True, timeout=15,
+    )
+    return p.stdout.strip().split(" ", 1)[0] if p.returncode == 0 and p.stdout.strip() else ""
+
+
+def _git_exact_ref_present_or_bad(root: str, full_ref: str) -> bool:
+    """True unless `show-ref --verify -q` confirms clean absence (`rc == 1`).
+    Catches valid direct refs (commit/tree/blob) as well as corrupt/missing-object refs (`rc == 128`)."""
+    if not full_ref.startswith("refs/"):
+        return False
+    p = subprocess.run(
+        ["git", "-C", root, "show-ref", "--verify", "-q", full_ref],
+        capture_output=True, text=True, timeout=15,
+    )
+    return p.returncode != 1
+
+
+def _git_symbolic_ref_target(root: str, ref: str) -> tuple[bool, str]:
+    """Inspect a ref without recursing (`symbolic-ref --no-recurse -q`).
+    Returns `(is_symbolic_or_error, immediate_target)`: `(False, '')` only when `ref` is not a symbolic ref."""
+    if not ref or ref.startswith("-"):
+        return False, ""
+    p = subprocess.run(
+        ["git", "-C", root, "symbolic-ref", "--no-recurse", "-q", ref],
+        capture_output=True, text=True, timeout=15,
+    )
+    if p.returncode == 0:
+        return True, p.stdout.strip()
+    if p.returncode == 1:
+        return False, ""
+    return True, ""
+
+
+def _parse_remote_ref_scope(ref: str, remote: str | None) -> tuple[str, str] | None:
+    """Normalize a remote-tracking candidate into `(full_ref, remote_prefix)` under `refs/remotes/`, or None."""
+    cand = (ref or "").strip()
+    if not cand or cand.startswith("-"):
+        return None
+    if cand.startswith("refs/"):
+        if not cand.startswith("refs/remotes/"):
+            return None
+        full = cand
+    else:
+        full = f"refs/remotes/{cand}"
+    rel = full.removeprefix("refs/remotes/")
+    if remote:
+        rem_prefix = f"refs/remotes/{remote}/"
+        return (full, rem_prefix) if full.startswith(rem_prefix) else None
+    if "/" not in rel:
+        return None
+    return full, f"refs/remotes/{rel.split('/', 1)[0]}/"
+
+
+def resolve_remote_ref(cwd: str | Path, ref: str, *, remote: str | None = None) -> str | None:
+    """Resolve a remote-tracking ref candidate (`origin/main`, `origin/HEAD`, or `refs/remotes/...`)
+    strictly within its own remote under `refs/remotes/`. `<remote>/HEAD` must be a single-hop
+    symbolic ref to a non-symbolic branch under the same remote; non-HEAD refs must be direct
+    (non-symbolic) commits. Returns a short `remote/branch` name when unambiguous, or the full
+    `refs/remotes/...` name when a local branch/tag shadows the short name; None otherwise."""
+    root = str(cwd)
+    parsed = _parse_remote_ref_scope(ref, remote)
+    if parsed is None:
+        return None
+    full, rem_prefix = parsed
+    is_sym, imm_target = _git_symbolic_ref_target(root, full)
+    if full == f"{rem_prefix}HEAD":
+        if not is_sym or not imm_target or imm_target == full or not imm_target.startswith(rem_prefix):
+            return None
+        if _git_symbolic_ref_target(root, imm_target)[0]:
+            return None
+        target_full = imm_target
+    else:
+        if is_sym:
+            return None
+        target_full = full
+    oid = _git_exact_ref_oid(root, target_full)
+    if not oid or not _git_ref_exists(root, oid):
+        return None
+    short = target_full.removeprefix("refs/remotes/")
+    if _git_symbolic_full_name(root, short) == target_full:
+        return short
+    return target_full
+
+
+def _default_base_candidates(root: str) -> tuple[str, list[str]]:
+    """(authoritative_remote, remote-tracking default-branch candidates)."""
     try:
         import ade_common  # noqa: PLC0415
-        return list(ade_common.default_branch_refs(root))
-    except Exception:  # noqa: BLE001
-        return ["origin/HEAD", "origin/main", "origin/master"]
+    except ImportError:
+        return "origin", ["origin/HEAD", "origin/main", "origin/master"]
+    rem = ade_common.base_remote_name(root) or "origin"
+    cands = list(ade_common.default_branch_refs(root))
+    rem_prefix = f"{rem}/"
+    rem_cands = [c for c in cands if c.startswith(rem_prefix)]
+    return (rem, rem_cands) if rem_cands else (rem, cands)
 
 
-def resolve_base_ref(cwd: str | Path = ".", base: str = DEFAULT_BASE) -> str:
+def resolve_base_ref(cwd: str | Path = ".", base: str | None = None) -> str:
     """Resolve `base` to a commit-ish present in `cwd`.
 
-    Only the default base (`""` or `"origin/main"`) falls back to the repo's remote default branch
-    (`origin/HEAD`, `origin/master`, or a fork's base remote); an explicit non-default ref that isn't
-    fetched fails closed with ValueError so missing refs never silently downgrade a diff to empty/docs.
+    When `base` is `None` (omitted), resolve the repo's configured remote default branch (fork base
+    remote via `gh-resolved = base`, `<remote>/HEAD`, `<remote>/main`, `<remote>/master`) strictly
+    within its remote under `refs/remotes/`, failing closed if `<remote>/HEAD` is present but
+    dangling, cyclic, direct, or cross-remote. When `base` is explicitly supplied (including blank
+    strings), resolve only that ref and fail closed with ValueError if invalid or unresolvable.
     """
     root = str(cwd)
-    req = (base or "").strip()
-    if req.startswith("-"):
-        raise ValueError(f"invalid git base ref: {base!r}")
-    if req and _git_ref_exists(root, req):
-        return req
-    if not req or req == DEFAULT_BASE:
-        for cand in _default_base_candidates(root):
-            if cand != req and _git_ref_exists(root, cand):
-                return cand
-    raise ValueError(f"cannot resolve git base ref {base!r} in {root} (fetch it or pass --base)")
+    if base is not None:
+        req = base.strip()
+        if not req or req.startswith("-"):
+            raise ValueError(f"invalid git base ref: {base!r}")
+        if _git_ref_exists(root, req):
+            return req
+        raise ValueError(f"cannot resolve git base ref {base!r} in {root} (fetch it or pass --base)")
+    rem, cands = _default_base_candidates(root)
+    head_full = f"refs/remotes/{rem}/HEAD"
+    head_sym, head_target = _git_symbolic_ref_target(root, head_full)
+    if head_sym or _git_exact_ref_present_or_bad(root, head_full):
+        resolved = resolve_remote_ref(root, head_full, remote=rem)
+        if resolved:
+            return resolved
+        detail = f" -> {head_target!r}" if head_target else ""
+        raise ValueError(f"configured remote default {rem}/HEAD{detail} cannot be resolved in {root} (fetch it or pass --base)")
+    for cand in cands:
+        if cand == f"{rem}/HEAD":
+            continue
+        resolved = resolve_remote_ref(root, cand, remote=rem)
+        if resolved:
+            return resolved
+    raise ValueError(f"cannot resolve default git base ref in {root} (fetch the remote default branch or pass --base)")
 
 
-def diff_files_git(cwd: str | Path = ".", base: str = DEFAULT_BASE) -> list[str]:
+def diff_files_git(cwd: str | Path = ".", base: str | None = None) -> list[str]:
     """List changed files relative to `base` plus uncommitted worktree changes.
     Fails closed (raises ValueError/RuntimeError) if `base` cannot be resolved or git fails."""
     root = str(cwd)
@@ -360,6 +479,8 @@ def diff_files_git(cwd: str | Path = ".", base: str = DEFAULT_BASE) -> list[str]
 def deletes_files(cwd: str | Path, base: str) -> bool:
     """Whether the branch's commits, or those plus uncommitted changes, delete, move or retype a file of `base`. Git's word, not the disk's: a leftover
     copy or a case-only rename on a Mac still looks present there. True when git can't say."""
+    if not (base or "").strip():
+        return True
     argv = ["git", "-C", str(cwd), "diff", "--merge-base", "--name-only", "--no-renames", "--diff-filter=DT", base]
     for head in (["HEAD"], []):
         try:
@@ -968,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_cl = sub.add_parser("classify")
-    p_cl.add_argument("--base", default="origin/main")
+    p_cl.add_argument("--base", default=None)
     p_cl.add_argument("--cwd", default=".")
     p_cl.add_argument("--files", nargs="*")
     p_cl.add_argument("--json", action="store_true")
