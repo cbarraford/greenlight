@@ -517,7 +517,7 @@ def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):
     assert fast_calls == ["/srv/w/x"]
 
 
-def test_parse_procargs2_preserves_spaced_executable():
+def test_parse_procargs2_and_fmt_etime():
     import struct
 
     sup = "/opt/Application Support/x/claude"
@@ -533,11 +533,22 @@ def test_parse_procargs2_preserves_spaced_executable():
     # argc > 4096 clamps rather than discarding exec_path and argv
     huge = struct.pack("=i", 5000) + sup.encode() + b"\x00" + sup.encode() + b"\x00--flag"
     assert external._parse_procargs2(huge) == (sup, [sup, "--flag"])
-    assert external._fmt_etime(3661) == "01:01:01"
-    assert external._fmt_etime(90061) == "1-01:01:01"
+    assert external._parse_procargs2(struct.pack("=i", 3) + b"/bin/x\x00\x00x\x00") == ("/bin/x", ["x"])
+    # _fmt_etime round-trips with etime_secs
+    assert external._fmt_etime(-5) == "00:00:00"
+    assert external._fmt_etime(3723) == "01:02:03" and external.etime_secs(external._fmt_etime(3723)) == 3723
+    assert external._fmt_etime(172805) == "2-00:00:05" and external.etime_secs(external._fmt_etime(172805)) == 172805
 
 
-def _make_fake_mac_env(monkeypatch, proc_specs, cwd_specs=None, argmax=65536, fail_all_pidinfo=False, truncate_pids=False):
+def _make_fake_mac_env(
+    monkeypatch,
+    proc_specs,
+    cwd_specs=None,
+    argmax=65536,
+    fail_all_pidinfo=False,
+    truncate_pids=False,
+    retry_list=False,
+):
     import ctypes
     import errno
     import struct
@@ -586,6 +597,7 @@ def _make_fake_mac_env(monkeypatch, proc_specs, cwd_specs=None, argmax=65536, fa
 
     class FakeLib:
         def __init__(self):
+            self._list_calls = 0
             self.proc_listallpids = _Fn(self._proc_listallpids)
             self.proc_pidinfo = _Fn(self._proc_pidinfo)
             self.sysctl = _Fn(self._sysctl)
@@ -593,8 +605,10 @@ def _make_fake_mac_env(monkeypatch, proc_specs, cwd_specs=None, argmax=65536, fa
         def _proc_listallpids(self, arr, nbytes):
             if arr is None:
                 return len(pids)
-            if truncate_pids:
-                return nbytes // ctypes.sizeof(ctypes.c_int)
+            self._list_calls += 1
+            cap = nbytes // ctypes.sizeof(ctypes.c_int)
+            if truncate_pids or (retry_list and self._list_calls == 1):
+                return cap
             for idx, pid in enumerate(pids):
                 arr[idx] = pid
             return len(pids)
@@ -660,40 +674,42 @@ def test_mac_native_proc_snapshot_app_filtering_and_fallbacks(monkeypatch):
     import errno
 
     me_pid, uid = os.getpid(), os.getuid()
+    p = me_pid + 10000
+    p_app, p_cli, p_zomb, p_suid, p_other, p_exec, p_gone, p_eperm = (p + i for i in range(1, 9))
     specs = {
         me_pid: {"ppid": 1, "uid": uid, "exec": "/usr/bin/python3", "argv": ["python3", "dash.py"], "tdev": 42},
-        101: {"ppid": 1, "uid": uid, "exec": "/Applications/Claude.app/Contents/MacOS/Claude", "argv": ["Claude"], "name": "Claude"},
-        102: {"ppid": 1, "uid": uid, "exec": "/usr/local/bin/claude", "argv": ["/usr/local/bin/claude", "--resume"], "sysctl_err": errno.ENOMEM},
-        103: {"ppid": 1, "uid": uid, "name": "Claude", "status": external._SZOMB},
-        104: {"ppid": 1, "uid": uid, "ruid": uid + 1, "name": "Codex"},
-        105: {"ppid": 1, "uid": uid + 1, "name": "Claude"},
-        106: {"ppid": 1, "uid": uid, "exec": "/opt/bin/codex", "argv": []},
-        107: {"ppid": 1, "uid": uid, "sysctl_err": errno.ESRCH},
+        p_app: {"ppid": 1, "uid": uid, "exec": "/Applications/Claude.app/Contents/MacOS/Claude", "argv": ["Claude"], "name": "Claude"},
+        p_cli: {"ppid": 1, "uid": uid, "exec": "/usr/local/bin/claude", "argv": ["/usr/local/bin/claude", "--resume"], "sysctl_err": errno.ENOMEM},
+        p_zomb: {"ppid": 1, "uid": uid, "name": "Claude", "status": external._SZOMB},
+        p_suid: {"ppid": 1, "uid": uid, "ruid": uid + 1, "name": "Codex"},
+        p_other: {"ppid": 1, "uid": uid + 1, "name": "Claude"},
+        p_exec: {"ppid": 1, "uid": uid, "exec": "/opt/bin/codex", "argv": []},
+        p_gone: {"ppid": 1, "uid": uid, "sysctl_err": errno.ESRCH},
     }
-    _make_fake_mac_env(monkeypatch, specs)
-    monkeypatch.setattr(external, "_alive", lambda p: p != 107)
+    _make_fake_mac_env(monkeypatch, specs, retry_list=True)
+    monkeypatch.setattr(external, "_alive", lambda pid: pid != p_gone)
     res = external._read_mac_native()
     assert res is not None
     procs, kids, pairs = res
     assert me_pid in procs and procs[me_pid]["tty"] == "/dev/ttys001"
     # Desktop Claude.app with overridden argv[0]="Claude" keeps exec_path so APP_RE filters it out
-    assert external.agent_of(procs[101]["argv"]) is None
+    assert external.agent_of(procs[p_app]["argv"]) is None
     # ENOMEM retried with 1 MiB buffer and succeeded
-    assert external.agent_of(procs[102]["argv"]) == "claude"
+    assert external.agent_of(procs[p_cli]["argv"]) == "claude"
     # Zombie & setuid & other-user processes are parenthesized and never false-match agent_of
-    assert procs[103]["argv"] == ["(Claude)"] and external.agent_of(procs[103]["argv"]) is None
-    assert procs[104]["argv"] == ["(Codex)"] and external.agent_of(procs[104]["argv"]) is None
-    assert procs[105]["other"] is True and procs[105]["argv"] == ["(Claude)"]
+    assert procs[p_zomb]["argv"] == ["(Claude)"] and external.agent_of(procs[p_zomb]["argv"]) is None
+    assert procs[p_suid]["argv"] == ["(Codex)"] and external.agent_of(procs[p_suid]["argv"]) is None
+    assert procs[p_other]["other"] is True and procs[p_other]["argv"] == ["(Claude)"]
     # argc == 0 still falls back to exec_path
-    assert procs[106]["argv"] == ["/opt/bin/codex"] and external.agent_of(procs[106]["argv"]) == "codex"
+    assert procs[p_exec]["argv"] == ["/opt/bin/codex"] and external.agent_of(procs[p_exec]["argv"]) == "codex"
     # Vanished PID skipped
-    assert 107 not in procs
-    assert (102, 1) in pairs and any(p == 102 for p, _, _ in kids[1])
+    assert p_gone not in procs
+    assert (p_cli, 1) in pairs and any(pid == p_cli for pid, _, _ in kids[1])
 
     # EPERM on a live own-UID process must NOT silently degrade to pbi_name: returns None to fall back to ps
     specs_eperm = {
         me_pid: {"ppid": 1, "uid": uid, "exec": "/usr/bin/python3", "argv": ["python3"]},
-        201: {"ppid": 1, "uid": uid, "name": "node", "sysctl_err": errno.EPERM},
+        p_eperm: {"ppid": 1, "uid": uid, "name": "node", "sysctl_err": errno.EPERM},
     }
     _make_fake_mac_env(monkeypatch, specs_eperm)
     monkeypatch.setattr(external, "_alive", lambda _p: True)
