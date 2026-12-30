@@ -749,3 +749,69 @@ def test_cleanup_edge_cases_503_on_404_malformed_prefetch_fresh_paths_and_prefet
     # 5. Repo._glab_host_flags emits --hostname gitlab.com when GITLAB_HOST points elsewhere
     monkeypatch.setenv("GITLAB_HOST", "git.corp.local")
     assert repo._glab_host_flags() == ["--hostname", "gitlab.com"]
+
+
+def test_gitlab_seed_and_live_recheck_with_distinct_upstream(gl_home, monkeypatch):
+    """GitLab `_seed_from_mr_cache` prefers `branch` over `lookup` when `branch != lookup`, stops when `branch`
+    has a merged MR (instead of seeding the parent's open MR), falls back to `lookup` when `branch` has none,
+    and `_lookup_mrs(..., allow_seed=False)` bypasses prefetched `_gl_found_branches` for both lookups."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: cleanup.ME)
+    repo = cleanup.Repo.__new__(cleanup.Repo)
+    repo.path, repo.error, repo.host, repo.project, repo.base, repo.default = (
+        "/r", None, "gitlab.com", "acme/widgets", "origin/main", "main"
+    )
+    repo._forge = "gitlab"
+    now = time.time()
+
+    def _entry(iid, branch, state):
+        return {
+            "at": now - 5,
+            "mr": {
+                "iid": iid, "state": state, "sha": f"h{iid}", "source_branch": branch,
+                "web_url": f"https://gitlab.com/acme/widgets/-/merge_requests/{iid}",
+                "source_project_id": 1, "target_project_id": 1,
+                "target_branch": "main", "author": {"username": cleanup.ME},
+                "_approved_by": [], "_can_approve": True,
+            },
+        }
+
+    # 1. Both own (`child-open`) and upstream (`parent-open`) open -> seeds own MR !91
+    # 2. Own (`child-merged`) merged while upstream (`parent-open`) open -> returns None (does not seed parent)
+    # 3. Only upstream (`parent-open`) open (`child-none` has no cached MR) -> seeds upstream MR !90
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "gitlab:acme/widgets#90": _entry(90, "parent-open", "opened"),
+            "gitlab:acme/widgets#91": _entry(91, "child-open", "opened"),
+            "gitlab:acme/widgets#92": _entry(92, "child-merged", "merged"),
+        },
+        "branches": {},
+    }))
+    cleanup.clear_caches()
+    seeded_both = cleanup._seed_from_mr_cache(repo, "/w/c1", "child-open", "parent-open", [], "h91", now)
+    assert seeded_both and seeded_both[0]["iid"] == 91
+    assert cleanup._seed_from_mr_cache(repo, "/w/c2", "child-merged", "parent-open", [], "h92", now) is None
+    seeded_up = cleanup._seed_from_mr_cache(repo, "/w/c3", "child-none", "parent-open", [], "h90", now)
+    assert seeded_up and seeded_up[0]["iid"] == 90
+
+    # 4. `_lookup_mrs(..., allow_seed=False)` ignores stale prefetched `_gl_found_branches` for both `branch` and `lookup`
+    repo._gl_found_branches = {
+        "local-br": [],
+        "up-br": [{"iid": 95, "state": "opened", "sha": "h95", "source_branch": "up-br",
+                   "target_branch": "main", "author": {"username": cleanup.ME}}],
+    }
+    live_queries: list[str] = []
+
+    def fake_glab(endpoint):
+        live_queries.append(endpoint)
+        if "source_branch=up-br" in endpoint:
+            return [{"iid": 95, "state": "merged", "sha": "h95", "source_branch": "up-br",
+                     "target_branch": "main", "author": {"username": cleanup.ME}}]
+        return []
+
+    monkeypatch.setattr(repo, "_glab", fake_glab)
+    monkeypatch.setattr(cleanup, "is_ancestor", lambda p, a, b: False)
+    mrs = cleanup._lookup_mrs(repo, "/w/nonexistent-live", "local-br", "up-br", [], "h95", allow_seed=False)
+    assert [m["state"] for m in mrs] == ["merged"]
+    assert any("source_branch=local-br" in q for q in live_queries)
+    assert any("source_branch=up-br" in q for q in live_queries)
