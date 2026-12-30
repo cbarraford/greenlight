@@ -19,7 +19,10 @@ from typing import Any
 
 from . import config_store, paths
 from . import forge_limit
+from . import glab_http
 from .telemetry_gen import ERROR_CLASSES
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 TRANSIENT_RE = re.compile(
     r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
@@ -291,20 +294,27 @@ def run_with_retries(
         span_d.pop("rc", None)
         span_d.pop("msg_class", None)
         span_d.pop("http_status", None)
+        span_d.pop("via", None)
         try:
             with acquire_slot(tool, wait=slot_wait):
                 _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
-                argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
-                p = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    cwd=cwd,
-                    pass_fds=tuple(pass_fds or ()),
-                )
+                p = None
+                if tool == "glab" and cwd is None and not pass_fds and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                    p = glab_http.try_request(cmd, timeout=timeout, resolve_argv=resolve_argv)
+                if p is not None:
+                    span_d["via"] = "http"
+                else:
+                    argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
+                    p = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout,
+                        cwd=cwd,
+                        pass_fds=tuple(pass_fds or ()),
+                    )
         except SlotBusy as e:
             busy += 1
             span_d["slot_busy"] = busy
