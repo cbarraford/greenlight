@@ -300,6 +300,8 @@ def test_diff_paths_unit_edge_cases():
     assert diff_paths.parse_diff_git_paths('diff --git a/x "b/y" extra"') == (None, None)
     assert diff_paths.parse_diff_git_paths("diff --git a/only_left") == (None, None)
     # Malformed quoted headers fail closed across parse_diff_path, unquote_git_path, and parse_diff_git_paths.
+    assert diff_paths.unquote_git_path('"b/foo\\"') == '"b/foo\\"'
+    assert diff_paths.unquote_git_path('"b/foo" extra"') == '"b/foo" extra"'
     assert diff_paths.parse_diff_path('+++ "b/foo\\"', "b/") is None
     assert diff_paths.parse_diff_path('+++ "b/foo" extra"', "b/") is None
     assert diff_paths.parse_diff_path('+++ "b/foo\\"') is None
@@ -309,6 +311,7 @@ def test_diff_paths_unit_edge_cases():
     assert diff_paths.parse_diff_git_paths('diff --git "a/x" "b/unterminated') == (None, None)
     assert diff_paths.parse_diff_git_paths('diff --git "a/x" ') == (None, None)
     assert diff_paths.parse_diff_git_paths("diff --git a/dir b/file.py b/dir b/file.py") == ("dir b/file.py", "dir b/file.py")
+    assert audit.published_lines('diff --git a/gone b/gone\n--- a/gone\n+++ "/dev/null"\n') == []
     with pytest.raises(ValueError, match="ambiguous diff destination path"):
         audit.published_lines('diff --git "a/x" "b/y" extra"\n')
     with pytest.raises(ValueError, match="ambiguous diff destination path"):
