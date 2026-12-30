@@ -672,10 +672,9 @@ def _cli_tree(a: list[str]) -> None:
 
         info_fn = _resolve("tree_info", tmod.tree_info)
         sess_fn = _resolve("tree_session", tmod.tree_session)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_info = pool.submit(contextvars.copy_context().run, info_fn, arg)
+        with ThreadPoolExecutor(max_workers=1) as pool:
             f_sess = pool.submit(contextvars.copy_context().run, sess_fn, arg)
-            return {**f_info.result(), **f_sess.result()}
+            return {**info_fn(arg), **f_sess.result()}
 
     dispatch: dict[str, Any] = {
         "info": info,

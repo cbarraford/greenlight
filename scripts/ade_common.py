@@ -290,41 +290,66 @@ def fork_origin(path):
     return ohost, oproj, bname, bproj
 
 
+_HEX_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_GIT_DIR_ENV = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY")
+
+
 def _first_line(p: Path) -> str:
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
-    return lines[0].strip() if lines else ""
+    with p.open(encoding="utf-8", errors="replace") as fh:
+        return fh.readline(4096).strip()
 
 
 def _resolve_git_path(base: Path, raw: str) -> Path:
     return Path(os.path.realpath(raw if os.path.isabs(raw) else (base / raw)))
 
 
+def _valid_git_head(p: Path) -> bool:
+    if not p.is_file():
+        return False
+    line = _first_line(p)
+    if line.startswith("ref:"):
+        return bool(line[4:].strip())
+    return bool(_HEX_OID_RE.fullmatch(line))
+
+
+def _valid_git_common(common: Path) -> bool:
+    return (
+        common.is_dir()
+        and (common / "objects").is_dir()
+        and ((common / "refs").is_dir() or (common / "reftable").is_dir())
+    )
+
+
+def _resolve_git_file(root: Path, gp: Path) -> tuple[Path, Path] | None:
+    first = _first_line(gp)
+    raw_gd = first[7:].strip() if first.startswith("gitdir:") else ""
+    if not raw_gd:
+        return None
+    gd = _resolve_git_path(root, raw_gd)
+    if not _valid_git_head(gd / "HEAD"):
+        return None
+    cd_file = gd / "commondir"
+    if cd_file.is_file():
+        raw_cd = _first_line(cd_file)
+        common = _resolve_git_path(gd, raw_cd) if raw_cd else None
+    else:
+        common = gd
+    return (gd, common) if common and _valid_git_common(common) else None
+
+
 def git_dirs(path: str) -> tuple[Path, Path] | None:
     """Resolve (git_dir, common_dir) directly from ``path/.git`` without spawning git, else None to fall back."""
-    if not path or os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR"):
+    if not path or any(os.environ.get(v) for v in _GIT_DIR_ENV):
         return None
     try:
         root = Path(path)
         gp = root / ".git"
-        if gp.is_dir() and (gp / "HEAD").is_file():
+        if gp.is_dir():
             real = Path(os.path.realpath(gp))
-            return real, real
-        if not gp.is_file():
-            return None
-        first = _first_line(gp)
-        raw_gd = first[7:].strip() if first.startswith("gitdir:") else ""
-        if not raw_gd:
-            return None
-        gd = _resolve_git_path(root, raw_gd)
-        if not (gd / "HEAD").is_file():
-            return None
-        cd_file = gd / "commondir"
-        if cd_file.is_file():
-            raw_cd = _first_line(cd_file)
-            common = _resolve_git_path(gd, raw_cd) if raw_cd else None
-        else:
-            common = gd
-        return (gd, common) if common and common.is_dir() else None
+            return (real, real) if _valid_git_head(real / "HEAD") and _valid_git_common(real) else None
+        if gp.is_file():
+            return _resolve_git_file(root, gp)
+        return None
     except OSError:
         return None
 

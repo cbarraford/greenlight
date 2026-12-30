@@ -526,6 +526,227 @@ def test_parse_procargs2_preserves_spaced_executable():
     assert exec_path == sup and argv == [sup, "--resume"]
     assert external.agent_of(argv) == "claude"
     assert external._parse_procargs2(b"") == ("", [])
+    # Missing NUL after exec_path
+    assert external._parse_procargs2(struct.pack("=i", 1) + b"/bin/sh") == ("", [])
+    # argc == 0 still preserves exec_path
+    assert external._parse_procargs2(struct.pack("=i", 0) + sup.encode() + b"\x00") == (sup, [])
+    # argc > 4096 clamps rather than discarding exec_path and argv
+    huge = struct.pack("=i", 5000) + sup.encode() + b"\x00" + sup.encode() + b"\x00--flag"
+    assert external._parse_procargs2(huge) == (sup, [sup, "--flag"])
+    assert external._fmt_etime(3661) == "01:01:01"
+    assert external._fmt_etime(90061) == "1-01:01:01"
+
+
+def _make_fake_mac_env(monkeypatch, proc_specs, cwd_specs=None, argmax=65536, fail_all_pidinfo=False, truncate_pids=False):
+    import ctypes
+    import errno
+    import struct
+    from _gl import proc as gl_proc
+
+    class FakeBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("pbi_flags", ctypes.c_uint32),
+            ("pbi_status", ctypes.c_uint32),
+            ("pbi_xstatus", ctypes.c_uint32),
+            ("pbi_pid", ctypes.c_uint32),
+            ("pbi_ppid", ctypes.c_uint32),
+            ("pbi_uid", ctypes.c_uint32),
+            ("pbi_gid", ctypes.c_uint32),
+            ("pbi_ruid", ctypes.c_uint32),
+            ("pbi_rgid", ctypes.c_uint32),
+            ("pbi_svuid", ctypes.c_uint32),
+            ("pbi_svgid", ctypes.c_uint32),
+            ("rfu_1", ctypes.c_uint32),
+            ("pbi_comm", ctypes.c_char * 16),
+            ("pbi_name", ctypes.c_char * 32),
+            ("pbi_nfiles", ctypes.c_uint32),
+            ("pbi_pgid", ctypes.c_uint32),
+            ("pbi_pjobc", ctypes.c_uint32),
+            ("e_tdev", ctypes.c_uint32),
+            ("e_tpgid", ctypes.c_uint32),
+            ("pbi_nice", ctypes.c_int32),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+            ("pbi_start_tvusec", ctypes.c_uint64),
+        ]
+
+    cwd_specs = cwd_specs or {}
+    pids = list(proc_specs)
+
+    def _pack_args(exec_path, argv):
+        return struct.pack("=i", len(argv)) + exec_path.encode() + b"\x00\x00" + b"".join(a.encode() + b"\x00" for a in argv)
+
+    class _Fn:
+        def __init__(self, fn):
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *a, **kw):
+            return self._fn(*a, **kw)
+
+    class FakeLib:
+        def __init__(self):
+            self.proc_listallpids = _Fn(self._proc_listallpids)
+            self.proc_pidinfo = _Fn(self._proc_pidinfo)
+            self.sysctl = _Fn(self._sysctl)
+
+        def _proc_listallpids(self, arr, nbytes):
+            if arr is None:
+                return len(pids)
+            if truncate_pids:
+                return nbytes // ctypes.sizeof(ctypes.c_int)
+            for idx, pid in enumerate(pids):
+                arr[idx] = pid
+            return len(pids)
+
+        def _proc_pidinfo(self, pid, flavor, arg, buf_ptr, size):
+            if flavor == external._PROC_PIDVNODEPATHINFO:
+                if pid not in cwd_specs:
+                    return 0
+                raw_path = cwd_specs[pid]
+                ctypes.memset(buf_ptr, 0, size)
+                if raw_path:
+                    ctypes.memmove(ctypes.addressof(buf_ptr) + external._VNODE_CWD_OFF, raw_path, len(raw_path))
+                return external._VNODE_PATH_SIZE
+            if fail_all_pidinfo or pid not in proc_specs:
+                return 0
+            spec = proc_specs[pid]
+            info = buf_ptr._obj
+            info.pbi_pid = pid
+            info.pbi_ppid = spec["ppid"]
+            info.pbi_uid = spec["uid"]
+            info.pbi_ruid = spec.get("ruid", spec["uid"])
+            info.pbi_svuid = spec.get("svuid", spec["uid"])
+            info.pbi_status = spec.get("status", 2)
+            info.pbi_comm = spec.get("name", "proc").encode()[:15]
+            info.pbi_name = spec.get("name", "proc").encode()[:31]
+            info.e_tdev = spec.get("tdev", external._NODEV)
+            info.pbi_start_tvsec = spec.get("start", 1000)
+            return size
+
+        def _sysctl(self, mib, namelen, oldp, oldlenp, newp, newlen):
+            if namelen == 2 and mib[1] == external._KERN_ARGMAX:
+                oldp._obj.value = argmax
+                return 0
+            pid = mib[2]
+            spec = proc_specs.get(pid)
+            if not spec:
+                ctypes.set_errno(errno.ESRCH)
+                return -1
+            if spec.get("sysctl_err"):
+                if spec["sysctl_err"] == errno.ENOMEM and oldlenp._obj.value >= external._MAX_ARG_BUF:
+                    pass  # succeeds on retry with larger buffer
+                else:
+                    ctypes.set_errno(spec["sysctl_err"])
+                    return -1
+            payload = spec.get("raw")
+            if payload is None:
+                payload = _pack_args(spec.get("exec", "/bin/sh"), spec.get("argv", ["/bin/sh"]))
+            ctypes.memmove(oldp, payload, len(payload))
+            oldlenp._obj.value = len(payload)
+            return 0
+
+    fake_lib = FakeLib()
+    monkeypatch.setattr(external.sys, "platform", "darwin")
+    monkeypatch.setattr(external, "_MAC_NATIVE", None)
+    monkeypatch.setattr(gl_proc, "_init_darwin_proc", lambda: (fake_lib, FakeBsdInfo))
+    monkeypatch.setattr(external.ctypes, "CDLL", lambda *_a, **_kw: fake_lib)
+    monkeypatch.setattr(external, "_tty_names", lambda: {42: "/dev/ttys001"})
+    return fake_lib
+
+
+def test_mac_native_proc_snapshot_app_filtering_and_fallbacks(monkeypatch):
+    """_read_mac_native preserves .app bundle paths, retries ENOMEM, skips ESRCH, and falls back to ps on failure."""
+    import errno
+
+    me_pid, uid = os.getpid(), os.getuid()
+    specs = {
+        me_pid: {"ppid": 1, "uid": uid, "exec": "/usr/bin/python3", "argv": ["python3", "dash.py"], "tdev": 42},
+        101: {"ppid": 1, "uid": uid, "exec": "/Applications/Claude.app/Contents/MacOS/Claude", "argv": ["Claude"], "name": "Claude"},
+        102: {"ppid": 1, "uid": uid, "exec": "/usr/local/bin/claude", "argv": ["/usr/local/bin/claude", "--resume"], "sysctl_err": errno.ENOMEM},
+        103: {"ppid": 1, "uid": uid, "name": "Claude", "status": external._SZOMB},
+        104: {"ppid": 1, "uid": uid, "ruid": uid + 1, "name": "Codex"},
+        105: {"ppid": 1, "uid": uid + 1, "name": "Claude"},
+        106: {"ppid": 1, "uid": uid, "exec": "/opt/bin/codex", "argv": []},
+        107: {"ppid": 1, "uid": uid, "sysctl_err": errno.ESRCH},
+    }
+    _make_fake_mac_env(monkeypatch, specs)
+    monkeypatch.setattr(external, "_alive", lambda p: p != 107)
+    res = external._read_mac_native()
+    assert res is not None
+    procs, kids, pairs = res
+    assert me_pid in procs and procs[me_pid]["tty"] == "/dev/ttys001"
+    # Desktop Claude.app with overridden argv[0]="Claude" keeps exec_path so APP_RE filters it out
+    assert external.agent_of(procs[101]["argv"]) is None
+    # ENOMEM retried with 1 MiB buffer and succeeded
+    assert external.agent_of(procs[102]["argv"]) == "claude"
+    # Zombie & setuid & other-user processes are parenthesized and never false-match agent_of
+    assert procs[103]["argv"] == ["(Claude)"] and external.agent_of(procs[103]["argv"]) is None
+    assert procs[104]["argv"] == ["(Codex)"] and external.agent_of(procs[104]["argv"]) is None
+    assert procs[105]["other"] is True and procs[105]["argv"] == ["(Claude)"]
+    # argc == 0 still falls back to exec_path
+    assert procs[106]["argv"] == ["/opt/bin/codex"] and external.agent_of(procs[106]["argv"]) == "codex"
+    # Vanished PID skipped
+    assert 107 not in procs
+    assert (102, 1) in pairs and any(p == 102 for p, _, _ in kids[1])
+
+    # EPERM on a live own-UID process must NOT silently degrade to pbi_name: returns None to fall back to ps
+    specs_eperm = {
+        me_pid: {"ppid": 1, "uid": uid, "exec": "/usr/bin/python3", "argv": ["python3"]},
+        201: {"ppid": 1, "uid": uid, "name": "node", "sysctl_err": errno.EPERM},
+    }
+    _make_fake_mac_env(monkeypatch, specs_eperm)
+    monkeypatch.setattr(external, "_alive", lambda _p: True)
+    assert external._read_mac_native() is None
+
+    # All proc_pidinfo failing -> returns None (not empty snapshot), so strict agents() fails closed when ps also fails
+    _make_fake_mac_env(monkeypatch, specs_eperm, fail_all_pidinfo=True)
+    assert external._read_mac_native() is None
+    external.clear_ps_cache()
+    monkeypatch.setattr(external.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(external, "_ps", lambda _f: (_ for _ in ()).throw(OSError("ps failed")))
+    saved_cache = dict(external._CACHE)
+    try:
+        with pytest.raises(external.Unknown):
+            external.agents(fresh=True, strict=True)
+    finally:
+        external._CACHE.update(saved_cache)
+        external.clear_ps_cache()
+
+    # Truncated proc_listallpids retry -> returns [] and falls back to ps
+    _make_fake_mac_env(monkeypatch, specs_eperm, truncate_pids=True)
+    assert external._read_mac_native() is None
+
+
+def test_cwds_mac_native_empty_path_and_partial_lsof_fallback(monkeypatch):
+    """_cwds_mac_native ignores empty/non-absolute vip_path so _cwds_mac falls back to lsof for live missing PIDs."""
+    me_pid, uid = os.getpid(), os.getuid()
+    specs = {me_pid: {"ppid": 1, "uid": uid}}
+    cwds = {
+        10: b"/srv/work/a\x00",
+        11: b"\x00",           # empty vip_path (e.g. vnode evicted) -> must NOT count as valid
+        12: b"relative/path\x00",  # non-absolute -> must NOT count as valid
+        # 13: missing from native (alive -> falls back to lsof)
+        # 14: missing from native (dead -> skipped)
+    }
+    _make_fake_mac_env(monkeypatch, specs, cwd_specs=cwds)
+    monkeypatch.setattr(external, "_alive", lambda pid: pid != 14)
+    lsof_calls: list[list[int]] = []
+
+    def fake_lsof(missing):
+        lsof_calls.append(list(missing))
+        return {11: "/srv/work/b", 12: "/srv/work/c", 13: "/srv/work/d"}
+
+    monkeypatch.setattr(external, "_cwds_mac_lsof", fake_lsof)
+    got = external._cwds_mac([10, 11, 12, 13, 14])
+    assert got == {10: "/srv/work/a", 11: "/srv/work/b", 12: "/srv/work/c", 13: "/srv/work/d"}
+    assert lsof_calls == [[11, 12, 13]]
+
+    # If lsof also omits an empty-vip_path live agent, scan() fails closed instead of silently dropping it
+    monkeypatch.setattr(external.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(external, "_cwds_mac_lsof", lambda _m: {})
+    with pytest.raises(OSError, match="no cwd for 1 live agent"):
+        external.scan(procs={11: {"ppid": 1, "argv": ["claude"], "start": 1}}, roots={})
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc + sysctl")

@@ -742,43 +742,91 @@ def tree(path: str, every: bool = False) -> Any:
 
 
 _HEX_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_REF_FALLBACK = object()
+_PackedCache = list[tuple[tuple[int, int, int] | None, dict[str, str]]]
 
 
-def _read_packed_refs(common_dir: Path) -> dict[str, str]:
-    packed: dict[str, str] = {}
+def _read_packed_refs(common_dir: Path) -> tuple[tuple[int, int, int] | None, dict[str, str]] | None:
     pf = common_dir / "packed-refs"
     try:
-        if not pf.is_file():
-            return packed
-        for line in pf.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line and line[0] not in "#^":
-                oid, sep, name = line.partition(" ")
-                if sep and name:
-                    packed[name] = oid
+        with pf.open(encoding="utf-8", errors="replace") as fh:
+            st = os.fstat(fh.fileno())
+            text = fh.read()
+    except FileNotFoundError:
+        return None, {}
     except OSError:
-        return {}
-    return packed
+        return None
+    packed: dict[str, str] = {}
+    for line in text.splitlines():
+        if line and line[0] not in "#^":
+            oid, sep, name = line.partition(" ")
+            if sep and name:
+                packed[name] = oid
+    return (st.st_mtime_ns, st.st_size, st.st_ino), packed
 
 
-def _resolve_git_ref(git_dir: Path, common_dir: Path, ref: str, packed: dict[str, str]) -> str | None:
+def _is_safe_ref_name(cur: str) -> bool:
+    if cur == "HEAD":
+        return True
+    if not cur.startswith("refs/") or "\x00" in cur or "\\" in cur or os.path.isabs(cur):
+        return False
+    return all(part and part not in (".", "..") for part in cur.split("/"))
+
+
+def _read_loose_ref(git_dir: Path, common_dir: Path, cur: str) -> str | None | object:
+    if not _is_safe_ref_name(cur):
+        return _REF_FALLBACK
+    base = git_dir if cur == "HEAD" else common_dir
+    target = git_dir / "HEAD" if cur == "HEAD" else common_dir / cur
+    try:
+        if target.is_symlink():
+            return _REF_FALLBACK
+        if not Path(os.path.realpath(target)).is_relative_to(Path(os.path.realpath(base))):
+            return _REF_FALLBACK
+        if not target.is_file():
+            return None
+        with target.open(encoding="utf-8", errors="replace") as fh:
+            return fh.read(512).strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REF_FALLBACK
+
+
+def _lookup_packed_ref(common_dir: Path, cur: str, cache: _PackedCache) -> str | None | object:
+    pf = common_dir / "packed-refs"
+    try:
+        st = pf.stat()
+        stamp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        return _REF_FALLBACK
+    if not cache or cache[0][0] != stamp:
+        loaded = _read_packed_refs(common_dir)
+        if loaded is None:
+            return _REF_FALLBACK
+        cache[:] = [loaded]
+    return cache[0][1].get(cur)
+
+
+def _resolve_git_ref(git_dir: Path, common_dir: Path, ref: str, packed_cache: _PackedCache) -> str | None | object:
     cur = ref
     for _ in range(8):
-        target = git_dir / "HEAD" if cur == "HEAD" else common_dir / cur
-        val: str | None = None
-        try:
-            if target.is_file():
-                val = target.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            return None
+        val = _read_loose_ref(git_dir, common_dir, cur)
+        if val is _REF_FALLBACK:
+            return _REF_FALLBACK
         if val is None:
-            val = packed.get(cur)
-        if not val:
+            val = _lookup_packed_ref(common_dir, cur, packed_cache)
+            if val is _REF_FALLBACK:
+                return _REF_FALLBACK
+        if not isinstance(val, str) or not val:
             return None
         if val.startswith("ref:"):
             cur = val[4:].strip()
             continue
-        return val if _HEX_OID_RE.fullmatch(val) else None
-    return None
+        return val if _HEX_OID_RE.fullmatch(val) else _REF_FALLBACK
+    return _REF_FALLBACK
 
 
 def _branch_base_fast(path: str, candidates: tuple[str, ...], git_fn: Any) -> tuple[str, str] | None:
@@ -788,13 +836,15 @@ def _branch_base_fast(path: str, candidates: tuple[str, ...], git_fn: Any) -> tu
     if dirs is None or (dirs[1] / "reftable").exists():
         return None
     git_dir, common_dir = dirs
-    packed = _read_packed_refs(common_dir)
-    head_oid = _resolve_git_ref(git_dir, common_dir, "HEAD", packed)
-    if not head_oid:
+    packed_cache: _PackedCache = []
+    head_oid = _resolve_git_ref(git_dir, common_dir, "HEAD", packed_cache)
+    if head_oid is _REF_FALLBACK or not isinstance(head_oid, str):
         return None
     for ref in candidates:
-        oid = _resolve_git_ref(git_dir, common_dir, f"refs/remotes/{ref}", packed)
-        if not oid:
+        oid = _resolve_git_ref(git_dir, common_dir, f"refs/remotes/{ref}", packed_cache)
+        if oid is _REF_FALLBACK:
+            return None
+        if not isinstance(oid, str):
             continue
         if oid == head_oid:
             return head_oid, ref
@@ -1625,8 +1675,6 @@ def ports(path: str) -> list[tuple[int, str]]:
     if not roots:
         return []
     pids = under(external.ps_pairs(), roots)
-    if not pids:
-        return []
     ordered = sorted(pids)
     found: set[tuple[int, str]] = set()
     for i in range(0, len(ordered), 256):

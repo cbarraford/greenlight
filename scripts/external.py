@@ -15,6 +15,7 @@ agents inside one server process whose cwd isn't the worktree (the Codex desktop
 import contextlib
 import contextvars
 import ctypes
+import errno
 import functools
 import json
 import os
@@ -207,7 +208,10 @@ _PROC_PIDVNODEPATHINFO = 9
 _VNODE_PATH_SIZE = 2352
 _VNODE_CWD_OFF = 152
 _MAXPATHLEN = 1024
+_MAX_ARG_BUF = 1048576
 _NODEV = 0xFFFFFFFF
+_SZOMB = 5
+_NATIVE_FAIL = object()
 _MAC_NATIVE: tuple | None = None
 _MAC_NATIVE_LOCK = threading.Lock()
 
@@ -223,9 +227,12 @@ def _init_mac_native():
             return _MAC_NATIVE
         from _gl.proc import _PROC_PIDTBSDINFO, _init_darwin_proc  # noqa: PLC0415
 
-        lib, bsd_cls = _init_darwin_proc()
+        _, bsd_cls = _init_darwin_proc()
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.proc_listallpids.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
         lib.sysctl.argtypes = [
             ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
@@ -236,7 +243,7 @@ def _init_mac_native():
         mib = (ctypes.c_int * 2)(_CTL_KERN, _KERN_ARGMAX)
         buf_size = 262144
         if lib.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(sz), None, 0) == 0 and argmax.value > 0:
-            buf_size = max(65536, min(int(argmax.value), 1048576))
+            buf_size = max(65536, min(int(argmax.value), _MAX_ARG_BUF))
         _MAC_NATIVE = (lib, bsd_cls, _PROC_PIDTBSDINFO, buf_size)
         return _MAC_NATIVE
 
@@ -245,17 +252,17 @@ def _parse_procargs2(raw: bytes) -> tuple[str, list[str]]:
     if len(raw) < 4:
         return "", []
     argc = struct.unpack_from("=i", raw, 0)[0]
-    if argc <= 0 or argc > 4096:
-        return "", []
     end_exec = raw.find(b"\x00", 4)
     if end_exec < 0:
         return "", []
     exec_path = raw[4:end_exec].decode("utf-8", errors="replace")
+    if argc <= 0:
+        return exec_path, []
     i, n = end_exec, len(raw)
     while i < n and raw[i] == 0:
         i += 1
     argv: list[str] = []
-    for _ in range(argc):
+    for _ in range(min(argc, 4096)):
         if i >= n:
             break
         j = raw.find(b"\x00", i)
@@ -288,7 +295,45 @@ def _mac_all_pids(lib) -> list[int]:
         if got < cap:
             return [arr[i] for i in range(got) if arr[i] > 0]
         cap *= 2
-    return [arr[i] for i in range(got) if arr[i] > 0]
+    return []
+
+
+def _sysctl_procargs2(lib, mib, argbuf, buf_size: int, pid: int) -> tuple[bytes | None, int]:
+    mib[2] = pid
+    asz = ctypes.c_size_t(buf_size)
+    ctypes.set_errno(0)
+    if lib.sysctl(mib, 3, argbuf, ctypes.byref(asz), None, 0) == 0 and asz.value >= 4:
+        return memoryview(argbuf)[:asz.value].tobytes(), 0
+    err = ctypes.get_errno()
+    if err == errno.ENOMEM and buf_size < _MAX_ARG_BUF:
+        big = ctypes.create_string_buffer(_MAX_ARG_BUF)
+        asz = ctypes.c_size_t(_MAX_ARG_BUF)
+        ctypes.set_errno(0)
+        if lib.sysctl(mib, 3, big, ctypes.byref(asz), None, 0) == 0 and asz.value >= 4:
+            return memoryview(big)[:asz.value].tobytes(), 0
+        err = ctypes.get_errno()
+    return None, err
+
+
+def _mac_proc_argv(lib, mib, argbuf, buf_size: int, pid: int, info, me: int) -> tuple[list[str], str] | None | object:
+    uid = int(info.pbi_uid)
+    name = (info.pbi_name or info.pbi_comm).decode("utf-8", errors="replace")
+    if uid != me:
+        return ([f"({name})"] if name else []), name
+    if int(info.pbi_status) == _SZOMB or int(info.pbi_ruid) != uid or int(info.pbi_svuid) != uid:
+        tag = f"({name})" if name else ""
+        return ([tag] if tag else []), tag
+    raw, err = _sysctl_procargs2(lib, mib, argbuf, buf_size, pid)
+    if raw is None:
+        return None if (err == errno.ESRCH or not _alive(pid)) else _NATIVE_FAIL
+    exec_path, argv = _parse_procargs2(raw)
+    if not argv:
+        if not exec_path:
+            return _NATIVE_FAIL
+        argv = [exec_path]
+    elif exec_path and APP_RE.search(exec_path) and not APP_RE.search(argv[0]):
+        argv = [exec_path, *argv[1:]]
+    return argv, " ".join(argv)
 
 
 def _read_mac_native():
@@ -313,24 +358,21 @@ def _read_mac_native():
         for pid in all_pids:
             if lib.proc_pidinfo(pid, bsd_flavor, 0, ctypes.byref(info), sz) != sz:
                 continue
+            res = _mac_proc_argv(lib, mib, argbuf, buf_size, pid, info, me)
+            if res is _NATIVE_FAIL:
+                return None
+            if not isinstance(res, tuple):
+                continue
+            argv, raw_args = res
             ppid, uid = int(info.pbi_ppid), int(info.pbi_uid)
             start = int(info.pbi_start_tvsec) or None
             tdev = int(info.e_tdev)
-            argv: list[str] = []
-            raw_args = ""
-            if uid == me:
-                mib[2] = pid
-                asz = ctypes.c_size_t(buf_size)
-                if lib.sysctl(mib, 3, argbuf, ctypes.byref(asz), None, 0) == 0 and asz.value >= 4:
-                    exec_path, argv = _parse_procargs2(ctypes.string_at(argbuf, asz.value))
-                    raw_args = " ".join(argv) if argv else exec_path
-            if not argv:
-                name = (info.pbi_name or info.pbi_comm).decode("utf-8", errors="replace")
-                argv, raw_args = ([name] if name else []), name
             procs[pid] = {"ppid": ppid, "argv": argv, "start": start, "other": uid != me,
                           "tty": None if tdev == _NODEV else ttys.get(tdev)}
             kids.setdefault(ppid, []).append((pid, _fmt_etime(now - start if start else 0), raw_args))
             pairs.append((pid, ppid))
+        if os.getpid() not in procs:
+            return None
         return procs, kids, pairs
     except (OSError, AttributeError, ValueError, TypeError):
         return None
@@ -439,9 +481,11 @@ def _cwds_mac_native(pids):
         out: dict[int, str] = {}
         for pid in pids:
             if lib.proc_pidinfo(int(pid), _PROC_PIDVNODEPATHINFO, 0, buf, _VNODE_PATH_SIZE) == _VNODE_PATH_SIZE:
-                raw = ctypes.string_at(ctypes.addressof(buf) + _VNODE_CWD_OFF, _MAXPATHLEN)
+                raw = memoryview(buf)[_VNODE_CWD_OFF : _VNODE_CWD_OFF + _MAXPATHLEN].tobytes()
                 nul = raw.find(b"\x00")
-                out[int(pid)] = raw[:nul if nul >= 0 else _MAXPATHLEN].decode("utf-8", errors="replace")
+                path = raw[: nul if nul >= 0 else _MAXPATHLEN].decode("utf-8", errors="replace")
+                if path.startswith("/"):
+                    out[int(pid)] = path
         return out
     except (OSError, AttributeError, ValueError, TypeError):
         return None
