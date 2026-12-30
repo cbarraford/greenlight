@@ -3803,6 +3803,10 @@ function hostCard(e, hostName){
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
   if (!e.hover) (c.querySelector("button:not([disabled])") || c).focus();
 }
+const canonicalJSON = v => v && typeof v === "object"
+  ? (Array.isArray(v) ? "[" + v.map(canonicalJSON).join(",") + "]"
+    : "{" + Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => JSON.stringify(k) + ":" + canonicalJSON(v[k])).join(",") + "}")
+  : JSON.stringify(v);
 function applyHostMetrics(raw, redraw = true){
   if (!raw || typeof raw !== "object") return false;
   let changed = false;
@@ -3811,12 +3815,9 @@ function applyHostMetrics(raw, redraw = true){
     if (existing?.stale && hostHasReadings(existing) && hostHasReadings(v) && !v.stale) {
       const oldTs = Number(existing.ts), newTs = Number(v.ts);
       if (newTs < oldTs) return;
-      if (newTs === oldTs) {
-        const samePayload = JSON.stringify({...existing, stale: undefined}) === JSON.stringify({...v, stale: undefined});
-        if (!redraw || samePayload) return;
-      }
+      if (newTs === oldTs && canonicalJSON({...existing, stale: undefined}) === canonicalJSON({...v, stale: undefined})) return;
     }
-    const next = JSON.stringify(v), prev = existing ? JSON.stringify(existing) : "";
+    const next = canonicalJSON(v), prev = existing ? canonicalJSON(existing) : "";
     if (next !== prev) { hostMetrics[k] = v; changed = true }
   };
   if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) setOne(HOST, raw);

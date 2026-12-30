@@ -6428,13 +6428,13 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.click('#card .hm-why button');
   assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
 
-  // Same-timestamp identical rebroadcast and strictly older snapshot must NOT wipe local stale flag or regress readings
+  // Same-timestamp identical rebroadcast (even with reordered top-level & nested keys) and strictly older snapshot must NOT wipe local stale flag or regress readings
   await p.evaluate(() => term.setHostMetrics({
     idlebox: {
-      level: "ok", reasons: [], ts: 1000,
-      cpu: {pct: 25.0, load1: 1.0, cores: 4, level: "ok"},
-      mem: {used_gb: 8.0, total_gb: 16.0, pct: 50.0, level: "ok"},
-      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+      ts: 1000, reasons: [], level: "ok",
+      disk: {level: "ok", pct: 52.0, total_gb: 250.0, free_gb: 120.0},
+      mem: {pct: 50.0, level: "ok", total_gb: 16.0, used_gb: 8.0},
+      cpu: {level: "ok", cores: 4, load1: 1.0, pct: 25.0},
     },
   }));
   assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && !el.textContent.includes("Healthy")), true);
@@ -6448,13 +6448,16 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   }));
   assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && el.textContent.includes("8.0 / 16.0 GB")), true);
 
-  // Same-timestamp live setHostMetrics with changed readings (fast retry recovery) clears Stale back to Healthy
-  await p.evaluate(() => term.setHostMetrics({
-    idlebox: {
-      level: "ok", reasons: [], ts: 1000,
-      cpu: {pct: 30.0, load1: 1.2, cores: 4, level: "ok"},
-      mem: {used_gb: 6.0, total_gb: 16.0, pct: 37.5, level: "ok"},
-      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+  // Same-timestamp recovery with changed readings arriving via term.workspaces (hidden-window flush, redraw=false) clears Stale back to Healthy
+  await p.evaluate(() => term.workspaces({
+    ...window.__T,
+    hostMetrics: {
+      idlebox: {
+        level: "ok", reasons: [], ts: 1000,
+        cpu: {pct: 30.0, load1: 1.2, cores: 4, level: "ok"},
+        mem: {used_gb: 6.0, total_gb: 16.0, pct: 37.5, level: "ok"},
+        disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+      },
     },
   }));
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Healthy") && document.querySelector("#card")?.textContent?.includes("6.0 / 16.0 GB"));
@@ -6524,9 +6527,12 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
 
-  // Closing the window's final tab while a host #card is open hides #card and clears cardHost
-  await p.evaluate(() => { for (const t of [...tabs]) closeTab(t); });
-  assert.equal(await p.evaluate(() => document.querySelector("#card")?.hidden === true && cardHost === null), true);
+  // Closing the window's final tab via real keyboard shortcut (⌥⌘W) while a host #card is open hides #card, clears cardHost, and posts hide
+  await p.evaluate(() => { window.__posts.length = 0; });
+  for (let i = 0; i < 6 && await p.evaluate(() => tabs.length > 0); i++) {
+    await p.keyboard.press("Meta+Alt+w");
+  }
+  assert.equal(await p.evaluate(() => tabs.length === 0 && document.querySelector("#card")?.hidden === true && cardHost === null && window.__posts.some(m => m.cmd === "hide")), true);
 
   // Verify light and dark themes both compute distinct status colors (no broken token references)
   for (const mode of ["dark", "light"]) {
