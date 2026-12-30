@@ -4,6 +4,13 @@ import Foundation
 
 // MARK: Settings: repo lifecycles, instructions, memory
 
+/// Matches `scripts/gl_core/lifecycle.py`'s `flag_on`: bare (`""`) or any value other than false/no/off/0.
+func lifecycleFlagOn(_ value: String?) -> Bool {
+    guard let value else { return false }
+    let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return norm != "false" && norm != "no" && norm != "off" && norm != "0"
+}
+
 /// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
 struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "", own = false }  // own: yours, even while its key reads like a built-in's
 
@@ -60,6 +67,7 @@ final class RulesStore: ObservableObject {
     @Published var stages = [Stage]()
     @Published var openStages = Set<String>()  // expanded built-in stages in Settings
     @Published var options = [String: String]()
+    var loadedOptions = [String: String]()  // last served options from lifecycle-get/set, used to preserve explicit `=false` opt-outs on toggle-off
     @Published var rules = ""
     @Published var checklist = ""  // the lifecycle's ## Checklist: diff-triggered reliability checks every agent brief carries
     @Published var intro = ""
@@ -423,7 +431,7 @@ final class RulesStore: ObservableObject {
     }
     /// Nothing of the last repo's stays on the page, where a save or a switch would write it to the next one.
     private func clearRepo() {
-        stages = []; options = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
+        stages = []; options = [:]; loadedOptions = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
         autoKinds = []; autoOn = [:]; autoRepo = ""
         cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""; cfgRepo = ""
         lifecycleLoading = ""; autoLoading = ""; cfgLoading = ""
@@ -615,7 +623,7 @@ final class RulesStore: ObservableObject {
                 self.executor.run(DashCommand.task("host-set", r), on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
-            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedOptions = opts; self.loadedDoc["options"] = nil }  // yours now
             if let src = j["source"] as? String, self.repo == r { self.source = src }
             self.applyHostInfo(j, for: r, clearOnChange: true)
         }
@@ -695,6 +703,7 @@ final class RulesStore: ObservableObject {
             var newOpts = served
             if !applyHost { newOpts["host"] = keptHostOpt }
             options = newOpts
+            loadedOptions = served
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
@@ -752,6 +761,69 @@ final class RulesStore: ObservableObject {
     func lifecycleDoc() -> [String: Any] {
         ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
          "options": options, "rules": rules, "checklist": checklist, "intro": intro]
+    }
+    /// Reads a boolean lifecycle option using `scripts/gl_core/lifecycle.py`'s `flag_on` semantics.
+    func flagOption(_ key: String) -> Bool {
+        lifecycleFlagOn(options[key])
+    }
+    /// Toggles a boolean lifecycle option without deleting an explicit `=false`/`=no`/`=off`/`=0` opt-out
+    /// or losing the loaded spelling on a round-trip back to the loaded state.
+    func setFlagOption(_ key: String, _ on: Bool) {
+        if on {
+            if lifecycleFlagOn(options[key]) { return }
+            if let orig = loadedOptions[key], lifecycleFlagOn(orig) {
+                options[key] = orig
+            } else {
+                options[key] = ""
+            }
+            return
+        }
+        if let cur = options[key], !lifecycleFlagOn(cur) { return }
+        if let orig = loadedOptions[key], !lifecycleFlagOn(orig) {
+            options[key] = orig
+        } else {
+            options[key] = nil
+        }
+    }
+    /// Reads a lowercased, trimmed choice lifecycle option (e.g. `merge_method`).
+    func choiceOption(_ key: String) -> String {
+        (options[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    /// Sets a choice lifecycle option without dirtying `lifecycleEdited` on a no-op or round-trip back to the loaded value.
+    func setChoiceOption(_ key: String, _ value: String) {
+        let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm != choiceOption(key) else { return }
+        let loadedNorm = (loadedOptions[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if norm == loadedNorm {
+            options[key] = loadedOptions[key]
+            return
+        }
+        if norm.isEmpty { options[key] = nil } else { options[key] = norm }
+    }
+    private static func humanApprovalValue(in opts: [String: String]) -> String {
+        if let v = opts["human_approval"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           v == "true" || v == "false" {
+            return v
+        }
+        return lifecycleFlagOn(opts["no_human_approval"]) ? "false" : ""
+    }
+    /// Reads the `human_approval` picker value (`"true"`, `"false"`, or `""` for global default),
+    /// matching `scripts/gl_core/lifecycle.py`'s `repo_human_approval`.
+    func humanApprovalOption() -> String {
+        Self.humanApprovalValue(in: options)
+    }
+    /// Sets `human_approval` (`"true"`, `"false"`, or `""` for default) and clears legacy `no_human_approval` on change,
+    /// restoring the loaded approval keys when returning to the loaded selection.
+    func setHumanApprovalOption(_ value: String) {
+        let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm != humanApprovalOption() else { return }
+        if norm == Self.humanApprovalValue(in: loadedOptions) {
+            options["human_approval"] = loadedOptions["human_approval"]
+            options["no_human_approval"] = loadedOptions["no_human_approval"]
+            return
+        }
+        options["no_human_approval"] = nil
+        if norm.isEmpty { options["human_approval"] = nil } else { options["human_approval"] = norm }
     }
     func reset() {
         let r = repo
