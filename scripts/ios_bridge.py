@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
+import trust  # noqa: E402
 import tryout  # noqa: E402
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}\Z")
@@ -90,12 +91,31 @@ def _remote_shell_path(path_expr: str) -> str:
 def remote_code_dir(ws_path: str | Path = ".", script: str = "ios.py") -> str:
     if env_code := os.environ.get("GREENLIGHT_IOS_MAC_CODE", "").strip():
         return env_code
-    cfg = ios.load_ios_config(ws_path)
     if script == "macos_app.py":
         import macos_app
 
         cfg = macos_app.load_macos_config(ws_path)
+    else:
+        cfg = ios.load_ios_config(ws_path)
     return str(cfg.get("mac_code") or DEFAULT_REMOTE_CODE).strip()
+
+
+def _approved_bridge_config(ws_path: Path) -> dict[str, dict[str, str]]:
+    """Extract allowlisted build/run keys from the originating checkout's approved main repo config."""
+    trust_root = trust.section_trust_root(ws_path, ios._git_main_checkout(ws_path))
+    if trust_root is None:
+        return {}
+    snap, ok = trust.trusted(trust_root)
+    if not (snap and ok):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for sec in ("ios", "macos"):
+        raw = snap["config"].get(sec)
+        if isinstance(raw, dict):
+            clean = {k: v.strip() for k, v in raw.items() if k in ios._BRIDGE_SAFE_KEYS and isinstance(v, str) and v.strip()}
+            if clean:
+                out[sec] = clean
+    return out
 
 
 def mirror_path_expr(ws_path: str | Path) -> str:
@@ -266,7 +286,13 @@ def status(mac_host: str, ws_path: str | Path = ".", script: str = "ios.py") -> 
     }
 
 
-def _build_remote_cmd(code_sh: str, script: str, ios_args: list[str], cwd_sh: str) -> str:
+def _build_remote_cmd(
+    code_sh: str,
+    script: str,
+    ios_args: list[str],
+    cwd_sh: str,
+    bridge_cfg: dict[str, dict[str, str]] | None = None,
+) -> str:
     sub = ios_args[0] if ios_args else ""
     quoted = [shlex.quote(str(a)) for a in ios_args]
     if sub in _NO_CWD_CMDS:
@@ -278,6 +304,8 @@ def _build_remote_cmd(code_sh: str, script: str, ios_args: list[str], cwd_sh: st
         body = f"{' '.join(quoted)} --cwd {cwd_sh}"
     # The remote Mac runs it there: its own config's mac_host must not send it on again.
     pin = "GREENLIGHT_MACOS_HOST=local " if script == "macos_app.py" else ""
+    if bridge_cfg is not None:
+        pin += f"GREENLIGHT_BRIDGE_REPO_CONFIG={shlex.quote(json.dumps(bridge_cfg, separators=(',', ':')))} "
     return f"{REMOTE_PATH_EXPORT}{pin}python3 {code_sh}/scripts/{script} {body} --json"
 
 
@@ -314,7 +342,7 @@ def run_remote(
         remote_cwd = mirror_path_expr(root)
     code_sh = _remote_shell_path(remote_code_dir(root, script=script))
     cwd_sh = shlex.quote(remote_cwd) if remote_cwd.startswith("/") else _remote_shell_path(remote_cwd)
-    cmd = _build_remote_cmd(code_sh, script, ios_args, cwd_sh)
+    cmd = _build_remote_cmd(code_sh, script, ios_args, cwd_sh, bridge_cfg=_approved_bridge_config(root))
     with diag.span("ios_bridge", op="exec"):
         p = _ssh_run(host, cmd, timeout=secs)
     raw = p.stdout.decode(errors="replace").strip()

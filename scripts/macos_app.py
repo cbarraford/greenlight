@@ -110,7 +110,12 @@ def load_macos_config(ws_path: str | Path, *, warn_untrusted: bool = False) -> d
     (never a linked worktree's branch), your config.json (only what you set), your per-repo override, then
     GREENLIGHT_MACOS_HOST / _IOS_HOST."""
     root = Path(ws_path).resolve()
-    merged = trust.repo_section("macos", root, ios._git_main_checkout(root), also=("ios",), warn_untrusted=warn_untrusted)
+    bridged = ios._is_bridged_mirror(root)
+    merged = trust.repo_section(
+        "macos", root, ios._git_main_checkout(root), also=("ios",),
+        warn_untrusted=warn_untrusted and not bridged,
+        fallback_repo=ios._bridge_repo_config(root) if bridged else None,
+    )
     if env_host := (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip():
         merged["mac_host"] = env_host
     return merged
@@ -120,8 +125,7 @@ def is_macos_project(ws_path: str | Path) -> bool:
     root = Path(ws_path)
     if not root.is_dir():
         return False
-    main = ios._git_main_checkout(root)
-    cfg = ios._read_greenlight_json(main if (main and main.resolve() != root.resolve()) else root)
+    cfg = ios._read_greenlight_json(root)
     if isinstance(cfg.get("macos"), dict):
         return True
     yml = root / "project.yml"
@@ -275,7 +279,11 @@ def _desktop_host_setting(ws_path: str | Path, *, warn_untrusted: bool = False) 
     if env := (os.environ.get("GREENLIGHT_MACOS_HOST") or "").strip():
         return env
     root = Path(ws_path).resolve()
-    return str(trust.repo_section("macos", root, ios._git_main_checkout(root), warn_untrusted=warn_untrusted).get("mac_host") or "").strip()
+    bridged = ios._is_bridged_mirror(root)
+    return str(trust.repo_section(
+        "macos", root, ios._git_main_checkout(root),
+        warn_untrusted=warn_untrusted and not bridged,
+    ).get("mac_host") or "").strip()
 
 
 def resolve_mac_host(ws_path: str | Path, mac_host: str = "", *, warn_untrusted: bool = False) -> str:

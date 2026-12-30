@@ -868,8 +868,7 @@ def set_override(stem: str, key: str, value: Any = None, *, reset: bool = False,
 # ---- layering: what applies
 
 def section(name: str, root: str | Path, main: str | Path | None = None, project: str | None = None,
-            *, also: tuple[str, ...] = (), repo: dict[str, Any] | None = None,
-            trusted: bool = False) -> dict[str, Any]:
+            *, also: tuple[str, ...] = (), repo: dict[str, Any] | None = None) -> dict[str, Any]:
     """One object section (web, ios, macos) as it applies to the checkout at root, lowest first: the repo's
     (main checkout only, and only when approved by trust.py for TRUST_GATED sections), your config.json's section
     (only what you set), your override's. Each layer's section updates the one below key by key; all layers of each
@@ -877,13 +876,13 @@ def section(name: str, root: str | Path, main: str | Path | None = None, project
     keys). Env comes last, in callers.
 
     Pass `repo=snap["config"]` from `trust.trusted(main)` so the already-hashed bytes apply without re-reading disk.
-    For TRUST_GATED sections, omitting both `repo` and `trusted=True` fails closed (omits the repo layer).
+    For TRUST_GATED sections, omitting `repo` fails closed (omits the repo layer).
     """
     names = (*also, name)
     repo_layer: dict[str, Any] = {}
     if repo is not None:
         repo_layer = repo
-    elif trusted or not any(n in TRUST_GATED for n in names):
+    elif not any(n in TRUST_GATED for n in names):
         repo_layer = read_repo(main or root) or {}
     layers: list[dict[str, Any]] = [repo_layer, global_config(), override_for(main or root, project)]
     out: dict[str, Any] = {}

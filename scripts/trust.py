@@ -352,7 +352,7 @@ def _has_git_marker(path: Path) -> bool:
 
 def section_trust_root(root: str | Path, main: str | Path | None = None) -> Path | None:
     """The checkout whose trust.py approval governs `root`'s gated config sections, or None to fail closed."""
-    if main is not None:
+    if main is not None and str(main).strip():
         return Path(main).resolve()
     root_p = Path(root).resolve()
     if not root_p.is_dir():
@@ -371,6 +371,7 @@ def repo_section(
     *,
     also: tuple[str, ...] = (),
     warn_untrusted: bool = False,
+    fallback_repo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One trust-gated object section (web, ios, macos) for `root`: approved main-checkout repo config (never a
     linked worktree's branch), then ~/.greenlight/config.json, then your per-repo override."""
@@ -378,9 +379,9 @@ def repo_section(
     trust_root = section_trust_root(root_p, main)
     snap, ok = trusted(trust_root) if trust_root is not None else (None, False)
     names = (*also, name)
-    if warn_untrusted and snap and not ok and any(n in snap["config"] for n in names):
+    if warn_untrusted and not fallback_repo and snap and not ok and any(n in snap["config"] for n in names):
         warn(snap, name)
-    repo_cfg = snap["config"] if (snap and ok) else {}
+    repo_cfg = snap["config"] if (snap and ok) else (fallback_repo or {})
     return repo_config.section(name, root_p, trust_root, project, also=also, repo=repo_cfg)
 
 
@@ -417,6 +418,12 @@ def _resolve(ref, allow_stored=False):
             import ade_basement
             main = ade_basement.resolve_saved(ref)
             main = main and str(Path(main).resolve())
+    if not main:
+        p = Path(ref).expanduser()
+        if p.is_dir():
+            rp = p.resolve()
+            if not _has_git_marker(rp) and (snapshot(rp)["sha"] or str(rp) in load()):
+                return str(rp)
     if not main and allow_stored:
         stored = load()
         for cand in (str(ref), str(Path(ref).expanduser().resolve())):
