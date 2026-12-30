@@ -8731,6 +8731,7 @@ addEventListener("focusin", e => {
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
+const ringKeyNow = () => navKey(document.activeElement) || (document.activeElement === document.body && ringKeyLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
 const clampScroll = (m, end) => Math.max(0, Math.min(m.scrollTop, end));
@@ -9175,7 +9176,7 @@ function openPage(name, target = {}){
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), backKey: ringKeyNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;
@@ -9196,7 +9197,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ if (!ui.page) return; const back = ui.page.back, name = ui.page.name, top = ui.page.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: restore scroll and put the ring back
+function closePage(){ if (!ui.page) return; const back = ui.page.back, backKey = ui.page.backKey, name = ui.page.name, top = ui.page.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back, true, backKey) }  // Esc from a page opened off the ring: restore scroll and put the ring back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -10620,6 +10621,7 @@ function pickProjects(list, only, here = true){
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
+const navKey = el => el && el.closest && el.closest("#main") && el.closest(NAV)?._key || null;
 const navEl = (name, key) => {
   if (key) {
     const all = [...document.querySelectorAll(`#main :is(${NAV})`)];

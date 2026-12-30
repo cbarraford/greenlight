@@ -13479,6 +13479,42 @@ test("List view: closePage restores prior scrollTop within 2px and focuses click
     assert.equal(moved.focused, scrolled.name, "focus returns to the moved row");
     assert.equal(moved.inView, true, "moved row must be scrolled into view on closePage instead of staying focused off-screen");
 
+    // Same-name workspaces across repos/hosts: closing the lower twin must restore its scrollTop and focus, not jump to the upper twin.
+    const dupPucks = Array.from({length: 44}, (_, i) => {
+      const isUpper = i === 1, isLower = i === 34;
+      const name = isUpper || isLower ? "dup-ws" : `ws-${i}`;
+      return {
+        ...puck(name, `Goal for ${name} ${i}`, "idle"),
+        path: isUpper ? "/repo-a/dup-ws" : isLower ? "/repo-b/dup-ws" : `/w/ws-${i}`,
+        state: i < 4 ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 25, scanned: 25, pucks: dupPucks});
+    const dupBefore = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      row.scrollIntoView({block: "center"});
+      return {scrollTop: m.scrollTop, rowTop: row.getBoundingClientRect().top};
+    });
+    assert.ok(dupBefore.scrollTop > 500, `lower duplicate twin must be scrolled deep in List (got ${dupBefore.scrollTop})`);
+    await p.click('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+    assert.equal(await p.evaluate(() => pagePuck()?.path), "/repo-b/dup-ws", "clicking lower twin opens lower twin's page");
+    await p.keyboard.press("Escape");
+    const dupAfter = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      return {
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focusedPath: document.activeElement?.dataset?.path || null,
+      };
+    });
+    assert.ok(Math.abs(dupAfter.scrollTop - dupBefore.scrollTop) <= 2, `closing lower twin must keep scrollTop=${dupBefore.scrollTop}, jumped to ${dupAfter.scrollTop}`);
+    assert.ok(Math.abs(dupAfter.rowTop - dupBefore.rowTop) <= 2, `lower twin must stay at y=${dupBefore.rowTop}, jumped to ${dupAfter.rowTop}`);
+    assert.equal(dupAfter.focusedPath, "/repo-b/dup-ws", "focus must return to the clicked lower twin, not the upper twin");
+
     // Also verify closing from a genuinely overflowing page scrolled internally returns to prior List scrollTop=0.
     await p.evaluate(s => { mc.update(s); document.getElementById("main").scrollTop = 0 }, {ts: 30, scanned: 30, pucks: makePucks()});
     await p.click(`article.lrow[data-name="ws-0"]`);
@@ -13576,16 +13612,25 @@ test("Workspace page: rescan landing with unchanged puck clears footer indicator
     window.__txNode2 = tx;
   });
   await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {}, {scan_started: now + 10}));
-  const afterOtherAct = await page.evaluate(() => ({
-    actingLeft: Object.keys(ui.acting).length,
-    sameWp: document.querySelector("#main > .wp") === window.__wpNode2,
-    sameTx: document.getElementById("wp-goaltext") === window.__txNode2,
-    txActive: document.activeElement === window.__txNode2,
-  }));
+  const afterOtherAct = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      actingLeft: Object.keys(ui.acting).length,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode2,
+      sameTx: tx === window.__txNode2,
+      txActive: document.activeElement === window.__txNode2,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+    };
+  });
   assert.equal(afterOtherAct.actingLeft, 0, "other workspace's ui.acting must settle");
   assert.equal(afterOtherAct.sameWp, true, "other workspace settling must not tear down open #main > .wp");
   assert.equal(afterOtherAct.sameTx, true, "other workspace settling must not detach Goal textarea");
   assert.equal(afterOtherAct.txActive, true, "other workspace settling must keep Goal textarea focus");
+  assert.equal(afterOtherAct.txValue, "other acting draft", "other workspace settling must keep Goal draft text");
+  assert.equal(afterOtherAct.selStart, 0, "other workspace settling must preserve selectionStart");
+  assert.equal(afterOtherAct.selEnd, 5, "other workspace settling must preserve selectionEnd");
 
   // 1) Open workspace's OWN ui.acting settling with unchanged puck JSON must re-render to re-enable #wp-ready.
   await page.click("#wp-ready");
@@ -13609,13 +13654,17 @@ test("Workspace page: rescan landing with unchanged puck clears footer indicator
       {...puck("plan-a", "Alpha", "idle"), path: "/devbox/plan-a", _runHost: "devbox", full_send: false},
     ],
   });
-  await page.evaluate(s => { closePage(); mc.update(s); openPage("plan-a", {host: "devbox", path: "/devbox/plan-a"}) }, twinSnap(now + 40, now + 40, false));
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 40, now + 40, false));
+  await page.click(".cell[data-name='plan-a'][data-host='devbox']");
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "twin Full send starts off");
   await page.evaluate(s => mc.update(s), twinSnap(now + 45, now + 45, true));
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "twin flipping full_send with unchanged page puck must re-render #wp-fullsend");
 
   // When the open workspace itself DOES change on rescan, #main re-renders with the updated facts.
-  await page.evaluate(s => { closePage(); mc.update(s); openPage("plan-a") }, baseSnap(now + 50, now + 50));
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 50, now + 50));
+  await page.click(".cell[data-name='plan-a']");
   await page.evaluate(s => mc.update(s), baseSnap(now + 55, now + 55, {why: "Needs rebase on main"}));
   assert.match(await page.textContent("#main"), /Needs rebase on main/, "changed open workspace must still re-render");
 });
