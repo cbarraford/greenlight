@@ -433,10 +433,14 @@ def published_lines(diff):
             out.append(line)  # +++ text inside a hunk is still added content
         elif not in_hunk and line.startswith("+++ "):
             if dst_path := _parse_diff_path(line, "b/"):
+                dest = "b/" + dst_path
                 out.append("+++ b/" + dst_path)
         elif not in_hunk and line.startswith(("rename to ", "copy to ")):
             pfx = "rename to " if line.startswith("rename to ") else "copy to "
-            out.append(pfx + _unquote_git_path(line[len(pfx):]))
+            dst_path = _unquote_git_path(line[len(pfx):])
+            if dst_path:
+                dest = "b/" + dst_path
+            out.append(pfx + dst_path)
     if dest:
         out.append(dest)
     return out

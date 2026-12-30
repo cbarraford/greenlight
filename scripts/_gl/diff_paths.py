@@ -4,6 +4,12 @@ Stdlib-only leaf module (Tier 0): must not import any top-level `scripts/*.py` m
 """
 from __future__ import annotations
 
+
+def split_diff_lines(text: str | None) -> list[str]:
+    """Split unified-diff or line-oriented tool output strictly on LF (never CR or Unicode line separators)."""
+    return (text or "").split("\n")
+
+
 _GIT_C_ESCAPES: dict[str, bytes] = {
     "a": b"\a",
     "b": b"\b",

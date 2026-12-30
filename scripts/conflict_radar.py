@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import stacks  # noqa: E402
 import ws_state  # noqa: E402
-from _gl.diff_paths import parse_diff_path, unquote_git_path  # noqa: E402
+from _gl.diff_paths import parse_diff_path, split_diff_lines, unquote_git_path  # noqa: E402
 
 DEFAULT_IGNORE = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
                   "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "CHANGELOG.md")
@@ -126,7 +126,7 @@ def parse_hunks(diff_text):
     A pure insertion after line N is (N, N); a new file's hunk is (0, 0); a binary diff is (0, 0, 'binary')."""
     out: dict[str, list[tuple[int, int, str]]] = {}
     old, new, rem_old, rem_new = None, None, 0, 0
-    for line in (diff_text or "").splitlines():
+    for line in split_diff_lines(diff_text):
         if rem_old > 0 or rem_new > 0:
             consumed, rem_old, rem_new = _step_hunk(line, rem_old, rem_new)
             if consumed:

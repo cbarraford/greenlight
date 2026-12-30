@@ -1,6 +1,8 @@
 """Tests for parsing Git diff header paths containing spaces, non-ASCII, and special characters."""
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -321,4 +323,167 @@ def test_diff_paths_unit_edge_cases():
     assert audit._has_test_file('diff --git a/src/a.py "b/tests/test_caf\\303\\251.py"\r\n')
     assert diff_paths.parse_diff_git_paths("diff --git a/old name.py b/new name.py") == ("old name.py", "new name.py")
     assert diff_paths.parse_diff_git_paths("diff --git a/x b/y b/z") == ("x b/y", "z")
+    assert diff_paths.split_diff_lines("a\u2028b\nc\u2029d\ne\x85f") == ["a\u2028b", "c\u2029d", "e\x85f"]
+
+
+def _init_basic_repo(repo: Path) -> Path:
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    return repo
+
+
+def test_unicode_line_separator_paths_in_check_diff_quality_cli_mypy_and_shellcheck(tmp_path: Path):
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    u2028_src = "src/a\u2028b.py"
+    u2028_script = "scripts/a\u2028b.py"
+    u2028_sh = "scripts/a\u2028b.sh"
+
+    repo = _init_basic_repo(tmp_path / "quality-repo")
+    (repo / "src").mkdir()
+    (repo / "scripts").mkdir()
+    (repo / "src" / "base.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+
+    (repo / u2028_src).write_text("breakpoint()\n", encoding="utf-8")
+    _git(repo, "add", u2028_src)
+
+    staged = subprocess.run(
+        [sys.executable, str(scripts_dir / "check_diff_quality.py"), "--path", str(repo), "--staged", "--skip-mypy"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert staged.returncode == 1, (staged.returncode, staged.stdout, staged.stderr)
+    assert "T100" in staged.stderr and u2028_src in staged.stderr, staged.stderr
+
+    _git(repo, "commit", "-qm", "add u2028 file")
+    by_base = subprocess.run(
+        [sys.executable, str(scripts_dir / "check_diff_quality.py"), "--path", str(repo), "--base", "HEAD~1", "--skip-mypy"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert by_base.returncode == 1, (by_base.returncode, by_base.stdout, by_base.stderr)
+    assert "T100" in by_base.stderr and u2028_src in by_base.stderr, by_base.stderr
+
+    # Mypy and ShellCheck output parsers also preserve U+2028 filenames.
+    (repo / u2028_script).write_text("x: int = 'bad'\n", encoding="utf-8")
+    mypy_errs = check_diff_quality.check_mypy_on_added(repo, {u2028_script: {1: "x: int = 'bad'"}})
+    assert any(u2028_script in e and "mypy:" in e for e in mypy_errs), mypy_errs
+
+    (repo / u2028_sh).write_text("#!/bin/sh\nunused=1\n", encoding="utf-8")
+    sh_errs = check_diff_quality.check_changed_shell(repo, {u2028_sh: {2: "unused=1"}})
+    assert any(u2028_sh in e and "SC2034" in e for e in sh_errs), sh_errs
+
+
+def test_unicode_line_separator_paths_in_conflict_radar_cli(tmp_path: Path):
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    u2028_rel = "src/a\u2028b.py"
+
+    radar_repo = _init_basic_repo(tmp_path / "radar-repo")
+    (radar_repo / "src").mkdir()
+    (radar_repo / u2028_rel).write_text("VAL = 1\n", encoding="utf-8")
+    _git(radar_repo, "add", ".")
+    _git(radar_repo, "commit", "-qm", "base")
+    _git(radar_repo, "update-ref", "refs/remotes/origin/main", "main")
+
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    _git(radar_repo, "worktree", "add", "-q", "-b", "feat-1", str(wt1), "main")
+    _git(radar_repo, "worktree", "add", "-q", "-b", "feat-2", str(wt2), "main")
+    (wt1 / u2028_rel).write_text("VAL = 2\n", encoding="utf-8")
+    (wt2 / u2028_rel).write_text("VAL = 3\n", encoding="utf-8")
+
+    gl_home = tmp_path / "gl-home"
+    gl_home.mkdir()
+    rows = [
+        {"id": "ws1", "name": "feat-1", "path": str(wt1), "branch": "feat-1", "repo_id": "r1", "next": {"owner": "agent", "step": "mr_open"}},
+        {"id": "ws2", "name": "feat-2", "path": str(wt2), "branch": "feat-2", "repo_id": "r1", "next": {"owner": "agent", "step": "mr_open"}},
+    ]
+    (gl_home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    shown = subprocess.run(
+        [sys.executable, str(scripts_dir / "conflict_radar.py"), "show", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env,
+    )
+    assert shown.returncode == 0, (shown.returncode, shown.stdout, shown.stderr)
+    data = json.loads(shown.stdout)
+    assert set(data) == {"ws1", "ws2"}, data
+    for wid in ("ws1", "ws2"):
+        paths = [f["path"] for entry in data[wid] for f in entry["files"]]
+        assert paths == [u2028_rel], (wid, paths)
+        assert data[wid][0]["severity"] == "hunk_conflict", data[wid]
+
+
+def test_bughunt_review_and_grade_patch_preserves_u2028_app_path(tmp_path: Path, monkeypatch, gl_home):
+    import harness
+
+    repo = _init_basic_repo(tmp_path / "bq-repo")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    (repo / "app").mkdir()
+    (repo / "app" / "a\u2028b.html").write_text("<div>hi</div>\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add app file")
+
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
+    # Missing ux_craft must demote because app/a\u2028b.html was preserved as a single app/*.html path.
+    res = bughunt_quality.review_and_grade_patch(
+        repo, "HEAD~1",
+        {"title": "UI fix", "oracle": "layout", "summary": "Fix", "where": "app/a\u2028b.html"},
+        author_engine="claude",
+        runner=lambda _p: (json.dumps({"verdict": "pass", "scores": {"root_cause": 4.0, "test_rigor": 4.0, "minimalism": 4.0, "safety": 4.0}}), 0, "codex"),
+        agents=["claude", "codex"],
+    )
+    assert res["ok"] is False and res["verdict"] == "demote" and "ux_craft" in res["feedback"], res
+
+
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+def test_published_lines_prefers_explicit_rename_and_copy_destination_over_ambiguous_header(tmp_path: Path, quote_path: str):
+    repo = _init_basic_repo(tmp_path / "repo")
+    (repo / "old name").write_text("unchanged content\n", encoding="utf-8")
+    (repo / "copy src").write_text("copied content\n", encoding="utf-8")
+    (repo / "edit src").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+
+    (repo / "dir b").mkdir()
+    (repo / "old name").rename(repo / "dir b" / "renamed")
+    (repo / "dir b" / "copied").write_text("copied content\n", encoding="utf-8")
+    (repo / "edit src").rename(repo / "dir b" / "edited")
+    (repo / "dir b" / "edited").write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "rename and copy")
+
+    diff = _git(repo, "-c", f"core.quotepath={quote_path}", "diff", "-M", "-C", "--find-copies-harder", "HEAD~1", "HEAD")
+    lines = audit.published_lines(diff)
+
+    assert "rename to dir b/renamed" in lines, (quote_path, lines)
+    assert "b/dir b/renamed" in lines, (quote_path, lines)
+    assert "b/renamed" not in lines, (quote_path, lines)
+
+    assert "copy to dir b/copied" in lines, (quote_path, lines)
+    assert "b/dir b/copied" in lines, (quote_path, lines)
+    assert "b/copied" not in lines, (quote_path, lines)
+
+    assert "rename to dir b/edited" in lines, (quote_path, lines)
+    assert "+++ b/dir b/edited" in lines, (quote_path, lines)
+    assert "b/dir b/edited" in lines, (quote_path, lines)
+    assert "b/edited" not in lines, (quote_path, lines)
+
+    # Ambiguous diff --git header with explicit +++ b/... destination (no rename/copy header)
+    # must also prefer +++ over the ambiguous diff --git fallback.
+    patch_no_rename = (
+        "diff --git a/old name b/dir b/patched\n"
+        "--- a/old name\t\n"
+        "+++ b/dir b/patched\t\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    patched_lines = audit.published_lines(patch_no_rename)
+    assert "+++ b/dir b/patched" in patched_lines, patched_lines
+    assert "b/dir b/patched" in patched_lines, patched_lines
+    assert "b/patched" not in patched_lines, patched_lines
 
