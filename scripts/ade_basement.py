@@ -7,6 +7,7 @@ other ADE or terminal runs in a worktree (external.py) is listed too, as `extern
 done once it sits at its prompt. Never driven, and never deleted under while it's at work (#195 passive coexistence).
 """
 import contextlib
+import contextvars
 import json
 import re
 import os
@@ -18,7 +19,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property
+from functools import cached_property, wraps
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,6 +60,39 @@ def _starts() -> Path:
 
 def _run_starts() -> Path:
     return globals().get("RUN_STARTS") or (_home() / "run-starts.json")
+
+
+_KIDS_SCOPE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("basement_kids_scope", default=None)
+
+
+@contextlib.contextmanager
+def _kids_scope():
+    """Bound process-table lookups (including failures) to one attempt across a scan's workers and live identification."""
+    if (existing := _KIDS_SCOPE.get()) is not None:
+        yield existing
+        return
+    box: dict = {"lock": threading.Lock(), "kids": None, "err": None}
+    tok = _KIDS_SCOPE.set(box)
+    try:
+        yield box
+    finally:
+        _KIDS_SCOPE.reset(tok)
+
+
+def _scoped_kids(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _kids_scope():
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+def _scoped_scan(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with external.snapshot_scope(), _kids_scope():
+            return fn(*args, **kwargs)
+    return wrapped
 
 
 def __getattr__(name: str):
@@ -466,6 +500,7 @@ def _pane_states_from(listing, recs, run_before, osc_states, now_ms, status_by_h
     return out
 
 
+@_scoped_kids
 def pane_states(listing=None):
     """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     recs, now_ms = _load_recs(), int(time.time() * 1000)
@@ -1017,7 +1052,23 @@ def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_b
                     ag["sessionCwd"] = rec["cwd"]
 
 
-def _worktrees(target=None, *, display=False, with_pane_states=False):
+def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms):
+    if len(missing_git) + len(owned_panes) == 0:
+        return external.by_worktree_safe(paths), cwd_infos, {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        ext_fut = ex.submit(contextvars.copy_context().run, external.by_worktree_safe, paths)
+        git_futs = {p: ex.submit(git_info, p) for p in missing_git}
+        pane_futs = {
+            p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, owner, recs, now_ms)
+            for p, owner in owned_panes
+        }
+        ext = ext_fut.result()
+        infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
+        status_by_handle = {h: f.result() for h, f in pane_futs.items()}
+    return ext, infos, status_by_handle
+
+
+def _worktrees(target=None, *, display=False, with_pane_states=False, with_terminals=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -1054,40 +1105,34 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     osc_states = osc.load_all_states(_home())
     missing_git = [p for p in scan_paths if p not in cwd_infos]
-    if len(missing_git) + len(owned_panes) > 0:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            ext_fut = ex.submit(external.by_worktree_safe, paths)
-            git_futs = {p: ex.submit(git_info, p) for p in missing_git}
-            pane_futs = {p["handle"]: ex.submit(_pane_agent_status, p, owner, recs, now_ms) for p, owner in owned_panes}
-            ext = ext_fut.result()
-            infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
-            status_by_handle = {h: f.result() for h, f in pane_futs.items()}
-    else:
-        ext, infos, status_by_handle = external.by_worktree_safe(paths), cwd_infos, {}
-    kept: dict = {}
-    working: dict = {}
-    seen_runs: dict = {}
-    gone_handles: set = set()
-    out = []
-    for path in scan_paths:
-        ags, live_mine = _build_worktree_agents(
-            path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
-            before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
-        )
-        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
-                    "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-                    "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
-    _sync_starts(before, working)
-    _sync_run_starts(run_before, seen_runs, now_ms)
-    remaining = [p for p in ps if p["handle"] not in gone_handles]
-    _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
-    for row in out:
-        _attach_agy_said(row)
-        _attach_own_said(row)
-    if with_pane_states:
-        pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
-        return out, paths, remaining, pstates
-    return out, paths, remaining
+    with external.snapshot_scope(), _kids_scope():
+        ext, infos, status_by_handle = _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms)
+        kept: dict = {}
+        working: dict = {}
+        seen_runs: dict = {}
+        gone_handles: set = set()
+        out = []
+        for path in scan_paths:
+            ags, live_mine = _build_worktree_agents(
+                path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
+                before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
+            )
+            out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
+                        "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+                        "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
+        _sync_starts(before, working)
+        _sync_run_starts(run_before, seen_runs, now_ms)
+        remaining = [p for p in ps if p["handle"] not in gone_handles]
+        _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
+        for row in out:
+            _attach_agy_said(row)
+            _attach_own_said(row)
+        if with_pane_states:
+            pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
+            return out, paths, remaining, pstates
+        if with_terminals:
+            return out, paths, remaining, terminals(paths=paths)
+        return out, paths, remaining
 
 
 def _attach_agy_said(row):
@@ -1156,10 +1201,11 @@ def display_listing():
 
 def scan_worktrees(target):
     """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
-    wts, paths, _ = _worktrees(target)
-    return wts, terminals(paths=paths)
+    wts, _, _, terms = _worktrees(target, with_terminals=True)
+    return wts, terms
 
 
+@_scoped_scan
 def show(worktree_id):
     """Targeted live refresh for a single native worktree, avoiding a fleet-wide worktrees() scan."""
     if not worktree_id:
@@ -1187,8 +1233,11 @@ def show(worktree_id):
     before, run_before = _load_starts(), _load_run_starts()
     if mine:
         with ThreadPoolExecutor(max_workers=min(8, len(mine) + 1)) as ex:
-            ext_fut = ex.submit(external.by_worktree_safe, repo_paths)
-            pane_futs = {p["handle"]: ex.submit(_pane_agent_status, p, target, recs, now_ms) for p in mine}
+            ext_fut = ex.submit(contextvars.copy_context().run, external.by_worktree_safe, repo_paths)
+            pane_futs = {
+                p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, target, recs, now_ms)
+                for p in mine
+            }
             ext = ext_fut.result()
             status_by_handle = {h: f.result() for h, f in pane_futs.items()}
     else:
@@ -1407,9 +1456,7 @@ _KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = _KIDS_INIT
 _KIDS_LOCK = threading.Lock()
 
 
-def _kids(fresh=False):
-    """pid -> [(child pid, etime, args)], sharing external's short-TTL ps snapshot so external._proc_mac and _kids
-    never run duplicate `ps -axww` scans in the same second."""
+def _read_kids(fresh=False):
     global _KIDS
     with _KIDS_LOCK:
         forced = fresh or external.TTL == 0 or (_KIDS is not _KIDS_INIT and _KIDS[0] == 0.0)
@@ -1417,6 +1464,26 @@ def _kids(fresh=False):
             kids = external.ps_kids(fresh=forced)
             _KIDS = (time.monotonic(), kids)
         return _KIDS[1]
+
+
+def _kids(fresh=False):
+    """pid -> [(child pid, etime, args)], sharing external's short-TTL ps snapshot so external._proc_mac and _kids
+    never run duplicate `ps -axww` scans in the same second."""
+    scope = None if fresh else _KIDS_SCOPE.get()
+    if scope is not None:
+        with scope["lock"]:
+            if scope["err"] is not None:
+                raise external.replay_ps_error(scope["err"])
+            if scope["kids"] is not None:
+                return scope["kids"]
+            try:
+                kids = _read_kids(fresh=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                scope["err"] = exc
+                raise
+            scope["kids"] = kids
+            return kids
+    return _read_kids(fresh=fresh)
 
 
 def _live_shells(handle, pid=None):
@@ -1981,6 +2048,7 @@ def _retain_sids(agents, previous):
             a["sid"] = None  # successful scan with no writer during a switch
 
 
+@_scoped_kids
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
     out, roots = {}, {}
@@ -2157,6 +2225,7 @@ def revive():
     return start
 
 
+@_scoped_kids
 def terminals(paths=None, *, worktree=None):
     ps = panes()
     target_keys: set[str] | None = None
