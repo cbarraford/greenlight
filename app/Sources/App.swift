@@ -947,6 +947,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) { dashStream.takeTrees(b, server: server, refreshClock: refreshClock) }
     func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) { dashStream.wantTrees(ask, only: only) }
     func pokeStream(_ side: TreesSide) -> Bool { dashStream.pokeStream(side) }
+    func openSecondaryHosts() -> [String] {
+        let active = Set(ptys.keys).union(termBridge.paneIds(prefix: ""))
+        return SecondaryHostMetrics.openSecondaryHosts(ptyWs: ptyWs, activePaneIds: active, primaryHost: host)
+    }
+
     func askBridgeMetrics() { dashStream.askBridgeMetrics() }
     @discardableResult
     func pushTrees(server: Bool = true, local: Bool = true) -> (server: Bool, mac: Bool) {
@@ -2784,6 +2789,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.ptyPendingIn[id] = nil
                 if !isRemote && directBin == nil && self.localTmux.isDeaf == false {
                     self.warmLocalTmux()
+                }
+                if isRemote && !sameHost(at.host, host) {
+                    self.dashStream.probeSecondaryHostMetrics(at.host)
                 }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])

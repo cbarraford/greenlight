@@ -79,6 +79,7 @@ final class DashboardStreamCoordinator {
     var metricsAt = Date.distantPast
     var metricsAsks = 0
     var bridgeHostMetrics: [String: [String: Any]] = [:]
+    let secondaryMetrics = SecondaryHostMetricsPoller()
     private var usageResetGate = UsageResetGate()
 
     // MARK: Stream Startup & Dirty Flush
@@ -791,22 +792,49 @@ final class DashboardStreamCoordinator {
 
     // MARK: Host Metrics & Trees
 
-    func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
+    private func ensureMetricsHandlers() {
         guard let app else { return }
         if app.termBridge.onMetrics == nil {
             app.termBridge.onMetrics = { [weak self] h, m in
-                guard let self, let app = self.app, JSONSerialization.isValidJSONObject(m) else { return }
-                self.bridgeHostMetrics[h] = m
-                let patch: [String: Any] = [h: m]
-                for c in app.allCenters { c.core.updateHostMetrics(patch, defaultHost: host) }
-                if let js = encodeJSONLiteral(patch) {
-                    for w in app.termWebs {
-                        if self.isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
-                        else { self.dirtyTermWebs.insert(ObjectIdentifier(w)) }
-                    }
-                }
+                self?.receiveBridgeHostMetrics(h, m)
             }
         }
+        if secondaryMetrics.onMetrics == nil {
+            secondaryMetrics.onMetrics = { [weak self] h, m in
+                self?.receiveBridgeHostMetrics(h, m)
+            }
+        }
+    }
+
+    func receiveBridgeHostMetrics(_ h: String, _ m: [String: Any]) {
+        guard let app, JSONSerialization.isValidJSONObject(m) else { return }
+        bridgeHostMetrics[h] = m
+        if var trees = lastTreesObj {
+            var hm = (trees["hostMetrics"] as? [String: [String: Any]]) ?? [:]
+            hm[h] = m
+            trees["hostMetrics"] = hm
+            lastTreesObj = trees
+            lastTreesJSON = nil
+        }
+        let patch: [String: Any] = [h: m]
+        for c in app.allCenters { c.core.updateHostMetrics(patch, defaultHost: host) }
+        if let js = encodeJSONLiteral(patch) {
+            for w in app.termWebs {
+                if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
+                else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
+            }
+        }
+    }
+
+    func probeSecondaryHostMetrics(_ targetHost: String, force: Bool = false) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        ensureMetricsHandlers()
+        secondaryMetrics.probe(host: targetHost, force: force)
+    }
+
+    func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
+        guard let app else { return }
+        ensureMetricsHandlers()
         var merged = bridgeHostMetrics
         if let map = raw as? [String: [String: Any]] {
             for (k, v) in map { merged[k] = v }
@@ -922,7 +950,11 @@ final class DashboardStreamCoordinator {
 
     func askBridgeMetrics() {
         metricsAt = Date(); metricsAsks += 1
+        ensureMetricsHandlers()
         app?.termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
+        if let hosts = app?.openSecondaryHosts(), !hosts.isEmpty {
+            secondaryMetrics.probeAll(hosts)
+        }
     }
 
     private static func mergeTreesObject(
@@ -1125,11 +1157,13 @@ final class DashboardStreamCoordinator {
     func terminateHungTreeFetches() {
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { terminateProcessGroup(p) }
         if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { terminateProcessGroup(p) }
+        secondaryMetrics.terminateHungProbes()
     }
 
     func stopAll() {
         serverStreamGen &+= 1
         localStreamGen &+= 1
+        secondaryMetrics.stopAll()
         closeStdin(dashProc); closeStdin(localDashProc)
         for p in [dashProc, localDashProc, treesProc, localTreesProc] { terminateProcessGroup(p) }
         dashProc = nil; localDashProc = nil; treesProc = nil; localTreesProc = nil

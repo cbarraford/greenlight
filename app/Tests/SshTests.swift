@@ -377,6 +377,17 @@ func sshTest() -> Never {
         ui.check(); spin(until: { ui.busy.isEmpty })
         check("setup: a host with a checkout keeps it", ui.facts?.installed == true && !ui.canInstall, "\(packed.stderrTail) \(String(describing: ui.facts)) \(ui.error) \(ui.detail)")
         _ = unlink(link)
+        // Secondary host metrics probe must work over real SSH even when the remote host has no Greenlight installed (#1307)
+        let probePoller = SecondaryHostMetricsPoller()
+        probePoller.minInterval = 0
+        var probedMetrics: [String: Any]?
+        probePoller.onMetrics = { h, m in if h == host { probedMetrics = m } }
+        probePoller.probe(host: host, force: true)
+        spin(until: { probedMetrics != nil })
+        let probedSnap = probedMetrics.flatMap { HostMetricsSnapshot(dict: $0) }
+        check("secondaryMetrics: scriptless probe collects live CPU, RAM, and disk over real SSH without Greenlight installed (#1307)",
+              probedSnap != nil && probedSnap?.cpu != nil && probedSnap?.mem != nil && probedSnap?.disk != nil,
+              String(describing: probedMetrics))
         ui.check(); spin(until: { ui.busy.isEmpty })
         ui.install(); spin(90, until: { ui.busy.isEmpty })
         let now = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""

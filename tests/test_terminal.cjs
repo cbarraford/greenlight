@@ -6211,6 +6211,28 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.evaluate(() => term.setHostMetrics({devbox: {level: "critical", reasons: ["cpu"], ts: 999, cpu: {pct: 98, load1: 28, cores: 8, level: "critical"}}}));
   assert.equal(await p.$eval("#shead .host", el => el.classList.contains("k-r") && el.querySelector("svg")?.dataset.icon === "crashed-fill"), true);
 
+  // Open a shell on secondary host without metrics yet -> card must show "Reading metrics…" (not "Open a shell to read metrics"),
+  // switch to "Can't reach idlebox" if all panes disconnect, and update live when term.setHostMetrics arrives (#1307)
+  await p.click('#tree .hchip[data-host="idlebox"]');
+  await p.hover('#tree .hc > .ws[data-host="idlebox"]');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Open a shell to read metrics")), false);
+  await p.evaluate(() => {
+    RECONN_BASE = 0;
+    const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0];
+    term.exited(idlePane.id, 255);
+  });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Can't reach idlebox"));
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1000,
+      cpu: {pct: 25.0, load1: 1.0, cores: 4, level: "ok"},
+      mem: {used_gb: 8.0, total_gb: 16.0, pct: 50.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("8.0 / 16.0 GB"));
+
   // Verify light and dark themes both compute distinct status colors (no broken token references)
   for (const mode of ["dark", "light"]) {
     await p.evaluate(m => document.documentElement.setAttribute("data-appearance", m), mode);

@@ -1900,6 +1900,7 @@ function reconnect(p, manual){
   clearTimeout(p.noCursorT); p.noCursorT = 0;
   if (manual) p.reconnN = 0;
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
+  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
   p.control = p.linkStart = p.region = null; p.clips = p.wheel = p.osc8Strip = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
   // A new PTY negotiates its modes again, including a live tmux reattach.
   // Cancel partial escapes, leave alternate screen, and reset any scroll region without destroying history.
@@ -3652,7 +3653,12 @@ function hostCardContent(c, hostName){
     ? h("span", {class: `pill ${tone}`}, hostIcon(lvl, 12), lvl === "critical" ? "Critical" : "Warning")
     : (m ? h("span", {class: "pill k-dim"}, "Healthy") : null);
   c.replaceChildren(h("div", {class: "hd"}, h("b", null, display), pill));
-  if (!m) { c.append(el("div", "hm-empty", "Open a shell to read metrics")); return }
+  if (!m) {
+    const hTabs = wsTabs(hostKey(hostNameOf(hostName))), panes = hTabs.flatMap(paneOf);
+    const allDead = panes.length > 0 && panes.every(p => p.dead);
+    c.append(el("div", "hm-empty", allDead ? `Can't reach ${display}` : hTabs.length ? "Reading metrics…" : "Open a shell to read metrics"));
+    return;
+  }
   const rows = el("div", "hm-rows");
   const addRow = (label, pctVal, pctText, sub, compLvl) => {
     const w = Math.max(0, Math.min(100, Number(pctVal) || 0));
@@ -7010,6 +7016,7 @@ window.term = {
     // ssh couldn't connect, or lost it (sleep, wifi): the session lives on remotely, so the pane (and the saved layout) stays
     if (code === 255) {
       p.dead = true; clearTimeout(p.reconnT); p.reconnT = 0; clearTimeout(p.aliveT); p.aliveT = 0;
+      if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
       const h = hostOf(p.tab.ws), n = (p.reconnN || 0) + 1;
       if (RECONN_BASE > 0 && n <= RECONN_MAX_TRIES) {
         p.reconnN = n;
