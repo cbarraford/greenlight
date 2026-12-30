@@ -768,7 +768,7 @@ struct ChatView: View, Looked {
     /// The name as the look prints it; double-click to rename (Return or click away saves). Only the display changes, never c.name.
     @ViewBuilder func nameView(_ shown: String, _ f: Font) -> some View {
         if c.editingName {
-            TextField("Name", text: $c.name, onEditingChanged: { if !$0 { c.doneNaming() } }).textFieldStyle(.plain).font(f).frame(width: 160).onSubmit(c.doneNaming)
+            ChatNameField(c: c, font: f)
         } else {
             Text(shown).font(f).lineLimit(1).truncationMode(.tail).layoutPriority(1).onTapGesture(count: 2) { c.editingName = true }.help("Double-click to rename")
         }
@@ -1420,5 +1420,35 @@ struct ChatScrollObserver: NSViewRepresentable {
             let atBottom = (maxY - top) <= 24
             c.setChatScroll(top: top, maxY: maxY, atBottom: atBottom)
         }
+    }
+}
+
+/// Inline chat header rename field: allows clearing or typing multi-word names in a local draft
+/// while `Core.name` and persisted `ud` always hold a normalized non-empty assistant name.
+private struct ChatNameField: View {
+    @ObservedObject var c: Core
+    let font: Font
+    @StateObject private var draft: Draft  // not @State: see Config.swift
+
+    init(c: Core, font: Font) {
+        self.c = c
+        self.font = font
+        let d = Draft(); d.text = c.name
+        self._draft = StateObject(wrappedValue: d)
+    }
+
+    private func commit() {
+        c.name = AppSettings.normalizedAssistantName(draft.text)
+        c.doneNaming()
+    }
+
+    var body: some View {
+        TextField("Name", text: $draft.text, onEditingChanged: { if !$0 { commit() } })
+            .textFieldStyle(.plain).font(font).frame(width: 160)
+            .onSubmit(commit)
+            .onChange(of: draft.text) { _, val in
+                let clean = AppSettings.normalizedAssistantName(val)
+                if c.name != clean { c.name = clean }
+            }
     }
 }

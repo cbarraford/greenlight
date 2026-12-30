@@ -1,6 +1,46 @@
 import AppKit
 import SwiftUI
 
+/// Settings › General › Assistant name: keeps a local draft while typing (so clearing the field or typing spaces works)
+/// while ensuring `AppSettings.name` and persisted preferences fall back to `"Greenlight"` instead of storing `""`.
+struct AssistantNameField: View {
+    @Binding var name: String
+    @StateObject private var draft: Draft  // not @State: see Config.swift
+    @FocusState private var focused: Bool
+
+    init(name: Binding<String>) {
+        self._name = name
+        let d = Draft(); d.text = name.wrappedValue
+        self._draft = StateObject(wrappedValue: d)
+    }
+
+    private func commit() {
+        let clean = AppSettings.normalizedAssistantName(draft.text)
+        if name != clean { name = clean }
+        draft.text = clean
+    }
+
+    var body: some View {
+        TextField(AppSettings.defaultAssistantName, text: $draft.text)
+            .textFieldStyle(DSField())
+            .frame(width: 208)
+            .focused($focused)
+            .accessibilityLabel("Assistant name")
+            .onSubmit(commit)
+            .onChange(of: draft.text) { _, val in
+                let clean = AppSettings.normalizedAssistantName(val)
+                if name != clean { name = clean }
+            }
+            .onChange(of: focused) { _, isFocused in
+                if !isFocused { commit() }
+            }
+            .onChange(of: name) { _, newName in
+                if !focused && draft.text != newName { draft.text = newName }
+            }
+            .onDisappear(perform: commit)
+    }
+}
+
 extension SettingsView {
     // MARK: This Mac
 
@@ -42,7 +82,7 @@ extension SettingsView {
         }
         box("Chat") {
             row("Assistant name", "The name shown in chat and voice mode.") {
-                TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 208).accessibilityLabel("Assistant name")
+                AssistantNameField(name: $c.name)
             }
             row("Show or hide the assistant", "Works from any app.") { keycaps("⌃⌥M") }
         }

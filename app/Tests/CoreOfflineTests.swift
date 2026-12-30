@@ -1137,6 +1137,102 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           badLabelStatus.contains("label") && badCheckStatus.contains("CI check") && badOptStatus.contains("backticks")
           && rs.autoOn["ci"] == 0 && rs.reviewOwn && rs.reviewVars.contains("{mr}") && rs.notes.count == 1 && rs.note.isEmpty)
     do {
+        let savedName = ud.object(forKey: "name")
+        defer {
+            if let savedName { ud.set(savedName, forKey: "name") } else { ud.removeObject(forKey: "name") }
+        }
+        ud.set("", forKey: "name")
+        let s = AppSettings()
+        let look = ChromeLook()
+        let healedOnInit = s.name == "Greenlight" && look.name == "Greenlight"
+        s.name = "  Jarvis  "
+        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis"
+        s.name = "My Bot"
+        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot"
+        s.name = ""
+        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+        s.name = "   \t\n  "
+        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+        check("assistant name: clearing or loading empty name falls back to Greenlight instead of persisting empty string",
+              healedOnInit && trimmed && spaced && emptyFallback && wsFallback)
+    }
+    do {
+        // lifecycleFlagOn parity with scripts/gl_core/lifecycle.py:flag_on
+        let onVals = ["", " ", "true", "TRUE", "yes", "YES", "1", "on", "custom"]
+        let offVals: [String?] = [nil, "false", "FALSE", " false ", "no", "NO", "off", "OFF", "0", " 0\n"]
+        let flagParity = onVals.allSatisfy { lifecycleFlagOn($0) } && offVals.allSatisfy { !lifecycleFlagOn($0) }
+
+        // optBinding & humanApprovalBinding on RulesStore with explicit =false/=no/=off/=0 opt-outs
+        let optRS = RulesStore()
+        optRS.repo = "demo"
+        optRS.got([
+            "stages": [["key": "merge", "req": "merge", "done": ""]],
+            "builtins": ["merge": "Merge"],
+            "options": [
+                "automerge": "false",
+                "solo": "no",
+                "merge_any_base": "off",
+                "auto_rebase": "0",
+                "no_human_approval": "false",
+            ],
+            "rules": "", "intro": "", "source": "yours",
+        ])
+        let autoBind = SettingsView.optBinding("automerge", in: optRS)
+        let soloBind = SettingsView.optBinding("solo", in: optRS)
+        let anyBaseBind = SettingsView.optBinding("merge_any_base", in: optRS)
+        let rebaseBind = SettingsView.optBinding("auto_rebase", in: optRS)
+        let haBind = SettingsView.humanApprovalBinding(in: optRS)
+
+        let allStartOff = !autoBind.wrappedValue && !soloBind.wrappedValue
+            && !anyBaseBind.wrappedValue && !rebaseBind.wrappedValue && haBind.wrappedValue == ""
+
+        // Re-setting false on automerge=false keeps the opt-out (never deletes it to fall back to global auto_merge=true)
+        autoBind.wrappedValue = false
+        let keptOffOnNoop = optRS.options["automerge"] == "false" && !optRS.lifecycleEdited
+
+        // Toggling automerge ON then back OFF restores the original explicit automerge=false opt-out
+        autoBind.wrappedValue = true
+        let turnedOn = autoBind.wrappedValue && optRS.options["automerge"] == ""
+        autoBind.wrappedValue = false
+        let restoredOptOut = !autoBind.wrappedValue && optRS.options["automerge"] == "false" && !optRS.lifecycleEdited
+
+        // Fresh unset option toggles ON to "" and OFF back to nil
+        let freshRS = RulesStore()
+        freshRS.repo = "fresh"
+        freshRS.got(["stages": [["key": "merge", "req": "merge", "done": ""]], "builtins": ["merge": "Merge"], "options": [:], "rules": "", "intro": "", "source": "default"])
+        let freshAuto = SettingsView.optBinding("automerge", in: freshRS)
+        freshAuto.wrappedValue = true
+        let freshOn = freshAuto.wrappedValue && freshRS.options["automerge"] == ""
+        freshAuto.wrappedValue = false
+        let freshOff = !freshAuto.wrappedValue && freshRS.options["automerge"] == nil && !freshRS.lifecycleEdited
+
+        // humanApprovalBinding respects no_human_approval flag_on semantics and explicit human_approval precedence
+        let haNoopKept = {
+            haBind.wrappedValue = ""
+            return optRS.options["no_human_approval"] == "false" && !optRS.lifecycleEdited
+        }()
+        optRS.options["no_human_approval"] = ""
+        let legacyBareOff = haBind.wrappedValue == "false"
+        optRS.options["no_human_approval"] = "yes"
+        let legacyYesOff = haBind.wrappedValue == "false"
+        optRS.options["no_human_approval"] = "no"
+        let legacyNoDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = "off"
+        let legacyOffDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = "0"
+        let legacyZeroDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = ""
+        optRS.options["human_approval"] = " TRUE "
+        let explicitWins = haBind.wrappedValue == "true"
+        haBind.wrappedValue = "false"
+        let setExplicitFalse = optRS.options["human_approval"] == "false" && optRS.options["no_human_approval"] == nil
+
+        check("lifecycle options: flag_on parity, optBinding preserves automerge=false opt-out, and humanApprovalBinding respects falsy values",
+              flagParity && allStartOff && keptOffOnNoop && turnedOn && restoredOptOut
+              && freshOn && freshOff && haNoopKept && legacyBareOff && legacyYesOff
+              && legacyNoDefault && legacyOffDefault && legacyZeroDefault && explicitWins && setExplicitFalse)
+    }
+    do {
         let t0 = Date(timeIntervalSince1970: 1000), old = t0, new = t0.addingTimeInterval(60)
         check("treesFresh: the stream's frames keep the sidebar fresh only while every host it lists sends them; a fetch always does",
               treesFresh(fetch: old, server: new, local: .distantPast, needsLocal: false) == new  // greenlight on this Mac: its frames

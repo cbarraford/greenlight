@@ -171,10 +171,19 @@ final class AppSettings: ObservableObject {
 
     // MARK: Chat, appearance & keyboard preferences
 
-    @Published var name: String = ud.string(forKey: "name") ?? "Greenlight" {
+    static let defaultAssistantName = "Greenlight"
+
+    static func normalizedAssistantName(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultAssistantName : trimmed
+    }
+
+    @Published var name: String = AppSettings.normalizedAssistantName(ud.string(forKey: "name")) {
         didSet {
-            ud.set(name, forKey: "name")
-            nameDidChange.send(name)
+            let clean = Self.normalizedAssistantName(name)
+            if name != clean { name = clean }
+            ud.set(clean, forKey: "name")
+            nameDidChange.send(clean)
         }
     }
     @Published var liveLine: Bool = ud.object(forKey: "liveLine") as? Bool ?? true {
