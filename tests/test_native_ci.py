@@ -56,9 +56,9 @@ def test_native_ci(tmp_path):
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # With scheduling disabled, main still runs every desktop job.
+        # By default main still runs every desktop job.
         out.write_text("")
-        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push", "SCHEDULE_MAC": "false"}, cwd=tmp_path, check=True)
+        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
         assert out.read_text().endswith("iphone=false\n"), name
         out.write_text(out.read_text().removesuffix("iphone=false\n"))
         assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\n", name
@@ -110,16 +110,17 @@ def test_main_and_nightly(tmp_path):
     assert "max-parallel: 2" in iphone and "needs.python-and-lint.result == 'success'" in iphone
     assert iphone.index("shard: remaining") < iphone.index("shard: board")
     output = tmp_path / "result"
-    for event, cron, attempt, desktop, ios in [
-        ("push", "", "", "false", "false"),
-        ("push", "", "1", "false", "false"),
-        ("push", "", "2", "true", "false"),
-        ("schedule", "17 5 * * *", "1", "true", "true"),
-        ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "false"),
+    for event, cron, attempt, enabled, desktop, ios in [
+        ("push", "", "1", "false", "true", "false"),
+        ("push", "", "", "true", "false", "false"),
+        ("push", "", "1", "true", "false", "false"),
+        ("push", "", "2", "true", "true", "false"),
+        ("schedule", "17 5 * * *", "1", "true", "true", "true"),
+        ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "true", "false"),
     ]:
         output.write_text("")
         env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
-                   GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC="true")
+                   GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC=enabled)
         subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
         linux = "false" if event == "schedule" else "true"
         assert dict(line.split("=") for line in output.read_text().splitlines()) == dict(
@@ -129,5 +130,7 @@ def test_main_and_nightly(tmp_path):
                    SWIFT="success" if desktop == "true" else "skipped")
         env.update(NATIVE_UI=env["SWIFT"], JS=env["PY"], PERF_GATE=env["PY"])
         subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path, check=True)
+        if ios == "true":
+            assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
         env["PY"] = "failure"
         assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0
