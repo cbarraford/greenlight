@@ -852,17 +852,27 @@ def _qualify_remote_refs(refs: Iterable[str], remotes: Iterable[str]) -> list[tu
     return out
 
 
+def _valid_ref_str(ref: str) -> bool:
+    if "\x00" in ref:
+        return False
+    try:
+        ref.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _merge_base_ref(git_fn: Any, ref: str, remote: str) -> tuple[str, str, str] | None:
+    r = git_fn("merge-base", "HEAD", ref)
+    if r.returncode == 0 and (base := r.stdout.strip()):
+        return base, ref, remote
+    return None
+
+
 def _first_merge_base(git_fn: Any, refs: Iterable[tuple[str, str]]) -> tuple[str, str, str]:
     for ref, remote in refs:
-        if "\x00" in ref:
-            continue
-        try:
-            ref.encode("utf-8")
-        except UnicodeEncodeError:
-            continue
-        r = git_fn("merge-base", "HEAD", ref)
-        if r.returncode == 0 and (base := r.stdout.strip()):
-            return base, ref, remote
+        if _valid_ref_str(ref) and (hit := _merge_base_ref(git_fn, ref, remote)) is not None:
+            return hit
     return "", "", ""
 
 
@@ -1031,20 +1041,19 @@ def _fast_git_ctx(path: str) -> _FastGitCtx | None:
     return git_dir, common_dir, head_oid, packed_cache
 
 
-def _resolve_candidates_fast(
-    git_dir: Path,
-    common_dir: Path,
-    head_oid: str,
-    packed_cache: _PackedCache,
+def _branch_base_fast(
+    path: str,
     candidates: Iterable[tuple[str, str]],
     git_fn: Any,
+    *,
+    ctx: _FastGitCtx | None = None,
 ) -> tuple[str, str, str] | None:
+    resolved_ctx = _fast_git_ctx(path) if ctx is None else ctx
+    if resolved_ctx is None:
+        return None
+    git_dir, common_dir, head_oid, packed_cache = resolved_ctx
     for ref, remote in candidates:
-        if "\x00" in ref:
-            continue
-        try:
-            ref.encode("utf-8")
-        except UnicodeEncodeError:
+        if not _valid_ref_str(ref):
             continue
         oid = _resolve_git_ref(git_dir, common_dir, ref, packed_cache)
         if oid is _REF_FALLBACK:
@@ -1053,24 +1062,13 @@ def _resolve_candidates_fast(
             continue
         if oid == head_oid:
             return head_oid, ref, remote
-        r = git_fn("merge-base", "HEAD", ref)
-        if r.returncode == 0 and (base := r.stdout.strip()):
-            return base, ref, remote
+        if (hit := _merge_base_ref(git_fn, ref, remote)) is not None:
+            return hit
     return "", "", ""
 
 
-def _branch_base_fast(
-    path: str,
-    candidates: Iterable[tuple[str, str]],
-    git_fn: Any,
-) -> tuple[str, str, str] | None:
-    ctx = _fast_git_ctx(path)
-    if ctx is None:
-        return None
-    return _resolve_candidates_fast(*ctx, candidates, git_fn)
-
-
 def _try_merge_base(
+    path: str,
     ctx: _FastGitCtx | None,
     git_fn: Any,
     refs: Iterable[tuple[str, str]],
@@ -1078,7 +1076,7 @@ def _try_merge_base(
     ref_list = list(refs)
     if not ref_list:
         return "", "", ""
-    if ctx is not None and (fast := _resolve_candidates_fast(*ctx, ref_list, git_fn)) is not None:
+    if ctx is not None and (fast := _branch_base_fast(path, ref_list, git_fn, ctx=ctx)) is not None:
         return fast
     return _first_merge_base(git_fn, ref_list)
 
@@ -1113,13 +1111,24 @@ def _lazy_other_remotes(path: str, ctx: _FastGitCtx | None, tried: set[str], git
 
 def _head_branch_fast(git_dir: Path, common_dir: Path) -> str | None:
     """Current local branch name from ``HEAD`` without spawning git, '' when detached, or None to fall back."""
-    val = _read_loose_ref(git_dir, common_dir, b"HEAD")
-    if val is _REF_FALLBACK or not isinstance(val, bytes) or not val:
-        return None
-    if val.startswith(b"ref:"):
-        target = val[4:].strip(_ASCII_WS)
-        return os.fsdecode(target[len(b"refs/heads/"):]) if target.startswith(b"refs/heads/") else None
-    return "" if _HEX_OID_RE.fullmatch(val) else None
+    cur = b"HEAD"
+    for _ in range(8):
+        val = _read_loose_ref(git_dir, common_dir, cur)
+        if val is _REF_FALLBACK:
+            return None
+        if val is None:
+            return os.fsdecode(cur[len(b"refs/heads/"):]) if cur.startswith(b"refs/heads/") else None
+        if not isinstance(val, bytes) or not val:
+            return None
+        if val.startswith(b"ref:"):
+            cur = val[4:].strip(_ASCII_WS)
+            continue
+        if not _HEX_OID_RE.fullmatch(val):
+            return None
+        if cur == b"HEAD":
+            return ""
+        return os.fsdecode(cur[len(b"refs/heads/"):]) if cur.startswith(b"refs/heads/") else None
+    return None
 
 
 def _current_branch(ctx: _FastGitCtx | None, git_fn: Any) -> str:
@@ -1144,19 +1153,19 @@ def _branch_base(path: str, git_fn: Any) -> tuple[str, str, str]:
 
     if target_branch:
         base, ref, remote = _try_merge_base(
-            ctx, git_fn, _qualify_remote_refs(ade_common.target_refs(path, target_branch), tried),
+            path, ctx, git_fn, _qualify_remote_refs(ade_common.target_refs(path, target_branch), tried),
         )
         if base:
             return base, ref, remote
         other_remotes = _lazy_other_remotes(path, ctx, tried, git_fn)
         base, ref, remote = _try_merge_base(
-            ctx, git_fn, [(f"refs/remotes/{rem}/{target_branch}", rem) for rem in other_remotes],
+            path, ctx, git_fn, [(f"refs/remotes/{rem}/{target_branch}", rem) for rem in other_remotes],
         )
         if base:
             return base, ref, remote
 
     base, ref, remote = _try_merge_base(
-        ctx, git_fn, _qualify_remote_refs((*ade_common.default_branch_refs(path), "origin/develop"), tried),
+        path, ctx, git_fn, _qualify_remote_refs((*ade_common.default_branch_refs(path), "origin/develop"), tried),
     )
     if base:
         return base, ref, remote
@@ -1165,14 +1174,14 @@ def _branch_base(path: str, git_fn: Any) -> tuple[str, str, str]:
         other_remotes = _lazy_other_remotes(path, ctx, tried, git_fn)
     for rem in other_remotes:
         base, ref, remote = _try_merge_base(
-            ctx, git_fn, [(f"refs/remotes/{rem}/{b}", rem) for b in ("HEAD", "main", "master", "develop")],
+            path, ctx, git_fn, [(f"refs/remotes/{rem}/{b}", rem) for b in ("HEAD", "main", "master", "develop")],
         )
         if base:
             return base, ref, remote
 
     cur = _current_branch(ctx, git_fn)
     local_cands = dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"])
-    return _try_merge_base(ctx, git_fn, [(f"refs/heads/{b}", "") for b in local_cands if b != cur])
+    return _try_merge_base(path, ctx, git_fn, [(f"refs/heads/{b}", "") for b in local_cands if b != cur])
 
 
 def _tree_info_shortstat(path: str, git_fn: Any) -> str:

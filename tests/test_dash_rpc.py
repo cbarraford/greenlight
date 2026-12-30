@@ -2419,3 +2419,32 @@ def test_branch_base_qualified_refs_and_per_worktree_routing(tmp_path):
     )
     assert (lb, lr, lrem) == (local_head, "refs/heads/main", "")
     assert local_calls == []
+
+    # 4) Chained symbolic HEAD -> refs/heads/alias -> refs/heads/main resolves terminal branch `main` (not `alias`)
+    chained = tmp_path / "chained_head"
+    _init_committed_repo(chained, "main")
+    base_sha = _git_run(chained, "rev-parse", "HEAD")
+    (chained / "next.txt").write_text("two\n")
+    _git_run(chained, "add", "next.txt")
+    _git_run(chained, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "second")
+    _git_run(chained, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+    _git_run(chained, "symbolic-ref", "HEAD", "refs/heads/alias")
+    chained_real = os.path.realpath(str(chained))
+    chained_calls: list[tuple[str, ...]] = []
+    assert trees_mod._branch_base(
+        chained_real,
+        lambda *a: (chained_calls.append(a), subprocess.run(["git", "-C", chained_real, *a], capture_output=True, text=True))[1],
+    ) == ("", "", "")
+    assert chained_calls == []
+    # With an earlier `master`, chained HEAD -> alias -> main compares against `master` (never against `main` itself)
+    _git_run(chained, "branch", "master", base_sha)
+    cb, cr, crem = trees_mod._branch_base(
+        chained_real,
+        lambda *a: subprocess.run(["git", "-C", chained_real, *a], capture_output=True, text=True),
+    )
+    assert (cb, cr, crem) == (base_sha, "refs/heads/master", "")
+    # Symref cycle falls back cleanly to git without infinite loop or misidentifying a branch
+    (chained / ".git" / "refs" / "heads" / "cyc1").write_text("ref: refs/heads/cyc2\n")
+    (chained / ".git" / "refs" / "heads" / "cyc2").write_text("ref: refs/heads/cyc1\n")
+    (chained / ".git" / "HEAD").write_text("ref: refs/heads/cyc1\n")
+    assert trees_mod._head_branch_fast(chained / ".git", chained / ".git") is None
