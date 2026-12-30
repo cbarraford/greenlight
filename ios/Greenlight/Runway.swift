@@ -68,9 +68,10 @@ struct Runway: View {
         let allMerged = store.filteredRunwayMerged
         let allGoals = store.filteredGoals
         let since = lookedSince > 0 ? lookedSince : now.timeIntervalSince1970 - 86400
-        let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery, projects: store.projectSearchTerms(for: $0.q.allProjects)) } : allAsked
-        let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery, projects: store.projectSearchTerms(for: [$0.track.project])) } : allTracks
-        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery, projects: store.projectSearchTerms(for: [$0.project])) } : allMerged
+        let resolver = searching ? store.makeProjectResolver() : nil
+        let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery, projects: resolver?.searchTerms(for: $0.q.allProjects, on: $0.host.id) ?? []) } : allAsked
+        let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery, projects: resolver?.searchTerms(for: [$0.track.project], on: $0.host.id) ?? []) } : allTracks
+        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery, projects: resolver?.searchTerms(for: [$0.project]) ?? []) } : allMerged
         let hasAny = !allAsked.isEmpty || !allTracks.isEmpty || !allMerged.isEmpty
         let loading = allTracks.isEmpty && allMerged.isEmpty && store.awaitingRunway
 

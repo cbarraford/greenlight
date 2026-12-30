@@ -316,7 +316,7 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     groups = projects.phone_groups(snap)
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),
             "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"],
-            **({"projects": groups} if groups else {})}
+            "projects": groups}
 
 
 _lock = threading.Lock()  # held while a snapshot is built

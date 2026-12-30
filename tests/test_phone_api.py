@@ -888,7 +888,7 @@ def test_runway_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
     assert call(srv, "GET", "/v1/runway").code == 401
     token = paired(srv)
     r = call(srv, "GET", "/v1/runway", token=token)
-    assert r.code == 200 and r.doc == {"stages": list(phone_api.phone_runway.STAGES), "tracks": [], "merged": []}
+    assert r.code == 200 and r.doc == {"stages": list(phone_api.phone_runway.STAGES), "tracks": [], "merged": [], "projects": []}
     assert call(srv, "GET", "/v1/runway", token=token, headers={"If-None-Match": r.etag}).code == 304
 
 
@@ -1248,6 +1248,18 @@ def test_questions_carry_single_multi_and_absent_project_names():
     assert host_wide["project"] is None and "projects" not in host_wide
 
 
+def test_questions_fall_back_to_project_for_path(home):
+    import projects  # noqa: PLC0415
+
+    projects.save([{"id": "p1", "name": "Commerce", "repos": [], "dirs": ["/srv/commerce"]}])
+    base = {"id": "1-2", "ts": 100, "via": "ping", "kind": "agent-stuck", "question": "Retry?", "options": ["Yes"], "shown": ["Yes"], "acts": []}
+    by_rec_path = phone_answers.view(base | {"repo": None, "path": "/srv/commerce/scratch"})
+    assert by_rec_path["project"] == "Commerce" and "projects" not in by_rec_path
+
+    by_ws_path = phone_answers.view(base | {"repo": None, "workspaces": [{"workspace": "s1", "path": "/srv/commerce/sub"}]})
+    assert by_ws_path["project"] == "Commerce" and "projects" not in by_ws_path
+
+
 def test_phone_api_exposes_desktop_projects_without_paths_and_updates_etag(srv, home, monkeypatch):
     import projects  # noqa: PLC0415
 
@@ -1265,9 +1277,9 @@ def test_phone_api_exposes_desktop_projects_without_paths_and_updates_etag(srv, 
     monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: snap)
     token = paired(srv)
 
-    # Without desktop projects.json, endpoints omit `projects` (backward-compatible) and /v1/projects is empty.
+    # Without desktop projects.json, endpoints emit empty `projects: []` so the phone clears deleted projects.
     q0 = call(srv, "GET", "/v1/questions", token=token)
-    assert q0.code == 200 and "projects" not in q0.doc
+    assert q0.code == 200 and q0.doc["projects"] == []
     assert call(srv, "GET", "/v1/projects", token=token).doc == {"projects": []}
 
     # Save a multi-repo desktop Project with a host dir.

@@ -2,17 +2,19 @@
 """Desktop Projects on this host: synced from the Mac app's Settings › Projects (`projects.json`) so the phone API can
 group repositories by their desktop Project without leaking host paths.
 
-  projects.py show          this host's saved desktop projects as JSON
-  projects.py set [JSON]    save [{id, name, repos, dirs, dir?}] from stdin (or argv) to $GREENLIGHT_HOME/projects.json
+  projects.py show                  this host's saved desktop projects as JSON
+  projects.py set [--at TS] [JSON]  save [{id, name, repos, dirs, dir?}] from stdin (or argv) to $GREENLIGHT_HOME/projects.json
 """
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
 import sys
+import threading
+import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -22,20 +24,45 @@ from _gl import paths, repo_config, state_io
 
 MAX_PROJECTS = 100
 MAX_NAME = 80
+MAX_NAME_CODEPOINTS = MAX_NAME * 12
 MAX_REPOS = 500
 MAX_REPO_LEN = 200
 MAX_DIRS = 100
 ID_RE = re.compile(r"^p\w{1,40}$")
-POSIX_PATH_RE = re.compile(r"^/[\w ./@+~(),#=%-]{1,300}$")
+POSIX_PATH_CHAR_RE = re.compile(r"[\w ./@+~(),#=%-]")
 SLUG_RE = re.compile(r"[^a-z0-9_]+")
 NML = "No Man's Land"
 
-_CACHE: tuple[tuple[str, int, int, int] | None, list[dict[str, Any]]] = (None, [])
+_CACHE_LOCK = threading.Lock()
+_CACHE: tuple[tuple[str, int, int, int, int] | None, list[dict[str, Any]]] = (None, [])
 
 
 def is_valid_posix_path(val: Any) -> bool:
-    """Matches App.swift / InputValidation.swift isValidPosixPath."""
-    return isinstance(val, str) and bool(POSIX_PATH_RE.fullmatch(val)) and ".." not in val
+    """Matches App.swift / InputValidation.swift isValidPosixPath (including macOS NFD combining marks)."""
+    if not isinstance(val, str) or not val.startswith("/") or ".." in val:
+        return False
+    rest = val[1:]
+    if not 1 <= len(rest) <= 300:
+        return False
+    return all(POSIX_PATH_CHAR_RE.fullmatch(ch) or unicodedata.category(ch) in ("Mn", "Mc") for ch in rest)
+
+
+def _grapheme_len(s: str) -> int:
+    """Approximate extended grapheme cluster count (matching Swift String.count for emoji/combining marks)."""
+    count = 0
+    after_zwj = False
+    for ch in s:
+        if ch == "\u200d":
+            after_zwj = True
+            continue
+        code = ord(ch)
+        if unicodedata.category(ch) in ("Mn", "Mc") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
+            continue
+        if after_zwj:
+            after_zwj = False
+            continue
+        count += 1
+    return count
 
 
 def _clean_entry(raw: Any) -> dict[str, Any]:
@@ -45,7 +72,9 @@ def _clean_entry(raw: Any) -> dict[str, Any]:
     if not isinstance(pid, str) or not ID_RE.fullmatch(pid):
         raise ValueError("project id must match ^p\\w{1,40}$")
     name = raw.get("name")
-    if not isinstance(name, str) or len(name) > MAX_NAME:
+    if name is None:
+        name = ""
+    if not isinstance(name, str) or len(name) > MAX_NAME_CODEPOINTS or _grapheme_len(name) > MAX_NAME:
         raise ValueError(f"project name must be a string up to {MAX_NAME} chars")
     repos = raw.get("repos")
     if not isinstance(repos, list) or len(repos) > MAX_REPOS or not all(isinstance(r, str) and len(r) <= MAX_REPO_LEN for r in repos):
@@ -69,6 +98,12 @@ def clean(raw: Any) -> list[dict[str, Any]]:
     return [_clean_entry(p) for p in raw]
 
 
+def _clean_at(val: Any, now: float | None = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, int | float) or not 0 <= val < 1e11:
+        raise ValueError("at must be the time of the edit, in seconds")
+    return min(float(val), time.time() if now is None else now)
+
+
 def projects_file() -> Path:
     return paths.state_path("projects.json")
 
@@ -90,14 +125,27 @@ def _source_file() -> Path | None:
     return _mac_support_file()
 
 
+def _unwrap_doc(raw: Any) -> tuple[float, Any]:
+    if isinstance(raw, dict) and "projects" in raw:
+        raw_at = raw.get("at")
+        ts = float(raw_at) if not isinstance(raw_at, bool) and isinstance(raw_at, int | float) and 0 <= raw_at < 1e11 else 0.0
+        return ts, raw["projects"]
+    return 0.0, raw
+
+
 def _parse_lenient(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
+    _, items = _unwrap_doc(raw)
+    if not isinstance(items, list):
         return []
     out: list[dict[str, Any]] = []
-    for item in raw[:MAX_PROJECTS]:
+    for item in items[:MAX_PROJECTS]:
         with contextlib.suppress(ValueError):
             out.append(_clean_entry(item))
     return out
+
+
+def _copy_projects(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [dict(p, repos=list(p["repos"]), dirs=list(p["dirs"])) for p in items]
 
 
 def load() -> list[dict[str, Any]]:
@@ -105,34 +153,72 @@ def load() -> list[dict[str, Any]]:
     global _CACHE  # noqa: PLW0603
     f = _source_file()
     if f is None:
-        _CACHE = (None, [])
+        with _CACHE_LOCK:
+            _CACHE = (None, [])
         return []
     try:
         st = f.stat()
     except OSError:
-        _CACHE = (None, [])
+        with _CACHE_LOCK:
+            _CACHE = (None, [])
         return []
-    key = (str(f), st.st_ino, st.st_mtime_ns, st.st_size)
-    if _CACHE[0] == key:
-        return [dict(p, repos=list(p["repos"]), dirs=list(p["dirs"])) for p in _CACHE[1]]
+    key = (str(f), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        if _CACHE[0] == key:
+            return _copy_projects(_CACHE[1])
     try:
-        parsed = _parse_lenient(json.loads(f.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+        text = f.read_text(encoding="utf-8")
+    except OSError:
+        with _CACHE_LOCK:
+            if _CACHE[0] is not None and _CACHE[0][0] == str(f):
+                return _copy_projects(_CACHE[1])
+        return []
+    try:
+        parsed = _parse_lenient(json.loads(text))
+    except (ValueError, RecursionError):
         parsed = []
-    _CACHE = (key, parsed)
-    return [dict(p, repos=list(p["repos"]), dirs=list(p["dirs"])) for p in parsed]
+    with _CACHE_LOCK:
+        _CACHE = (key, parsed)
+    return _copy_projects(parsed)
 
 
-def save(raw: Any) -> list[dict[str, Any]]:
-    """Validate and atomically write desktop projects to $GREENLIGHT_HOME/projects.json."""
+def _read_existing_locked(f: Path) -> tuple[float, list[dict[str, Any]]]:
+    if not f.is_file():
+        return 0.0, []
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return 0.0, []
+    ts, _ = _unwrap_doc(raw)
+    return ts, _parse_lenient(raw)
+
+
+def save(raw: Any, *, at: float | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Validate and atomically write desktop projects to $GREENLIGHT_HOME/projects.json.
+    When `at` is given (either as a kwarg or in a `{"at": ts, "projects": [...]}` envelope),
+    an edit older than or equal to what's already stored is ignored and the kept list is returned."""
     global _CACHE  # noqa: PLW0603
-    cleaned = clean(raw)
+    if isinstance(raw, dict) and "projects" in raw:
+        items = raw["projects"]
+        if at is None and raw.get("at") is not None:
+            at = raw["at"]
+    else:
+        items = raw
+    stamp = _clean_at(at, now=now) if at is not None else None
+    cleaned = clean(items)
     paths.ensure_home()
     f = projects_file()
-    with open(paths.state_path("projects.lock"), "a+", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        state_io.write_private_atomic(f, json.dumps(cleaned, separators=(",", ":")))
-    _CACHE = (None, [])
+    with state_io.file_lock(paths.state_path("projects.lock"), mode=0o600):
+        if stamp is not None:
+            old_at, old_items = _read_existing_locked(f)
+            if old_at > 0 and stamp <= old_at:
+                return old_items
+            payload: Any = {"at": stamp, "projects": cleaned}
+        else:
+            payload = cleaned
+        state_io.write_private_atomic(f, json.dumps(payload, separators=(",", ":")))
+    with _CACHE_LOCK:
+        _CACHE = (None, [])
     return cleaned
 
 
@@ -173,12 +259,10 @@ def _repo_cfg_name(path: str) -> str:
 
 
 def _main_trees(snap: dict[str, Any]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for key in ("trees", "pucks"):
-        rows = snap.get(key)
-        if isinstance(rows, list):
-            out.extend(w for w in rows if isinstance(w, dict) and w.get("main") is True)
-    return out
+    rows = snap.get("trees")
+    if not isinstance(rows, list):
+        return []
+    return [w for w in rows if isinstance(w, dict) and w.get("main") is True]
 
 
 def _seed_groups(saved: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -198,9 +282,7 @@ def _merge_repo_configs(groups: list[dict[str, Any]], mains: list[dict[str, Any]
         repo = str(w.get("project") or w.get("repo") or "").strip()
         if not repo or _repo_matches(repo, saved_repos):
             continue
-        cfg = w.get("cfg")
-        raw_name = cfg.get("name") if isinstance(cfg, dict) else None
-        name = raw_name.strip()[:MAX_NAME] if isinstance(raw_name, str) else _repo_cfg_name(str(w.get("path") or ""))
+        name = _repo_cfg_name(str(w.get("path") or ""))
         if not name or name.lower() == NML.lower():
             continue
         existing = next((g for g in groups if g["name"].lower() == name.lower()), None)
@@ -228,26 +310,43 @@ def _attach_dir_repos(groups: list[dict[str, Any]], mains: list[dict[str, Any]])
                 claimed.add(repo.lower())
 
 
-def _owner_group(groups: list[dict[str, Any]], forge_proj: str, ade_repo: str, path: str) -> dict[str, Any] | None:
-    """Find the desktop Project owning a board/merged row: exact repo match, then bare-name tail match, then dir match."""
-    candidates = [c for c in (ade_repo, forge_proj) if c]
+def _build_indexes(groups: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    exact: dict[str, dict[str, Any]] = {}
+    bare: dict[str, dict[str, Any]] = {}
     for g in groups:
-        low_repos = {r.lower() for r in g["repos"]}
-        if any(c.lower() in low_repos for c in candidates):
-            return g
-    for g in groups:
-        low_repos = {r.lower() for r in g["repos"]}
-        if any(_repo_matches(c, low_repos) for c in candidates):
-            return g
-    if path:
-        for g in groups:
-            if any(_under(path, d) for d in g["dirs"]):
-                return g
-    return None
+        for r in g["repos"]:
+            low = r.lower()
+            exact.setdefault(low, g)
+            if "/" not in low:
+                bare.setdefault(low, g)
+    return exact, bare
+
+
+def _owner_group(
+    exact: dict[str, dict[str, Any]],
+    bare: dict[str, dict[str, Any]],
+    forge_proj: str,
+    ade_repo: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Find the desktop Project owning a board/merged row.
+    Precedence: exact qualified forge_proj > exact ade_repo > bare tail match on forge_proj.
+    Returns (owner_group, matched_via_qualified_org_repo)."""
+    forge_low = forge_proj.lower()
+    ade_low = ade_repo.lower()
+    if forge_low and forge_low in exact:
+        return exact[forge_low], "/" in forge_low
+    if ade_low and ade_low in exact:
+        return exact[ade_low], False
+    if "/" in forge_low:
+        tail = forge_low.rsplit("/", 1)[-1]
+        if tail in bare:
+            return bare[tail], False
+    return None, False
 
 
 def _enrich_from_snap(groups: list[dict[str, Any]], snap: dict[str, Any]) -> None:
     """Add resolved forge project paths and ADE repo names from pucks/merged rows to each owning Project."""
+    exact, bare = _build_indexes(groups)
     for key in ("pucks", "merged"):
         rows = snap.get(key)
         if not isinstance(rows, list):
@@ -257,13 +356,17 @@ def _enrich_from_snap(groups: list[dict[str, Any]], snap: dict[str, Any]) -> Non
                 continue
             forge_proj = str(r.get("project") or "").strip()
             ade_repo = str(r.get("repo") or "").strip()
-            path = str(r.get("path") or "").strip()
-            owner = _owner_group(groups, forge_proj, ade_repo, path)
-            if owner is None:
+            owner, via_qualified = _owner_group(exact, bare, forge_proj, ade_repo)
+            if owner is None or via_qualified:
                 continue
-            for val in (forge_proj, ade_repo):
-                if val and val not in owner["repos"]:
-                    owner["repos"].append(val)
+            if forge_proj and forge_proj.lower() not in exact:
+                owner["repos"].append(forge_proj)
+                exact[forge_proj.lower()] = owner
+            if ade_repo and ade_repo.lower() not in exact:
+                owner["repos"].append(ade_repo)
+                exact[ade_repo.lower()] = owner
+                if "/" not in ade_repo:
+                    bare.setdefault(ade_repo.lower(), owner)
 
 
 def phone_groups(snap: dict[str, Any] | None = None, saved: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -275,21 +378,21 @@ def phone_groups(snap: dict[str, Any] | None = None, saved: list[dict[str, Any]]
         _attach_dir_repos(groups, mains)
         _enrich_from_snap(groups, snap)
     merged: list[dict[str, Any]] = []
-    by_name: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, tuple[dict[str, Any], set[str]]] = {}
     for g in groups:
         key = g["name"].lower()
-        if key in by_name:
-            seen = {r.lower() for r in by_name[key]["repos"]}
-            for r in g["repos"]:
-                if r.lower() not in seen:
-                    by_name[key]["repos"].append(r)
-                    seen.add(r.lower())
-        else:
-            entry = {"id": g["id"], "name": g["name"], "repos": sorted(dict.fromkeys(g["repos"]), key=str.lower)}
-            by_name[key] = entry
+        if key not in by_name:
+            entry: dict[str, Any] = {"id": g["id"], "name": g["name"], "repos": []}
+            by_name[key] = (entry, set())
             merged.append(entry)
+        entry, seen = by_name[key]
+        for r in g["repos"]:
+            rl = r.lower()
+            if rl not in seen:
+                entry["repos"].append(r)
+                seen.add(rl)
     for entry in merged:
-        entry["repos"] = sorted(dict.fromkeys(entry["repos"]), key=str.lower)
+        entry["repos"].sort(key=str.lower)
     return merged
 
 
@@ -303,15 +406,27 @@ def project_for_path(path: Any, saved: list[dict[str, Any]] | None = None) -> st
     return ""
 
 
+def _parse_set_args(argv: list[str]) -> tuple[float | None, str | None]:
+    at_val: float | None = None
+    rest = list(argv[1:])
+    if len(rest) >= 2 and rest[0] == "--at":
+        at_val = float(rest[1])
+        rest = rest[2:]
+    if len(rest) > 1:
+        raise ValueError("usage: projects.py set [--at TS] [JSON]")
+    return at_val, rest[0] if rest else None
+
+
 def main(argv: list[str]) -> int:
     if argv == ["show"]:
         print(json.dumps(load()))
         return 0
-    if argv and argv[0] == "set" and len(argv) <= 2:
-        raw_text = argv[1] if len(argv) == 2 else sys.stdin.read()
+    if argv and argv[0] == "set":
         try:
-            print(json.dumps(save(json.loads(raw_text))))
-        except (ValueError, OSError) as e:
+            at_val, inline = _parse_set_args(argv)
+            raw_text = inline if inline is not None else sys.stdin.read()
+            print(json.dumps(save(json.loads(raw_text), at=at_val)))
+        except (ValueError, OSError, RecursionError, UnicodeDecodeError) as e:
             print(f"projects: {e}", file=sys.stderr)
             return 2
         return 0

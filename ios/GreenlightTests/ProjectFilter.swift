@@ -479,14 +479,71 @@ import Testing
         #expect(store.filteredAsked.map(\.q.project) == ["acme/shop"], "pre-upgrade saved repo selection still matches until unticked")
         #expect(store.pickerProjects == ["acme/shop", "Commerce"])
 
-        // Switch to desktop Project "Commerce" and unpair h1: h2 still names "commerce" so "Commerce" stays selected.
+        // Switch to desktop Project "Commerce" and unpair h1: h2 still names "commerce" so "Commerce" stays selected and still filters h2's items.
         store.clearProjectFilter()
         store.toggleProject("Commerce")
         await store.unpair(h1)
         #expect(store.selectedProjects == ["Commerce"])
+        #expect(store.filteredAsked.map(\.q.project) == ["acme/billing"], "case-insensitive selection continues matching surviving host's items")
+        #expect(store.pickerProjects == ["commerce"], "picker deduplicates case-insensitively")
         // Unpairing the last host clears the filter.
         await store.unpair(h2)
         #expect(!store.isProjectFiltered && known.selectedProjects.isEmpty)
+    }
+
+    @Test @MainActor func hostProvenanceAndFreshQuestionProjectsOutrankStaleCaches() async throws {
+        // Host A has cached shop -> Commerce; Host B has live shop -> Retail. Host B's own items resolve to Retail even when Host A is first.
+        let hA = Host(url: URL(string: "http://127.0.0.1:9")!, name: "offline-mac", token: "t", device: "d1")
+        let srvB = try LocalHTTP { req in
+            if req.path == "/v1/questions" {
+                return .json(200, #"""
+                {"questions":[{"id":"q-b","seen":"s1","question":"Retail q?","asked":10,"options":[],"project":"acme/shop"}],
+                 "projects":[{"id":"p2","name":"Retail","repos":["shop"]}]}
+                """#)
+            }
+            return .json(500, #"{"error":"board down"}"#)
+        }
+        defer { srvB.stop() }
+        let hB = Host(url: srvB.url, name: "live-box", token: "t", device: "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        known.keep([ProjectGroup(id: "p1", name: "Commerce", repos: ["shop"])], "qprojects", hA)
+        known.keep(try questions(["acme/shop"]), "questions", hA)
+        // Seed Host B with an older cached board page naming Commerce.
+        let oldBoard = try decode(BoardPage.self, #"{"workspaces":[],"projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}"#)
+        known.keep(oldBoard, "board", hB)
+
+        let store = makeStore([hA, hB], known: known)
+        // Refresh Host B's questions (succeeds with newer Retail) while board fails; Host A fails (offline).
+        await store.refreshQuestions()
+        store.toggleProject("Retail")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-b"], "fresher /v1/questions on live host outranks stale board cache and offline host")
+    }
+
+    @Test @MainActor func deletingLastDesktopProjectClearsStaleBoardCache() async throws {
+        final class Flag: @unchecked Sendable { var empty = false }
+        let flag = Flag()
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/questions" {
+                let groups = flag.empty ? "[]" : #"[{"id":"p1","name":"Commerce","repos":["shop"]}]"#
+                return .json(200, #"{"questions":[{"id":"q1","seen":"s1","question":"Shop?","asked":10,"options":[],"project":"acme/shop"}],"projects":\#(groups)}"#)
+            }
+            return .json(500, #"{"error":"board down"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "box", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        let oldBoard = try decode(BoardPage.self, #"{"workspaces":[],"projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}"#)
+        known.keep(oldBoard, "board", h)
+
+        let store = makeStore([h], known: known)
+        await store.refreshQuestions()
+        #expect(store.availableProjects == ["Commerce"])
+        flag.empty = true
+        await store.refreshQuestions()
+        #expect(store.availableProjects == ["acme/shop"], "explicit empty projects: [] clears deleted desktop Project")
     }
 
     @Test @MainActor func questionEndpointProjectsHydrateBeforeBoardPagesArrive() async throws {

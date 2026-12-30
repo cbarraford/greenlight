@@ -459,8 +459,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _page(self, path: str) -> dict[str, Any] | None:
         """What a screen shows, or None when there's no such page (or no longer)."""
         if path == "/v1/questions":
-            groups = projects.phone_groups()
-            return {"questions": phone_answers.questions(), **({"projects": groups} if groups else {})}
+            return {"questions": phone_answers.questions(), "projects": projects.phone_groups()}
         if path == "/v1/projects":
             return {"projects": projects.phone_groups(phone_loft.board())}
         if path == "/v1/loft":

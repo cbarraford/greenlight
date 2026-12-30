@@ -134,10 +134,10 @@ def test_phone_groups_resolves_multi_repo_dirs_and_checked_in_config_without_lea
     assert "/srv/commerce" not in json.dumps(groups)
     assert set(by_name["Commerce"]["repos"]) == {"acme/billing", "acme/checkout-dir", "acme/shop", "billing", "checkout-dir", "shop-local"}
     assert set(by_name["Greenlight"]["repos"]) == {"cbarraford/greenlight", "greenlight"}
-    assert set(by_name["Ops"]["repos"]) == {"api", "orgB/api"}
+    assert set(by_name["Ops"]["repos"]) == {"orgB/api"}
 
 
-def test_phone_groups_exact_org_repo_beats_bare_name_and_dedupes_case_insensitively(home):
+def test_phone_groups_exact_org_repo_beats_bare_name_and_prevents_poisoning(home):
     saved = [
         {"id": "p1", "name": "Alpha", "repos": ["api"], "dirs": []},
         {"id": "p2", "name": "Beta", "repos": ["orgB/api"], "dirs": []},
@@ -145,8 +145,8 @@ def test_phone_groups_exact_org_repo_beats_bare_name_and_dedupes_case_insensitiv
     ]
     snap = {
         "pucks": [
-            {"name": "a", "project": "orgA/api", "repo": "", "path": "/w/a"},
-            {"name": "b", "project": "orgB/api", "repo": "", "path": "/w/b"},
+            {"name": "a", "project": "orgA/api", "repo": "api", "path": "/w/a"},
+            {"name": "b", "project": "orgB/api", "repo": "api", "path": "/w/b"},
         ],
     }
     groups = projects.phone_groups(snap, saved=saved)
@@ -154,6 +154,67 @@ def test_phone_groups_exact_org_repo_beats_bare_name_and_dedupes_case_insensitiv
     by_name = {g["name"]: g for g in groups}
     assert set(by_name["Alpha"]["repos"]) == {"api", "extra", "orgA/api"}
     assert set(by_name["Beta"]["repos"]) == {"orgB/api"}
+
+    # Qualified org/repo match never adds bare repo name to poison another org's repo
+    saved_only_qualified = [{"id": "p2", "name": "Ops", "repos": ["orgB/api"], "dirs": []}]
+    groups2 = projects.phone_groups(snap, saved=saved_only_qualified)
+    assert groups2 == [{"id": "p2", "name": "Ops", "repos": ["orgB/api"]}]
+
+
+def test_phone_groups_path_only_worktree_does_not_pull_whole_repo(home):
+    saved = [{"id": "p1", "name": "Scratch", "repos": [], "dirs": ["/srv/scratch"]}]
+    snap = {
+        "trees": [{"project": "infra", "path": "/srv/infra", "main": True}],
+        "pucks": [
+            {"name": "infra-fix", "project": "acme/infra", "repo": "infra", "path": "/srv/scratch/infra-fix"},
+            {"name": "infra-other", "project": "acme/infra", "repo": "infra", "path": "/srv/wt/infra-other"},
+        ],
+    }
+    groups = projects.phone_groups(snap, saved=saved)
+    assert groups == [{"id": "p1", "name": "Scratch", "repos": []}]
+
+
+def test_mac_validation_parity_timestamp_ordering_cache_and_recursion(home, monkeypatch, capsys):
+    # Decomposed Unicode accent (APFS NFD), missing name, and 20 family emoji match Swift's rules
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+    mac_ok = [
+        {"id": "p1", "name": family * 20, "repos": ["shop"], "dirs": ["/srv/Cafe\u0301"]},
+        {"id": "p2", "repos": [], "dirs": []},
+    ]
+    cleaned = projects.clean(mac_ok)
+    assert cleaned[0]["dirs"] == ["/srv/Cafe\u0301"] and cleaned[1]["name"] == ""
+
+    # Timestamp ordering: newer edit wins, older/equal edit is ignored, future clock is clamped
+    newer = [{"id": "p1", "name": "Commerce", "repos": ["shop"], "dirs": []}]
+    older = [{"id": "p1", "name": "Commerc", "repos": ["shop"], "dirs": []}]
+    assert projects.save(newer, at=2000.0, now=1500.0) == newer  # clamped to 1500.0
+    assert projects.save(older, at=1400.0, now=1600.0) == newer  # stale write rejected
+    assert projects.load() == newer
+    assert projects.main(["set", "--at", "1700.0", json.dumps(older)]) == 0
+    assert json.loads(capsys.readouterr().out) == older
+    assert projects.load() == older
+
+    # Transient read OSError does not poison cache for unchanged stat
+    f = home / "projects.json"
+    projects._CACHE = (None, [])
+    orig_read = Path.read_text
+    calls = {"n": 0}
+
+    def flaky_read(self, *args, **kwargs):
+        if self == f and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError("transient")
+        return orig_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    assert projects.load() == []
+    assert projects.load() == older
+
+    # Deeply nested JSON (RecursionError) never crashes load() or CLI set
+    deep = "[" * 2000 + "]" * 2000
+    f.write_text(deep, encoding="utf-8")
+    assert projects.load() == []
+    assert projects.main(["set", deep]) == 2
 
 
 def test_project_for_path_matches_project_dirs(home):

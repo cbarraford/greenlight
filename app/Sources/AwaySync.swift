@@ -78,22 +78,71 @@ extension Core {
 
     // MARK: Desktop projects sync (projects.json → host's $GREENLIGHT_HOME/projects.json for the phone API)
 
-    /// Shares saved desktop projects with every connected host (local Mac and remote host).
-    func shareProjects(_ data: Data) {
-        guard !unittest && !uitest else { return }
-        awayHosts.forEach { sendProjects(data, to: $0) }
+    /// Debounced, timestamped push of saved desktop projects to every connected host (local Mac and remote host).
+    func shareProjects(_ data: Data, debounce: TimeInterval = 0.6, now: Double = Date().timeIntervalSince1970, force: Bool = false) {
+        guard force || (!unittest && !uitest) else { return }
+        let at = max(now, projectsSync.lastAt + 0.001)
+        projectsSync.lastAt = at
+        projectsSync.debounceWork?.cancel()
+        let send = { [weak self] in
+            guard let self else { return }
+            self.projectsSync.debounceWork = nil
+            self.awayHosts.forEach { self.sendProjects(data, at: at, to: $0) }
+        }
+        if debounce <= 0 {
+            send()
+        } else {
+            let work = DispatchWorkItem(block: send)
+            projectsSync.debounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
+        }
     }
 
-    /// Sends this Mac's saved projects.json to `h` on connect when the file exists here.
-    func syncProjects(with h: String) {
-        guard !unittest && !uitest else { return }
-        let file = support.appendingPathComponent("projects.json")
-        guard FileManager.default.fileExists(atPath: file.path), let data = try? Data(contentsOf: file) else { return }
-        sendProjects(data, to: h)
+    /// Sends this Mac's saved projects.json to `h` on connect when the file exists here, carrying its mtime so an older Mac never overwrites a newer host copy.
+    func syncProjects(with h: String, file: URL? = nil, force: Bool = false) {
+        guard force || (!unittest && !uitest) else { return }
+        let url = file ?? support.appendingPathComponent("projects.json")
+        let readAndSend = { [weak self] in
+            guard FileManager.default.fileExists(atPath: url.path), let data = try? Data(contentsOf: url) else { return }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+            let at = mtime ?? Date().timeIntervalSince1970
+            let dispatch: () -> Void = { self?.sendProjects(data, at: at, to: h) }
+            if Thread.isMainThread { dispatch() } else { DispatchQueue.main.async(execute: dispatch) }
+        }
+        if force {
+            readAndSend()
+        } else {
+            DispatchQueue.global(qos: .utility).async(execute: readAndSend)
+        }
     }
 
-    func sendProjects(_ data: Data, to h: String) {
+    /// Serializes per-host sends and coalesces overlapping saves so only the newest edit lands last.
+    func sendProjects(_ data: Data, at: Double = Date().timeIntervalSince1970, to h: String) {
         guard let body = String(data: data, encoding: .utf8) else { return }
-        _ = executor.run("\(pyCmd(on: h))/projects.py set", on: h, stdin: body) { _ in }  // older host has no projects.py: harmless
+        let key = hostNorm(h)
+        if projectsSync.inFlight.contains(key) {
+            projectsSync.pending[key] = (data, at, h)
+            return
+        }
+        projectsSync.inFlight.insert(key)
+        let stamp = String(format: "%.3f", at)
+        _ = executor.run("\(pyCmd(on: h))/projects.py set --at \(stamp)", on: h, stdin: body) { [weak self] r in
+            guard let self else { return }
+            if !r.succeeded && r.exitCode != 127 {
+                Diag.event("action", ["cmd": "projects_sync_err"])
+            }
+            self.projectsSync.inFlight.remove(key)
+            if let next = self.projectsSync.pending.removeValue(forKey: key) {
+                self.sendProjects(next.data, at: next.at, to: next.host)
+            }
+        }
     }
+}
+
+/// Per-Core state for debouncing and serializing desktop projects sync without cluttering Core.swift.
+final class ProjectsSyncState {
+    var debounceWork: DispatchWorkItem?
+    var lastAt: Double = 0
+    var inFlight: Set<String> = []
+    var pending: [String: (data: Data, at: Double, host: String)] = [:]
 }

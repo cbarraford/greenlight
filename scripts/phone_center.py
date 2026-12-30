@@ -80,7 +80,7 @@ def board() -> dict[str, Any]:
     """Every workspace but the parked ones, as the Mac's board."""
     snap = phone_loft.board()
     groups = projects.phone_groups(snap)
-    return {"workspaces": [_row(p) for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")], **({"projects": groups} if groups else {})}
+    return {"workspaces": [_row(p) for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")], "projects": groups}
 
 
 def _find(ws: str) -> dict[str, Any] | None:

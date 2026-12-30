@@ -254,7 +254,7 @@ def runway(snap: dict[str, Any], questions: list[dict[str, Any]]) -> dict[str, A
             tracks.append(_track_row(s.puck, s.opens, part, _asked_at(own_qs or goal_qs, part)))
     tracks.sort(key=lambda x: x[0])
     groups = projects.phone_groups(snap)
-    return {"stages": list(STAGES), "tracks": [row for _, row in tracks], "merged": _merged(snap), **({"projects": groups} if groups else {})}
+    return {"stages": list(STAGES), "tracks": [row for _, row in tracks], "merged": _merged(snap), "projects": groups}
 
 
 def current() -> dict[str, Any]:

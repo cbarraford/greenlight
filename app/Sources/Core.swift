@@ -19,6 +19,7 @@ final class Core: ObservableObject {
     let settings: AppSettings
     let telemetry: TelemetryStore
     let dwimStore = DwimStore()
+    let projectsSync = ProjectsSyncState()
     let transcriptFile: URL, questionsURL: URL
     struct ChatScrollSnap: Codable, Equatable {
         var top: Double
