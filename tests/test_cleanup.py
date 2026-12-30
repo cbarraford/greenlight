@@ -2558,49 +2558,148 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert "@cleanup" not in cleanup.greenlight.pinged()
     assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
 
-    # Pass 6: alternating partial recovery when left is empty (both path-backed and name-only)
-    for use_paths in (False, True):
-        a_row = {"name": "alt-a", **({"path": str(wt1), "tip": "abc123"} if use_paths else {})}
-        b_row = {"name": "alt-b", **({"path": str(wt2), "tip": "def456"} if use_paths else {})}
-        with mock.patch.object(cleanup, "git", return_value=""):
-            cleanup.ask_chief([
-                {**a_row, "verdict": "skip", "reason": skip_reason},
-                {**b_row, "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
-            ])
-        assert "@cleanup" in cleanup.greenlight.pinged()
-        resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
-        # Pass 6b: alt-a clears while alt-b fails lookup (left is empty) -> alt-a retired, @cleanup stays open for alt-b
-        cleanup.ask_chief([
-            {**a_row, "verdict": "keep", "reason": "MR !99 is open"},
-            {**b_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
-        ])
-        assert "@cleanup" in cleanup.greenlight.pinged()
-        assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before
-        # Pass 6c: alt-b clears while alt-a hits an unrelated lookup error -> @cleanup MUST resolve
-        cleanup.ask_chief([
-            {**a_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
-            {**b_row, "verdict": "candidate", "reason": "MR !2 merged"},
-        ])
-        assert "@cleanup" not in cleanup.greenlight.pinged()
-        assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
 
-    # Pass 7: 3-workspace partial lookup failure keeps preserved skip visible in question text across supersede & recovery
+@pytest.mark.parametrize("use_paths", [False, True])
+def test_ask_chief_alternating_partial_recovery_retires_cleared_names(gl_home, tmp_path, use_paths):
+    """When left is empty during partial recovery, cleared workspaces are retired so a later unrelated
+    lookup failure on them does not keep @cleanup stuck open."""
+    wt1 = tmp_path / "alt-a"
+    wt2 = tmp_path / "alt-b"
+    wt1.mkdir()
+    wt2.mkdir()
+    skip_reason = "MR !1 merged, but local commits aren't in the MR head or any remote"
+    a_row = {"name": "alt-a", **({"path": str(wt1), "tip": "abc123"} if use_paths else {})}
+    b_row = {"name": "alt-b", **({"path": str(wt2), "tip": "def456"} if use_paths else {})}
+
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {**a_row, "verdict": "skip", "reason": skip_reason},
+            {**b_row, "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+        ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    # alt-a clears while alt-b fails lookup (left is empty) -> alt-a retired, @cleanup stays open for alt-b
     cleanup.ask_chief([
-        {"name": "tri-1", "verdict": "skip", "reason": skip_reason},
-        {"name": "tri-2", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
-        {"name": "tri-3", "verdict": "skip", "reason": skip_reason},
+        {**a_row, "verdict": "keep", "reason": "MR !99 is open"},
+        {**b_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
     ])
-    # tri-1 clears, tri-3 stays actionable, tri-2 fails lookup -> superseded question lists BOTH tri-3 and tri-2 (no error text)
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+    # alt-b clears while alt-a hits an unrelated lookup error -> @cleanup MUST resolve
+    cleanup.ask_chief([
+        {**a_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {**b_row, "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+
+def test_ask_chief_preserves_text_on_supersede_same_names_and_chief_state_io_errors(gl_home, tmp_path):
+    """3-workspace supersede keeps carried skips visible in text; duplicate display names across repos
+    both stay in @cleanup; and read/write/corrupt failures on cleanup_chief.json fall back to outbox."""
+    skip_commits = "MR !1 merged, but local commits aren't in the MR head or any remote"
+    skip_dirty = "MR !2 merged, but has uncommitted/untracked changes"
+
+    # 1) 3-workspace partial lookup failure keeps preserved skip visible in superseded question text
+    cleanup.ask_chief([
+        {"name": "tri-1", "verdict": "skip", "reason": skip_commits},
+        {"name": "tri-2", "verdict": "skip", "reason": skip_dirty},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
+    ])
     cleanup.ask_chief([
         {"name": "tri-1", "verdict": "candidate", "reason": "MR !1 merged"},
         {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
-        {"name": "tri-3", "verdict": "skip", "reason": skip_reason},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
     ])
     latest_tri = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
     assert set(latest_tri["ws"]) == {"tri-2", "tri-3"}
     assert "tri-2" in latest_tri["text"] and "tri-3" in latest_tri["text"]
     assert "tri-1" not in latest_tri["text"]
     assert "MR lookup failed:" not in latest_tri["text"]
+
+    # 2) Read OSError on cleanup_chief.json during partial recovery falls back to outbox and leaves file intact
+    chief_path = cleanup.greenlight.STATE / "cleanup_chief.json"
+    before_chief = chief_path.read_text()
+    orig_read_text = cleanup.Path.read_text
+
+    def fail_chief_read(self, *args, **kwargs):
+        if self == chief_path:
+            raise PermissionError("transient chief read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    with mock.patch.object(cleanup.Path, "read_text", fail_chief_read):
+        cleanup.ask_chief([
+            {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
+            {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+            {"name": "tri-4", "verdict": "skip", "reason": skip_dirty},
+        ])
+    assert chief_path.read_text() == before_chief
+    latest_ro = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert set(latest_ro["ws"]) == {"tri-2", "tri-3", "tri-4"}
+    assert "tri-2" in latest_ro["text"]
+
+    # 3) Corrupt JSON in cleanup_chief.json falls back to outbox instead of prematurely resolving
+    chief_path.write_text("{not valid json")
+    cleanup.ask_chief([
+        {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "tri-3", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "tri-4", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+
+    # Clear @cleanup (writes empty cleanup_chief.json)
+    cleanup.ask_chief([{"name": "tri-2", "verdict": "candidate", "reason": "MR !2 merged"}])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+
+    # 4) Failed write to cleanup_chief.json leaving stale empty state must NOT prematurely resolve on next lookup error
+    orig_write_state = cleanup._write_state_json
+
+    def fail_chief_write(path, data):
+        if path == chief_path:
+            raise OSError("disk full")
+        return orig_write_state(path, data)
+
+    with mock.patch.object(cleanup, "_write_state_json", side_effect=fail_chief_write):
+        cleanup.ask_chief([{"name": "stale-a", "verdict": "skip", "reason": skip_commits}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    cleanup.ask_chief([{"name": "stale-a", "verdict": "skip", "reason": "MR lookup failed: timeout"}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    # Replacement ping while write fails (stale-a clears, stale-b opens): stale-b survives subsequent lookup failure
+    with mock.patch.object(cleanup, "_write_state_json", side_effect=fail_chief_write):
+        cleanup.ask_chief([
+            {"name": "stale-a", "verdict": "candidate", "reason": "MR !1 merged"},
+            {"name": "stale-b", "verdict": "skip", "reason": skip_dirty},
+        ])
+    cleanup.ask_chief([
+        {"name": "stale-a", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "stale-b", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    cleanup.ask_chief([{"name": "stale-b", "verdict": "candidate", "reason": "MR !2 merged"}])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+
+    # 5) Two repos with the same workspace displayName keep both skip lines and preserve independently on lookup error
+    repo_a = tmp_path / "repo-a" / "fix"
+    repo_b = tmp_path / "repo-b" / "fix"
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir(parents=True)
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {"name": "fix", "path": str(repo_a), "tip": "aaa", "verdict": "skip", "reason": skip_commits},
+            {"name": "fix", "path": str(repo_b), "tip": "bbb", "verdict": "skip", "reason": skip_dirty},
+        ])
+    latest_dup = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert skip_commits in latest_dup["text"]
+    assert skip_dirty in latest_dup["text"]
+    # repo_b fails lookup while repo_a remains actionable -> both reasons stay preserved
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {"name": "fix", "path": str(repo_a), "tip": "aaa", "verdict": "skip", "reason": skip_commits},
+            {"name": "fix", "path": str(repo_b), "tip": "bbb", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        ])
+    chief_data = json.loads(chief_path.read_text())
+    assert f"path:{repo_a}" in chief_data["entries"]
+    assert f"path:{repo_b}" in chief_data["entries"]
+    assert skip_dirty in chief_data["entries"][f"path:{repo_b}"]["line"]
 
 
 def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home, monkeypatch):

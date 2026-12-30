@@ -1676,21 +1676,76 @@ def _chief_state_path():
     return greenlight.STATE / "cleanup_chief.json"
 
 
-def _read_chief_state(chief_open):
-    """Read unresolved @cleanup workspace lines. Returns `(lines, unreadable)`."""
-    if not chief_open:
+def _chief_row_key(r):
+    path = r.get("path")
+    if isinstance(path, str) and path:
+        return f"path:{os.path.normpath(path)}"
+    name = r.get("name")
+    return f"name:{name}" if isinstance(name, str) and name else None
+
+
+def _open_chief_event():
+    """Latest unresolved @cleanup outbox event dict, or None."""
+    for ev in reversed(greenlight.outbox_events()):
+        if ev.get("resolve") == CHIEF_KEY:
+            return None
+        if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
+            return ev
+    return None
+
+
+def _chief_fallback(open_ev):
+    ws = open_ev.get("ws") if isinstance(open_ev, dict) else None
+    if not isinstance(ws, list):
+        return {}
+    return {
+        f"name:{w}": {"name": w, "line": f"- {w}: previously skipped (could not re-check)"}
+        for w in ws if isinstance(w, str) and w
+    }
+
+
+def _parse_chief_entries(entries):
+    if not isinstance(entries, dict):
+        return None
+    out = {}
+    for k, v in entries.items():
+        if not isinstance(k, str) or not k or not isinstance(v, dict):
+            continue
+        name, line = v.get("name"), v.get("line")
+        if isinstance(name, str) and name and isinstance(line, str) and line:
+            out[k] = {"name": name, "line": line}
+    return out
+
+
+def _read_chief_state(chief_open, open_ev):
+    """Read unresolved @cleanup entries synced to `open_ev`. Returns `(entries, unreadable)`."""
+    if not chief_open or open_ev is None:
         return {}, False
+    fallback = _chief_fallback(open_ev)
     try:
         raw = json.loads(_chief_state_path().read_text())
     except FileNotFoundError:
-        return {w: f"- {w}: previously skipped (could not re-check)" for w in _open_chief_workspaces()}, False
+        return fallback, False
     except OSError:
-        return {}, True
+        return fallback, True
     except ValueError:
-        return {}, False
+        return fallback, False
     if not isinstance(raw, dict):
-        return {}, False
-    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and k and isinstance(v, str) and v}, False
+        return fallback, False
+    if raw.get("event_ts") != open_ev.get("ts") or raw.get("record") != open_ev.get("record"):
+        return fallback, False
+    parsed = _parse_chief_entries(raw.get("entries"))
+    return (fallback, False) if parsed is None else (parsed, False)
+
+
+def _save_chief_state(entries):
+    open_ev = _open_chief_event() if entries else None
+    payload = {
+        "event_ts": open_ev.get("ts") if isinstance(open_ev, dict) else None,
+        "record": open_ev.get("record") if isinstance(open_ev, dict) else None,
+        "entries": entries,
+    }
+    _write_state_json(_chief_state_path(), payload)
 
 
 def _lookup_failed(r):
@@ -1767,23 +1822,32 @@ def _skip_detail(r):
 
 def _open_chief_workspaces():
     """Workspace names named in the latest open @cleanup outbox question, or empty set."""
-    for ev in reversed(greenlight.outbox_events()):
-        if ev.get("resolve") == CHIEF_KEY:
-            return set()
-        if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
-            ws = ev.get("ws")
-            return {w for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
-    return set()
+    ev = _open_chief_event()
+    ws = ev.get("ws") if isinstance(ev, dict) else None
+    return {w for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
 
 
 def _merge_chief_lines(rows, left, prev_chief):
-    """Build `{ws_name: bullet_line}` for active skips plus previously-open skips hitting lookup errors."""
-    lines = {r["name"]: f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left if r.get("name")}
-    for r in rows:
+    """Build `{row_key: {"name": name, "line": bullet_line}}` for active skips plus carried lookup failures."""
+    entries = {}
+    for r in left:
+        key = _chief_row_key(r)
         name = r.get("name")
-        if _lookup_failed(r) and isinstance(name, str) and name in prev_chief and name not in lines:
-            lines[name] = prev_chief[name]
-    return lines
+        if key and isinstance(name, str) and name:
+            entries[key] = {"name": name, "line": f"- {name}: {r['reason']}{_skip_detail(r)}"}
+    for r in rows:
+        if not _lookup_failed(r):
+            continue
+        key = _chief_row_key(r)
+        name = r.get("name")
+        if not key or not isinstance(name, str) or not name or key in entries:
+            continue
+        prev = prev_chief.get(key)
+        if prev is None and key.startswith("path:"):
+            prev = prev_chief.get(f"name:{name}")
+        if prev is not None:
+            entries[key] = prev
+    return entries
 
 
 def ask_chief(rows):
@@ -1791,6 +1855,7 @@ def ask_chief(rows):
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
     left = _actionable_skips(rows)
     chief_open = CHIEF_KEY in greenlight.pinged()
+    open_ev = _open_chief_event() if chief_open else None
     prev_unreadable = False
     try:
         prev = _read_skipped_file()
@@ -1802,22 +1867,25 @@ def ask_chief(rows):
         data, has_preserved = _merge_skipped(rows, prev)
         with contextlib.suppress(OSError):
             _write_skipped_file(data)
-    prev_chief, chief_unreadable = _read_chief_state(chief_open)
+    prev_chief, chief_unreadable = _read_chief_state(chief_open, open_ev)
     next_chief = _merge_chief_lines(rows, left, prev_chief)
-    if not chief_unreadable:
-        with contextlib.suppress(OSError):
-            _write_state_json(_chief_state_path(), next_chief)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
-                            + "\n".join(next_chief.values())
+                            + "\n".join(e["line"] for e in next_chief.values())
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
-                            key=CHIEF_KEY, ws=list(next_chief), kind="cleanup")
+                            key=CHIEF_KEY, ws=list(dict.fromkeys(e["name"] for e in next_chief.values())), kind="cleanup")
+            if not chief_unreadable:
+                with contextlib.suppress(OSError):
+                    _save_chief_state(next_chief)
         elif chief_open:
             has_failed = any(_lookup_failed(r) for r in rows)
             blocked = has_preserved or bool(next_chief) or ((prev_unreadable or chief_unreadable) and has_failed)
             if not blocked:
                 greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
+            if not chief_unreadable:
+                with contextlib.suppress(OSError):
+                    _save_chief_state(next_chief if blocked else {})
 
 
 def reap_candidates_count():
