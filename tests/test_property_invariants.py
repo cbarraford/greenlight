@@ -13,6 +13,7 @@ import base64
 import contextlib
 import json
 import re
+import sys
 import types
 from pathlib import Path
 from typing import Any
@@ -224,7 +225,9 @@ def test_a_single_route_skipping_the_audit_is_caught(monkeypatch: pytest.MonkeyP
 
     def _buggy(ws: Any, mr: Any, opts: Any, merge: Any, *, gl: Any) -> Any:
         if all(gl.cfg[k] == control[k] for k in ("human_approval", "auto_merge", "automerge", "full_send", "approved_by", "yolo_assumed")):
-            return "greenlight", "merge without audit", merge
+            pin = [sys.executable, str(prop_suites.SCRIPTS_DIR / "audit.py"), "checked-merge", ws["forge"], ws["project"], "42",
+                   mr["target_branch"], prop_suites._HEAD_SHA, prop_suites._TARGET_OID, *merge]
+            return "greenlight", "merge without audit", pin  # looks right, so only the skipped audit can give it away
         return orig(ws, mr, opts, merge, gl=gl)
 
     monkeypatch.setattr(evaluator, "merge_approval", _buggy)
