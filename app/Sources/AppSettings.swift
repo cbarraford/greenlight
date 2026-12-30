@@ -429,5 +429,10 @@ final class AppSettings: ObservableObject {
     // Settings' own light/dark toggle is gone: appearance is one setting for every window (§2.2).
     @Published var settingsRepo: String = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
 
-    init() {}
+    init() {
+        if let raw = ud.string(forKey: "name"), raw != name {
+            ud.set(name, forKey: "name")
+            lastPersistedName = name
+        }
+    }
 }

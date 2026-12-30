@@ -1147,51 +1147,57 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         ud.set("", forKey: "name")
         let s = AppSettings()
         let look = ChromeLook()
-        let healedOnInit = s.name == "Greenlight" && look.name == "Greenlight"
+        let healedOnInit = s.name == "Greenlight" && look.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
         var published: [String] = []
         let sub = s.nameDidChange.sink { published.append($0) }
         defer { sub.cancel() }
+        // Repair a corrupted empty stored preference even when in-memory name is already "Greenlight"
+        ud.set("", forKey: "name")
+        let repairCore = Core(settings: s)
+        repairCore.editingName = true
+        repairCore.doneNaming()
+        let repairedOnCommit = ud.string(forKey: "name") == "Greenlight" && !repairCore.editingName && published == ["Greenlight"]
         s.name = "  Jarvis  "
-        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis" && published == ["Jarvis"]
+        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis" && published == ["Greenlight", "Jarvis"]
         s.name = "Jarvis"
-        let noopSilent = published == ["Jarvis"]
+        let noopSilent = published == ["Greenlight", "Jarvis"]
         s.name = "My Bot"
-        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" && published == ["Jarvis", "My Bot"]
+        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" && published == ["Greenlight", "Jarvis", "My Bot"]
         s.name = ""
-        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published == ["Jarvis", "My Bot", "Greenlight"]
+        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published == ["Greenlight", "Jarvis", "My Bot", "Greenlight"]
         s.name = "   \t\n  "
-        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published.count == 3
-        check("assistant name: clearing or loading empty name falls back to Greenlight with single publish",
-              healedOnInit && trimmed && noopSilent && spaced && emptyFallback && wsFallback)
+        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published.count == 4
+        check("assistant name: launch heals empty preference, explicit commit repairs stale ud, and normalization publishes once",
+              healedOnInit && repairedOnCommit && trimmed && noopSilent && spaced && emptyFallback && wsFallback)
 
-        // Mount real AssistantNameField and ChatNameField in NSWindows and drive their NSTextFields
-        final class NameHostModel: ObservableObject {
-            @Published var name: String
-            @Published var look = 0
-            var doneCount = 0
-            init(_ name: String) { self.name = name }
-        }
+        // Mount real AssistantNameField and ChatNameField sharing one AppSettings instance across two NSWindows
         struct AssistantFieldHost: View {
-            @ObservedObject var m: NameHostModel
-            var body: some View { AssistantNameField(name: $m.name, look: m.look).padding(12) }
+            @ObservedObject var s: AppSettings
+            var body: some View { AssistantNameField(name: $s.name, look: s.look).padding(12) }
         }
         struct ChatFieldHost: View {
-            @ObservedObject var m: NameHostModel
-            var body: some View { ChatNameField(name: $m.name, font: .system(size: 13), onDone: { m.doneCount += 1 }).padding(12) }
+            @ObservedObject var s: AppSettings
+            let onDone: () -> Void
+            var body: some View { ChatNameField(name: $s.name, font: .system(size: 13), onDone: onDone).padding(12) }
         }
         func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
         func editableField(in h: NSView) -> NSTextField? {
             allViews(h).compactMap { $0 as? NSTextField }.first(where: { $0.isEditable })
         }
-        func typeInto(_ tf: NSTextField, in w: NSWindow, _ text: String) {
-            if w.firstResponder !== tf.currentEditor() { w.makeFirstResponder(tf) }
-            if let ed = tf.currentEditor() as? NSTextView {
-                ed.string = text
-                ed.didChangeText()
+        func focusEditor(_ tf: NSTextField, in w: NSWindow) -> NSTextView? {
+            if let ed = tf.currentEditor() as? NSTextView, w.firstResponder === ed { return ed }
+            guard w.makeFirstResponder(tf) else { return nil }
+            return tf.currentEditor() as? NSTextView
+        }
+        func replaceWithRealEditor(_ tf: NSTextField, in w: NSWindow, _ text: String) -> Bool {
+            guard let ed = focusEditor(tf, in: w) else { return false }
+            ed.selectAll(nil)
+            if text.isEmpty {
+                ed.deleteBackward(nil)
             } else {
-                tf.stringValue = text
-                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: tf)
+                ed.insertText(text, replacementRange: ed.selectedRange())
             }
+            return true
         }
         func meanLuma(_ v: NSView) -> CGFloat {
             v.layoutSubtreeIfNeeded()
@@ -1215,85 +1221,108 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let directDraft = AssistantNameDraft(draftShared)
         directDraft.text = "Local"
         directDraft.handleTextChange("Local") { draftShared = $0 }
-        let localApplied = draftShared == "Local" && directDraft.dirty
+        let localApplied = draftShared == "Local"
         draftShared = "Friday"  // external rename lands before onChange(of: name) runs
         directDraft.commit(currentName: draftShared) { draftShared = $0 }
-        let sameTickExternalWon = draftShared == "Friday" && directDraft.text == "Friday" && !directDraft.dirty
+        let sameTickExternalWon = draftShared == "Friday" && directDraft.text == "Friday"
+        check("assistant name draft: same-tick external rename after local edit is never clobbered on commit",
+              localApplied && sameTickExternalWon)
 
         NSApp.finishLaunching()
-        // 1) AssistantNameField: two-window external rename while focused must not be clobbered on blur/close
-        let m1 = NameHostModel("Jarvis")
-        let h1 = NSHostingView(rootView: AssistantFieldHost(m: m1))
-        let w1 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
-        w1.isReleasedWhenClosed = false
-        w1.colorSpace = .sRGB
-        w1.contentView = h1
-        w1.orderBack(nil)
-        defer { w1.orderOut(nil); w1.contentView = nil }
-        let tf1Ready = spin(until: { h1.layoutSubtreeIfNeeded(); return editableField(in: h1)?.stringValue == "Jarvis" }, secs: 2)
-        if let tf1 = editableField(in: h1) { _ = w1.makeFirstResponder(tf1) }
-        _ = spin(until: { false }, secs: 0.05)
-        m1.name = "Friday"
-        let extSynced1 = spin(until: { h1.layoutSubtreeIfNeeded(); return editableField(in: h1)?.stringValue == "Friday" }, secs: 2)
-        w1.makeFirstResponder(nil)
-        w1.contentView = nil
-        _ = spin(until: { false }, secs: 0.05)
-        let extNotClobbered1 = m1.name == "Friday"
+        // 1) Two-window cross-field sync sharing AppSettings: focused dirty Settings field syncs from Chat rename without clobbering on blur/close
+        s.name = "Jarvis"
+        var chatDone = 0
+        let hSet = NSHostingView(rootView: AssistantFieldHost(s: s))
+        let wSet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        wSet.isReleasedWhenClosed = false; wSet.colorSpace = .sRGB; wSet.contentView = hSet; wSet.orderBack(nil)
+        let hChat = NSHostingView(rootView: ChatFieldHost(s: s, onDone: { chatDone += 1 }))
+        let wChat = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        wChat.isReleasedWhenClosed = false; wChat.contentView = hChat; wChat.orderBack(nil)
+        defer { wSet.orderOut(nil); wSet.contentView = nil; wChat.orderOut(nil); wChat.contentView = nil }
 
-        // 2) AssistantNameField: typing spaces, clearing to blank, snapping back on submit, and live light/dark re-inking
-        let m2 = NameHostModel("Jarvis")
-        ud.set("light", forKey: "appearance")
-        let h2 = NSHostingView(rootView: AssistantFieldHost(m: m2))
-        let w2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
-        w2.isReleasedWhenClosed = false
-        w2.colorSpace = .sRGB
-        w2.contentView = h2
-        w2.orderBack(nil)
-        defer { w2.orderOut(nil); w2.contentView = nil }
-        var spacePreserved = false, multiWordSaved = false, blankAllowedWhileTyping = false, blankSnappedOnSubmit = false
-        if spin(until: { h2.layoutSubtreeIfNeeded(); return editableField(in: h2) != nil }, secs: 2), let tf2 = editableField(in: h2) {
-            typeInto(tf2, in: w2, "My ")
-            spacePreserved = spin(until: { m2.name == "My" }, secs: 2) && (tf2.currentEditor()?.string ?? tf2.stringValue) == "My "
-            typeInto(tf2, in: w2, "My Bot")
-            multiWordSaved = spin(until: { m2.name == "My Bot" }, secs: 2)
-            typeInto(tf2, in: w2, "")
-            blankAllowedWhileTyping = spin(until: { m2.name == "Greenlight" }, secs: 2) && (tf2.currentEditor()?.string ?? tf2.stringValue) == ""
-            if let ed = tf2.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf2.sendAction(tf2.action, to: tf2.target) }
-            w2.makeFirstResponder(nil)
-            blankSnappedOnSubmit = spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2) && m2.name == "Greenlight"
+        var setDirtyOK = false, chatRenamedOK = false, setSyncedOK = false, setCloseNoClobber = false
+        var chatDirtyOK = false, setRenamedBackOK = false, chatSyncedOK = false, chatSubmitOK = false
+        if spin(until: { hSet.layoutSubtreeIfNeeded(); return editableField(in: hSet)?.stringValue == "Jarvis" }, secs: 2),
+           spin(until: { hChat.layoutSubtreeIfNeeded(); return editableField(in: hChat)?.stringValue == "Jarvis" }, secs: 2),
+           let tfSet = editableField(in: hSet), let tfChat = editableField(in: hChat) {
+            // Focus Settings field and type a dirty draft with trailing space
+            let typedLocal = replaceWithRealEditor(tfSet, in: wSet, "Local ")
+            setDirtyOK = typedLocal && tfSet.currentEditor() != nil
+                && spin(until: { s.name == "Local" }, secs: 2)
+                && (tfSet.currentEditor()?.string ?? tfSet.stringValue) == "Local "
+            // While Settings stays mounted and focused in its own window, type in Chat field
+            let typedChat = replaceWithRealEditor(tfChat, in: wChat, "Friday")
+            chatRenamedOK = typedChat && tfChat.currentEditor() != nil
+                && spin(until: { s.name == "Friday" && ud.string(forKey: "name") == "Friday" }, secs: 2)
+            setSyncedOK = spin(until: {
+                hSet.layoutSubtreeIfNeeded()
+                return (tfSet.currentEditor()?.string ?? tfSet.stringValue) == "Friday"
+            }, secs: 2)
+            // Focus Chat with a dirty draft, then rename from Settings and verify Chat syncs & Return commits cleanly
+            let typedChatDirty = replaceWithRealEditor(tfChat, in: wChat, "Draft ")
+            chatDirtyOK = typedChatDirty && spin(until: { s.name == "Draft" }, secs: 2)
+            let typedSetBack = replaceWithRealEditor(tfSet, in: wSet, "Nova")
+            setRenamedBackOK = typedSetBack && spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 2)
+            chatSyncedOK = spin(until: {
+                hChat.layoutSubtreeIfNeeded()
+                return (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Nova"
+            }, secs: 2)
+            if let edChat = focusEditor(tfChat, in: wChat) {
+                let beforeDone = chatDone
+                edChat.insertNewline(nil)
+                chatSubmitOK = spin(until: { chatDone > beforeDone }, secs: 2) && s.name == "Nova"
+            }
+            // Blur and unmount Settings; "Nova" must stay intact
+            wSet.makeFirstResponder(nil)
+            wSet.contentView = nil
+            setCloseNoClobber = spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 1)
         }
+        check("assistant name UI: two mounted fields sharing AppSettings sync focused dirty edits across windows without clobbering on blur/close",
+              setDirtyOK && chatRenamedOK && setSyncedOK && chatDirtyOK && setRenamedBackOK && chatSyncedOK && chatSubmitOK && setCloseNoClobber)
+
+        // 2) AssistantNameField: spaces preserved while typing, blank falls back via Return (isolated) and via blur (isolated), and live light/dark re-inking
+        s.name = "Jarvis"
+        ud.set("light", forKey: "appearance")
+        let h2 = NSHostingView(rootView: AssistantFieldHost(s: s))
+        let w2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        w2.isReleasedWhenClosed = false; w2.colorSpace = .sRGB; w2.contentView = h2; w2.orderBack(nil)
+        defer { w2.orderOut(nil); w2.contentView = nil }
+        var spacePreserved = false, multiWordSaved = false, blankWhileTyping = false, snapOnReturnOnly = false, snapOnBlurOnly = false
+        if spin(until: { h2.layoutSubtreeIfNeeded(); return editableField(in: h2)?.stringValue == "Jarvis" }, secs: 2),
+           let tf2 = editableField(in: h2) {
+            spacePreserved = replaceWithRealEditor(tf2, in: w2, "My ")
+                && spin(until: { s.name == "My" }, secs: 2)
+                && (tf2.currentEditor()?.string ?? tf2.stringValue) == "My "
+            multiWordSaved = replaceWithRealEditor(tf2, in: w2, "My Bot")
+                && spin(until: { s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" }, secs: 2)
+            blankWhileTyping = replaceWithRealEditor(tf2, in: w2, "")
+                && spin(until: { s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" }, secs: 2)
+                && (tf2.currentEditor()?.string ?? tf2.stringValue) == ""
+            // Isolate Return (.onSubmit) without resigning first responder
+            if let ed2 = focusEditor(tf2, in: w2) {
+                ed2.insertNewline(nil)
+                snapOnReturnOnly = spin(until: {
+                    h2.layoutSubtreeIfNeeded()
+                    return (tf2.currentEditor()?.string ?? tf2.stringValue) == "Greenlight"
+                }, secs: 2) && s.name == "Greenlight"
+            }
+            // Isolate blur/disappear without pressing Return
+            if replaceWithRealEditor(tf2, in: w2, "   ") {
+                _ = spin(until: { (tf2.currentEditor()?.string ?? tf2.stringValue) == "   " }, secs: 2)
+                w2.makeFirstResponder(nil)
+                snapOnBlurOnly = spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2)
+                    && s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+            }
+        }
+        check("assistant name UI: AssistantNameField preserves spaces while typing and snaps blank back to Greenlight on Return and blur independently",
+              spacePreserved && multiWordSaved && blankWhileTyping && snapOnReturnOnly && snapOnBlurOnly)
+
         let lightLuma = meanLuma(h2)
         ud.set("dark", forKey: "appearance")
-        m2.look += 1
+        s.look += 1
         let darkLuma = meanLuma(h2)
-        let reinkedOnFlip = lightLuma >= 0 && darkLuma >= 0 && (lightLuma - darkLuma) > 0.15
-
-        // 3) ChatNameField: external sync (no stale clobber), multi-word typing, blank fallback, and commit callback
-        let m3 = NameHostModel("Jarvis")
-        let h3 = NSHostingView(rootView: ChatFieldHost(m: m3))
-        let w3 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
-        w3.isReleasedWhenClosed = false
-        w3.contentView = h3
-        w3.orderBack(nil)
-        defer { w3.orderOut(nil); w3.contentView = nil }
-        var chatExtSynced = false, chatTyped = false, chatBlankCommit = false
-        if spin(until: { h3.layoutSubtreeIfNeeded(); return editableField(in: h3)?.stringValue == "Jarvis" }, secs: 2), let tf3 = editableField(in: h3) {
-            m3.name = "Nova"
-            chatExtSynced = spin(until: { h3.layoutSubtreeIfNeeded(); return tf3.stringValue == "Nova" }, secs: 2)
-            _ = w3.makeFirstResponder(tf3)
-            if let ed = tf3.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf3.sendAction(tf3.action, to: tf3.target) }
-            chatExtSynced = chatExtSynced && spin(until: { m3.doneCount >= 1 }, secs: 2) && m3.name == "Nova"
-            typeInto(tf3, in: w3, "  My Bot  ")
-            chatTyped = spin(until: { m3.name == "My Bot" }, secs: 2)
-            typeInto(tf3, in: w3, "   ")
-            let beforeDone = m3.doneCount
-            if let ed = tf3.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf3.sendAction(tf3.action, to: tf3.target) }
-            chatBlankCommit = spin(until: { m3.name == "Greenlight" && m3.doneCount > beforeDone }, secs: 2)
-        }
-        check("assistant name UI: AssistantNameField and ChatNameField preserve spaces, fall back on blank, sync external renames, and re-ink on light/dark flip",
-              localApplied && sameTickExternalWon && tf1Ready && extSynced1 && extNotClobbered1 && spacePreserved && multiWordSaved
-              && blankAllowedWhileTyping && blankSnappedOnSubmit && reinkedOnFlip
-              && chatExtSynced && chatTyped && chatBlankCommit)
+        check("assistant name UI: AssistantNameField re-inks DSField on live light/dark appearance flip (light=\(String(format: "%.2f", lightLuma)) dark=\(String(format: "%.2f", darkLuma)))",
+              lightLuma >= 0 && darkLuma >= 0 && (lightLuma - darkLuma) > 0.15)
     }
     do {
         // lifecycleFlagOn parity with scripts/gl_core/lifecycle.py:flag_on

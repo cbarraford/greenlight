@@ -8,7 +8,6 @@ final class AssistantNameDraft: ObservableObject {
     @Published var text: String
     private var lastSyncedName: String
     private var appliedText: String
-    private(set) var dirty = false
 
     init(_ initialName: String) {
         let clean = AppSettings.normalizedAssistantName(initialName)
@@ -21,7 +20,6 @@ final class AssistantNameDraft: ObservableObject {
     func handleTextChange(_ newText: String, updateName: (String) -> Void) {
         guard newText != appliedText else { return }
         appliedText = newText
-        dirty = true
         let clean = AppSettings.normalizedAssistantName(newText)
         lastSyncedName = clean
         updateName(clean)
@@ -33,29 +31,19 @@ final class AssistantNameDraft: ObservableObject {
         let clean = AppSettings.normalizedAssistantName(newName)
         guard clean != lastSyncedName else { return }
         lastSyncedName = clean
-        dirty = false
         appliedText = clean
         if text != clean { text = clean }
     }
 
     /// Commits on Return, focus loss, or view disappearance. Never overwrites a newer external `name`
-    /// when this field has no unapplied local edit; snaps cleared/whitespace drafts back to `"Greenlight"`.
+    /// when this field has no unapplied local keystroke; snaps cleared/whitespace drafts back to `"Greenlight"`.
     func commit(currentName: String, updateName: (String) -> Void) {
         let cleanCurrent = AppSettings.normalizedAssistantName(currentName)
-        let hasUnappliedKeystroke = text != appliedText
-        if !hasUnappliedKeystroke && (!dirty || cleanCurrent != lastSyncedName) {
-            dirty = false
-            lastSyncedName = cleanCurrent
-            appliedText = cleanCurrent
-            if text != cleanCurrent { text = cleanCurrent }
-            return
-        }
-        let clean = AppSettings.normalizedAssistantName(text)
-        dirty = false
-        lastSyncedName = clean
-        if cleanCurrent != clean { updateName(clean) }
-        appliedText = clean
-        if text != clean { text = clean }
+        let target = text != appliedText ? AppSettings.normalizedAssistantName(text) : cleanCurrent
+        lastSyncedName = target
+        appliedText = target
+        if target != cleanCurrent { updateName(target) }
+        if text != target { text = target }
     }
 }
 
