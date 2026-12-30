@@ -1511,8 +1511,10 @@ def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
     warned = ["", "⚠  Warning: True color (24-bit) support not detected. Using a terminal with true", "   color enabled will result in a better visual experience.",
               "", *GEMINI_CUT_80X12[:9]]
     history = ["49", "50", "", " Gemini CLI v0.74.1", "4. Be specific for the", "best results"]  # the scan reads 60 lines back
+    seq_history = [str(i) for i in range(1, 51)]
     for screen in (GEMINI_CUT_80X12, GEMINI_CUT_80X12[:6], warned, warned[:8], GEMINI_CUT_26X12, GEMINI_CUT_26X12[:8],
-                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12], GEMINI_WARN_26X12, GEMINI_WARN_26X12[:-1]):
+                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12], GEMINI_WARN_26X12, GEMINI_WARN_26X12[:-1],
+                   [*seq_history, *GEMINI_WARN_26X12], [*seq_history, *GEMINI_WARN_26X12[:-1]]):
         assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
         assert ade_common.draft(screen) == ""
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
@@ -1526,13 +1528,18 @@ def test_gemini_trust_menu_clipped_in_short_panes_waits_on_the_user():
     opt3 = [x.replace("● 1.", "  1.").replace("  3.", "● 3.") for x in GEMINI_TRUST_NOALT_80X12]
     two_opt = [x for x in GEMINI_TRUST_NOALT_80X12 if "Trust parent" not in x]
     two_opt = [x.replace("3. Don't trust", "2. Don't trust") for x in two_opt]
+    seq_history = [str(i) for i in range(1, 51)]
     for screen in (
         GEMINI_TRUST_NOALT_80X12,
         GEMINI_TRUST_NOALT_26X12,
         GEMINI_TRUST_ALT_26X12,
+        [*seq_history, "> old shell prompt", *GEMINI_TRUST_ALT_26X12],
         GEMINI_TRUST_WARN_26X12,
         GEMINI_TRUST_WARN_26X12[:-1],
+        [*seq_history, *GEMINI_TRUST_WARN_26X12],
+        [*seq_history, *GEMINI_TRUST_WARN_26X12[:-1]],
         GEMINI_TRUST_WARN_80X12,
+        [*seq_history, *GEMINI_TRUST_WARN_80X12],
         opt2,
         opt3,
         two_opt,
@@ -1551,26 +1558,33 @@ def test_gemini_trust_menu_clipped_in_short_panes_waits_on_the_user():
         ["⚠  Warning: 256-color", "   support not detected.", "   Using a terminal..."],
         ["⚠  Warning: Limited", "   color support detected", "   (TERM=screen)."],
     ):
-        signin_box = [*warn_lines, "", "╭────────────────────────╮", "│                        │"]
-        trust_box = [*warn_lines, "", " ╭──────────────────────╮", " │ Do you trust the     │"]
-        assert ade_common.prompt_ask(signin_box) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
-        assert ade_common.prompt_ask(trust_box) == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
-        assert ade_common.prompt_ask(warn_lines) is None
-        assert ade_basement.state("◇  Ready (trusted-folder)", warn_lines, "node") == "done"
+        for prefix in ([], seq_history):
+            signin_box = [*prefix, *warn_lines, "", "╭────────────────────────╮", "│                        │"]
+            trust_box = [*prefix, *warn_lines, "", " ╭──────────────────────╮", " │ Do you trust the     │"]
+            assert ade_common.prompt_ask(signin_box) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+            assert ade_common.prompt_ask(trust_box) == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+            assert ade_common.prompt_ask([*prefix, *warn_lines]) is None
+            assert ade_basement.state("◇  Ready (trusted-folder)", [*prefix, *warn_lines], "node") == "done"
 
 
 def test_gemini_short_pane_negatives_stay_done():
     """Idle color-warned panes, init-error boxes, and quoted trust/sign-in boxes never falsely read as waiting."""
+    seq_history = [str(i) for i in range(1, 51)]
     idle_warned = GEMINI_WARN_26X12[:-2]  # live 26x12 idle pane under color warning has no rounded box
     init_err = [*idle_warned, "╭────────────────────────╮", "│ Initialization Error:  │", "│ Invalid API key        │"]
     composer = ["─" * 80, " Shift+Tab to accept edits", "▄" * 80, " > fix the bug", "▀" * 80, " ~/proj     no sandbox     Auto"]
     for screen in (
         idle_warned,
+        [*seq_history, *idle_warned],
         init_err,
+        [*seq_history, *init_err],
+        [*seq_history, *idle_warned, "✦ Done.", "╭────────────────────────╮", "│                        │"],
         [*GEMINI_TRUST_NOALT_80X12, *composer],
         [*GEMINI_TRUST_ALT_26X12, *composer],
         ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_NOALT_80X12 if x)],
         ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_ALT_26X12 if x)],
+        [*seq_history, "✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_WARN_26X12 if x)],
+        [*seq_history, "✦ It shows:", *(f"  {x}" for x in GEMINI_WARN_26X12 if x)],
         ["╭" + "─" * 40 + "╮", "│ Do you trust the files in this folder? │", "│ No radio menu here                     │", "╰" + "─" * 40 + "╯"],
         [r.replace("Do you trust the files in this folder?", "Which example should I show you next? ") for r in GEMINI_REAL_WT_TRUST],
         ["", "Press Ctrl+O to show more lines"],
@@ -1580,6 +1594,154 @@ def test_gemini_short_pane_negatives_stay_done():
         assert not ade_common.gemini_setup(screen), screen
         assert ade_common.prompt_ask(screen) is None, screen
         assert ade_basement.state("◇  Ready (trusted-folder)", screen, "node") == "done", screen
+
+
+def test_wrapped_gemini_placeholder_is_not_an_unsent_draft():
+    """A 26x12 (or narrower) idle Gemini composer wraps `Type your message or @path/to/file` across lines;
+    it must read as an empty idle box, while real drafts and spinner/question overlays still work."""
+    boxed_26 = [
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    boxed_24 = [
+        "╭──────────────────────╮",
+        "│ > Type your message  │",
+        "│   or @path/to/file   │",
+        "╰──────────────────────╯",
+    ]
+    boxed_22 = [
+        "╭────────────────────╮",
+        "│ > Type your        │",
+        "│   message or       │",
+        "│   @path/to/file    │",
+        "╰────────────────────╯",
+    ]
+    ruled_26 = [
+        "─" * 26,
+        " > Type your message or",
+        "   @path/to/file",
+        "─" * 26,
+        " ~/proj  no sandbox  Auto",
+    ]
+    seq_history = [str(i) for i in range(1, 51)]
+    for idle_box in (boxed_26, boxed_26[:3], boxed_24, boxed_22, ruled_26, [*seq_history, "✦ Done.", *boxed_26]):
+        assert ade_common.draft(idle_box) == "", idle_box
+        st = ade_common.screen_state(idle_box)
+        assert st["state"] == "finished" and st.get("idle") is True, (idle_box, st)
+        assert ade_basement.state("Gemini CLI (repo)", idle_box, "node") == "done"
+        with mock.patch("decide.choice", return_value=_said("working")):
+            assert ade_common.agent_state(idle_box, "gemini")["state"] == "finished"
+
+    # A spinner, question, Choose: menu, or usage-limit menu above the wrapped placeholder still classifies properly.
+    busy_26 = ["✦ Reading files", "⠼ Thinking (esc to cancel, 3s)", *boxed_26]
+    assert ade_common.screen_state(busy_26)["state"] == "working"
+    ask_26 = ["• Should I push?", *boxed_26]
+    assert ade_common.screen_state(ask_26)["state"] == "waiting_for_user"
+    choose_26 = ["Choose:", "1. Keep cache", "2. Drop cache", *boxed_26]
+    assert ade_common.screen_state(choose_26)["state"] == "waiting_for_user"
+    limit_26 = ["You've hit your usage limit", "1. Wait for limit to reset", "2. Switch to extra usage", *boxed_26]
+    assert ade_common.screen_state(limit_26)["state"] == "rate_limited"
+
+    # A prior `>` line (blockquote or shell prompt) directly above a wrapped Gemini composer keeps idle_prompt True.
+    for prior_screen in (["> old shell prompt", *boxed_26], ["> old shell prompt", *ruled_26]):
+        ws = {"id": "w", "agent": {"type": "gemini", "state": "done", "pane_key": "basement:%7"}}
+        terms = {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": "gemini", "lastOutputAt": 1}]}
+        with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": prior_screen}}):
+            seen = greenlight.screen(ws, terms)
+        assert seen["state"] == "finished" and seen.get("idle_prompt") is True, (prior_screen, seen)
+
+    # Real drafts (including extra spaces, multiline non-Gemini phrases, text added after placeholder lines,
+    # or placeholder text quoted inside a draft) stay unsent_draft.
+    for real_draft, expected_prefix in (
+        (["╭────────────────────────╮", "│ > fix the bug          │", "│   and run tests        │", "╰────────────────────────╯"], "fix the bug\nand run tests"),
+        (["╭────────────────────────╮", "│ > Type your message or │", "│   @path/to/file        │", "│   fix the bug          │", "╰────────────────────────╯"], "Type your message or\n@path/to/file\nfix the bug"),
+        (["╭──────────────────────╮", "│ > Type your message  │", "│   and fix the bug    │", "╰──────────────────────╯"], "Type your message\nand fix the bug"),
+        (["⏺ Done.", RULE, "❯ Please check:", "  > Type your message or", "    @path/to/file", *CLAUDE_FOOTER], "Please check:\n> Type your message or\n@path/to/file"),
+        (["⏺ Done.", RULE, "❯ Ask  anything", *CLAUDE_FOOTER], "Ask  anything"),
+        (["⏺ Done.", RULE, "❯ Ask", "  anything", *CLAUDE_FOOTER], "Ask\nanything"),
+        (["⏺ Done.", RULE, '❯ Try "run', '  tests"', *CLAUDE_FOOTER], 'Try "run\ntests"'),
+        (["⏺ Done.", RULE, "❯ Type your message or", "  @path/to/file", *CLAUDE_FOOTER], "Type your message or\n@path/to/file"),
+        (["⏺ Done.", RULE, "❯ Auto mode: foo", "  bar (shift+tab to cycle)", *CLAUDE_FOOTER], "Auto mode: foo\nbar (shift+tab to cycle)"),
+    ):
+        assert ade_common.draft(real_draft) == expected_prefix, real_draft
+        assert ade_common.screen_state(real_draft)["state"] == "unsent_draft", real_draft
+
+
+def test_gemini_short_pane_scrollback_and_wrapped_placeholder_in_real_tmux():
+    """Real 26x12 tmux panes after `seq 1 50` + alt screen: color-warned trust and sign-in report waiting_for_user with
+    their ask through `ade_basement.read(..., 60)` and `greenlight.screen`, while an idle 26x12 Gemini pane with a
+    wrapped placeholder reports finished with an empty draft."""
+    if not shutil.which("tmux"):
+        import pytest
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-gemini-26x12-{os.getpid()}-{secrets.token_hex(4)}"
+    history = [str(i) for i in range(1, 51)]
+    idle_26x12 = [
+        "✦ Done.",
+        "",
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    draft_26x12 = [
+        "✦ Done.",
+        "",
+        "╭────────────────────────╮",
+        "│ > fix the bug          │",
+        "│   and run tests        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    payloads = {
+        "trust": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(GEMINI_TRUST_WARN_26X12), "Do you trust the", "◇  Ready (repo)"),
+        "signin": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(GEMINI_WARN_26X12), "╭────────────────────────╮", "◇  Ready (repo)"),
+        "idle": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(idle_26x12), "@path/to/file", "Gemini CLI (repo)"),
+        "draft": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(draft_26x12), "and run tests", "Gemini CLI (repo)"),
+    }
+    show = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(600)"
+
+    def inspect_case(name: str):
+        body, marker, title = payloads[name]
+        win, pane_id = ade_basement.tmux(
+            "new-session", "-d", "-s", name, "-x", "26", "-y", "12", "-P", "-F", "#{window_id}:#{pane_id}",
+            sys.executable, "-c", show, body,
+        ).strip().split(":")
+        deadline = time.monotonic() + 10
+        while marker not in "\n".join(ade_basement.screen(pane_id)):
+            assert time.monotonic() < deadline, f"pane {name} never rendered {marker!r}"
+            time.sleep(0.05)
+        ws = {"id": "w", "agent": {"type": "gemini", "state": "done", "pane_key": f"{win}:{pane_id}"}}
+        seen = greenlight.screen(ws, {"w": [{"handle": pane_id, "tabId": win, "leafId": pane_id, "agentIdentity": "gemini"}]})
+        read = ade_basement.read(pane_id, 60)["terminal"]
+        bstate = ade_basement.state(title, ade_basement.screen(pane_id), "node")
+        return read, seen, ws["agent"].get("asking"), bstate
+
+    try:
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(greenlight, "orca", ade_basement.call):
+            read, seen, asking, bstate = inspect_case("trust")
+            assert "38" in read["tail"] and read["draft"] == ""
+            assert bstate == "waiting" and seen["state"] == "waiting_for_user"
+            assert asking == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+
+            read, seen, asking, bstate = inspect_case("signin")
+            assert "38" in read["tail"] and read["draft"] == ""
+            assert bstate == "waiting" and seen["state"] == "waiting_for_user"
+            assert asking == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+
+            read, seen, asking, bstate = inspect_case("idle")
+            assert read["draft"] == ""
+            assert bstate == "done" and seen["state"] == "finished" and seen.get("idle_prompt") is True and not asking
+
+            read, seen, asking, bstate = inspect_case("draft")
+            assert read["draft"] == "fix the bug\nand run tests"
+            assert seen["state"] == "unsent_draft" and not asking
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10, check=False)
 
 
 def test_half_of_gemini_sign_in_menu_in_a_session_is_not_the_menu():

@@ -55,12 +55,16 @@ def _is_ctrl_o_hint(row: str) -> bool:
 
 
 def _gemini_startup_warning(prefix: Sequence[str]) -> bool:
-    """True when `prefix` holds only Gemini CLI's top-of-screen startup warning block (dismissed on first keypress)."""
-    if not prefix or not prefix[0].startswith("⚠"):
+    """True when `prefix` ends with Gemini CLI's top-of-screen startup warning block (dismissed on first keypress),
+    tolerating prior scrollback rows above the warning when `terminal read --limit 60` captures history."""
+    if not prefix:
         return False
-    if any(not (r.startswith((" ", "⚠"))) for r in prefix[1:]):
+    i = len(prefix) - 1
+    while i >= 0 and prefix[i].startswith(" "):
+        i -= 1
+    if i < 0 or not prefix[i].startswith("⚠"):
         return False
-    return bool(_STARTUP_WARN_RE.match("".join("".join(prefix).split())))
+    return bool(_STARTUP_WARN_RE.match("".join("".join(prefix[i:]).split())))
 
 
 def _is_gemini_trust_menu(inner: Sequence[str]) -> bool:

@@ -2264,15 +2264,20 @@ def screen(ws, terminals):
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
-    visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
-               if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
+    content = rows[:ade_common.footer_start(rows)]  # the input box (with borders intact), not the status line under it
+    is_visible = lambda x: (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)
+    visible = [x for x in content if is_visible(x)]
     if seen["state"] in ("finished", "waiting_for_user") and visible:
         prompt = visible[-1].strip()
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        idle_prompt = not ade_common.spinner_above(shown) and not visible[-1][:1].isspace() and (  # running; a draft's
-            # indented "  > " line; a picker's row: none of them is an empty box
-            (prompt == "┃" and agent_type == "opencode") or
-            (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
+        last_vis = max(i for i, x in enumerate(content) if is_visible(x))
+        spans = ade_common.empty_prompt_spans(content)
+        wrapped = spans[-1] if spans and spans[-1][1] == last_vis and spans[-1][0] < spans[-1][1] else None
+        idle_prompt = not ade_common.spinner_above(shown) and (
+            (wrapped is not None and not content[wrapped[0]].startswith("  ") and not ade_common.draft(shown))
+            or (not visible[-1][:1].isspace() and (  # running; a draft's indented "  > " line; a picker's row: none of them is an empty box
+                (prompt == "┃" and agent_type == "opencode") or
+                (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))))
         if (seen["state"] == "waiting_for_user" and seen.get("provider") != "local" and not seen.get("ask") and idle_prompt
                 and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
                 and _completed_handoff(ws, visible)):
@@ -2281,8 +2286,9 @@ def screen(ws, terminals):
         if agent_type == "codex" and idle_prompt and not seen.get("ask"):
             # the ADE keeps no transcript for Codex: the reply it ended its turn on is its last message on screen
             seen["reply"] = "\n".join(x.strip().removeprefix("• ") for x in _final_message(ws["agent"], visible)).strip()
-        if len(visible) >= 2:
-            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(visible[-2].strip()))
+        prev_row = next((x for x in reversed(content[:wrapped[0]]) if is_visible(x)), "") if wrapped else (visible[-2] if len(visible) >= 2 else "")
+        if prev_row:
+            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(prev_row.strip()))
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),

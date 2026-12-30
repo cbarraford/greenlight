@@ -228,6 +228,32 @@ def test_screen_parse_primitives() -> None:
     assert screen_parse.is_empty_prompt("│ > Type your message │")
     assert screen_parse.is_empty_prompt("┃")
     assert not screen_parse.is_empty_prompt("❯ run tests")
+    assert screen_parse.is_placeholder("Type your message or\n@path/to/file", wrapped_gemini=True)
+    assert not screen_parse.is_placeholder("Type your message or\n@path/to/file")
+    assert not screen_parse.is_placeholder("Type your message or\nfix the bug", wrapped_gemini=True)
+    assert not screen_parse.is_placeholder("Ask  anything")
+    assert not screen_parse.is_placeholder("Ask\nanything")
+    assert not screen_parse.is_placeholder('Try "run\ntests"')
+    assert screen_parse.empty_prompt_spans(['❯ Try "run', '  tests"']) == []
+    assert screen_parse.empty_prompt_spans(["❯ Type your message or", "  @path/to/file"]) == []
+    assert screen_parse.empty_prompt_spans([
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+    ]) == [(1, 2)]
+    assert screen_parse.empty_prompt_spans([
+        "> old shell prompt",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+    ]) == [(1, 2)]
+    assert screen_parse.empty_prompt_spans([
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "│   extra draft          │",
+        "╰────────────────────────╯",
+    ]) == []
 
     rows = screen_parse.prompt_rows(["", "┃", "| boxed |", "───────", "│ inner │"])
     assert rows == ["›", "boxed", "inner"]

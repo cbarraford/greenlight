@@ -87,7 +87,9 @@ from harnesses.screen_parse import (
     WRAPPED_MAX as WRAPPED_MAX,
     clean_prompt_str as clean_prompt_str,
     code_span as code_span,
+    empty_prompt_spans as empty_prompt_spans,
     is_empty_prompt as _empty_prompt,
+    is_placeholder as is_placeholder,
     menu_restarts as _menu_restarts,
     pane_width as pane_width,
     plain as plain,
@@ -395,7 +397,7 @@ def draft(lines, *, capture=None):
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
-    if first_run(lines):
+    if first_run(lines) or gemini_trust(lines):
         return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
@@ -421,10 +423,10 @@ def draft(lines, *, capture=None):
             return ""
         under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
     width = pane_width(lines) if box[-1][1] == "›" and len(under) > 1 else 0
-    return _draft_text(parts, under, width)
+    return _draft_text(parts, under, width, wrapped_gemini=box[-1][1][:1] == ">")
 
 
-def _draft_text(parts, under, width):
+def _draft_text(parts, under, width, *, wrapped_gemini=False):
     for i, x in enumerate(under):
         t = x.strip()
         if t.lower() == "? for shortcuts":
@@ -442,7 +444,7 @@ def _draft_text(parts, under, width):
         else:
             return ""  # newer agent output means the old input was sent
     text = "\n".join(p for p in parts if p)
-    return "" if PLACEHOLDER_RE.match(text) else text
+    return "" if is_placeholder(text, wrapped_gemini=wrapped_gemini) else text
 
 
 # ---- what an agent's terminal shows, for any harness ----
@@ -501,11 +503,12 @@ _LIMIT_MENU_OPT_RE = re.compile(
 )
 
 
-def _is_limit_menu(nonblank, limited, passive, *, stripped=False):
+def _is_limit_menu(nonblank, limited, passive, *, stripped=False, passive_at=None):
     """True when lines after `limited` are a harness usage-limit menu rather than a genuine question or approval."""
     if limited < 0 or limited < len(nonblank) - 18:
         return False
-    tail = [x for x in nonblank[limited + 1:] if not passive(x)]
+    is_passive = passive_at or (lambda j: passive(nonblank[j]))
+    tail = [nonblank[j] for j in range(limited + 1, len(nonblank)) if not is_passive(j)]
     if not tail:
         return False
     if any(OUTPUT_RE.match(x) or ANSWERED_RE.search(x) or CMD_RE.match(x) or CMD_HEAD_RE.match(x) for x in tail):
@@ -1022,12 +1025,12 @@ def _ends_in_question(rows, prompt, passive):
     return native and bool(re.search(r"""[\w`'"’”)\]}]\?$""", rest)) and not any(GLOB_DECLARATION_RE.search(s) for s in declarations)
 
 
-def _find_ask(nonblank, passive, ask):
+def _find_ask(nonblank, passive_at, ask):
     for i, line in enumerate(nonblank[:-2]):
         if (re.match(r"^\s*(?:Choose|Select|Pick)\b[^:]*:\s*$", line, re.I)
                 and re.match(r"^\s*1\.\s+\S", nonblank[i + 1])
                 and re.match(r"^\s*2\.\s+\S", nonblank[i + 2])
-                and all(passive(x) for x in nonblank[i + 3:])):
+                and all(passive_at(j) for j in range(i + 3, len(nonblank)))):
             ask = max(ask, i)
     return ask
 
@@ -1056,9 +1059,11 @@ def screen_state(lines, _ask_checked=False):
     nonblank = _join_codex_timer(nonblank)
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
+    empty_spans = empty_prompt_spans(nonblank)
+    empty_rows = {k for s, e in empty_spans for k in range(s, e + 1)}
     # A loop is current only if the repeated output is the latest substantive output.
     footer = lambda x: x.strip().lower() == "? for shortcuts" or bool(STATUS_BAR_RE.match(x)) or bool(TIP_RE.match(x))
-    output = [x.strip() for x in nonblank if not _empty_prompt(x) and not footer(x)
+    output = [x.strip() for i, x in enumerate(nonblank) if i not in empty_rows and not footer(x)
               and not re.search(r"\S+://\S+", x)
               and not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip())]
     repeated = [width for width in range(1, min(4, len(output) // 5) + 1)
@@ -1066,9 +1071,10 @@ def screen_state(lines, _ask_checked=False):
 
     border = lambda x: bool(re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip()))
     passive = lambda x: _empty_prompt(x) or border(x) or footer(x)
-    busy_tail = lambda x: passive(x) or bool(BUSY_TAIL_RE.match(x))
-    prompt = max((i for i, x in enumerate(nonblank) if _empty_prompt(x)), default=-1)
-    idle = prompt >= 0 and prompt >= len(nonblank) - 3 and all(border(x) or footer(x) for x in nonblank[prompt + 1:])
+    passive_at = lambda i: i in empty_rows or border(nonblank[i]) or footer(nonblank[i])
+    busy_tail = lambda i: passive_at(i) or bool(BUSY_TAIL_RE.match(nonblank[i]))
+    prompt, prompt_end = empty_spans[-1] if empty_spans else (-1, -1)
+    idle = prompt >= 0 and prompt_end >= len(nonblank) - 3 and all(border(x) or footer(x) for x in nonblank[prompt_end + 1:])
     recovered = at(re.compile(r"login successful|successfully logged in|logged in as|authentication successful|"
                               r"successfully authenticated|retry succeeded|retried and completed|"
                               r"(?:task|request) (?:successfully )?(?:completed|succeeded)|tests pass(?:ed)?|"
@@ -1082,18 +1088,18 @@ def screen_state(lines, _ask_checked=False):
         recovered = max(recovered, done)  # a successful write and completion after the credential retry
     diagnostic = lambda x: bool(re.search(r"Traceback|Error|Exception|^\s*(?:File |at |Caused by|detail)|"
                                           r"\b(?:failed|denied|unauthorized|quota)\b", x, re.I))
-    error_live = lambda i: i >= 0 and (i >= len(nonblank) - 8 or all(diagnostic(x) for x in nonblank[i + 1:] if not passive(x)))
+    error_live = lambda i: i >= 0 and (i >= len(nonblank) - 8 or all(diagnostic(nonblank[j]) for j in range(i + 1, len(nonblank)) if not passive_at(j)))
     typed = draft(ls)
-    ask = _find_ask(nonblank, passive, at(ASK_RE))
+    ask = _find_ask(nonblank, passive_at, at(ASK_RE))
     if idle and not typed and _ends_in_question(ls, nonblank[prompt], passive):
         ask = prompt  # the final question follows even a "Done." on the same row
     answered = at(ANSWERED_RE)
     typed_at = max((i for i, x in enumerate(nonblank) if typed and
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
-    menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
-    ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
-    limit_menu = _is_limit_menu(nonblank, limited, passive)
-    if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy, pane_width(ls)):]) and busy > max(dead, limited):
+    menu_tail = lambda i: bool(passive_at(i) or re.match(r"^\s*\d+\.\s+\S", nonblank[i]) or re.fullmatch(r"Esc to cancel", nonblank[i].strip(), re.I))
+    ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(j) for j in range(ask + 1, len(nonblank)))
+    limit_menu = _is_limit_menu(nonblank, limited, passive, passive_at=passive_at)
+    if busy >= 0 and all(busy_tail(j) for j in range(_busy_tail_start(nonblank, busy, pane_width(ls)), len(nonblank))) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"
