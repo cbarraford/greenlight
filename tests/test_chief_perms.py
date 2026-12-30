@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -256,3 +257,39 @@ def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monk
     # The oldest stale entries past the 15 newest + current are evicted, while the newer stale ones survive.
     assert not any(os.path.exists(p) for p in stale_old[:5])
     assert all(os.path.exists(p) for p in stale_old[-14:])
+
+    # Fresh policies beyond _AGY_SETTINGS_KEEP all survive the _AGY_SETTINGS_MIN_AGE guard.
+    fresh_burst = []
+    for i in range(cp._AGY_SETTINGS_KEEP + 3):
+        p = os.path.join(settings_dir, f"agy-burst{i:011d}.json")
+        with open(p, "w") as fh:
+            fh.write("{}")
+        ts = now - 25 + i
+        os.utime(p, (ts, ts))
+        fresh_burst.append(p)
+    cp.chief_args("agy", cp.profile())
+    assert all(os.path.exists(p) for p in fresh_burst)
+
+    # Publish and eviction serialize under settings_dir/.lock so a concurrent launch cannot race and delete a rewritten policy.
+    in_evict, allow_evict = threading.Event(), threading.Event()
+    real_evict = cp._evict_agy_settings
+
+    def slow_evict(d, keep):
+        in_evict.set()
+        allow_evict.wait(timeout=5)
+        real_evict(d, keep)
+
+    monkeypatch.setattr(cp, "_evict_agy_settings", slow_evict)
+    results: list[str] = []
+    prof = cp.profile()
+    t1 = threading.Thread(target=lambda: results.append(cp.chief_args("agy", prof)[agy_flags.index("--settings") + 1]))
+    t2 = threading.Thread(target=lambda: results.append(cp.chief_args("agy", prof)[agy_flags.index("--settings") + 1]))
+    t1.start()
+    assert in_evict.wait(timeout=5)
+    t2.start()
+    time.sleep(0.05)
+    assert not results  # t2 is serialized behind t1's lock until eviction finishes
+    allow_evict.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert results == [settings_arg, settings_arg] and os.path.isfile(settings_arg)

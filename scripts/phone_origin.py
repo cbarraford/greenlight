@@ -312,7 +312,7 @@ def _split_plain_args(head: str, rest: list[str]) -> tuple[list[str], list[str]]
 
 def _grep_operands(flags: list[str], pos: list[str]) -> tuple[bool, list[str], bool]:
     """For grep-family commands: `(bare, file_pos, searches_cwd)` after dropping the pattern when flags are all bare."""
-    bare = all(GREP_BARE.fullmatch(a) for a in flags) and not any(_GREP_FILE_FLAG.match(a) for a in flags)
+    bare = all(GREP_BARE.fullmatch(a) for a in flags)
     recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
     file_pos = pos[1:] if pos and bare else list(pos)
     return bare, file_pos, recursive and (not file_pos or not bare)

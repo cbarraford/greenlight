@@ -406,22 +406,13 @@ def remove_always(rule):
     return False
 
 
-def _agy_settings_arg(policy):
-    """Inline JSON when small; a private 0o600 file in `home()/chief-settings` when large, avoiding Linux E2BIG."""
-    payload = json.dumps(policy)
-    raw = payload.encode("utf-8")
-    if len(raw) <= _AGY_SETTINGS_INLINE_MAX:
-        return payload
-    digest = hashlib.sha256(raw).hexdigest()[:16]
-    settings_dir = os.path.join(home(), "chief-settings")
-    os.makedirs(settings_dir, mode=0o700, exist_ok=True)
-    path = os.path.join(settings_dir, f"agy-{digest}.json")
-    state_io.write_private_atomic(path, payload)
+def _evict_agy_settings(settings_dir, keep_path):
+    """Prune stale cached agy policies past `_AGY_SETTINGS_KEEP` and orphaned `.tmp` files, protecting fresh launches."""
     now = time.time()
     try:
         cached = []
         for entry in os.scandir(settings_dir):
-            if entry.path == path:
+            if entry.path == keep_path:
                 continue
             try:
                 mtime = entry.stat(follow_symlinks=False).st_mtime
@@ -438,6 +429,21 @@ def _agy_settings_arg(policy):
                     os.remove(old)
     except OSError:
         pass
+
+
+def _agy_settings_arg(policy):
+    """Inline JSON when small; a private 0o600 file in `home()/chief-settings` when large, avoiding Linux E2BIG."""
+    payload = json.dumps(policy)
+    raw = payload.encode("utf-8")
+    if len(raw) <= _AGY_SETTINGS_INLINE_MAX:
+        return payload
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    settings_dir = os.path.join(home(), "chief-settings")
+    os.makedirs(settings_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(settings_dir, f"agy-{digest}.json")
+    with state_io.file_lock(os.path.join(settings_dir, ".lock"), mode=0o600):
+        state_io.write_private_atomic(path, payload)
+        _evict_agy_settings(settings_dir, path)
     return path
 
 
