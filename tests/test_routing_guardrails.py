@@ -1711,6 +1711,42 @@ def test_watchdog_asks_when_the_question_it_recorded_never_opened(gl_home, monke
     assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@watchdog:ws"]
 
 
+def test_an_unreadable_question_never_ends_the_session(gl_home, monkeypatch):
+    """You answered, then one read of the decisions fails: the watchdog asks again, and must not take that for nobody answering."""
+    import decisions
+
+    t0, kill = time.time(), OPTS_W | {"watchdog_action": "kill"}
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    killed = []
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60)
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "leave it", "inbox", enqueue=False)
+    greenlight.release_closed_key("@watchdog:ws")  # as every way of answering does
+    with monkeypatch.context() as m:
+        m.setattr(decisions, "load", list)  # what it returns when the file can't be read
+        guardrails.watchdog([_working()], {}, kill, now=t0 + 32 * 60)
+    for mins in (33, 34):
+        guardrails.watchdog([_working()], {}, kill, now=t0 + mins * 60)
+    assert killed == []
+
+
+@pytest.mark.parametrize(("step", "cmd", "kind"), [("legal", ["greenlight.py", "signoff", "you/x", "7", "legal"], "signoff"), ("review", [], "review")])
+def test_a_stall_offers_no_signoff_or_review_that_isnt_yours_yet(gl_home, monkeypatch, step, cmd, kind):
+    import prompt_store
+
+    doc = greenlight.lifecycle_doc("you/x") | {"stages": [{"key": "legal", "done": "signoff", "run": ""}]}
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda _repo: doc)
+    r = _working() | {"project": "you/x", "mr": {"iid": 7, "sha": "a" * 40, "role": "author", "state": "opened"}}
+    r["next"] = {"step": step, "owner": "me", "action": "your turn", "cmd": cmd}
+    assert [m["kind"] for m in prompt_store.moves(r, {})] == [kind]
+    r["next"]["owner"] = "working"  # the scan's own: an agent is still on it
+    guardrails.mark_stalled(r, {r["id"]: {"pane": r["agent"]["pane_key"], "stalled": "agent stalled"}})
+    assert r["next"]["owner"] == "me" and prompt_store.moves(r, {}) == []
+
+
 @pytest.mark.parametrize(("state", "says"), [("working", "stop it or tell it"), ("none", "Greenlight ended the stalled agent")])
 def test_a_stall_on_the_ready_step_offers_no_mark_ready(gl_home, state, says):
     import dashboard_rows

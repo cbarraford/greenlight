@@ -559,7 +559,8 @@ def _restart(r, rec, term, card):
 
 
 def _question(key):
-    """The stall question's state: "open", "answered" (dismissing it is an answer too), "closed" (nobody answered it) or "" (no record)."""
+    """The stall question's state: "open", "answered" (dismissing it is an answer too), "closed" (nobody answered it) or "" (no
+    record, or the store can't be read)."""
     import decisions  # noqa: PLC0415
     rec = next((d for d in reversed(decisions.load()) if d.get("key") == key), None)
     if rec is None:
@@ -577,8 +578,10 @@ def _escalate(r, rec, term, opts, mins, card=None):
     member = fullsend.is_member(r)
     if rec.get("pinged") and (asked := _question(rec["pinged"])) != "open":
         del rec["pinged"]
-        if asked == "answered":  # you saw it: ask again only after another full stall, and never end the session by itself
-            rec.update(answered=True, changed=rec["sampled"])
+        if asked != "closed":  # answered, or no way to tell: never end the session by itself
+            rec["answered"] = True
+        if asked == "answered":  # you saw it: ask again only after another full stall
+            rec["changed"] = rec["sampled"]
             rec.pop("reported", None)
             return []
     if member and _restart(r, rec, term, card):
