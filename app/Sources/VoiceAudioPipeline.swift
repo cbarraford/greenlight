@@ -484,7 +484,21 @@ extension Voice {
 /// One preview at a time: a new pick, Stop, closing Settings, changing the speaking voice or starting voice mode ends the last one.
 /// None while voice mode is on (that would talk over it) or while the Mac is muted. Its engine is output-only: the mic isn't touched.
 final class LivePreview: ObservableObject {
-    static let shared = LivePreview()
+    private nonisolated(unsafe) static var _shared: LivePreview?
+    /// Whether the singleton has been initialized (used by tests to verify lazy Settings tabs).
+    static var isInitialized: Bool { _shared != nil }
+    static func resetForTesting() { _shared?.stop(); _shared = nil }
+    static var shared: LivePreview {
+        if let existing = _shared { return existing }
+        let created = LivePreview()
+        _shared = created
+        return created
+    }
+    static func stopIfInitialized() { _shared?.stop() }
+    static func voiceModeEndedIfInitialized() { _shared?.voiceModeEnded() }
+    static func keyChangedIfInitialized(_ account: String, to v: String, hasFallback: Bool = false) {
+        _shared?.keyChanged(account, to: v, hasFallback: hasFallback)
+    }
     enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
     @Published private(set) var phase = Phase.idle
     private(set) var said = "", gen = 0, opened = 0

@@ -197,33 +197,72 @@ func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> In
 }
 
 /// The connected mics and outputs for Settings' pickers, kept current as devices come and go.
-final class AudioDevices: ObservableObject {
-    static let shared = AudioDevices()
+final class AudioDevices: ObservableObject, @unchecked Sendable {  // inputs/outputs are mutated on the main queue only
+    private nonisolated(unsafe) static var _shared: AudioDevices?
+    /// Whether the singleton has been initialized (used by tests to verify lazy Settings tabs).
+    static var isInitialized: Bool { _shared != nil }
+    static func resetForTesting() { _shared = nil }
+    static var shared: AudioDevices {
+        if let existing = _shared { return existing }
+        let created = AudioDevices()
+        _shared = created
+        return created
+    }
     /// (inputs, outputs) under --unittest and --uitest, in place of the real ones.
     static var fake: ([AudioDevice], [AudioDevice])? = unittest || uitest
         ? ([AudioDevice(uid: "test-mic", name: "Built-in Microphone"), AudioDevice(uid: "test-usb", name: "USB Headset")],
            [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
     @Published private(set) var inputs = [AudioDevice]()
     @Published private(set) var outputs = [AudioDevice]()
+    private var loaded = false
     /// Posted (on the main queue) when the Mac's default input or output changes; userInfo["input"] says which.
     static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
     /// Posted (on the main queue, after the lists are current) when a device comes or goes.
     static let listChanged = Notification.Name("greenlightAudioDevicesChanged")
+    private let halQueue = DispatchQueue(label: "greenlight.audio.devices", qos: .userInitiated)
     private init() {
-        refresh()
-        let sys = AudioObjectID(kAudioObjectSystemObject)
-        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in
-            self?.refresh(); NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
-        }
-        for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-            var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            let input = sel == kAudioHardwarePropertyDefaultInputDevice
-            AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input]) }
+        // Keep initial CoreAudio HAL device enumeration and property listener registration off the main thread.
+        let q = halQueue
+        q.async { [weak self] in
+            let ins = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
+            let outs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.inputs = ins
+                self.outputs = outs
+                self.loaded = true
+            }
+            let sys = AudioObjectID(kAudioObjectSystemObject)
+            var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(sys, &a, q) { [weak self] _, _ in
+                let nextIns = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
+                let nextOuts = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.inputs = nextIns
+                    self.outputs = nextOuts
+                    self.loaded = true
+                    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+                }
+            }
+            for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
+                var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                let input = sel == kAudioHardwarePropertyDefaultInputDevice
+                AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input]) }
+            }
         }
     }
-    func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
-    func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
+    func refresh() {
+        inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
+        outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
+        loaded = true
+    }
+    /// Non-blocking snapshot of the published device list for UI pickers.
+    func currentList(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
+    func list(_ p: AudioPick) -> [AudioDevice] {
+        if !loaded { refresh() }
+        return currentList(p)
+    }
 }
 
 /// Dictation's recording: Settings' mic (else the default) into its own `url` (another window's may be recording or being transcribed) as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.

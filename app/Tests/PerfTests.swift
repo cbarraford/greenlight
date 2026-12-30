@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import WebKit
 
 // MARK: performance, caching, delta-stream, batching & cancellation unit tests
@@ -1454,5 +1455,84 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let r4 = tvApp.themeVarsRebuilds
         check("perf: App.themeVars caches behind themeRevision with zero steady-state rebuilds and invalidates on edits",
               v1 == v2 && v2 == v3 && r1 == r2 && v4 != v1 && r3 == r2 + 1 && r4 == r3 + 1 && !v5.isEmpty)
+
+        // 14k. First open of Settings on General tab: no eager AudioDevices/LivePreview init,
+        // no synchronous LaunchServices editor lookup, no synchronous RulesStore RPCs during layout,
+        // fast CoreGraphics DSIcon rendering, and Chat & voice tab still initializes AudioDevices cleanly.
+        let savedExec = defaultExecutor
+        defer { defaultExecutor = savedExec }
+        var settingsSyncRPCs = 0
+        defaultExecutor = MockExecutor { _, _, _ in
+            settingsSyncRPCs += 1
+            return RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)
+        }
+        AudioDevices.resetForTesting()
+        LivePreview.resetForTesting()
+        let audioInitBefore = AudioDevices.isInitialized
+        let previewInitBefore = LivePreview.isInitialized
+        final class EditorProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var calledOnMain = false
+            var calls = 0
+            let sample = [TermMetadataCache.EditorInfo(bid: "dev.zed.Zed", url: URL(fileURLWithPath: "/Applications/Zed.app"), name: "Zed")]
+        }
+        let probe = EditorProbe()
+        let edCache = TermMetadataCache(editorResolver: {
+            let onMain = Thread.isMainThread
+            probe.lock.lock()
+            probe.calls += 1
+            if onMain { probe.calledOnMain = true }
+            probe.lock.unlock()
+            return probe.sample
+        })
+        let sCore = Core(session: -9041)
+        sCore.settingsTab = "General"
+        sCore.settingsOpen = true
+        var customActions = SettingsActions()
+        customActions.savedProjects = { [] }
+        customActions.peekEditors = { onUpdate in edCache.peekEditors(onUpdate: onUpdate) }
+        let sHost = NSHostingView(rootView: SettingsView(c: sCore, actions: customActions))
+        sHost.sizingOptions = []
+        let sWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        sWin.contentView = sHost
+        sWin.layoutIfNeeded()
+        sHost.layoutSubtreeIfNeeded()
+        let syncRPCsOnLayout = settingsSyncRPCs
+        let audioInitAfterGeneral = AudioDevices.isInitialized
+        let previewInitAfterGeneral = LivePreview.isInitialized
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let rpcsAfterTurn = settingsSyncRPCs
+        // Verify peekEditors resolved off main thread and populated cache for subsequent reads
+        let semEd = DispatchSemaphore(value: 0)
+        final class EdResultBox: @unchecked Sendable { var val: [TermMetadataCache.EditorInfo] = [] }
+        let edBox = EdResultBox()
+        let secondPeek = edCache.peekEditors { found in edBox.val = found; semEd.signal() }
+        if !secondPeek.loaded { _ = semEd.wait(timeout: .now() + 2.0) }
+        let thirdPeek = edCache.peekEditors()
+        probe.lock.lock()
+        let edCalls = probe.calls
+        let edOnMain = probe.calledOnMain
+        probe.lock.unlock()
+        // Verify switching to Chat & voice initializes AudioDevices and exposes fake devices cleanly
+        sCore.settingsTab = "Chat & voice"
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        sWin.layoutIfNeeded()
+        sHost.layoutSubtreeIfNeeded()
+        let audioInitAfterChat = AudioDevices.isInitialized
+        let chatHasDevices = !AudioDevices.shared.list(.input).isEmpty && !AudioDevices.shared.list(.output).isEmpty
+        sCore.settingsOpen = false
+        sWin.orderOut(nil)
+        // Verify CoreGraphics DSIcon rendering for all Settings sidebar icons produces crisp template CGImages
+        let sidebarIcons = (SettingsView.mac + SettingsView.gl).map(\.1) + ["search"]
+        let allIconsValid = sidebarIcons.allSatisfy { name in
+            let img = DSIcon.image(name, size: 16)
+            return img.isTemplate && img.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil
+        }
+        check("perf: first Settings open on General defers AudioDevices, LivePreview, editor discovery, and RulesStore RPCs off main thread",
+              !audioInitBefore && !audioInitAfterGeneral && !previewInitBefore && !previewInitAfterGeneral
+                && syncRPCsOnLayout == 0 && rpcsAfterTurn > 0
+                && !edOnMain && edCalls == 1 && thirdPeek.loaded && thirdPeek.editors == probe.sample
+                && audioInitAfterChat && chatHasDevices && allIconsValid)
     }
 }

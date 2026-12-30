@@ -34,15 +34,19 @@ final class TermMetadataCache: Sendable {
         var editorAt: Date = .distantPast
         var editorVal: [EditorInfo] = []
         var editorRefreshing = false
+        var editorWaiters: [@Sendable ([EditorInfo]) -> Void] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let q = DispatchQueue(label: "greenlight.termmeta", qos: .utility)
     private let builtinThemesDir: String
+    private let editorResolver: @Sendable () -> [EditorInfo]
     static let editorTTL: TimeInterval = 60
 
-    init(builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes") {
+    init(builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes",
+         editorResolver: @escaping @Sendable () -> [EditorInfo] = { TermMetadataCache.resolveEditors() }) {
         self.builtinThemesDir = builtinThemesDir
+        self.editorResolver = editorResolver
     }
 
     private static func statTuple(_ path: String) -> StatTuple? {
@@ -206,7 +210,7 @@ final class TermMetadataCache: Sendable {
             if cached.stale { refreshEditorsAsync() }
             return cached.hit
         }
-        let found = Self.resolveEditors()
+        let found = editorResolver()
         state.withLock { s in
             s.editorLoaded = true
             s.editorAt = Date()
@@ -215,25 +219,60 @@ final class TermMetadataCache: Sendable {
         return found
     }
 
+    /// Non-blocking editor lookup for UI presentation: never runs LaunchServices synchronously on the calling thread.
+    /// Returns cached editors immediately if loaded (refreshing asynchronously when stale), or `([], false)` while
+    /// triggering a background refresh and invoking `onUpdate` once resolution completes.
+    func peekEditors(onUpdate: (@Sendable ([EditorInfo]) -> Void)? = nil) -> (editors: [EditorInfo], loaded: Bool) {
+        let snap: (editors: [EditorInfo], loaded: Bool, needsRefresh: Bool) = state.withLock { s in
+            if s.editorLoaded {
+                let stale = Date().timeIntervalSince(s.editorAt) >= Self.editorTTL
+                return (s.editorVal, true, stale)
+            }
+            return ([], false, true)
+        }
+        if snap.needsRefresh {
+            refreshEditorsAsync(onUpdate: onUpdate)
+        }
+        return (snap.editors, snap.loaded)
+    }
+
     /// Resolves the installed editors off the main thread when uncached or past TTL.
-    func refreshEditorsAsync() {
-        let shouldStart = state.withLock { s -> Bool in
-            if s.editorRefreshing || (s.editorLoaded && Date().timeIntervalSince(s.editorAt) < Self.editorTTL) {
-                return false
+    func refreshEditorsAsync(onUpdate: (@Sendable ([EditorInfo]) -> Void)? = nil) {
+        enum Action { case start, queued, alreadyFresh([EditorInfo]) }
+        let action: Action = state.withLock { s in
+            if s.editorRefreshing {
+                if let onUpdate { s.editorWaiters.append(onUpdate) }
+                return .queued
+            }
+            if s.editorLoaded && Date().timeIntervalSince(s.editorAt) < Self.editorTTL {
+                return .alreadyFresh(s.editorVal)
             }
             s.editorRefreshing = true
-            return true
+            if let onUpdate { s.editorWaiters.append(onUpdate) }
+            return .start
         }
-        guard shouldStart else { return }
+        switch action {
+        case .queued:
+            return
+        case .alreadyFresh(let hit):
+            onUpdate?(hit)
+            return
+        case .start:
+            break
+        }
         q.async { [weak self] in
             guard let self else { return }
-            let found = Self.resolveEditors()
-            self.state.withLock { s in
+            let found = self.editorResolver()
+            let waiters: [@Sendable ([EditorInfo]) -> Void] = self.state.withLock { s in
                 s.editorLoaded = true
                 s.editorAt = Date()
                 s.editorVal = found
                 s.editorRefreshing = false
+                let w = s.editorWaiters
+                s.editorWaiters.removeAll(keepingCapacity: false)
+                return w
             }
+            for cb in waiters { cb(found) }
         }
     }
 }

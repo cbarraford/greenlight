@@ -3214,10 +3214,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             env?.forget()
         } else if let env, v.isEmpty {
             env.forget { hasEnv in
-                if hasEnv { LivePreview.shared.keyChanged(account, to: "", hasFallback: true) }
+                if hasEnv { LivePreview.keyChangedIfInitialized(account, to: "", hasFallback: true) }
             }
         } else {
-            LivePreview.shared.keyChanged(account, to: v)
+            LivePreview.keyChangedIfInitialized(account, to: v)
             env?.forget()
         }
         if account == "elevenlabs" || account == "gemini" { Speech.shared.warm(); greenlight.objectWillChange.send() }

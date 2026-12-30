@@ -123,7 +123,9 @@ struct SettingsActions {
     var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
     var reportBug: () -> Void = { delegate.appReportBug() }
-    var editors: () -> [TermMetadataCache.EditorInfo] = { delegate.termMetadata.cachedEditors() }
+    var peekEditors: (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool) = { onUpdate in
+        delegate.termMetadata.peekEditors(onUpdate: onUpdate)
+    }
     var bugModeChanged: () -> Void = { delegate.bugModeChanged() }
 }
 
@@ -131,9 +133,6 @@ struct SettingsView: View {
     @ObservedObject var c: Core
     @ObservedObject var settings: AppSettings
     @ObservedObject var telemetry: TelemetryStore
-    @ObservedObject var preview = LivePreview.shared
-    @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
-    @ObservedObject var testHost = TestHostWorker.shared
     @StateObject var rs = RulesStore.reopened()
     @FocusState private var searching: Bool
     var actions = SettingsActions()
@@ -173,14 +172,22 @@ struct SettingsView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()
         .tint(accent)
-        .onAppear { rs.load(); rs.projs = actions.savedProjects() }
+        .onAppear {
+            rs.projs = actions.savedProjects()
+            // Defer RulesStore RPCs off the initial window presentation pass so opening Settings stays responsive.
+            let store = rs
+            let s = settings
+            DispatchQueue.main.async {
+                if s.settingsOpen { store.load() }
+            }
+        }
         .onDisappear { rs.closed() }
         .onChange(of: settings.settingsTab) {
             rs.projs = actions.savedProjects()
             rs.q = ""
             searching = false
         }
-        .onChange(of: settings.settingsOpen) { rs.projs = actions.savedProjects(); if !settings.settingsOpen { preview.stop() } }
+        .onChange(of: settings.settingsOpen) { rs.projs = actions.savedProjects(); if !settings.settingsOpen { LivePreview.stopIfInitialized() } }
     }
 
     /// Keep the title clear of scrolling controls, including while a long pane loads.

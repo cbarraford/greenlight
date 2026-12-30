@@ -31,13 +31,18 @@ extension SettingsView {
             }
         }
         box("Editor") {
-            let editors = actions.editors()
-            row("Open files and workspaces in", editors.isEmpty ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
-                                          : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code.") {
-                Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
-                    Text("Automatic").tag("")
-                    ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
-                }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+            SettingsEditorsLoader(peek: actions.peekEditors) { editors, loaded in
+                let hint = !loaded
+                    ? "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
+                    : editors.isEmpty
+                        ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                        : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
+                row("Open files and workspaces in", hint) {
+                    Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
+                        Text("Automatic").tag("")
+                        ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
+                    }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+                }
             }
         }
         box("Chat") {
@@ -263,9 +268,11 @@ extension SettingsView {
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
         }
-        box("Microphone & speakers") {
-            devicePicker("Microphone", .input, "What dictation and voice mode hear.")
-            devicePicker("Speakers", .output, "Where voice mode and voice previews play.")
+        SettingsAudioObserver { audio in
+            box("Microphone & speakers") {
+                devicePicker("Microphone", .input, "What dictation and voice mode hear.", audio: audio)
+                devicePicker("Speakers", .output, "Where voice mode and voice previews play.", audio: audio)
+            }
         }
         let status = engineStatus  // "Ready · …" or "Not ready · …": the hint says it, no dot
         box("Dictation") {
@@ -278,7 +285,7 @@ extension SettingsView {
         }
         box("Voice mode") {
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
-                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
+                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); LivePreview.stopIfInitialized(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().fixedSize().background(UITestTag(id: "speakingVoicePicker"))
             }
@@ -290,18 +297,20 @@ extension SettingsView {
             if let api = LiveAPI.of(Speech.shared.kind) { dependent(off: false) {
                 if api.kind == "live" { row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { actions.setKey() } } }
                 else { row("Gemini key", geminiKeySource()) { Button("Set key…") { actions.askKey("gemini", "Gemini API key", "Gemini Live voice mode") } } }
-                row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
-                    if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
-                    Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
-                        Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
-                    }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
-                    Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
-                        guard $0 != api.voice else { return }
-                        ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
-                        preview.play($0, voiceOn: c.voice.on, api: api)
-                    })) {
-                        ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
-                    }.labelsHidden().fixedSize()
+                SettingsLivePreviewObserver { preview in
+                    row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
+                        if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
+                        Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
+                            Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
+                        }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
+                        Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
+                            guard $0 != api.voice else { return }
+                            ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
+                            preview.play($0, voiceOn: c.voice.on, api: api)
+                        })) {
+                            ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }
                 }
             } }
             if Speech.shared.kind == "eleven" { dependent(off: false) {
@@ -348,8 +357,8 @@ extension SettingsView {
 
     /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
     /// dictation uses it from its next recording, voice mode from its next start.
-    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
-        let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
+    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String, audio: AudioDevices) -> some View {
+        let list = audio.currentList(p), uid = p.uid, route = audioRoute(uid, list)
         return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
             if route == .missing {  // the state in a shape too, not only the words (§13)
                 Image(ds: "alert", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim).help("Not connected").accessibilityLabel("Not connected")
@@ -513,7 +522,9 @@ extension SettingsView {
                 if c.hostPending { Button("Relaunch") { c.relaunch() } }
             }.padding(.top, -DS.Space.s16)
         }
-        testHostBox
+        SettingsTestHostObserver { testHost in
+            testHostBox(testHost)
+        }
         box("The Basement's hosts", aside: "From ~/.ssh/config") {
             row("This Mac's name", "Shown in the Basement's sidebar. Empty: its hostname.") { TextField(localDefault, text: $c.localName).textFieldStyle(DSField()).frame(width: 240) }
             pathRow("laptop", c.localShown) { Text("local").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
@@ -526,7 +537,7 @@ extension SettingsView {
         }
     }
 
-    @ViewBuilder var testHostBox: some View {
+    @ViewBuilder func testHostBox(_ testHost: TestHostWorker) -> some View {
         let errorNote = !testHost.policyWriteError.isEmpty ? testHost.policyWriteError : testHost.lastError
         let summary = TestHostWorker.statusSummary(
             enabled: c.testHostEnabled,
@@ -575,4 +586,57 @@ extension SettingsView {
             }
     }
 
+}
+
+/// Subscribes to `AudioDevices.shared` only when the Chat & voice pane is actually rendered,
+/// avoiding eager CoreAudio HAL initialization when opening Settings on General or other tabs.
+private struct SettingsAudioObserver<Content: View>: View {
+    @ObservedObject private var audio = AudioDevices.shared
+    @ViewBuilder let content: (AudioDevices) -> Content
+    var body: some View { content(audio) }
+}
+
+/// Subscribes to `LivePreview.shared` only when a Live API voice row is actually rendered.
+private struct SettingsLivePreviewObserver<Content: View>: View {
+    @ObservedObject private var preview = LivePreview.shared
+    @ViewBuilder let content: (LivePreview) -> Content
+    var body: some View { content(preview) }
+}
+
+/// Subscribes to `TestHostWorker.shared` only while the Hosts pane is rendered.
+private struct SettingsTestHostObserver<Content: View>: View {
+    @ObservedObject private var testHost = TestHostWorker.shared
+    @ViewBuilder let content: (TestHostWorker) -> Content
+    var body: some View { content(testHost) }
+}
+
+/// Holds non-blocking editor discovery state for Settings › General › Editor.
+private final class SettingsEditorsStore: ObservableObject, @unchecked Sendable {
+    @Published var editors: [TermMetadataCache.EditorInfo] = []
+    @Published var loaded = false
+
+    init(peek: (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool)) {
+        let initial = peek { [weak self] found in
+            guard let target = self else { return }
+            DispatchQueue.main.async {
+                target.editors = found
+                target.loaded = true
+            }
+        }
+        editors = initial.editors
+        loaded = initial.loaded
+    }
+}
+
+private struct SettingsEditorsLoader<Content: View>: View {
+    @StateObject private var store: SettingsEditorsStore
+    @ViewBuilder let content: ([TermMetadataCache.EditorInfo], Bool) -> Content
+
+    init(peek: @escaping (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool),
+         @ViewBuilder content: @escaping ([TermMetadataCache.EditorInfo], Bool) -> Content) {
+        _store = StateObject(wrappedValue: SettingsEditorsStore(peek: peek))
+        self.content = content
+    }
+
+    var body: some View { content(store.editors, store.loaded) }
 }

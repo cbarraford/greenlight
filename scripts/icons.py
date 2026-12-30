@@ -135,6 +135,79 @@ def apply_block(text, block):
     return text[:at] + block + "\n" + text[at:]
 
 
+MAC_DRAW = """
+/// Greenlight's icons as template NSImages drawn with CoreGraphics (avoiding synchronous CoreSVG rasterization),
+/// cached per name, size and weight.
+enum DSIcon {
+    nonisolated(unsafe) private static let cache = NSCache<NSString, NSImage>()  // NSCache is thread-safe
+    nonisolated(unsafe) private static let pathCache = NSCache<NSString, CGPath>()
+
+    /// Strokes stay 1.5pt on screen at 16pt and up (1.75pt when `medium`) and scale down below it, as on the web.
+    static func image(_ name: String, size: CGFloat = 16, medium: Bool = false) -> NSImage {
+        let key = "\\(name)@\\(size)\\(medium ? "m" : "")" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let (grid, rawPaths) = DSIcons.paths[name] ?? DSIcons.paths["question"] ?? (16, [])
+        let compiled: [(String, CGPath, [CGFloat])] = rawPaths.map { ($0.0, path($0.1), $0.2) }
+        let lineWidth = (medium ? 1.75 : 1.5) * min(1, size / 16) / (size / grid)
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            guard let g = NSGraphicsContext.current?.cgContext, rect.width > 0, rect.height > 0 else { return false }
+            g.saveGState()
+            defer { g.restoreGState() }
+            g.translateBy(x: rect.minX, y: rect.minY)
+            g.scaleBy(x: rect.width / grid, y: rect.height / grid)
+            g.setFillColor(NSColor.black.cgColor)
+            g.setStrokeColor(NSColor.black.cgColor)
+            g.setLineWidth(lineWidth)
+            g.setLineCap(.round)
+            g.setLineJoin(.round)
+            for (how, cg, dash) in compiled {
+                g.setLineDash(phase: 0, lengths: dash)
+                if how.contains("f") {
+                    g.addPath(cg)
+                    g.fillPath(using: how.contains("e") ? .evenOdd : .winding)
+                }
+                if how.contains("s") {
+                    g.addPath(cg)
+                    g.strokePath()
+                }
+            }
+            return true
+        }
+        img.isTemplate = true
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    static func path(_ d: String) -> CGPath {
+        let key = d as NSString
+        if let hit = pathCache.object(forKey: key) { return hit }
+        let p = CGMutablePath(), scan = Scanner(string: d)
+        while let c = scan.scanCharacter() {
+            var n: [CGFloat] = []
+            while let v = scan.scanDouble() { n.append(v) }
+            switch (c, n.count) {
+            case ("M", 2): p.move(to: CGPoint(x: n[0], y: n[1]))
+            case ("L", 2): p.addLine(to: CGPoint(x: n[0], y: n[1]))
+            case ("C", 6): p.addCurve(to: CGPoint(x: n[4], y: n[5]), control1: CGPoint(x: n[0], y: n[1]), control2: CGPoint(x: n[2], y: n[3]))
+            default: p.closeSubpath()
+            }
+        }
+        let immutable = p.copy() ?? p
+        pathCache.setObject(immutable, forKey: key)
+        return immutable
+    }
+}
+
+extension Image {
+    /// An icon from Greenlight's set, `size` points square, tinted by `.foregroundColor` like an SF Symbol.
+    init(ds name: String, size: CGFloat = 16, medium: Bool = false) {
+        self.init(nsImage: DSIcon.image(name, size: size, medium: medium))
+        // NSImage.isTemplate makes SwiftUI tint it with the foreground colour
+    }
+}
+"""
+
+
 def swift_markup(els):
     out = []
     for tag, attrs in els:
@@ -143,9 +216,24 @@ def swift_markup(els):
     return "".join(out).replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _swift_path_rows(icons: dict[str, Any]) -> str:
+    def paths(kind: str, els: list[Any]) -> str:
+        root = {"fill": "none", "stroke": "currentColor"} if kind == "s" else {"fill": "currentColor", "stroke": "none"}
+        out = []
+        for tag, attrs in els:
+            a = root | attrs
+            d = "".join(seg[0] + " ".join(f"{round(n, 3) + 0.0:g}" for n in seg[1:]) for seg in flatten(_as_path(tag, a)))
+            how = ("f" if a["fill"] != "none" else "") + ("e" if a.get("fill-rule") == "evenodd" else "") + ("s" if a["stroke"] != "none" else "")
+            dashes = ", ".join(f"{float(n):g}" for n in re.findall(r"(?:\d*\.\d+|\d+)", a.get("stroke-dasharray", "")))
+            out.append(f'("{how}", "{d}", [{dashes}])')
+        return ", ".join(out)
+    return "\n".join(f'        "{n}": ({g}, [{paths(k, els)}]),' for n, (g, k, els) in sorted(icons.items()))
+
+
 def swift_source(icons):
-    rows = "\n".join(f'        "{n}": ({g}, {str(k == "s").lower()}, "{swift_markup(els)}"),'
-                     for n, (g, k, els) in sorted(icons.items()))
+    svg_rows = "\n".join(f'        "{n}": ({g}, {str(k == "s").lower()}, "{swift_markup(els)}"),'
+                         for n, (g, k, els) in sorted(icons.items()))
+    path_rows = _swift_path_rows(icons)
     return f"""// {NOTE}.
 // Do not edit by hand. `icons.py check` fails when this file and brand/icons disagree.
 import AppKit
@@ -154,43 +242,18 @@ import SwiftUI
 enum DSIcons {{
     /// name → (grid, stroked, inner SVG markup in black for a template image)
     static let all: [String: (Int, Bool, String)] = [
-{rows}
+{svg_rows}
+    ]
+
+    /// name → (grid, paths). Flattened absolute M, L, C and Z segments drawn directly via CoreGraphics.
+    static let paths: [String: (CGFloat, [(String, String, [CGFloat])])] = [
+{path_rows}
     ]
 }}
-
-/// Greenlight's icons as template NSImages, cached per name, size and weight.
-enum DSIcon {{
-    nonisolated(unsafe) private static let cache = NSCache<NSString, NSImage>()
-
-    /// Strokes stay 1.5pt on screen at 16pt and up (1.75pt when `medium`) and scale down below it, as on the web.
-    static func image(_ name: String, size: CGFloat = 16, medium: Bool = false) -> NSImage {{
-        let key = "\\(name)@\\(size)\\(medium ? "m" : "")" as NSString
-        if let hit = cache.object(forKey: key) {{ return hit }}
-        let (grid, stroked, inner) = DSIcons.all[name] ?? DSIcons.all["question"] ?? (16, true, "")
-        let w = (medium ? 1.75 : 1.5) * 16 / max(size, 16)
-        let paint = stroked
-            ? "fill=\\"none\\" stroke=\\"black\\" stroke-width=\\"\\(w)\\" stroke-linecap=\\"round\\" stroke-linejoin=\\"round\\""
-            : "fill=\\"black\\""
-        let svg = "<svg xmlns=\\"http://www.w3.org/2000/svg\\" width=\\"\\(size)\\" height=\\"\\(size)\\" viewBox=\\"0 0 \\(grid) \\(grid)\\" \\(paint)>\\(inner)</svg>"
-        let img = NSImage(data: Data(svg.utf8)) ?? NSImage(size: NSSize(width: size, height: size))
-        img.isTemplate = true
-        img.size = NSSize(width: size, height: size)
-        cache.setObject(img, forKey: key)
-        return img
-    }}
-}}
-
-extension Image {{
-    /// An icon from Greenlight's set, `size` points square, tinted by `.foregroundColor` like an SF Symbol.
-    init(ds name: String, size: CGFloat = 16, medium: Bool = false) {{
-        self.init(nsImage: DSIcon.image(name, size: size, medium: medium))
-        // NSImage.isTemplate makes SwiftUI tint it with the foreground colour
-    }}
-}}
-"""
+{MAC_DRAW}"""
 
 
-# iOS has no SVG image at run time, so its icons are flattened here to absolute M, L, C and Z, which Swift reads in a few lines.
+# Both macOS (AppKit) and iOS (UIKit) draw icons via CoreGraphics CGPath from flattened absolute M, L, C and Z segments.
 
 def _arc(x1: float, y1: float, v: list[float], x2: float, y2: float) -> list[tuple[Any, ...]]:
     """An SVG elliptical arc as cubic Béziers, 90° or less each (SVG 1.1 appendix F.6). v: rx, ry, turn, large, sweep."""
@@ -290,17 +353,7 @@ def flatten(d: str) -> list[tuple[Any, ...]]:
 
 
 def ios_source(icons):
-    def paths(kind, els):
-        root = {"fill": "none", "stroke": "currentColor"} if kind == "s" else {"fill": "currentColor", "stroke": "none"}
-        out = []
-        for tag, attrs in els:
-            a = root | attrs
-            d = "".join(seg[0] + " ".join(f"{round(n, 3) + 0.0:g}" for n in seg[1:]) for seg in flatten(_as_path(tag, a)))
-            how = ("f" if a["fill"] != "none" else "") + ("e" if a.get("fill-rule") == "evenodd" else "") + ("s" if a["stroke"] != "none" else "")
-            dashes = ", ".join(f"{float(n):g}" for n in re.findall(r"(?:\d*\.\d+|\d+)", a.get("stroke-dasharray", "")))
-            out.append(f'("{how}", "{d}", [{dashes}])')
-        return ", ".join(out)
-    rows = "\n".join(f'        "{n}": ({g}, [{paths(k, els)}]),' for n, (g, k, els) in sorted(icons.items()))
+    rows = _swift_path_rows(icons)
     return f"""// {NOTE}.
 // Do not edit by hand. `icons.py check` fails when this file and brand/icons disagree.
 import SwiftUI
