@@ -123,7 +123,7 @@ final class Core: ObservableObject {
     @Published var chatHost: String = host { didSet { questionCache = nil } }
     let chromeLook = ChromeLook()
     private(set) var questionsRev = 0
-    var approvalsRev = 0
+    private(set) var approvalsRev = 0
     private(set) var pucksRev = 0
     var closed = false  // true once closeL1 tears down a second window's Core, so in-flight deliver() callbacks fall back to greenlight
     private var shownCache: [Msg]?
@@ -174,7 +174,7 @@ final class Core: ObservableObject {
         shownCache = s
         return s
     }
-    func saveTranscript() {  // coalesced off-main write (sync under --unittest so tests read immediately)
+    private func saveTranscript() {  // coalesced off-main write (sync under --unittest so tests read immediately)
         let snapshot = msgs.suffix(300).map(\.saved)
         let url = currentTranscriptFile()
         if unittest {
@@ -331,7 +331,7 @@ final class Core: ObservableObject {
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
-    @Published var readingByTab = [String: Int]()  // per-(host, tab) files being read off the main thread; Send and spoken turns wait for their own tab
+    @Published private var readingByTab = [String: Int]()  // per-(host, tab) files being read off the main thread; Send and spoken turns wait for their own tab
     var reading: Int { readingCount(forTab: activeTabID, on: chatHost) }
     func readingCount(forTab tabID: String, on originHost: String) -> Int {
         readingByTab[tabStateKey(tabID, on: originHost)] ?? 0
@@ -806,7 +806,7 @@ final class Core: ObservableObject {
     func answerRecorded(_ q: Question, _ text: String) { answersRecorded.insert(q.id); onAnswer(q, text, "sent", nil) }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
-    func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
+    private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
         for (id, a) in answersSending where a.closed == nil && questions.contains(where: { $0.id == id && $0.answer != nil && match($0) }) {
             answersSending[id] = (a.banner, closed, a.at)
         }
@@ -1416,7 +1416,7 @@ final class Core: ObservableObject {
 
     /// Retires any open chat duplicate listed in `supersededIDs` or matching `target` verbatim on `h` in the same tab, retracting its banners.
     @discardableResult
-    func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
+    private func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
         let targetTab = target.tabID ?? ChatTabInfo.mainID
         return retireOpenQuestions(where: { q in
             !q.ping && q.id != target.id && sameHost(askedOn(q), h) && (q.tabID ?? ChatTabInfo.mainID) == targetTab
@@ -2014,6 +2014,7 @@ final class Core: ObservableObject {
                 let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering
                 return start(r, chatSend(on: h, tab: destTab), stdin: payload, tab: destTab, origin: destOrigin)
             }
+            // chat.py send --attach: the message and the files as one JSON object (attach.py)
             let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
             let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call; r.answering = answering
             start(r, chatSend(on: h, tab: destTab) + " --attach", stdin: body, tab: destTab, origin: destOrigin)
@@ -2154,12 +2155,12 @@ final class Core: ObservableObject {
         start(Run("Compact context", on: chatHost), "\(chief) compact --model \(shellQuote(model))" + only, tellDone: false, stdin: "")
     }
 
-    @Published var clearingByTab = [String: Int]()  // per-(session, runHost, tab) `chat.py new`s in flight (never swapped across tabs)
+    @Published private var clearingByTab = [String: Int]()  // per-(session, runHost, tab) `chat.py new`s in flight (never swapped across tabs)
     var clearing: Int { clearingCount(on: chatHost) }
     func clearingCount(on targetHost: String, tab: String? = nil) -> Int {
         clearingByTab[clearingKey(tab: tab ?? activeTabID, runHost: targetHost)] ?? 0
     }
-    var chatEpoch = 0  // monotonic on Core (never swapped across tabs) so late DWIM/[chat: reset] callbacks never fire on a different tab
+    private(set) var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
@@ -2394,7 +2395,7 @@ final class Core: ObservableObject {
             let canonicalDestKey = tabStateKey(tabID, on: originHost)
             let samePendingSlot = (usesLegacyDest && item.legacyKey == pendingKey)
                 || (!usesLegacyDest && item.mapKey == pendingTurnsKey && item.entryKey == canonicalDestKey)
-            savePendingTurn(r, id)
+            savePendingTurn(r, id)  // until its reply, as for any turn
             if !samePendingSlot {
                 removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: item.entryKey)
             }
@@ -2434,12 +2435,14 @@ final class Core: ObservableObject {
 
     /// A whole JSON object, as `follow` writes every line: a piece cut off by a drop (ssh hands over its last bytes at exit) or
     /// a stray line isn't one, so it isn't counted, and a refollow sends the line whole.
-    static func turnLine(_ l: String) -> [String: Any]? {
+    private static func turnLine(_ l: String) -> [String: Any]? {
         l.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
-    /// The connection ended before the reply (works for both active and background tabs).
-    func lost(_ r: Run, _ code: Int32, stderrClass: String) {
+    /// The connection ended before the reply (in the active or a background tab). Quitting: the turn goes on, and the next launch follows it. A dropped connection:
+    /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
+    /// calling it lost; even then its id stays, so the next launch picks the reply up.
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting || !isOwningRun(r) { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -2539,7 +2542,7 @@ final class Core: ObservableObject {
         }
     }
 
-    func event(_ l: String, _ r: Run) {
+    private func event(_ l: String, _ r: Run) {
         let active = isActiveTab(r.tabID, on: r.originHost) && run === r
         let bg = active ? nil : tabStates[tabStateKey(r.tabID, on: r.originHost)]
         guard (active || bg?.run === r), let j = Core.turnLine(l) else { return }
@@ -2626,11 +2629,11 @@ final class Core: ObservableObject {
             log(.chief, name, .status, "denied, waiting for your approval: " + r.approvals.map { "\($0.tool)(\($0.what))" }.joined(separator: ", "))
         case "think": log(.chief, name, .think, j["delta"] as? String ?? "")
         case "text_reset":
-            r.open = r.open ?? staged(r.live).open; r.live = ""
+            r.open = r.open ?? staged(r.live).open; r.live = ""  // an [open: …] in a block the next one replaces still counts
             if active { voice.said = 0; voice.textReset() }
-        case "text":
+        case "text":  // a whole message (codex, opencode) shows but isn't spoken yet: it may be a progress note the reply restates;
             if r.firstTokenMs == nil { r.firstTokenMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
-            r.live += j["delta"] as? String ?? ""; r.textAt = Date()
+            r.live += j["delta"] as? String ?? ""; r.textAt = Date()  // finished() speaks the reply (from said = 0) at done
             if active && !r.watch && !r.checkIn && j["whole"] as? Bool != true { voice.live(r) }
         case "usage":
             if active {
@@ -2663,7 +2666,7 @@ final class Core: ObservableObject {
             let ok = j["ok"] as? Bool ?? false, w = j["window"] as? Int ?? 0
             if active {
                 if let c = j["context"] as? Int, c > 0, !r.meterStale { context = c }
-                if w > 0 || ok, !r.meterStale { window = w }
+                if w > 0 || ok, !r.meterStale { window = w }  // a good turn without a window (codex unread, opencode, pi): unknown, not the last harness's
             } else if let bg {
                 if let c = j["context"] as? Int, c > 0, !r.meterStale { bg.context = c }
                 if w > 0 || ok, !r.meterStale { bg.window = w }
@@ -2685,13 +2688,13 @@ final class Core: ObservableObject {
     }
 
     private func restoreFailedFiles(_ r: Run, active: Bool, bg: ChatTabState?) {
-        if r.spoken {
+        if r.spoken {  // hands-free, the next thing said would send them again (and fail again, if refused): say so, don't resend
             let note = "Not sent: \(r.files.map(\.name).joined(separator: ", ")). Drop them again to send them with what you say next."
             if active { fileSays(note) } else { bg?.fileNote = note }
             return
         }
         guard active || bg != nil else { return }
-        var back = active ? files : (bg?.files ?? [])
+        var back = active ? files : (bg?.files ?? [])  // files added since stay; the failed send's join them as far as they fit
         for f in r.files where back.count < ChatFile.maxFiles
             && back.reduce(f.data.count, { $0 + $1.data.count }) <= ChatFile.maxTotal
             && !back.contains(where: { $0.id == f.id }) { back.append(f) }
@@ -2701,7 +2704,7 @@ final class Core: ObservableObject {
             : "Not sent and no room beside the files you added: \(out.joined(separator: ", ")). Attach them again to send them."
         if active {
             files = back
-            if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { input = r.text }
+            if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { input = r.text }  // and what was said about them
             fileSays(note)
         } else if let bg {
             bg.files = back
@@ -2723,7 +2726,7 @@ final class Core: ObservableObject {
             let owner = a.owner ?? self
             if ok && !r.stopping { owner.answerLanded(a.q, a.text, "done") } else if a.recorded { owner.settleAnswer(a.q.id) } else { owner.answerBack(a.q, a.text, "failed", String(text.prefix(200))) }
         }
-        if !ok {
+        if !ok {  // Chief may not have heard them: the next turn says them again
             if active { keepDone(r.told + doneSince) }
             else if let bg { bg.doneSince = Core.boundDone(r.told + bg.doneSince) }
             r.told = []
@@ -2735,7 +2738,7 @@ final class Core: ObservableObject {
             if active { run = nil; tps = 0 } else { bg?.run = nil; bg?.proc = nil; bg?.tps = 0 }
             tabsRev &+= 1
             let hasApp = active ? hasPendingApproval : (bg?.msgs.contains { isPendingApproval($0) } ?? false)
-            if !hasApp { next(forTab: r.tabID, on: r.originHost) }
+            if !hasApp { next(forTab: r.tabID, on: r.originHost) }  // after Clear: its own exit sends them; keep queued turns behind open approvals
             return
         }
         if !ok && !r.files.isEmpty {
@@ -2749,7 +2752,7 @@ final class Core: ObservableObject {
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if active {
             if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
-            else if !r.watch && !r.checkIn {
+            else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail
                 voice.failed(parts.detail == nil ? body : parts.gist.isEmpty ? "It stopped. What it wrote is in the transcript." : parts.gist)
             }
         }
@@ -2770,7 +2773,7 @@ final class Core: ObservableObject {
             if active { expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? r.originHost, r.runHost) }) }
             else if let bg { expireApprovalsIn(bg, tabID: r.tabID, originHost: r.originHost, as: "expired_replaced", save: false, only: { sameHost($0.host ?? r.originHost, r.runHost) }) }
         }
-        if active, drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }
+        if active, drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         if active {
             msgs.append(m)
         } else if let bg {
@@ -2789,7 +2792,7 @@ final class Core: ObservableObject {
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
-            if chatVisible || r.stopping || r.checkIn { q.deferredToRound = true }
+            if chatVisible || r.stopping || r.checkIn { q.deferredToRound = true }  // no banner posted (chat already open, or an idle suggestion): never light menu bar needs-you (#650)
             let supersededSet = Set(supersededQuestionIDs)
             let answeredMidTurn = questions.contains {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
@@ -2802,6 +2805,7 @@ final class Core: ObservableObject {
                 m.options = []
                 suppressedRepeat = true
             } else {
+                // Replacement question is open (e.g. relabelled options): close any in-flight queued answers to its superseded copies so answerBack never reopens an obsolete card beside it.
                 if !supersededSet.isEmpty {
                     closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && ($0.tabID ?? ChatTabInfo.mainID) == r.tabID && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
                 }
@@ -2813,12 +2817,12 @@ final class Core: ObservableObject {
         if !active, let bg {
             saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: r.tabID, on: r.originHost))
         }
-        if active && ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {
+        if active && ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
             let n = picks
             light([], false)
-            let window = onChat ? scope() : nil
-            if let h = st.hexes { light(resolveHexes(h, pucks, scope: window), true) }
+            let window = onChat ? scope() : nil  // the scope this turn's Chief had: its window's workspaces first
+            if let h = st.hexes { light(resolveHexes(h, pucks, scope: window), true) }  // Chief said which: no guessing
             else { pickHexes(body, dwimScopedPucks(pucks, window), asked: asksToShow(r.question)) { [weak self] names, open in if n == self?.picks { self?.light(names, open) } } }
         }
         if active {
@@ -2830,19 +2834,19 @@ final class Core: ObservableObject {
         tabsRev &+= 1
         if active && ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
-                let up = w == centerMark
+                let up = w == centerMark  // up leaves a draft where it is, so only keys since hold it
                 if let c = r.carry, keyAt > c.typed ?? .distantPast || (c.moved == "done" && !up) {
                     msgs.append(Msg(.note, "Next: \(up ? "the Center view" : w), not opened: you may still be typing in \(c.name)'s terminal."))
                 } else { openConsole(w) }
                 if !r.superseded { point(w, on: r.runHost) }
             }
-            if let u = st.open ?? r.open { browse(u) }
+            if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
         let doReset = ok && st.reset && onChat
-        if doReset {  // [chat: reset]: scoped to the exact (originHost, tabID) that ran this turn
+        if doReset {  // [chat: reset]: after this reply, which says so; what's queued goes to the new conversation, once it's clear
             let tid = r.tabID, org = r.originHost, epoch = chatEpoch
             let key = clearingKey(tab: tid, runHost: org)
-            clearingByTab[key, default: 0] += 1
+            clearingByTab[key, default: 0] += 1  // now, so nothing sent before the clear goes to the old conversation
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let left = max(0, (self.clearingByTab[key] ?? 1) - 1)
@@ -2873,7 +2877,7 @@ final class Core: ObservableObject {
             }
         }
         let hasApp = active ? hasPendingApproval : (bg?.msgs.contains { isPendingApproval($0) } ?? false)
-        if !doReset && !hasApp { next(forTab: r.tabID, on: r.originHost) }
+        if !doReset && !hasApp { next(forTab: r.tabID, on: r.originHost) }  // a reset sends it once clear; pending approvals wait for a decision
     }
 
     // MARK: pings

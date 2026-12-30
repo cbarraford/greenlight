@@ -15,8 +15,7 @@ final class DwimStore: ObservableObject {
     var toastExpiry = [UUID: UUID]()
     var plans = DwimPlans()
 
-    static var launchGrace = 5.0
-    static let toastFor = 8.0, planDeadline = 1.5
+    static let launchGrace = 5.0, toastFor = 8.0, planDeadline = 1.5
     var dwimJSON: (Any) -> String = { o in
         (try? JSONSerialization.data(withJSONObject: o)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
