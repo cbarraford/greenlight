@@ -2817,3 +2817,183 @@ def test_a_long_message_never_pushes_the_facts_out_of_the_writers_prompt():
     own = f | {"greenlight_says": "ws: push? " + "Checked a file. " * 1000 + "CALLER_WARNING " + "Checked a file. " * 1000 + "CALLER_END"}
     prompt = asks._prompt(own, [])
     assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "CALLER_WARNING", "CALLER_END"))
+
+
+def test_ping_preserves_waiting_codex_reply_over_newer_claude_transcript(member, gl_home, monkeypatch):
+    """Waiting Codex reply must not be replaced by a newer Claude (or unrelated Codex) transcript in the same workspace."""
+    import pathlib
+    import phone_answers
+    from dash_rpc import transcripts
+
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "release"
+    r["goal"] = "Ship the backup-verified release safely"
+    r["next"] = {"owner": "me", "step": "ready", "action": "agent is waiting on your answer"}
+    codex_reply = (
+        "Release preflight audit summary.\n\n"
+        + ("Verified staging checksums and migration dry-runs. " * 350)
+        + "\n\nBLOCK until the backup is verified.\n\n"
+        + ("Additional telemetry checks passed cleanly. " * 350)
+        + "\n\nShould we ship?"
+    )
+    assert len(codex_reply) > 32_000
+    r["agent"] = {"state": "waiting", "type": "codex", "last": codex_reply, "said": codex_reply,
+                  "asking": {"agent": "codex", "kind": "reply", "text": "Should we ship?", "cmd": ""}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # Real Claude transcript on disk in the same workspace (newer than Codex)
+    claude_tr = pathlib.Path(r["path"]) / "claude-doc-session.jsonl"
+    claude_tr.write_text(
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Updated the documentation README with no blockers."}]}}) + "\n"
+    )
+    # Use the real dash.last_said with transcript_files returning the Claude transcript
+    monkeypatch.setattr(dash, "last_said", transcripts.last_said)
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(claude_tr, "claude")] if kind in (None, "claude") else [])
+    say["out"] = ""  # writer unavailable -> plain fallback
+
+    for verbatim, key in ((False, "w1"), (True, "w1-verbatim")):
+        sent = greenlight.ping("Should we ship?\nOptions: Ship | Wait", key=key, ws=[r["id"]], kind="agent-waiting",
+                               ask=True, verbatim=verbatim, dedupe=False)
+        assert sent and sent.get("asked") and "auto" not in sent, verbatim
+        rec = decisions.load()[-1]
+        assert "BLOCK until the backup is verified." in rec["question"], (verbatim, rec["question"][:400])
+        assert "Updated the documentation README" not in rec["question"], (verbatim, rec["question"][:400])
+        phone_qs = phone_answers.questions()
+        mine = next(x for x in phone_qs if x["id"] == rec["id"])
+        assert "BLOCK until the backup is verified." in mine["question"]
+        assert "Updated the documentation README" not in mine["question"]
+
+    # Even a newer Codex transcript from a DIFFERENT session must not overwrite the waiting Codex reply
+    other_codex_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T10-00-00-11111111-1111-1111-1111-111111111111.jsonl"
+    other_codex_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": "Unrelated Codex doc task finished."}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(other_codex_tr, "codex")] if kind in (None, "codex") else [])
+    f_other = asks.facts(r, {}, "Should we ship?", local="synchronized")
+    assert "BLOCK until the backup is verified." in f_other["agent"]["last_message"]
+    assert "Unrelated Codex doc task" not in f_other["agent"]["last_message"]
+
+    # When the row only has a truncated tail of the SAME Codex reply, the matching Codex transcript expands it to full
+    matching_codex_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T11-00-00-22222222-2222-2222-2222-222222222222.jsonl"
+    matching_codex_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": codex_reply}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(matching_codex_tr, "codex")] if kind in (None, "codex") else [])
+    r_tail = dict(r, agent={"state": "waiting", "type": "codex", "last": codex_reply[-400:], "last_truncated": True})
+    f_match = asks.facts(r_tail, {}, "Should we ship?", local="synchronized")
+    assert "BLOCK until the backup is verified." in f_match["agent"]["last_message"]
+
+    # Overlapping reply without sid: complete reply "… Ship?" must NOT be replaced by another session's "Other release approved. Ship?"
+    overlap_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T12-00-00-33333333-3333-3333-3333-333333333333.jsonl"
+    overlap_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": "Other release approved. Ship?"}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(overlap_tr, "codex")] if kind in (None, "codex") else [])
+    r_ellipsis = dict(r, agent={"state": "waiting", "type": "codex", "last": "… Ship?"})
+    f_overlap = asks.facts(r_ellipsis, {}, "Ship?", local="synchronized")
+    assert f_overlap["agent"]["last_message"] == "… Ship?"
+
+    # diagnostic_ask preserves structured permission prompt even when earlier ag.last contains a superstring of it
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [])
+    r_perm = dict(r, agent={"state": "waiting", "type": "codex", "last": "Allow shell command? pytest -q --collect-only",
+                            "asking": {"agent": "codex", "kind": "permission", "text": "Allow shell command?", "cmd": "pytest -q"}})
+    diag_q = asks.diagnostic_ask(row=r_perm, card={}, raw="", loop={"count": 3, "limit": 3, "step": "ready"})
+    assert diag_q["text"].count("Allow shell command?") >= 2 and "`pytest -q`" in diag_q["text"]
+
+
+def test_last_said_filters_by_sid_and_validates_agy_workspace(tmp_path, monkeypatch):
+    """transcripts.last_said honors sid for direct Claude/Codex lookup, returns '' for missing sid, and validates workspace ownership for agy."""
+    import os
+    import sqlite3
+    import ade_common
+    from dash_rpc import transcripts
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    # 1. Two Claude sessions in ws_a: older sid_old and newer sid_new
+    proj_root = tmp_path / "claude_projects"
+    folder = proj_root / ade_common.project_folder(str(ws_a))
+    folder.mkdir(parents=True)
+    sid_old, sid_new = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    f_old = folder / f"{sid_old}.jsonl"
+    f_new = folder / f"{sid_new}.jsonl"
+    f_old.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_SESSION_WARNING. Ship?"}]}}) + "\n")
+    f_new.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "NEW_SESSION_OK. Ship?"}]}}) + "\n")
+    os.utime(f_old, (1_700_000_100, 1_700_000_100))
+    os.utime(f_new, (1_700_000_200, 1_700_000_200))
+    monkeypatch.setattr(ade_common, "claude_projects", lambda: [proj_root])
+
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid=sid_old) == "OLD_SESSION_WARNING. Ship?"
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid=sid_new) == "NEW_SESSION_OK. Ship?"
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid="33333333-3333-3333-3333-333333333333") == ""
+
+    # 2. Antigravity cross-workspace isolation: sid belonging to ws_b must NOT be returned for ws_a
+    agy_home = tmp_path / "agy_home"
+    agy_home.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(agy_home))
+    sid_b = "44444444-4444-4444-4444-444444444444"
+    tr_b = agy_home / "brain" / sid_b / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_b.parent.mkdir(parents=True)
+    tr_b.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "SECRET_WS_B_DATA"}) + "\n")
+    db = sqlite3.connect(agy_home / "conversation_summaries.db")
+    db.execute("create table conversation_summaries (conversation_id text, workspace_uris text)")
+    db.execute("insert into conversation_summaries values (?, ?)", (sid_b, json.dumps([ws_b.as_uri()])))
+    db.commit()
+    db.close()
+
+    assert transcripts.last_said(str(ws_b), 0, kind="agy", sid=sid_b) == "SECRET_WS_B_DATA"
+    assert transcripts.last_said(str(ws_a), 0, kind="agy", sid=sid_b) == ""
+
+    # 3. Antigravity explicit sid still resolves when >40 newer sessions exist in the same workspace
+    now_ts = time.time() - 1000
+    os.utime(tr_b, (now_ts, now_ts))
+    db = sqlite3.connect(agy_home / "conversation_summaries.db")
+    for i in range(42):
+        sid_n = f"55555555-5555-5555-5555-{i:012d}"
+        tr_n = agy_home / "brain" / sid_n / ".system_generated" / "logs" / "transcript.jsonl"
+        tr_n.parent.mkdir(parents=True)
+        tr_n.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": f"NEWER_{i}"}) + "\n")
+        os.utime(tr_n, (now_ts + 10 + i, now_ts + 10 + i))
+        db.execute("insert into conversation_summaries values (?, ?)", (sid_n, json.dumps([ws_b.as_uri()])))
+    db.commit()
+    db.close()
+    assert transcripts.last_said(str(ws_b), 0, kind="agy", sid=sid_b) == "SECRET_WS_B_DATA"
+
+
+def test_last_truncated_flag_tracks_truncation_explicitly():
+    """workspace_row, reply_asking, and update_agent track last_truncated explicitly instead of guessing from a leading ellipsis."""
+    import ade_common
+    import dashboard_rows
+
+    literal_ellipsis_msg = "… The release is ready.\n\nWARNING: backup verification pending.\n\nShould we ship?" + (" detail" * 80)
+    assert len(literal_ellipsis_msg) > 500
+
+    # 1. workspace_row: non-waiting long message sets last_truncated; waiting message keeps full and omits last_truncated
+    w_done = {"worktreeId": "w1", "displayName": "rel", "path": "/tmp/rel", "repoId": "r1", "comment": "Ship",
+              "agents": [{"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}]}
+    row_done, _ = greenlight.workspace_row(w_done, "b", "github", "o/r", {})
+    assert row_done["agent"].get("last_truncated") is True and len(row_done["agent"]["last"]) == 400
+
+    w_wait = dict(w_done, agents=[{"state": "waiting", "agentType": "codex", "said": literal_ellipsis_msg}])
+    row_wait, _ = greenlight.workspace_row(w_wait, "b", "github", "o/r", {})
+    assert row_wait["agent"]["last"] == literal_ellipsis_msg and not row_wait["agent"].get("last_truncated")
+
+    # 2. reply_asking clears last_truncated when restoring full said onto last
+    ag = dict(row_done["agent"])
+    greenlight.reply_asking(ag, "Should we ship?")
+    assert ag["state"] == "waiting" and ag["last"] == literal_ellipsis_msg and not ag.get("last_truncated")
+
+    # 3. dashboard_rows.update_agent sets last_truncated when slicing non-waiting, clears when keeping full
+    row_u = {"name": "rel", "agent": {"state": "none", "type": None, "last": ""}, "next": {"step": "ready", "owner": "me", "action": ""}}
+    dashboard_rows.update_agent(row_u, {}, {"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}, 0, False)
+    assert row_u["agent"].get("last_truncated") is True and len(row_u["agent"]["last"]) == 400
+
+    row_u["agent"]["asking"] = {"agent": "codex", "kind": "reply", "text": "Should we ship?", "cmd": "",
+                                "said_h": ade_common.said_hash(literal_ellipsis_msg)}
+    dashboard_rows.update_agent(row_u, {}, {"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}, 0, False)
+    assert row_u["agent"]["state"] == "waiting" and row_u["agent"]["last"] == literal_ellipsis_msg
+    assert not row_u["agent"].get("last_truncated")

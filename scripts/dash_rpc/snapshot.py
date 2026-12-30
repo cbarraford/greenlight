@@ -880,7 +880,12 @@ def quick_puck_snapshot(
     r.setdefault("goal", "")
     said = r["agent"].get("said")
     if isinstance(said, str) and len(said) > len(r["agent"]["last"]):
-        r["agent"]["last"] = said[-20000:]
+        if r["agent"].get("state") == "waiting" or len(said) <= 20000:
+            r["agent"]["last"] = said
+            r["agent"].pop("last_truncated", None)
+        else:
+            r["agent"]["last"] = said[-20000:]
+            r["agent"]["last_truncated"] = True
 
     live_goals = _read_cached_json_file(greenlight.STATE / "goals.json") or {}
     scan_mtime = 0.0

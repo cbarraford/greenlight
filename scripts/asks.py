@@ -15,6 +15,7 @@ Stdlib only.
 """
 import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -162,20 +163,52 @@ def contains_said(haystack, needle):
     return bool(n) and n in _norm_said(haystack)
 
 
-def _read_whole_said(path):
-    """Return the newest assistant message in full without truncating the opening."""
-    if not isinstance(path, str) or not path:
-        return ""
-    import dash  # noqa: PLC0415
-    raw = ""
+def _matches_row_msg(transcript_msg, row_msg, *, truncated=False):
+    """True when `transcript_msg` matches `row_msg` (exact normalized match for complete replies; tail match only when explicitly truncated)."""
+    nt, nr = _norm_said(transcript_msg), _norm_said(row_msg)
+    if not nt or not nr:
+        return False
+    return nt.endswith(nr) if truncated else nt == nr
+
+
+def _call_last_said(fn, path, *, kind=None, sid=None):
+    """Invoke `dash.last_said` with `kind`/`sid` whenever its signature accepts them, without dropping them on internal TypeErrors."""
     try:
-        raw = dash.last_said(path, 0) or ""
-    except TypeError:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(path, 0, kind=kind, sid=sid)
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw or ("kind" in params and "sid" in params):
+        return fn(path, 0, kind=kind, sid=sid)
+    pos = [p for p in params.values() if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    has_varpos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values())
+    return fn(path, 0) if has_varpos or len(pos) >= 2 else fn(path)
+
+
+def _read_whole_said(path, ag=None):
+    """Return the agent's whole last message without replacing a known agent's words with an unrelated transcript."""
+    ag = ag if isinstance(ag, dict) else {}
+    raw_said = str(ag.get("said") or "").strip()
+    raw_last = str(ag.get("last") or "").strip()
+    row_msg = raw_said or raw_last
+    truncated = not raw_said and ag.get("last_truncated") is True
+    kind = None
+    if ag.get("type"):
+        import greenlight  # noqa: PLC0415
+        kind = greenlight.canonical_agent(ag.get("type"))
+    sid = ag.get("sid") if isinstance(ag.get("sid"), str) and ag.get("sid") else None
+    said = ""
+    if isinstance(path, str) and path:
+        import dash  # noqa: PLC0415
         with contextlib.suppress(Exception):
-            raw = dash.last_said(path) or ""
-    except Exception:  # noqa: BLE001
-        return ""
-    return raw.strip()
+            said = (_call_last_said(dash.last_said, path, kind=kind, sid=sid) or "").strip()
+    if row_msg:
+        return said if said and _matches_row_msg(said, row_msg, truncated=truncated) else row_msg
+    asking = ag.get("asking") if isinstance(ag.get("asking"), dict) else {}
+    ask_text = str(asking.get("text") or "").strip()
+    if asking.get("kind") == "reply" and ask_text and said and not contains_said(said, ask_text):
+        return ask_text
+    return said
 
 
 def facts(row, card, raw, *, local=None):
@@ -185,12 +218,11 @@ def facts(row, card, raw, *, local=None):
     v = mr.get("verify") if isinstance(mr.get("verify"), dict) else {}
     card = card if isinstance(card, dict) else {}
     at, stages = _stages(row)
-    said = _read_whole_said(row.get("path"))
+    last_msg = _read_whole_said(row.get("path"), ag)
     if local is None:
         local = ""
         with contextlib.suppress(Exception):
             local = fullsend.relation(row)
-    last_msg = said or str(ag.get("said") or ag.get("last") or "").strip()
     out = {
         "greenlight_says": raw, "workspace": row.get("name"), "goal": row.get("goal"), "stage": at, "lifecycle": stages,
         "next_step": {k: nxt.get(k) for k in ("owner", "action")},
@@ -635,8 +667,14 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     stage = _stages(row)[0] if row.get("project") else step
     ag = row.get("agent") if isinstance(row.get("agent"), dict) else {}
     import greenlight  # noqa: PLC0415
-    whole_agent = (_read_whole_said(row.get("path"))
-                   or (greenlight.prompt_text(ag) or str(ag.get("said") or ag.get("last") or "")).strip())
+    asking_raw = ag.get("asking")
+    asking = asking_raw if isinstance(asking_raw, dict) else {}
+    pt = (greenlight.prompt_text(ag) or "").strip()
+    said_msg = _read_whole_said(row.get("path"), ag)
+    if said_msg and pt and (asking.get("kind") != "reply" or not contains_said(said_msg, pt)):
+        whole_agent = f"{said_msg}\n\n{pt}"
+    else:
+        whole_agent = said_msg or pt
     f = {"goal": row.get("goal") or "", "stage": stage or step, "pr_state": pr_state(row),
          **({"agent": {"last_message": whole_agent}} if whole_agent else {})}
     step_label = step or "this step"

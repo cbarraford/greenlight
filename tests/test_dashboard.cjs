@@ -14067,6 +14067,68 @@ test("Runway's decision card redraws for Show more, Show less and new goal, stag
   } finally { await p.close() }
 });
 
+test("waiting reply starting with literal ellipsis keeps full text on Runway, Overview, and Queue while explicit last_truncated falls back", async page => {
+  const now = 2_000_000;
+  const fullReply = "… The release is ready.\n\n"
+    + "Checked all build artifacts and staging logs thoroughly. ".repeat(10)
+    + "\n\nWARNING: backup verification is still pending.\n\n"
+    + "Should we ship?";
+  const makeSnap = (extraAgent = {}) => ({
+    ts: now, scanned: now, host: "local",
+    pucks: [{
+      name: "release", path: "/w/release", project: "octo/greenlight", repo: "greenlight",
+      goal: "Ship release safely after backups finish",
+      state: "needs", why: "agent is waiting on your answer",
+      step: "ready", steps: ["mr_open", "ready", "merge"], step_index: 1, owner: "me",
+      pr_state: "#42 (draft) · CI passed → main",
+      mr: {iid: 42, ref: "#42", forge: "github", title: "Release", state: "opened", draft: true},
+      agent: {
+        state: "waiting", type: "codex", last: fullReply, since: (now - 30) * 1000,
+        asking: {agent: "codex", kind: "reply", text: "Should we ship?", cmd: ""},
+        ...extraAgent,
+      },
+      moves: [], activity: [],
+    }],
+  });
+
+  // 1. Runway: literal leading ellipsis is NOT treated as truncated; opening + Show more reveals middle warning
+  await page.evaluate(s => {
+    ui.view = "runway";
+    mc.decisions({pings: [], approvals: []});
+    mc.update(s);
+  }, makeSnap());
+  const rwyBefore = await page.textContent(".rwycard");
+  assert.ok(rwyBefore.includes("… The release is ready."), `Runway must preserve literal leading ellipsis opening, got: ${rwyBefore}`);
+  assert.equal(await page.locator(".rwycard .rwyexp").count(), 1, "Runway must offer Show more toggle");
+  await page.click(".rwycard .rwyexp");
+  const rwyAfter = await page.textContent(".rwycard");
+  assert.ok(rwyAfter.includes("WARNING: backup verification is still pending."), "Runway Show more must reveal middle warning");
+
+  // 2. Overview agent card: Full question toggle reveals middle warning
+  await page.evaluate(() => { ui.view = "overview"; render() });
+  assert.equal(await page.locator(".acard .fullq").count(), 1, "Overview agent card must offer Full question toggle");
+  await page.click(".acard .fullq");
+  const ovFull = await page.textContent(".acard .ask.full");
+  assert.ok(ovFull.includes("… The release is ready.") && ovFull.includes("WARNING: backup verification is still pending."),
+    `Overview Full question must reveal whole reply, got: ${ovFull}`);
+
+  // 3. Decision Queue (before mc.asked arrives): keeps full reply with Show more revealing middle warning
+  await page.evaluate(() => window.mc.queue(true));
+  await page.waitForSelector("#dq .dqsel");
+  const dqBefore = await page.textContent("#dq .dqsel");
+  assert.ok(dqBefore.includes("… The release is ready."), `Queue must preserve opening before ask response, got: ${dqBefore}`);
+  assert.equal(await page.locator("#dq .rwyexp").count(), 1, "Queue must offer Show more toggle");
+  await page.click("#dq .rwyexp");
+  const dqAfter = await page.textContent("#dq .dqsel");
+  assert.ok(dqAfter.includes("WARNING: backup verification is still pending."), "Queue Show more must reveal middle warning");
+
+  // 4. Explicit last_truncated: true falls back to closing asking.text instead of showing truncated tail
+  await page.keyboard.press("Escape");
+  await page.evaluate(s => { ui.view = "runway"; mc.update(s) }, makeSnap({last_truncated: true}));
+  const truncAsk = await page.evaluate(() => agentFullAsk(ui.snap.pucks[0]));
+  assert.equal(truncAsk, "Should we ship?", "Explicit last_truncated: true must fall back to closing asking.text");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

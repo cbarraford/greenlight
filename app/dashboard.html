@@ -7482,7 +7482,7 @@ function agentAsk(p){
 }  // concise prompt for one-line badges/rows (closing question when known, else last words)
 function agentFullAsk(p){
   const k = p.agent.asking, last = String(p.agent.last || "").trim(), kt = String((k && k.text) || "").trim();
-  if (k && k.kind === "reply" && last && !last.startsWith("…")
+  if (k && k.kind === "reply" && last && p.agent.last_truncated !== true
       && (last.length > kt.length || (last.length === kt.length && last.replace(/\s+/g, " ") === kt.replace(/\s+/g, " ")))) return last;
   return kt || last;
 }  // full agent message for multi-line question cards, sheets, and queue rows

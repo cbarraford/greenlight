@@ -2628,8 +2628,9 @@ def reply_asking(ag, q):
     dashboard holds it until the agent says more."""
     t = ade_common.clean_prompt_str(q)
     said = str(ag.get("said") or "")
-    if said and len(said) > len(str(ag.get("last") or "")):
+    if said and len(said) >= len(str(ag.get("last") or "")):
         ag["last"] = said
+        ag.pop("last_truncated", None)
     ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": t,
                                        "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
 
@@ -2854,6 +2855,7 @@ def agent_overlay(ws, terminals):
         # Inventory can call the same Codex reply waiting or done. Recover it so a
         # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
         ag.update(state="done", said=seen["reply"], last=seen["reply"])
+        ag.pop("last_truncated", None)
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -3669,6 +3671,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"state_since": ag["stateStartedAt"]} if isinstance(ag.get("stateStartedAt"), int) else {}),
                   **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
                   "last": raw_l if ag.get("state") == "waiting" else raw_l[-400:],
+                  **({"last_truncated": True} if ag.get("state") != "waiting" and len(raw_l) > 400 else {}),
                   **({"said": ag["said"]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask and full context
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background

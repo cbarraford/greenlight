@@ -314,6 +314,7 @@ def update_agent(r, w, ag, now, full):
                 and scanned_at is not None and w.get("lastOutputAt") == scanned_at):
             state = "done"  # same exhausted pane whose menu native inventory still calls waiting
         raw_last = ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or ""
+        from_live = bool(ag.get("lastAssistantMessage") or ag.get("said"))
         waiting_reply = bool(
             reply and (ag.get("state") == "done" or ag.get("shells"))
             and reply.get("said_h") == ade_common.said_hash(ag.get("said"))
@@ -321,10 +322,15 @@ def update_agent(r, w, ag, now, full):
         # Keep the full opening of any waiting agent's message so no surface cuts mid-sentence or drops context.
         keep_full = full or state == "waiting" or waiting_reply
         last_text = raw_last if keep_full else raw_last[-400:]
+        truncated = (not keep_full and len(raw_last) > 400) or (not from_live and bool(agent.get("last_truncated")))
         agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=last_text,
                      task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
                      input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"), run_since=ag.get("runStartedAt"))
+        if truncated:
+            agent["last_truncated"] = True
+        else:
+            agent.pop("last_truncated", None)
     elif isinstance(w.get("agents"), list):
         agent.update(state="none", since=None, run_since=None)
     live_list = [a for a in (w.get("agents") or ()) if isinstance(a, dict)]

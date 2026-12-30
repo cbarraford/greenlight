@@ -3790,7 +3790,7 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     said = ""
     if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
         with contextlib.suppress(Exception):
-            said = asks._read_whole_said(r["path"])
+            said = asks._read_whole_said(r["path"], r.get("agent"))
     sent_ping = greenlight.ping(
         f"{name}: {a['why']}. Next step: {str(r['next'].get('action') or '').strip()} {url}"
         + ("" if nonagent else ("\n\n" if said else "\n") + "Should Greenlight send another agent to retry this step or leave it paused?")
@@ -4186,7 +4186,7 @@ def _ask_unasked(r):
         key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
         import asks  # noqa: PLC0415
         ag = r.get("agent") if isinstance(r.get("agent"), dict) else {}
-        whole = asks._read_whole_said(r.get("path")) or str(ag.get("said") or ag.get("last") or "").strip()
+        whole = asks._read_whole_said(r.get("path"), ag)
         shown_q = whole if whole and asks.contains_said(whole, q) else q
         text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{shown_q}"
     recs = greenlight.decisions.load()
