@@ -44,6 +44,8 @@ def test_plist_runs_tmux_in_the_foreground_with_the_callers_path_and_no_keepaliv
     assert p["ProgramArguments"] == ["/opt/homebrew/bin/tmux", "-L", "greenlight", "-f", "/dev/null", "-D"]
     assert p["EnvironmentVariables"] == {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_HOME": "/custom/gl"}  # only allowlisted keys
     assert "KeepAlive" not in p  # `-D` against a live server exits 1: KeepAlive would respawn it forever
+    p2 = ts.plist("/opt/homebrew/bin/tmux", "greenlight", {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_TMUX_SOCKET": "greenlight"})
+    assert p2["EnvironmentVariables"] == {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_TMUX_SOCKET": "greenlight"}
 
 
 def test_ensure_never_touches_a_live_server(monkeypatch):

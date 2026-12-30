@@ -147,6 +147,7 @@ def build_env(base: dict[str, str] | None = None) -> dict[str, str]:
 
     env = tmux_server.clean_env(base)  # a server started here hands its env to every pane
     env.pop("TMUX", None)  # the bridge may itself be launched inside tmux; its clients must attach independently
+    env.pop("GREENLIGHT_SESSION", None)  # per-session: never leak an outer pane's session into the tmux server or new panes
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
     env["TERM_PROGRAM"] = "Greenlight"
@@ -578,6 +579,8 @@ class StandbyPool:
             str(cols),
             "-y",
             str(rows),
+            "-e",
+            f"GREENLIGHT_TMUX_SOCKET={self.socket}",
             *_pane_argv(target, f"exec {shlex.quote(default_shell(self.env))} -l"),
         ]
         try:
@@ -606,6 +609,25 @@ class StandbyPool:
                 proc.kill()
         self._retired.append((proc, ""))
         self._retired_at[proc] = started
+
+    def _apply_claimed_env(self, session: str, target: str) -> bool:
+        """Bind session and pane env to the claimed session name after rename-session succeeds."""
+        shell_cmd = _pane_argv(target, f"exec {shlex.quote(default_shell(self.env))} -l")
+        return (
+            self._run_quick(
+                [
+                    "set-environment", "-t", f"={session}", "GREENLIGHT_SESSION", session,
+                    ";", "set-environment", "-t", f"={session}", "GREENLIGHT_TMUX_SOCKET", self.socket,
+                    ";", "respawn-pane", "-k", "-t", f"={session}:",
+                    "-c", target.replace("#", "##"),
+                    "-e", f"GREENLIGHT_SESSION={session}",
+                    "-e", f"GREENLIGHT_TMUX_SOCKET={self.socket}",
+                    *shell_cmd,
+                ],
+                timeout=2.0,
+            )
+            == 0
+        )
 
     def claim(self, cwd: str, session: str) -> bool:
         if not self.tmux_bin or not self.warm_name:
@@ -639,9 +661,14 @@ class StandbyPool:
         self.warm_cwd = ""
         self.warm_at = 0.0
         if self._run_quick(["rename-session", "-t", f"={name}", session], timeout=2.0) == 0:
+            if self._apply_claimed_env(session, target):
+                if retired_proc is not None:
+                    self._retire_claimed(retired_proc, retired_at, kill=False)
+                return True
             if retired_proc is not None:
-                self._retire_claimed(retired_proc, retired_at, kill=False)
-            return True
+                self._retire_claimed(retired_proc, retired_at, kill=True)
+            self.kill_session(session)
+            return False
         if retired_proc is not None:
             self._retire_claimed(retired_proc, retired_at, kill=True)
         if self.has_session(name):
@@ -762,6 +789,7 @@ class TermBridge:
     ) -> None:
         self.env = build_env()
         self.socket = valid_socket(socket or os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight")
+        self.env["GREENLIGHT_TMUX_SOCKET"] = self.socket
         ov = bins.configured("tmux")
         if ov:
             cand = ov if os.sep in ov else shutil.which(ov, path=self.env["PATH"]) or bins.find(ov)
@@ -939,9 +967,19 @@ class TermBridge:
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
         prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
-        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##")]  # a format: ade_basement._spawn
+        argv = [
+            *base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##"),  # a format: ade_basement._spawn
+            "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={self.socket}",
+        ]
         argv += _pane_argv(cwd, run_cmd or f"exec {shlex.quote(shell)} -l")  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
+
+    def _pane_env(self, session: str, argv: list[str]) -> dict[str, str]:
+        env = dict(self.env)
+        env["GREENLIGHT_TMUX_SOCKET"] = self.socket
+        if not self.tmux_bin or not argv or argv[0] != self.tmux_bin:
+            env["GREENLIGHT_SESSION"] = session
+        return env
 
     def _spawn_pty(self, pane_id: str, session: str, cwd: str, cols: int, rows: int, argv: list[str]) -> PaneProc:
         master_fd, slave_fd = os.openpty()
@@ -954,7 +992,7 @@ class TermBridge:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 cwd=cwd,
-                env=self.env,
+                env=self._pane_env(session, argv),
                 preexec_fn=_attach_ctty,
                 close_fds=True,
             )

@@ -30,7 +30,7 @@ from _gl import paths
 LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
 LOCK = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"  # noqa: S108 - never TMPDIR: the app, SSH and agents differ on it
-ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  # what panes inherit from the server: launchd's is bare
+ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME", "GREENLIGHT_TMUX_SOCKET")  # what panes inherit from the server: launchd's is bare
 NOFILE = 8192  # open files: about 2 per session (a pty, a socket); launchd's default 256 ran out at ~110 sessions on 2026-12-07
 
 
