@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import py_affected
+import affected_tests
 from check_diff_quality import MYPY_VERSION, _mypy_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,16 +48,16 @@ def _is_mypy_target(rel: str) -> bool:
 
 def select_changed_targets(root: Path, base: str | None = None) -> tuple[tuple[str, ...], str | None]:
     """Return `(targets, fallback_note)` for `--changed` incremental mypy."""
-    files, _, err = py_affected.changed_files(root, base=base)
+    files, _, err = affected_tests.changed_files(root, base=base)
     if files is None:
         return TARGETS, f"cannot determine changed files ({err}); falling back to full mypy check"
-    triggers = [f for f in files if f in py_affected.MYPY_FALLBACK_FILES]
+    triggers = [f for f in files if f in affected_tests.MYPY_FALLBACK_FILES]
     if triggers:
         return TARGETS, f"shared mypy config/runner changed ({', '.join(triggers)}); falling back to full mypy check"
     changed_py = [f for f in files if _is_mypy_target(f)]
     if not changed_py:
         return (), None
-    importers = py_affected.direct_importers(root, changed_py)
+    importers = affected_tests.direct_importers(root, changed_py)
     existing = tuple(
         f for f in sorted(set(changed_py) | importers) if _is_mypy_target(f) and (root / f).is_file()
     )

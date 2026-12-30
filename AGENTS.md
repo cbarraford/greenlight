@@ -76,6 +76,7 @@ make test-py     # all Python test suites (auto-routes script tests and pytest t
 make test-js     # Playwright Chromium UI & security tests (add `make test-webkit` for WKWebView parity)
 make typecheck   # mypy ratchet on all of scripts/ and app/kokoro.py (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (off a Mac: on tryout.host, and only when the branch changes Swift, `app/sdk.sh` or the Makefile)
 make check-diff  # diff-scoped quality ratchet (stricter ruff, mypy, function size, Swift evalJS)
+make check-fast  # fast inner-loop check: diff-scoped lint/mypy + affected Python and JS tests (see also lint-fast, test-affected, test-py-affected, test-js-affected, typecheck-fast)
 make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 80% diff coverage)
 make perf-gate   # benchmarks' operation counts against tests/perf_baseline.json, when scripts/ or app/*.html changed (PR CI)
 make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz (PR CI)

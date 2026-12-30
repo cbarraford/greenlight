@@ -635,45 +635,69 @@ def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
             print(f"{_rel(p)}  <- fallback (full suite)")
         print(f"total: {len(suites)} suite(s) (full suite)")
         return 0
-    base_label = selection.base_ref or "none"
+    base_label = selection.base_ref or ("files" if selection.changed else "none")
     print(f"affected: {len(selection.tests)} suite(s) selected (base: {base_label}, changed: {len(selection.changed)} file(s))")
     for rel, why in selection.tests.items():
         print(f"{rel}  <- {why}")
     return 0
 
 
+def _print_suite_list(tests_dir: str, include_ui: bool, selected: set[str] | None) -> int:
+    suites = [
+        p
+        for p in sorted(Path(tests_dir).glob("test_*.py"))
+        if (selected is None or p.name in selected) and (include_ui or not is_ui_suite(p.name))
+    ]
+    for p in suites:
+        print(_rel(p))
+    print(f"total: {len(suites)} suite(s)")
+    return 0
+
+
 def _resolve_run_mode(args, ap):
     """Return `(files, selected, unqueued_mode, dry_run_rc)` for `--changed`, `--affected`, or full run."""
-    if args.changed and (args.affected or args.list_affected):
+    want_affected = args.affected or args.list_affected
+    if args.changed and want_affected:
         ap.error("--changed cannot be combined with --affected or --list-affected")
     if args.changed and args.include_ui:
         ap.error("--changed never runs the UI suites: it doesn't queue for the host")
+    if (args.files or args.direct) and not want_affected:
+        ap.error("--files and --direct require --affected or --list-affected")
     if args.changed:
         import local_gates  # noqa: PLC0415
-        files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
+        files = local_gates.touched(ROOT, args.base or os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
         if files is None:
             ap.error("cannot determine changed files")
-        return files, _focused_tests(files), "focused", None
-    if args.affected or args.list_affected:
+        selected = _focused_tests(files)
+        if args.list:
+            return files, selected, "focused", _print_suite_list(args.tests_dir, args.include_ui, selected)
+        return files, selected, "focused", None
+    if want_affected:
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
-        import py_affected  # noqa: PLC0415
-        sel = py_affected.select_affected_tests(
-            ROOT, base=args.base, tests_dir=Path(args.tests_dir), include_ui=args.include_ui, tested_by=TESTED_BY
+        import affected_tests  # noqa: PLC0415
+        sel = affected_tests.select_affected_tests(
+            ROOT,
+            base=args.base,
+            tests_dir=Path(args.tests_dir),
+            include_ui=args.include_ui,
+            changed=args.files,
+            direct=args.direct,
         )
-        if args.list_affected:
+        if args.list_affected or args.list:
             return [], None, None, _print_affected(sel, args.tests_dir, args.include_ui)
         if sel.fallback:
             print(f"note: --affected falling back to full suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
             return [], None, None, None
+        base_label = sel.base_ref or ("files" if args.files else "none")
         if not sel.tests:
-            base_label = sel.base_ref or "none"
             print(f"ok  0 affected Python test suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))")
             return [], set(), "affected", 0
-        base_label = sel.base_ref or "none"
         print(f"affected: running {len(sel.tests)} suite(s) (base: {base_label}, changed: {len(sel.changed)} file(s))", flush=True)
         return [], {Path(rel).name for rel in sel.tests}, "affected", None
+    if args.list:
+        return [], None, None, _print_suite_list(args.tests_dir, args.include_ui, None)
     return [], None, None, None
 
 
@@ -681,8 +705,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run all Greenlight Python test suites (scripts + pytest).")
     ap.add_argument("--changed", action="store_true", help=f"Only changed tests and tests named after changed scripts, for at most {FOCUS_SECS} s")
     ap.add_argument("--affected", action="store_true", help="Only suites affected by git changes via AST reverse-import graph (falls back to full suite on config/runner/git uncertainty)")
+    ap.add_argument("--list", action="store_true", help="Dry-run: print selected suites (and reasons with --affected) without running them")
     ap.add_argument("--list-affected", action="store_true", help="Dry-run: print suites selected by --affected and why, without running them")
-    ap.add_argument("--base", default=None, help="Base git ref for --affected / --list-affected (default: origin/main or main)")
+    ap.add_argument("--base", default=None, help="Base git ref for --affected / --changed (default: origin/main or main)")
+    ap.add_argument("--files", nargs="+", default=None, help="Explicit changed paths for --affected (skips git diff)")
+    ap.add_argument("--direct", action="store_true", help="With --affected, only direct importers and named counterparts (no transitive script hops)")
+    ap.add_argument("-x", "--failfast", action="store_true", help="Stop each pytest worker on its first failure")
     ap.add_argument("--include-ui", action="store_true", help="Also run the app-launching tests/test_uitest*.py suites")
     ap.add_argument("--tests-dir", default=str(ROOT / "tests"), help="Directory containing test_*.py files")
     ap.add_argument("--coverage", default=None, help="Write combined Cobertura XML coverage report to this path")
@@ -719,6 +747,8 @@ def main(argv=None):
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
         if args.changed:  # on a budget: the short ones first, and pytest stops at a failure, so a slow test after it never hides one
             jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in reversed(jobs)]
+        elif args.failfast:
+            jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in jobs]
         # script suites leave their mkdtemp folders behind (hundreds a run): they go with ours. pytest keeps its own last few.
         script_tmp = Path(cov_dir) / "t"
         script_tmp.mkdir()
