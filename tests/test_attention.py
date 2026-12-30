@@ -406,6 +406,25 @@ def test_the_app_hears_a_kind_that_comes_back_even_when_the_options_were_spaced_
     assert _asked_lines(tmp_path) == [("agent-stalled", False), ("ci-outage", False), ("agent-stalled", False)]
 
 
+def test_the_app_hears_that_a_reopened_question_lost_its_deadline(host, tmp_path, monkeypatch):
+    monkeypatch.setattr(autonomy, "decide", None)
+    first = row(1)
+    first["next"] |= {"step": "ready", "action": "mark ready"}
+    first["mr"]["draft"] = True
+    host.scan(first)
+
+    def ask(*deadline_kinds, dedupe=False):
+        autonomy.save_settings({"deadline": list(deadline_kinds), "round_times": ["16:00"], "round_tz": "UTC"})
+        greenlight.ping("ws1: PR #1 is ready.\nOptions: mark ready | keep draft", key="w1", kind="keep-draft", dedupe=dedupe)
+    ask()
+    greenlight.resolve("w1", "green")
+    ask("keep-draft", dedupe=True)
+    ask()
+    sent = [json.loads(x) for x in (tmp_path / "outbox.jsonl").read_text().splitlines()]
+    assert len(decisions.load()) == 1 and "deadline" not in decisions.load()[0]
+    assert [("reopen" in e, bool(e.get("deadline"))) for e in sent if "resolve" not in e] == [(False, False), (True, True), (False, False)]
+
+
 def test_a_reworded_question_that_changes_kind_and_back_does_not_inherit_the_old_interrupt(host):
     host.scan(row(1), row(2, "me", on=1))
 
