@@ -4977,7 +4977,7 @@ def test_image_marker_split_across_deltas():
 
 
 @pytest.fixture
-def chief_stream(gl_home, monkeypatch):
+def chief_stream(gl_home, signed_in_agents, monkeypatch):
     """Capture actual harness stdin and argv at the subprocess boundary."""
     import dash
     monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
