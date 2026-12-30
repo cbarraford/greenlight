@@ -6052,19 +6052,21 @@ def test_chat_skips_signed_out_agy_and_aborts_expired_agy_oauth_stall(gl_home, t
     chat.turn("hello", "agy", None, fallbacks=[])
     assert events[-1]["ok"] is False and "not signed in" in events[-1]["text"], events
 
-    # 2. Expired agy token on disk: stalls on OAuth prompt -> Chief aborts quickly (<5s) and falls back to codex,
-    # pruning any second agy model in the fallback chain without spawning agy twice.
+    # 2. Expired agy token on disk: stalls on OAuth prompt (even after >64 KiB of stderr diagnostics) ->
+    # Chief aborts quickly (<5s), prunes any second agy model, and falls back to codex without spawning agy twice.
     (agy_dir / "antigravity-oauth-token").write_text(
         json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
     )
     spawn_log = tmp_path / "agy-spawns"
     agy_bin.write_text(
-        "#!/bin/sh\n"
-        f"echo spawn >> '{spawn_log}'\n"
-        "echo 'Authentication required. Please visit the URL to log in:' >&2\n"
-        "echo 'https://accounts.example.invalid/oauth' >&2\n"
-        "echo 'Waiting for authentication (timeout 60s)...' >&2\n"
-        "sleep 30\n"
+        "#!/usr/bin/env python3\nimport sys, time\n"
+        f"open({str(spawn_log)!r}, 'a').write('spawn\\n')\n"
+        "for _ in range(700): sys.stderr.write('x' * 100 + '\\n')\n"
+        "sys.stderr.write('Authentication required. Please visit the URL to log in:\\n')\n"
+        "sys.stderr.write('https://accounts.example.invalid/oauth\\n')\n"
+        "sys.stderr.write('Waiting for authentication (timeout 60s)...\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(30)\n"
     )
     agy_bin.chmod(0o755)
     events.clear()

@@ -30,6 +30,7 @@ import functools
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -42,8 +43,6 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-
-_SUBPROCESS_RUN = subprocess.run
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import attach
@@ -1173,89 +1172,144 @@ def restricted_workspace(prefix, env=None):
         yield empty, child
 
 
-def _drain_stream(stream: Any, chunks: list[str]) -> None:
-    if stream is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
-        while chunk := stream.read(4096):
-            chunks.append(chunk)
+def _close_fds(sel: selectors.BaseSelector, *fds: int) -> None:
+    for fd in fds:
+        if fd >= 0:
+            with contextlib.suppress(KeyError, ValueError):
+                sel.unregister(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
-def _drain_agy_oauth_stderr(p: subprocess.Popen[str], chunks: list[str]) -> None:
-    """Read toolless `agy` stderr line-by-line and abort the process group immediately on a browser OAuth prompt."""
-    if p.stderr is None:
-        return
-    tail = ""
-    aborted = False
-    with contextlib.suppress(OSError, ValueError):
-        while chunk := p.stderr.readline(4096):
-            chunks.append(chunk)
-            if not aborted:
-                window = tail + chunk
-                if AGY_OAUTH_WAIT_RE.search(window):
-                    aborted = True
-                    if p.poll() is None:
-                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                            os.killpg(p.pid, signal.SIGKILL)
-                tail = window[-256:]
-
-
-def _write_stdin(stream: Any, text: str) -> None:
-    if stream is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
-        stream.write(text)
-        stream.close()
-
-
-def _run_agy_toolless(
-    cmd: list[str], text: str, timeout: float, cwd: str, env: Mapping[str, str] | None,
-) -> subprocess.CompletedProcess[str]:
-    """Run toolless `agy` with live stderr OAuth-stall detection so an expired token fails over before `deadline`."""
-    p = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, errors="replace", cwd=cwd, env=env, start_new_session=True,
-    )
-    out_chunks: list[str] = []
-    err_chunks: list[str] = []
-    threads = [
-        threading.Thread(target=_write_stdin, args=(p.stdin, text), daemon=True),
-        threading.Thread(target=_drain_stream, args=(p.stdout, out_chunks), daemon=True),
-        threading.Thread(target=_drain_agy_oauth_stderr, args=(p, err_chunks), daemon=True),
-    ]
-    for t in threads:
-        t.start()
-    try:
-        p.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+def _kill_pgrp(p: subprocess.Popen[Any]) -> None:
+    if p.poll() is None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(p.pid, signal.SIGKILL)
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             p.wait(timeout=1.0)
-        for t in threads[1:]:
-            t.join(timeout=0.5)
-        raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out_chunks), stderr="".join(err_chunks)) from None
-    finally:
+
+
+def _step_agy_pipes(
+    sel: selectors.BaseSelector, p: subprocess.Popen[bytes], fds: list[int], in_data: memoryview,
+    in_pos: list[int], out_chunks: list[bytes], err_chunks: list[bytes], state: list[Any], wait: float,
+) -> bool:
+    """Process one non-blocking selector step for `_run_agy_toolless`; returns True if any fd was ready."""
+    ready = sel.select(timeout=wait)
+    for key, _ in ready:
+        if key.data == "in":
+            try:
+                in_pos[0] += os.write(fds[0], in_data[in_pos[0]:])
+                if in_pos[0] >= len(in_data):
+                    _close_fds(sel, fds[0])
+                    fds[0] = -1
+            except BlockingIOError:
+                pass
+            except OSError:
+                _close_fds(sel, fds[0])
+                fds[0] = -1
+            continue
+        try:
+            chunk = os.read(key.fd, 65536)
+        except BlockingIOError:
+            continue
+        except OSError:
+            chunk = b""
+        idx = 1 if key.data == "out" else 2
+        if not chunk:
+            _close_fds(sel, key.fd)
+            fds[idx] = -1
+            continue
+        if idx == 1:
+            out_chunks.append(chunk)
+        else:
+            err_chunks.append(chunk)
+            if not state[1]:
+                window = state[0] + chunk.decode("utf-8", "replace")
+                if AGY_OAUTH_WAIT_RE.search(window):
+                    state[1] = True
+                    _kill_pgrp(p)
+                state[0] = window[-256:]
+    return bool(ready)
+
+
+def _agy_timeout_err(
+    cmd: list[str], timeout: float | None, out_chunks: list[bytes], err_chunks: list[bytes],
+) -> subprocess.TimeoutExpired:
+    return subprocess.TimeoutExpired(
+        cmd, timeout or 0,
+        output=b"".join(out_chunks).decode("utf-8", "replace"),
+        stderr=b"".join(err_chunks).decode("utf-8", "replace"),
+    )
+
+
+def _run_agy_toolless(
+    cmd: list[str], *, input: str = "", timeout: float | None = None, cwd: str | None = None,  # noqa: A002
+    env: Mapping[str, str] | None = None, **_kw: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run toolless `agy` with non-blocking stderr OAuth-stall detection so expired tokens fail over before `deadline`."""
+    p = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, env=env, start_new_session=True,
+    )
+    assert p.stdin is not None and p.stdout is not None and p.stderr is not None
+    # Transfer ownership out of BufferedReader/BufferedWriter so close() never blocks if a descendant retains a pipe.
+    fds = [os.dup(p.stdin.fileno()), os.dup(p.stdout.fileno()), os.dup(p.stderr.fileno())]
+    for s in (p.stdin, p.stdout, p.stderr):
+        s.close()
+    for fd in fds:
+        os.set_blocking(fd, False)
+    sel = selectors.DefaultSelector()
+    in_data = memoryview((input or "").encode("utf-8"))
+    in_pos = [0]
+    if in_data:
+        sel.register(fds[0], selectors.EVENT_WRITE, "in")
+    else:
+        os.close(fds[0])
+        fds[0] = -1
+    sel.register(fds[1], selectors.EVENT_READ, "out")
+    sel.register(fds[2], selectors.EVENT_READ, "err")
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    state: list[Any] = ["", False]  # [rolling_tail, aborted]
+    end = None if timeout is None else time.monotonic() + timeout
+    exited_at: float | None = None
+    try:
+        while sel.get_map():
+            now = time.monotonic()
+            if end is not None and now >= end:
+                _kill_pgrp(p)
+                raise _agy_timeout_err(cmd, timeout, out_chunks, err_chunks)
+            wait = 0.05 if exited_at is not None else 0.1
+            wait = wait if end is None else min(wait, max(0.0, end - now))
+            had_io = _step_agy_pipes(sel, p, fds, in_data, in_pos, out_chunks, err_chunks, state, wait)
+            if exited_at is None and p.poll() is not None:
+                exited_at = time.monotonic()
+            elif exited_at is not None and not had_io and time.monotonic() - exited_at >= 0.15:
+                break  # parent exited and pipes are idle; don't let a detached descendant hang past deadline
         if p.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(p.pid, signal.SIGKILL)
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                p.wait(timeout=1.0)
-        for t in threads[1:]:
-            t.join(timeout=0.5)
-        for s in (p.stdin, p.stdout, p.stderr):
-            with contextlib.suppress(OSError, ValueError):
-                if s is not None:
-                    s.close()
-    return subprocess.CompletedProcess(cmd, p.returncode, stdout="".join(out_chunks), stderr="".join(err_chunks))
+            wait_left = 1.0 if end is None else max(0.05, min(1.0, end - time.monotonic()))
+            try:
+                p.wait(timeout=wait_left)
+            except subprocess.TimeoutExpired:
+                _kill_pgrp(p)
+                raise _agy_timeout_err(cmd, timeout, out_chunks, err_chunks) from None
+        return subprocess.CompletedProcess(
+            cmd, p.returncode,
+            stdout=b"".join(out_chunks).decode("utf-8", "replace"),
+            stderr=b"".join(err_chunks).decode("utf-8", "replace"),
+        )
+    finally:
+        _kill_pgrp(p)
+        _close_fds(sel, *fds)
+        sel.close()
 
 
 def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
     """One toolless run. Claude's JSON result distinguishes its reply from a provider error."""
     t0 = time.monotonic()
     argv_cmd = timed_argv(h, cmd)
-    if h == "agy" and subprocess.run is _SUBPROCESS_RUN:
-        p = _run_agy_toolless(argv_cmd, text, timeout, cwd, env)
+    if h == "agy":
+        p = _run_agy_toolless(argv_cmd, input=text, timeout=timeout, cwd=cwd, env=env)
     else:
         p = subprocess.run(argv_cmd, input=text, capture_output=True, text=True,
                            timeout=timeout, cwd=cwd, **({"env": env} if env is not None else {}))
@@ -1278,7 +1332,18 @@ def _timeout_text(h: str, exc: subprocess.TimeoutExpired) -> str:
         return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw if isinstance(raw, str) else ""
 
     err_str, out_str = _decode(exc.stderr), _decode(exc.stdout)
-    if h in ("claude", "codex", "agy"):
+    if h == "claude":
+        d = _claude_result(out_str)
+        if d is not None and d.get("is_error") and isinstance(d.get("result"), str):
+            return f"{err_str}\n{d['result']}"
+        return "\n".join([err_str, *diagnostic_lines(out_str)])
+    if h == "agy":
+        res = _agy_result(out_str)
+        if res is not None and str(res.get("status") or "").upper() == "ERROR":
+            details = "\n".join(str(res[k]) for k in ("response", "error", "message", "status") if res.get(k))
+            return f"{err_str}\n{details}"
+        return "\n".join([err_str, *diagnostic_lines(out_str)])
+    if h == "codex":
         return failure_text(h, subprocess.CompletedProcess(exc.cmd, -1, stdout=out_str, stderr=err_str), timed=True)
     return err_str
 

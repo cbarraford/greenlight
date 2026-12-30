@@ -967,6 +967,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(signed_in_agents
         return subprocess.CompletedProcess(cmd, 0, "".join(json.dumps(e) + "\n" for e in events), "")
 
     monkeypatch.setattr(harness.subprocess, "run", cli)
+    monkeypatch.setattr(harness, "_run_agy_toolless", cli)
     questions = {"checked": {"type": "bool", "question": "Did the check pass?"}}
     assert audit.ask("first", questions)["checked"]["prob"] == 0.9
     assert [call["path"] for call in decide_env.seen] == ["/v1/systemone", "/v1/messages"]

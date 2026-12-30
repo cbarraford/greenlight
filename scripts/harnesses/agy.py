@@ -31,7 +31,9 @@ _AGY_SETUP_BODY_RE = re.compile(
     r".*(?:Select login method:|Continue with Google|Use enterprise SSO)",
     re.I,
 )
-_AGY_SETUP_OPTION_RE = re.compile(r"^\s*>\s*\d+\.\s+(?:Continue with Google|Use enterprise SSO)\b", re.I)
+_AGY_SETUP_OPTION_RE = re.compile(
+    r"^\s*>\s*[12]\.\s+(?:Continue(?:\s+with(?:\s+Google)?)?|Use(?:\s+enterprise(?:\s+SSO)?)?)\s*$", re.I,
+)
 _AGY_PROMPT_RES = tuple(re.compile(pat, re.I) for _, _, pat in AGY_PROMPTS)
 
 AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")

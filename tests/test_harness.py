@@ -302,6 +302,7 @@ def test_ask_runs_the_picked_harness_toolless(signed_in_agents, harness_env, mon
                else _codex_events("plain\n") if cmd[0] == "codex" else "plain\n")
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
+    monkeypatch.setattr(harness, "_run_agy_toolless", run)
     assert harness.ask("p", "agy:claude-sonnet-5-5-low") == "hi" and seen[-1][:4] == ["agy", "--disable-slash-commands", "--settings",
                                                                                      harness.TEXT_CONTROLS["agy"][2]]
     assert "run_command(*)" in json.loads(seen[-1][3])["permissions"]["deny"]
@@ -621,6 +622,7 @@ def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(s
         return harness.subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
 
     monkeypatch.setattr(harness.subprocess, "run", fake_run)
+    monkeypatch.setattr(harness, "_run_agy_toolless", fake_run)
     assert harness.ask("first", model=primary, fallbacks=[other]) == "OK"
     assert calls == ["gemini-4-neon-high", "gemini-3.8-flash-medium"]
     harness.clear_limit("agy", "gemini-4-neon-high", started=0)
@@ -770,7 +772,9 @@ def test_ask_never_reads_model_prose_or_events_as_provider_errors(signed_in_agen
     outs = {"agy": tool_step + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": prose}}),
             "claude": json.dumps({"type": "progress", "message": "HTTP 429 Too Many Requests"}) + "\n"}
     ran = []
-    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: ran.append(cmd[0]) or harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
+    fake_prose = lambda cmd, **kw: ran.append(cmd[0]) or harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr="")
+    monkeypatch.setattr(harness.subprocess, "run", fake_prose)
+    monkeypatch.setattr(harness, "_run_agy_toolless", fake_prose)
     assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy") and "agy" in ran
     assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
     # progress events quoting a 429 at a failed exit, and a codex event cut short after a 429 in its text: model text
@@ -846,6 +850,7 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(signed_in_agents, ha
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("codex saved the day\n"), stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", multi_cap)
+    monkeypatch.setattr(harness, "_run_agy_toolless", multi_cap)
     ans = harness.ask("hi", model="claude-opus-5-5", effort="high", fallbacks=["gemini-4-neon-high", "gpt-6.2-sol@medium"])
     assert ans == "codex saved the day\n"
     assert seen == ["claude", "agy", "codex"]
@@ -1533,6 +1538,7 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(signed_in_agents, harn
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=out.get(cmd[0], "ok"), stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", run)
+    monkeypatch.setattr(harness, "_run_agy_toolless", run)
     for name in ("gemini", "opencode", "pi"):
         assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == ""
         assert seen == []
@@ -1862,6 +1868,7 @@ def test_ask_expired_agy_oauth_timeout_falls_back_and_records_outage(harness_env
         return harness.subprocess.CompletedProcess(cmd, 0, stdout="from claude", stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", run)
+    monkeypatch.setattr(harness, "_run_agy_toolless", run)
     assert harness.unavailable("agy") is None
     assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8, slot="brief") == "from claude"
     assert called == ["agy", "claude"]
@@ -1888,6 +1895,7 @@ def test_ask_expired_agy_oauth_timeout_falls_back_and_records_outage(harness_env
         raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=b"", stderr=b"")
 
     monkeypatch.setattr(harness.subprocess, "run", slow_timeout)
+    monkeypatch.setattr(harness, "_run_agy_toolless", slow_timeout)
     assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8) == ""
     assert called == ["agy"] and reasons == [] and harness.unavailable("agy") is None
 
@@ -1920,12 +1928,11 @@ def test_agy_outage_survives_2s_mtime_boundary_and_clear_auth_failure(harness_en
     harness.note_auth_failure("agy")
     assert harness.unavailable("agy") == "auth"
     tok.write_text(json.dumps({"token": {"access_token": "fresh", "refresh_token": "good"}}))
-    monkeypatch.setattr(
-        harness.subprocess, "run",
-        lambda cmd, **kw: harness.subprocess.CompletedProcess(
-            cmd, 0, stdout=json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), stderr="",
-        ),
+    fake_ok = lambda cmd, **kw: harness.subprocess.CompletedProcess(
+        cmd, 0, stdout=json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), stderr="",
     )
+    monkeypatch.setattr(harness.subprocess, "run", fake_ok)
+    monkeypatch.setattr(harness, "_run_agy_toolless", fake_ok)
     assert harness.ask("hi", model="agy", fallbacks=[], timeout=8) == "ok"
     assert not harness.harness_limits._load_auth()
 
@@ -1972,6 +1979,18 @@ def test_ask_real_agy_oauth_stall_fails_over_within_shared_deadline_and_prunes_m
     assert fallbacks_emitted == [("agy", "claude", None, "auth")], fallbacks_emitted
     assert harness.unavailable("agy") == "auth"
 
+    # Detached descendant inheriting stdout/stderr must NOT cause _run_agy_toolless to hang past deadline
+    harness.clear_auth_failure("agy")
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], start_new_session=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done despite child'}}), flush=True)\n"
+    )
+    agy_bin.chmod(0o755)
+    t1 = time.monotonic()
+    assert harness.ask("hi", model="agy", fallbacks=[], timeout=4, deadline=t1 + 4) == "done despite child"
+    assert time.monotonic() - t1 < 2.0
+
 
 def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(harness_env, gl_home, monkeypatch):
     """Mid-call token refresh is never poisoned by a stale failure; timed-out JSON model prose never triggers cooldown/auth."""
@@ -1990,10 +2009,11 @@ def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(ha
         return harness.subprocess.CompletedProcess(cmd, 0, stdout="claude ok", stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", rotate_then_fail)
+    monkeypatch.setattr(harness, "_run_agy_toolless", rotate_then_fail)
     assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8) == "claude ok"
     assert harness.unavailable("agy") is None
 
-    # 2. TimeoutExpired with JSON model prose quoting 429 / auth strings must NOT trigger cooldown, auth outage, or fallback
+    # 2. TimeoutExpired with JSON model prose (both progress AND successful result envelopes) must NOT trigger cooldown/auth/fallback
     called, emitted = [], []
     monkeypatch.setattr(harness, "_emit_fallback", lambda *a: emitted.append(a))
 
@@ -2002,12 +2022,13 @@ def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(ha
         if cmd[0] == "codex":
             out = b'{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429 Too Many Requests; not logged in"}}\n'
         elif cmd[0] == "claude":
-            out = b'{"type":"progress","message":"HTTP 429 Too Many Requests; Please run /login"}\n'
+            out = b'{"type":"result","subtype":"success","is_error":false,"result":"HTTP 429 Too Many Requests; Please run /login"}\n'
         else:
-            out = b'{"event":"step_update","step_update":{"content":"HTTP 429 Too Many Requests; not logged in"}}\n'
+            out = b'{"event":"result","result":{"status":"SUCCESS","response":"HTTP 429 Too Many Requests; not logged in"}}\n'
         raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=out, stderr=b"")
 
     monkeypatch.setattr(harness.subprocess, "run", timeout_with_prose)
+    monkeypatch.setattr(harness, "_run_agy_toolless", timeout_with_prose)
     for model_id in ("codex:gpt-6-luna", "claude-haiku-5-5", "agy:gemini-4-neon-low"):
         called.clear()
         emitted.clear()
@@ -2023,6 +2044,7 @@ def test_ask_stale_failure_after_token_rotation_and_timeout_json_prose_safety(ha
         raise subprocess.TimeoutExpired(cmd, 1, output=b"", stderr=b"Authentication required. Please visit the URL to log in:\n")
 
     monkeypatch.setattr(harness.subprocess, "run", timeout_at_deadline)
+    monkeypatch.setattr(harness, "_run_agy_toolless", timeout_at_deadline)
     past = time.monotonic() + 0.05
     # Give remaining > 0 only on the pre-call check, then exhausted on _apply_ask_failure
     calls_mono = iter([past - 1.0, past + 1.0, past + 1.0])
