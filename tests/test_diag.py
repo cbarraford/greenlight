@@ -1717,3 +1717,25 @@ def test_failure_tolerates_partially_initialized_subprocess(monkeypatch):
     assert info["ok"] is False
     assert info["err"] == "RuntimeError"
 
+
+def test_diag_import_defers_typing_and_class_res(diag_env):
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import diag\n"
+        "before_mods = [m for m in ('typing', 'shutil', 'subprocess') if m in sys.modules]\n"
+        "before_class_res = 'CLASS_RES' in diag.__dict__\n"
+        "cls = diag.classify('HTTP 429 rate limit exceeded')\n"
+        "after_class_res = 'CLASS_RES' in diag.__dict__ and diag.CLASS_RES is diag.__dict__['CLASS_RES']\n"
+        "print(json.dumps({'before_mods': before_mods, 'before_class_res': before_class_res, 'cls': cls, 'after_class_res': after_class_res}))\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("COVERAGE_PROCESS_START", "PYTHONPATH")}
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(ROOT / "scripts")],
+        env=clean_env, capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["before_mods"] == [], res
+    assert res["before_class_res"] is False
+    assert res["cls"] == "rate_limit"
+    assert res["after_class_res"] is True

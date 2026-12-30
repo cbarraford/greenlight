@@ -35,7 +35,12 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+    CLASS_RES: list[tuple[str, re.Pattern[str]]]
 
 _LAZY_MODS = frozenset({"shutil", "subprocess"})
 
@@ -48,9 +53,19 @@ def _mod(name: str) -> Any:
     return m
 
 
+def _class_res() -> list[tuple[str, re.Pattern[str]]]:
+    res = globals().get("CLASS_RES")
+    if res is None:
+        res = [(c, re.compile(p, re.I)) for c, p in CLASSES]
+        globals()["CLASS_RES"] = res
+    return res
+
+
 def __getattr__(name: str) -> Any:
     if name in _LAZY_MODS:
         return _mod(name)
+    if name == "CLASS_RES":
+        return _class_res()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 try:
@@ -118,7 +133,6 @@ KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; 
     }
 )
 # </generated:telemetry>
-CLASS_RES = [(c, re.compile(p, re.I)) for c, p in CLASSES]
 _comp = None
 _ver = None
 _leak: Any = False
@@ -368,7 +382,7 @@ def classify(text):
     if isinstance(text, OSError) and text.errno in (errno.ENOSPC, errno.EDQUOT):
         return "disk_full"
     text = str(text or "")
-    return next((c for c, r in CLASS_RES if r.search(text)), "other")
+    return next((c for c, r in _class_res() if r.search(text)), "other")
 
 
 def where(tb):

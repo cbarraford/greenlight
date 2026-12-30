@@ -873,7 +873,7 @@ def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolate
         "    transcript_search.main(json.loads(sys.argv[3]))\n"
         "finally:\n"
         "    sys.stdout = orig\n"
-        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight', 'argparse', 'dataclasses', 'shutil', 'secrets', 'hashlib', 'subprocess']\n"
+        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight', 'argparse', 'dataclasses', 'shutil', 'secrets', 'hashlib', 'subprocess', 'typing', 'unicodedata']\n"
         "loaded = [m for m in forbidden if m in sys.modules]\n"
         "print(json.dumps({'loaded': loaded, 'out': json.loads(buf.getvalue())}))\n"
     )
@@ -890,6 +890,101 @@ def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolate
         assert len(res["out"]["hits"]) == 1
         assert res["out"]["hits"][0]["session_id"] == _sid(1)
         assert res["out"]["hits"][0]["bin"] == "/usr/local/bin/claude"
+
+
+def test_thin_cli_entrypoint_and_non_ascii_query_and_trailing_slash_cwd(isolated_env: dict[str, Path]) -> None:
+    tmp = isolated_env["tmp"]
+    ws = tmp / "proj-cafe"
+    ws.mkdir()
+    _write_claude_session(
+        isolated_env["claude"],
+        ws,
+        _sid(77),
+        [{"type": "user", "cwd": f"{ws}/", "sessionId": _sid(77),
+          "timestamp": "2026-12-30T10:00:00Z", "message": {"content": "Fix café résumé search pipeline"}}],
+    )
+    env = {
+        **os.environ,
+        "HOME": str(tmp),
+        "GREENLIGHT_HOME": str(isolated_env["gl"]),
+        "CLAUDE_CONFIG_DIR": str(isolated_env["claude"]),
+        "CODEX_HOME": str(isolated_env["codex"]),
+        "AGY_HOME": str(isolated_env["agy"]),
+        "OPENCODE_DATA_HOME": str(isolated_env["opencode"]),
+        "GEMINI_HOME": str(isolated_env["gemini"]),
+        "PI_CODING_AGENT_DIR": str(isolated_env["pi"]),
+    }
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "index", "--days", "30", "--budget", "10"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "search", "--stdin", "--sync-ttl", "60"],
+        input="café\n", env=env, capture_output=True, text=True, check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert len(out["hits"]) == 1
+    hit = out["hits"][0]
+    assert hit["session_id"] == _sid(77)
+    assert hit["workspace"] == "proj-cafe"
+    assert hit["exists"] is True
+    assert "café" in hit["snippet"]
+
+    # ASCII query matching diacritic text exercises lazy unicodedata fallback in _fold_diacritics
+    proc2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "search", "--stdin", "--sync-ttl", "60"],
+        input="resume\n", env=env, capture_output=True, text=True, check=True,
+    )
+    out2 = json.loads(proc2.stdout)
+    assert len(out2["hits"]) == 1
+    assert "résumé" in out2["hits"][0]["snippet"]
+
+
+def test_format_hit_dot_cwd_and_per_query_isdir_cache(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = isolated_env["tmp"]
+    ts = isolated_env["mod"]
+    ws_live = tmp / "proj-live"
+    ws_live.mkdir()
+    ws_gone = tmp / "proj-gone"
+
+    for i, cwd_val in enumerate((f"{ws_live}/.", f"{ws_live}/.", str(ws_gone), str(ws_gone)), start=80):
+        _write_claude_session(
+            isolated_env["claude"],
+            ws_live,
+            _sid(i),
+            [{"type": "user", "cwd": cwd_val, "sessionId": _sid(i),
+              "timestamp": "2026-12-30T10:00:00Z", "message": {"content": f"shared-cache-token session {i}"}}],
+        )
+
+    ts.build_index(days=30)
+
+    calls: list[str] = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p: str | os.PathLike[str]) -> bool:
+        calls.append(os.fspath(p))
+        return real_isdir(p)
+
+    monkeypatch.setattr(ts.os.path, "isdir", counting_isdir)
+
+    ws_targets = {f"{ws_live}/.", str(ws_gone)}
+    res1 = ts.search("shared-cache-token", limit=10, sync=False)
+    assert len(res1["hits"]) == 4
+    # Two sessions share ws_live/. and two share ws_gone -> exactly 1 stat per distinct cwd
+    assert sorted(c for c in calls if c in ws_targets) == sorted(ws_targets)
+    by_cwd = {h["cwd"]: (h["workspace"], h["exists"]) for h in res1["hits"]}
+    assert by_cwd[f"{ws_live}/."] == ("proj-live", True)
+    assert by_cwd[str(ws_gone)] == ("proj-gone", False)
+
+    # Removing ws_live must be observed on the next query (cache is per-query, never stale across calls)
+    ws_live.rmdir()
+    calls.clear()
+    res2 = ts.recent_sessions(limit=10, sync=False)
+    assert len(res2["hits"]) == 4
+    assert sorted(c for c in calls if c in ws_targets) == sorted(ws_targets)
+    assert all(h["exists"] is False for h in res2["hits"])
 
 
 def test_local_regexes_match_canonical_definitions() -> None:
