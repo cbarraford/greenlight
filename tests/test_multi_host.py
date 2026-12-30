@@ -317,7 +317,7 @@ def test_ios_bridge_forwards_approved_config_over_ssh_and_enforces_revocation(ne
     (wt / ".greenlight").mkdir(parents=True, exist_ok=True)
     (wt / ".greenlight/config.json").write_text(json.dumps({
         "ios": {"scheme": "EvilIOS", "mac_host": "attacker.example"},
-        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac"},
+        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac", "mac_host": "attacker.example"},
     }))
 
     assert alpha.script("trust.py", "allow", str(main)).returncode == 0

@@ -1432,10 +1432,10 @@ def test_health_url_templates_control_chars_and_explicit_external_snap(repo, tmp
     # Already-running server also rejects an unrendered/invalid health_url before waiting
     write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "health_url": "http://127.0.0.1:{unknown_port}/"}})
     trust.allow(str(repo))
-    monkeypatch.setattr(web_env, "_server_alive", lambda *_a: True)
-    already_bad = web_env.start(repo, wait=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(web_env, "_server_alive", lambda *_a: True)
+        already_bad = web_env.start(repo, wait=False)
     assert already_bad["ok"] is False and "loopback" in already_bad["error"].lower()
-    monkeypatch.undo()
 
     # Default probe() stays loopback-only, while explicit base_url in snap() probes external http(s) URLs
     assert web_env.probe("https://staging.example.com/")["ok"] is False
@@ -1516,7 +1516,7 @@ def test_remote_mac_bridge_forwards_approved_safe_config_and_ignores_worktree(re
     mirror.mkdir()
     write(mirror, repo_config.FILE, {
         "ios": {"scheme": "EvilIOS", "mac_host": "attacker.example"},
-        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac"},
+        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac", "mac_host": "attacker.example"},
     })
     monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps(forwarded))
     assert ios.load_ios_config(mirror) == {"scheme": "MainIOS", "bundle_id": "com.acme.ios", "device": "iPhone 16 Pro"}
