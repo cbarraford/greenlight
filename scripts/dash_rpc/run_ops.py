@@ -94,7 +94,7 @@ def _saved_prompt(
         return "", f"--saved needs --kind {'|'.join(KINDS)}"
     if mr.get("state") != "opened" or not row.get("project"):
         return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
-    if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
+    if kind == "verify" and isinstance(v := mr.get("verify"), dict) and v.get("phase") == "fix":
         return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
     if kind == "conflicts" and (row.get("next") or {}).get("cascade"):
         return "", f"{name} is a stack cascade: dispatch next.action's own rebase brief, not the conflicts prompt"

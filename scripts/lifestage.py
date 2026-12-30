@@ -344,7 +344,8 @@ def selftest(cmd, cwd="."):
 
 def failed_job_names(mr):
     """The named failed jobs of an MR, in order (records may lack a name or hold None)."""
-    return [j["name"] for j in mr.get("failed_jobs") or [] if j.get("name")]
+    jobs = mr.get("failed_jobs") if isinstance(mr, dict) else None
+    return [name for j in jobs if isinstance(j, dict) and isinstance(name := j.get("name"), str) and name] if isinstance(jobs, list) else []
 
 
 def place(r, nxt=None):
@@ -625,7 +626,8 @@ def now(life, agent_state, logged_out=False, block=None, asking=None, stalled=Fa
     """`life` with what's true right now applied: a waiting agent makes it yours (asking: the prompt it's stopped on,
     ade_common.prompt_ask's), a working one means it's in hand, and an MR the roster says I'm blocking (block:
     blocking.py's entry for it) is mine whatever the threads' last authors say. A stalled agent is mine too, whoever's step it is."""
-    life = {k: v for k, v in life.items() if k != "_was"} | life.get("_was", {})  # undo an earlier now()
+    was = life.get("_was")
+    life = {k: v for k, v in life.items() if k != "_was"} | (was if isinstance(was, dict) else {})  # undo an earlier now()
     was = {k: life.get(k) for k in WAS}
     if agent_state == "waiting":
         is_trust = isinstance(asking, dict) and asking.get("kind") == "trust"
@@ -638,8 +640,8 @@ def now(life, agent_state, logged_out=False, block=None, asking=None, stalled=Fa
             asks = ade_common.format_prompt_text(asking)
             what = "trust prompt" if is_trust else "prompt"
             life["do"] = f"Your agent is stopped on a {what} until you answer it: {asks[:300]}"
-    elif block and life["pile"] != "done" and life["by"] not in HOLDER:  # my side doesn't know it holds this one
-        if block.get("reason") == "discussion" and life["sub"] == "re-review":
+    elif block and life.get("pile") != "done" and life.get("by") not in HOLDER:  # my side doesn't know it holds this one
+        if block.get("reason") == "discussion" and life.get("sub") == "re-review":
             life = life | at("review", "respond")  # a thread is waiting on me after all
         what = block.get("why") or block.get("reason")
         life = life | {"pile": "yours", "blocker": "reviewers" if block.get("reason") == "approval" else "author",
@@ -650,11 +652,11 @@ def now(life, agent_state, logged_out=False, block=None, asking=None, stalled=Fa
     elif stalled:
         life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent stalled", "do": stall_advice(agent_state),
                        "suggestion": {"label": "Look at your agent", "kind": "you"}}
-    elif life["by"] == "agent" and logged_out:
+    elif life.get("by") == "agent" and logged_out:
         life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent is logged out",
                        "do": "Your agent is logged out, so the work has stopped. Log it back in and Greenlight starts it again.",
                        "suggestion": {"label": "Log your agent back in", "kind": "you"}}
-    elif life["by"] == "agent" and agent_state == "working":
+    elif life.get("by") == "agent" and agent_state == "working":
         life = life | {"pile": "working", "do": life.get("do", "").split(" Start an agent")[0] + " Your agent is working on it now."}
     else:
         return life

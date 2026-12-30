@@ -120,7 +120,8 @@ def board(
     rows, blk, scanned, observed = _board_rows(unscanned_ok=only is not None, quick=quick, source=source)
     identity_counts: dict[tuple[Any, ...], int] = {}
     for r in rows:
-        ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
+        mr_ref = (r.get("mr") or {}).get("ref")
+        ident = (r["name"], mr_ref if isinstance(mr_ref, str) else None, r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
     lines, done, allowed = [], 0, BoardAllow()
     if only is not None:
@@ -153,9 +154,11 @@ def board(
             )
         _, steps, i = progress_fn(r)
         mr, nxt, ad = r.get("mr") or {}, r["next"], advice(r)
-        ref = f"[{mr['ref']}]({mr['web_url']})" if mr.get("ref") and mr.get("web_url") else mr.get("ref") or "no MR"
+        ref_str = mr["ref"] if isinstance(mr.get("ref"), str) else None
+        url_str = mr["web_url"] if isinstance(mr.get("web_url"), str) else None
+        ref = f"[{ref_str}]({url_str})" if ref_str and url_str else ref_str or "no MR"
         where = f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"]
-        ident = (r["name"], mr.get("ref"), r["project"])
+        ident = (r["name"], ref_str, r["project"])
         location = f", {r['path']}" if identity_counts[ident] > 1 else ""
         detail = why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why)
         if r.get("local"):
@@ -933,13 +936,16 @@ def _puck_mr(r: dict[str, Any], frame: DisplayFrame, *, include_thumbs: bool = T
             "pipeline_url", "threads_total", "sha", "verify", "updated_at", "merged_at",
         )
     }
-    if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
-        verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
-        mr_out["verify"] = verify
-        if include_thumbs:
-            thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
-            if thumbs:
-                verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+    if isinstance(mr_out, dict):
+        if isinstance(mr_out.get("verify"), dict):
+            verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
+            mr_out["verify"] = verify
+            if include_thumbs:
+                thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
+                if thumbs:
+                    verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+        elif mr_out.get("verify") is not None:
+            mr_out["verify"] = None
     return mr_out
 
 
@@ -970,7 +976,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     mr = row.get("mr") or {}
     wait = _live_wait(row, agent)
     if rebase := row.get("rebase"):
-        files = rebase["files"]
+        files = [str(f) for f in rf] if isinstance(rf := rebase.get("files"), list) else []
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
         if wait:
             return f"Decision required · {wait} · {prefix} · {', '.join(files)}"
@@ -984,14 +990,15 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     if wait:
         return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
-    if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
+    mr_sha = mr["sha"] if isinstance(mr.get("sha"), str) else ""
+    if hold.get("sha") and mr_sha and hold["sha"] == mr_sha and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next(
             (
                 e.get("detail")
                 for e in card.get("activity") or []
                 if e.get("kind") == "rereview"
                 and e.get("ok") is False
-                and e.get("sha") == mr["sha"][:12]
+                and e.get("sha") == mr_sha[:12]
                 and e.get("target") == hold.get("target")
             ),
             "",
@@ -1109,7 +1116,7 @@ def _dashboard_puck(
         **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
         "puck": page_data.get("layout", {}).get("puck"),
         "blocking": (block_of(r, blk) or {}).get("reason"),
-        "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
+        "life": live_stage(r, life if isinstance(life := r.get("life"), dict) and "pile" in life and "by" in life else lifestage.place(r), blk),
     }
     cleanup_skip_fn = resolve("_cleanup_skip_for", _default_cleanup_skip_for, source=source)
     if (cs := cleanup_skip_fn(r["path"], frame.cleanup_skipped)) and (

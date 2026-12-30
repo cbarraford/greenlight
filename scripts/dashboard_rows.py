@@ -3,6 +3,8 @@
 These helpers run on private row copies. They never dispatch actions or write
 cards. The CLI owns the lifetime of each refresh and gathers its file inputs.
 """
+from typing import Any, TypeGuard
+
 import ade_common
 import greenlight
 import lifestage
@@ -145,9 +147,16 @@ def progress(r, stages=None):
     return None, steps, None
 
 
+def valid_cmd(cmd: Any, *, allow_empty: bool = False) -> TypeGuard[list[str]]:
+    """True when `cmd` is a safe argv list of NUL-free strings (with a non-empty program unless allow_empty)."""
+    return (isinstance(cmd, list) and (allow_empty or bool(cmd))
+            and all(isinstance(x, str) and "\x00" not in x for x in cmd) and (not cmd or bool(cmd[0])))
+
+
 def _advice_me(r):
     nxt, mr, a = r["next"], r.get("mr") or {}, r["next"].get("action", "")
-    step, cmd = nxt["step"], nxt.get("cmd") or []
+    raw_cmd = nxt.get("cmd")
+    step, cmd = nxt["step"], raw_cmd if valid_cmd(raw_cmd, allow_empty=True) else ()
     if "logged out" in a:
         return "Log the agent back in in its terminal; greenlight re-dispatches once it's back."
     if step == "error":
@@ -268,6 +277,28 @@ def live_rows(rows, live, *, bases=None):
     return rows
 
 
+def _repair_nested(r):
+    """Repair damaged nested fields on mr/life/agent/next without mutating shared cached dicts."""
+    mr = r.get("mr")
+    if mr is not None and not isinstance(mr, dict):
+        r["mr"], r["_mr_inconclusive"] = None, True
+    elif isinstance(mr, dict):
+        bad = [k for k, typ in (("verify", dict), ("failed_jobs", list)) if mr.get(k) is not None and not isinstance(mr.get(k), typ)]
+        if "todo_threads" in mr and not isinstance(mr["todo_threads"], list):
+            bad.append("todo_threads")
+        if bad:
+            r["mr"] = {k: v for k, v in mr.items() if k not in bad}
+            if "todo_threads" in bad:
+                r["_mr_inconclusive"] = True
+            if "verify" in bad:
+                r["_bad_verify"] = True
+    for key in ("life", "rebase", "local"):
+        if r.get(key) is not None and not isinstance(r.get(key), dict):
+            r.pop(key, None)
+    if isinstance(life := r.get("life"), dict) and life.get("_was") is not None and not isinstance(life.get("_was"), dict):
+        r["life"] = {k: v for k, v in life.items() if k != "_was"}
+
+
 def _repair_row(r):
     """Repair damaged or missing fields on a scan row (cold path for corrupt/partial last.json rows)."""
     for key in ("project", "path", "goal"):
@@ -275,40 +306,38 @@ def _repair_row(r):
             r[key] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
     if r.get("card") is not None and not isinstance(r.get("card"), str):
         r.pop("card", None)
-    if r.get("mr") is not None and not isinstance(r.get("mr"), dict):
-        r["mr"] = None
-        r["_mr_inconclusive"] = True
-    for key in ("life", "rebase", "local"):
-        if r.get(key) is not None and not isinstance(r.get(key), dict):
-            r.pop(key, None)
+    _repair_nested(r)
     ag = r.get("agent")
-    r["agent"] = ag if isinstance(ag, dict) else {"state": "none", "type": None, "last": ""}
+    r["agent"] = dict(ag) if isinstance(ag, dict) else {"state": "none", "type": None, "last": ""}
     if not isinstance(r["agent"].get("state"), str) or not r["agent"]["state"]:
         r["agent"]["state"] = "none"
     r["agent"].setdefault("type", None)
     if not isinstance(r["agent"].get("last"), str):
         r["agent"]["last"] = ""
+    if r["agent"].get("screen") is not None and not isinstance(r["agent"].get("screen"), dict):
+        r["agent"].pop("screen", None)
     nx = r.get("next")
-    r["next"] = nx if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
+    r["next"] = dict(nx) if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
     if not isinstance(r["next"].get("step"), str) or not r["next"]["step"]:
         r["next"]["step"] = "freeform"
     if not isinstance(r["next"].get("owner"), str) or not r["next"]["owner"]:
         r["next"]["owner"] = "parked"
     if not isinstance(r["next"].get("action"), str):
         r["next"]["action"] = ""
+    cmd = r["next"].get("cmd")
+    if cmd is not None and not valid_cmd(cmd, allow_empty=True):
+        r["next"].pop("cmd", None)
     return r
 
 
 def _normalize_row(r):
     """Ensure a scan row's nested fields have safe shapes (handles corrupt/partial last.json rows)."""
-    ag, nx, mr, card = r.get("agent"), r.get("next"), r.get("mr"), r.get("card")
-    if (isinstance(r.get("project"), str) and isinstance(r.get("path"), str) and isinstance(r.get("goal"), str)
-            and (card is None or isinstance(card, str)) and (mr is None or isinstance(mr, dict))
-            and (r.get("life") is None or isinstance(r.get("life"), dict))
-            and (r.get("rebase") is None or isinstance(r.get("rebase"), dict))
-            and (r.get("local") is None or isinstance(r.get("local"), dict))
-            and isinstance(ag, dict) and isinstance(ag.get("state"), str) and ag["state"] and "type" in ag and isinstance(ag.get("last"), str)
-            and isinstance(nx, dict) and isinstance(nx.get("step"), str) and nx["step"] and isinstance(nx.get("owner"), str) and nx["owner"] and isinstance(nx.get("action"), str)):
+    ag, nx, mr, card, life = r.get("agent"), r.get("next"), r.get("mr"), r.get("card"), r.get("life")
+    if (isinstance(r.get("project"), str) and isinstance(r.get("path"), str) and isinstance(r.get("goal"), str) and (card is None or isinstance(card, str))
+            and (mr is None or (isinstance(mr, dict) and (mr.get("verify") is None or isinstance(mr.get("verify"), dict)) and (mr.get("failed_jobs") is None or isinstance(mr.get("failed_jobs"), list)) and ("todo_threads" not in mr or isinstance(mr["todo_threads"], list))))
+            and (life is None or (isinstance(life, dict) and (life.get("_was") is None or isinstance(life.get("_was"), dict)))) and (r.get("rebase") is None or isinstance(r.get("rebase"), dict)) and (r.get("local") is None or isinstance(r.get("local"), dict))
+            and isinstance(ag, dict) and isinstance(ag.get("state"), str) and ag["state"] and "type" in ag and isinstance(ag.get("last"), str) and (ag.get("screen") is None or isinstance(ag.get("screen"), dict))
+            and isinstance(nx, dict) and isinstance(nx.get("step"), str) and nx["step"] and isinstance(nx.get("owner"), str) and nx["owner"] and isinstance(nx.get("action"), str) and ((cmd := nx.get("cmd")) is None or valid_cmd(cmd, allow_empty=True))):
         return r
     return _repair_row(r)
 
@@ -338,7 +367,7 @@ def update_agent(r, w, ag, now, full):
     reply = scanned_reply(agent)
     scanned_ask, scanned_menu = agent.get("asking"), agent.get("menu_h")
     scanned_rate_limited = (
-        (agent.get("screen") or {}).get("state") == "rate_limited"
+        isinstance(scr := agent.get("screen"), dict) and scr.get("state") == "rate_limited"
         and bool((r.get("next") or {}).get("quota_agent"))
     )
     if ag:

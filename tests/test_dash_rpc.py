@@ -1602,10 +1602,17 @@ def test_row_fast_path_and_cold_repair_match_on_edge_shapes(tmp_path):
         ("agent", {"state": "", "type": "codex", "last": "ok"}, lambda r: r["agent"]["state"] == "none"),
         ("agent", {"state": "working", "last": "ok"}, lambda r: "type" in r["agent"] and r["agent"]["type"] is None),
         ("agent", {"state": "working", "type": "codex", "last": 42}, lambda r: r["agent"]["last"] == ""),
+        ("agent", {"state": "working", "type": "codex", "last": "ok", "screen": "bad"}, lambda r: "screen" not in r["agent"]),
         ("next", "broken", lambda r: r["next"] == {"step": "freeform", "owner": "parked", "action": ""}),
         ("next", {"step": "", "owner": "greenlight", "action": "ok"}, lambda r: r["next"]["step"] == "freeform"),
         ("next", {"step": "ready", "owner": "", "action": "ok"}, lambda r: r["next"]["owner"] == "parked"),
         ("next", {"step": "ready", "owner": "greenlight", "action": 9}, lambda r: r["next"]["action"] == ""),
+        ("next", {"step": "deploy", "owner": "me", "action": "confirm", "cmd": 1}, lambda r: "cmd" not in r["next"]),
+        ("next", {"step": "deploy", "owner": "me", "action": "confirm", "cmd": "signoff"}, lambda r: "cmd" not in r["next"]),
+        ("next", {"step": "deploy", "owner": "me", "action": "confirm", "cmd": ["gh", 1]}, lambda r: "cmd" not in r["next"]),
+        ("mr", {"iid": 9, "state": "opened", "verify": "broken"}, lambda r: isinstance(r["mr"], dict) and "verify" not in r["mr"]),
+        ("mr", {"iid": 9, "state": "opened", "failed_jobs": 123, "todo_threads": 456}, lambda r: "failed_jobs" not in r["mr"] and "todo_threads" not in r["mr"]),
+        ("life", {"pile": "active", "by": "agent", "_was": "broken"}, lambda r: isinstance(r["life"], dict) and "_was" not in r["life"]),
     ):
         row = {**healthy, "agent": dict(healthy["agent"]), "next": dict(healthy["next"]), field: bad}
         assert check(dr._normalize_row(row)), f"failed repair for {field}={bad!r}: {row}"
@@ -1650,3 +1657,293 @@ def test_row_fast_path_and_cold_repair_match_on_edge_shapes(tmp_path):
     assert lifestage.block_of({"project": "acme/widgets", "mr": "broken"}, roster) is None
     assert lifestage.block_of({"project": "acme/widgets", "mr": {"iid": 7, "state": "merged"}}, roster) is None
     assert lifestage.block_of(healthy, roster) == {"reason": "review", "why": "requested"}
+
+
+def test_damaged_id_verify_and_cmd_on_live_row_do_not_crash_views(tmp_path, monkeypatch):
+    """List id, string mr.verify, numeric/bad next.cmd, and nested damaged fields never crash board/snapshot/trees."""
+    import conflict_radar
+    import dashboard_rows as dr
+    import fullsend
+    import greenlight
+    import guardrails
+    import lifestage
+    import parking
+    import prompt_store
+    import ws_state
+    from dash_rpc import page_design as pd_mod
+    from dash_rpc import snapshot as snap_mod
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state_dir)
+    monkeypatch.setattr(ws_state, "STATE", state_dir)
+    src_mod.clear_caches()
+
+    wt_path = str(tmp_path / "feat")
+    (tmp_path / "feat").mkdir()
+    live_w = {
+        "worktreeId": wt_path,
+        "displayName": "feat",
+        "path": wt_path,
+        "repo": "widgets",
+        "branch": "refs/heads/feat",
+        "comment": "ship it",
+        "agents": [],
+    }
+    hooks = DashDataSource(
+        live_agents=lambda **kw: {wt_path: (live_w, {"state": "done"})},
+        usage_now=lambda since=0: [],
+        host_metrics_now=lambda: None,
+        add_resume=lambda *a, **kw: True,
+        add_sessions=lambda *a, **kw: None,
+        scan_error=lambda *a, **kw: None,
+        mark_external=lambda rows: None,
+    )
+    listings = {"native": [live_w]}
+
+    # 1. Valid live path with unhashable list id in last.json: trees(), snapshot(), board() skip/recover cleanly.
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [{"id": ["bad"], "path": wt_path, "name": "feat", "project": "acme/widgets"}],
+    }))
+    src_mod.clear_caches()
+    tree_rows = trees_mod.trees(listings=listings, source=hooks)
+    assert [t["path"] for t in tree_rows] == [wt_path]
+    assert [p["path"] for p in snap_mod.snapshot(source=hooks)["pucks"]] == [wt_path]
+    assert "feat" in snap_mod.board(source=hooks)
+    # mark_stalled itself tolerates an unhashable id even with active stalls.
+    guardrails.mark_stalled({"id": ["bad"], "agent": {}, "next": {}}, {"w1": {"stalled": "stuck", "killed": True}})
+
+    # 2. Live feature row with mr.verify="broken" (plus bad life._was, failed_jobs, todo_threads, ref/sha, overlaps, comment).
+    verify_row = {
+        "id": wt_path,
+        "path": wt_path,
+        "name": "feat",
+        "project": "acme/widgets",
+        "forge": "github",
+        "comment": 123,
+        "overlaps": 123,
+        "rebase": {"branch": "feat"},
+        "life": {"pile": "active", "by": "agent", "_was": "broken", "at": 42},
+        "agent": {"state": "done", "type": "codex", "last": "", "screen": "broken"},
+        "mr": {
+            "state": "opened",
+            "iid": 9,
+            "ref": "#9",
+            "sha": "abc123",
+            "verify": "broken",
+            "pipeline": "failed",
+            "failed_jobs": 123,
+            "todo_threads": 456,
+        },
+        "next": {"step": "verified", "owner": "agent", "action": "verify"},
+    }
+    (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [verify_row]}))
+    src_mod.clear_caches()
+    snap = snap_mod.snapshot(source=hooks)
+    assert [p["name"] for p in snap["pucks"]] == ["feat"]
+    assert snap["pucks"][0]["mr"]["verify"] is None
+    tree_rows = trees_mod.trees(listings=listings, source=hooks)
+    assert [t["path"] for t in tree_rows] == [wt_path]
+    assert "feat" in snap_mod.board(source=hooks)
+    assert [r["name"] for r in snap_mod.board_json(source=hooks)["rows"]] == ["feat"]
+    # Direct calls without _normalize_row also handle non-dict mr.verify and nested damaged fields.
+    assert pd_mod.suggest_key(verify_row, None, None, None)
+    assert len(pd_mod.sig_parts({"state": "queued", "step": "verified", "owner": "agent", "agent": {"state": "done"}, "mr": verify_row["mr"]})) == 10
+    assert ws_state.attempt_sig(verify_row) == "verified@abc123"
+    assert ws_state.stage_of(verify_row) == "42 verified/agent"
+    assert lifestage.failed_job_names(verify_row["mr"]) == []
+    assert lifestage.now({"pile": "active", "by": "agent", "_was": "broken"}, "done")["pile"] == "active"
+    assert conflict_radar.short(123) == ""
+    assert parking.says_parked(123) is False
+    assert fullsend._branch({"branch": 123, "mr": {"source_branch": 456}}) == ""
+    # Unhashable mr.ref in board() does not crash identity_counts.
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [{**verify_row, "mr": {"state": "opened", "iid": 9, "ref": ["bad"]}}],
+    }))
+    src_mod.clear_caches()
+    assert "feat" in snap_mod.board(source=hooks)
+
+    # 3. Live feature row with non-list next.cmd (int 1, string "signoff", mixed list ["gh", 1]): never crashes and fails closed.
+    ran_cmd = []
+    monkeypatch.setattr(greenlight, "run", lambda *a, **kw: ran_cmd.append(a))
+    monkeypatch.setattr(
+        greenlight,
+        "lifecycle_doc",
+        lambda _proj: {"file": "default.md", "stages": [{"key": "deploy", "done": "signoff", "run": "echo nope"}], "options": {}},
+    )
+    for bad_cmd in (1, "signoff", ["greenlight.py", 1]):
+        cmd_row = {
+            "id": wt_path,
+            "path": wt_path,
+            "name": "feat",
+            "project": "acme/widgets",
+            "forge": "github",
+            "mr": {"state": "opened", "iid": 9, "ref": "#9", "sha": "abc123", "target_branch": "main"},
+            "next": {"step": "deploy", "owner": "me", "action": "confirm", "cmd": bad_cmd},
+        }
+        (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [cmd_row]}))
+        src_mod.clear_caches()
+        assert "feat" in snap_mod.board(source=hooks)
+        assert [p["name"] for p in snap_mod.snapshot(source=hooks)["pucks"]] == ["feat"]
+        assert [t["path"] for t in trees_mod.trees(listings=listings, source=hooks)] == [wt_path]
+        # Fail closed on direct calls without _normalize_row too.
+        assert dr.advice(cmd_row) is None
+        assert prompt_store.moves(cmd_row) == []
+        assert "error" in trees_mod.tree_signoff(wt_path)
+        assert "error" in trees_mod.tree_ready(wt_path)
+        assert "error" in trees_mod.tree_merge(wt_path)
+        assert not ran_cmd
+    # Injected moves hook still cannot bypass command validation in tree_signoff / tree_ready / tree_merge.
+    fake_signoff = DashDataSource(moves=lambda _r: [{"kind": "signoff", "step": "deploy", "run": "echo boom"}])
+    fake_ready = DashDataSource(moves=lambda _r: [{"kind": "ready"}])
+    fake_merge = DashDataSource(moves=lambda _r: [{"kind": "merge", "how": "Squash", "target": "main"}])
+    assert "error" in trees_mod.tree_signoff(wt_path, source=fake_signoff)
+    assert "error" in trees_mod.tree_ready(wt_path, source=fake_ready)
+    assert "error" in trees_mod.tree_merge(wt_path, source=fake_merge)
+    assert not ran_cmd
+
+
+def test_review_fail_closed_invariants_for_damaged_rows(tmp_path, monkeypatch):
+    """Damaged todo_threads, non-dict mr, bad _intents, NUL/empty argv, and non-str failed_jobs fail closed."""
+    import dashboard_rows as dr
+    import greenlight
+    import lifestage
+    import prompt_store
+    import ws_state
+    from dash_rpc import snapshot as snap_mod
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state_dir)
+    monkeypatch.setattr(ws_state, "STATE", state_dir)
+    src_mod.clear_caches()
+
+    wt_path = str(tmp_path / "feat")
+    (tmp_path / "feat").mkdir()
+    marker = tmp_path / "hook-ran"
+    monkeypatch.setattr(
+        greenlight,
+        "lifecycle_doc",
+        lambda _proj: {
+            "file": "default.md",
+            "rules": "",
+            "checklist": "",
+            "stages": [{"key": "deploy", "done": "signoff", "run": f"touch {marker}"}],
+            "options": {},
+        },
+    )
+
+    # 1. Direct moves() on unnormalized mr="broken" with valid sign-off cmd fails closed.
+    broken_mr_row = {
+        "id": wt_path,
+        "path": wt_path,
+        "name": "feat",
+        "project": "acme/widgets",
+        "mr": "broken",
+        "next": {"step": "deploy", "owner": "me", "action": "confirm", "cmd": ["greenlight.py", "signoff", "deploy"]},
+    }
+    assert prompt_store.moves(broken_mr_row) == []
+
+    # 2. Malformed todo_threads (int or explicit null) suppresses merge & Auto-run and sets _mr_inconclusive.
+    for bad_threads in (456, None):
+        bad_threads_row = {
+            "id": wt_path,
+            "path": wt_path,
+            "name": "feat",
+            "project": "acme/widgets",
+            "forge": "github",
+            "mr": {"state": "opened", "role": "author", "iid": 9, "ref": "#9", "sha": "abc123", "target_branch": "main", "todo_threads": bad_threads},
+            "next": {"step": "merge", "owner": "me", "action": "merge", "cmd": ["gh", "pr", "merge", "9", "--squash"]},
+        }
+        assert prompt_store.moves(bad_threads_row, autorun_config={"widgets": {"merge": 0}}) == []
+        norm_threads = dr._normalize_row(dict(bad_threads_row))
+        assert norm_threads.get("_mr_inconclusive") is True and "todo_threads" not in norm_threads["mr"]
+        assert prompt_store.moves(norm_threads, autorun_config={"widgets": {"merge": 0}}) == []
+        (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [bad_threads_row]}))
+        src_mod.clear_caches()
+        assert "error" in trees_mod.tree_merge(wt_path)
+
+    # 3. Malformed _intents (string or explicit null) fails closed in _auto_gates (no Auto-run authorized).
+    for bad_intents in ("broken", None):
+        bad_intents_row = {
+            "id": wt_path,
+            "path": wt_path,
+            "name": "feat",
+            "project": "acme/widgets",
+            "forge": "github",
+            "_intents": bad_intents,
+            "mr": {"state": "opened", "role": "author", "iid": 9, "ref": "#9", "sha": "abc123", "target_branch": "main", "pipeline": "failed"},
+            "next": {"step": "ci_green", "owner": "agent", "action": "fix ci"},
+        }
+        assert prompt_store._auto_gates(bad_intents_row, bad_intents_row["next"], "widgets", {"ci": True}, False, {"widgets": {"ci": 0}}) == {}
+
+    # 3b. Malformed mr.verify suppresses verify & Auto-run on both raw and normalized rows, while verify=None still verifies.
+    from orch import planner as planner_mod
+
+    bad_verify_row = {
+        "id": wt_path,
+        "path": wt_path,
+        "name": "feat",
+        "project": "acme/widgets",
+        "forge": "github",
+        "mr": {"state": "opened", "role": "author", "iid": 9, "ref": "#9", "sha": "abc123", "target_branch": "main", "verify": "broken"},
+        "next": {"step": "verified", "owner": "agent", "action": "verify"},
+    }
+    assert prompt_store.moves(bad_verify_row, autorun_config={"widgets": {"verify": 1}}) == []
+    norm_verify = dr._normalize_row(dict(bad_verify_row))
+    assert norm_verify.get("_bad_verify") is True and "verify" not in norm_verify["mr"]
+    assert prompt_store.moves(norm_verify, autorun_config={"widgets": {"verify": 1}}) == []
+    assert planner_mod.as_fresh_verifier(bad_verify_row)["mr"]["verify"] == {"phase": "verify"}
+    legit_none_verify = {**bad_verify_row, "mr": {**bad_verify_row["mr"], "verify": None}}
+    monkeypatch.setattr(prompt_store, "move_launch", lambda *_a, **_kw: ("codex", [], True))
+    assert [m["kind"] for m in prompt_store.moves(dr._normalize_row(dict(legit_none_verify)))] == ["verify"]
+
+    # 4. NUL byte or empty program in next.cmd is rejected before tree_signoff executes m["run"]; empty [] allowed on row.
+    assert dr.valid_cmd([], allow_empty=True) is True and dr.valid_cmd([]) is False
+    for bad_argv in (["greenlight.py", "signoff", "bad\x00arg"], ["", "signoff"]):
+        assert dr.valid_cmd(bad_argv, allow_empty=True) is False
+        nul_row = {
+            "id": wt_path,
+            "path": wt_path,
+            "name": "feat",
+            "project": "acme/widgets",
+            "mr": None,
+            "next": {"step": "deploy", "owner": "me", "action": "confirm", "cmd": bad_argv},
+        }
+        (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [nul_row]}))
+        src_mod.clear_caches()
+        assert prompt_store.moves(nul_row) == []
+        res = trees_mod.tree_signoff(wt_path, source=DashDataSource(moves=lambda _r: [{"kind": "signoff", "step": "deploy", "run": f"touch {marker}"}]))
+        assert "error" in res and not marker.exists()
+
+    # 5. Non-string failed_jobs names are filtered out so lifestage.place() and snapshot() never raise TypeError.
+    assert lifestage.failed_job_names({"failed_jobs": [{"name": 42}, {"name": ""}, {"name": "lint"}]}) == ["lint"]
+    ci_row = {
+        "id": wt_path,
+        "path": wt_path,
+        "name": "feat",
+        "project": "acme/widgets",
+        "forge": "github",
+        "life": {"at": "3.1"},  # incomplete life triggers lifestage.place(r) fallback in snapshot()
+        "mr": {"state": "opened", "iid": 9, "ref": "#9", "pipeline": "failed", "failed_jobs": [{"name": 42}]},
+        "next": {"step": "ci_green", "owner": "agent", "action": "fix ci"},
+    }
+    assert lifestage.place(ci_row)["stage"] == "verify"
+    (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [ci_row]}))
+    src_mod.clear_caches()
+    live_w = {"worktreeId": wt_path, "displayName": "feat", "path": wt_path, "repo": "widgets", "branch": "refs/heads/feat", "comment": "ship", "agents": []}
+    hooks = DashDataSource(
+        live_agents=lambda **kw: {wt_path: (live_w, {"state": "done"})},
+        usage_now=lambda since=0: [],
+        host_metrics_now=lambda: None,
+        add_resume=lambda *a, **kw: True,
+        add_sessions=lambda *a, **kw: None,
+        scan_error=lambda *a, **kw: None,
+    )
+    assert [p["name"] for p in snap_mod.snapshot(source=hooks)["pucks"]] == ["feat"]

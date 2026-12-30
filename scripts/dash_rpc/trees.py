@@ -209,9 +209,14 @@ def _validate_auto_merge(
 
 def _build_merge_cmd(path: str, r: dict[str, Any], automatic: bool) -> tuple[list[str] | None, str | None]:
     import audit  # noqa: PLC0415
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
 
-    cmd = r["next"]["cmd"]
+    cmd = (r.get("next") or {}).get("cmd")
+    if not valid_cmd(cmd):
+        return None, "merge command unavailable"
     manual = cmd[9:] if cmd[2:3] == ["checked-merge"] else cmd
+    if not valid_cmd(manual):
+        return None, "merge command unavailable"
     if automatic:
         mr = r["mr"]
         if not all((r.get("project"), r.get("forge"), mr.get("iid"), mr.get("target_branch"))):
@@ -372,11 +377,14 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
     """The card's Mark ready: greenlight's own ready cmd for this workspace's draft."""
     import greenlight  # noqa: PLC0415
 
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
+
     r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    if not r or r.get("_mr_inconclusive") or not any(x["kind"] == "ready" for x in moves_fn(r)):
+    cmd = (r.get("next") or {}).get("cmd")
+    if not r or r.get("_mr_inconclusive") or not valid_cmd(cmd) or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
-    greenlight.run(r["next"]["cmd"], timeout=90)
+    greenlight.run(cmd, timeout=90)
     return {"op": "ready", "path": path, "ok": True, "ref": r["mr"].get("ref"), "sha": r["mr"].get("sha")}
 
 
@@ -397,7 +405,10 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
         "sha": (r.get("mr") or {}).get("sha"),
         "step": m and m["step"],
     }
-    if not m:
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
+
+    cmd = (r.get("next") or {}).get("cmd")
+    if not m or not valid_cmd(cmd):
         return {**base, "error": "greenlight doesn't say a sign-off step waits on you"}
     if m["run"]:
         if not os.path.isdir(path):
@@ -408,7 +419,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
             return {**base, "error": f"`{m['run']}` ran past 10 minutes"}
         if p.returncode:
             return {**base, "error": f"`{m['run']}` exited {p.returncode}: " + (p.stderr or p.stdout).strip()[-600:]}
-    greenlight.run(r["next"]["cmd"], timeout=30)
+    greenlight.run(cmd, timeout=30)
     return {**base, "ok": True, "ran": m["run"]}
 
 
@@ -536,7 +547,11 @@ def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
     try:
         raw_rows = _clone_last_json(frame.scan).get("rows")
-        valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
+        valid_rows = [
+            r for r in (raw_rows if isinstance(raw_rows, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+            and ("id" not in r or (isinstance(rid := r["id"], str) and rid) or (isinstance(rid, int) and not isinstance(rid, bool)))
+        ]
         if keyable := [r for r in valid_rows if _is_keyable_row(r)]:
             frame.cards.keyed(keyable)
         scan = {r["path"]: r for r in valid_rows}
@@ -604,14 +619,15 @@ def _apply_sidebar_scan(
     from dashboard_rows import _normalize_row, advice, held_row, live_asking, live_stage, live_state, progress, scanned_reply, state_of  # noqa: PLC0415
 
     _normalize_row(r)
-    item["puck"] = r.get("name") or item["name"]
+    puck_name = r["name"] if isinstance(r.get("name"), str) and r["name"] else item["name"]
+    item["puck"] = puck_name
     reply = scanned_reply(r["agent"])
     r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": item["agent"]}, w)}
     item["agent"] = r["agent"]["state"]
     live_asking(r["agent"], ag)
     guardrails.mark_stalled(r, frame.stalls, ag)
     rk = held_row(r, reply, ag)
-    card = frame.card(r, r.get("name") or item["name"])
+    card = frame.card(r, puck_name)
     att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         item["attempts"] = att
