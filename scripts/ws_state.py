@@ -1873,7 +1873,7 @@ def sync_memory(db):
     have = dict(db.execute("SELECT id, stamp FROM docs WHERE kind = 'note'").fetchall())
     seen = set()
     for f in sorted(MEMORY.glob("*.md")) if MEMORY.is_dir() else []:
-        if f.name == "MEMORY.md":
+        if f.name.casefold() == "memory.md":
             continue
         doc, st = "note:" + f.name, f.stat()
         stamp = f"{st.st_mtime_ns}:{st.st_size}"

@@ -416,7 +416,7 @@ def run(
     pick = (
         fullsend.route()
         if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row)
-        else prompt_agent(row["project"].rsplit("/", 1)[-1], kind)
+        else prompt_agent(row["project"].rsplit("/", 1)[-1], kind, row["project"])
         if kind in KINDS and row.get("project")
         else None
     )

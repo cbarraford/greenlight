@@ -1153,7 +1153,7 @@ def prompt_pick(r):
     if kind == "verify" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return None  # builder fix after verify fail / local-gate fail: never run the verifier's own pick
     import prompt_store  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
-    return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
+    return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind, r["project"])
 
 
 def fresh_verifier(r):
