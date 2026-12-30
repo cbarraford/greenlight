@@ -151,7 +151,7 @@ hosts:
         api_host: gitlab.com
         subfolder: /apps/gitlab/
         custom_headers: []
-        token: "example-tok-main" # inline
+        token: "dummy" # inline
     corp.example.com:
         api_host: "api.corp.example.com:8443"
         token: 'oauth-tok-1'
@@ -185,8 +185,8 @@ hosts:
     # Main host with subfolder; repr never exposes token
     a = glab_http.resolve_host_auth("")
     assert a is not None and a.host == "gitlab.com" and a.api_host == "gitlab.com" and a.port == 443
-    assert a.subfolder == "apps/gitlab" and a.token == "example-tok-main" and a.is_oauth2 is False
-    assert "example-tok-main" not in repr(a)
+    assert a.subfolder == "apps/gitlab" and a.token == "dummy" and a.is_oauth2 is False
+    assert "dummy" not in repr(a)
     # Cached hit returns same auth
     assert glab_http.resolve_host_auth("gitlab.com") == a
 
@@ -225,9 +225,9 @@ hosts:
     # Same token string, but config is OAuth2 (Bearer) while GITLAB_TOKEN is PAT (PRIVATE-TOKEN) -> fall back
     assert glab_http.resolve_host_auth("corp.example.com") is None
     monkeypatch.setenv("GITLAB_HOST", "corp.example.com")
-    monkeypatch.setenv("GITLAB_TOKEN", "example-tok-main")
+    monkeypatch.setenv("GITLAB_TOKEN", "dummy")
     same_pat = glab_http.resolve_host_auth("gitlab.com")
-    assert same_pat is not None and same_pat.token == "example-tok-main" and same_pat.is_oauth2 is False
+    assert same_pat is not None and same_pat.token == "dummy" and same_pat.is_oauth2 is False
     monkeypatch.delenv("GITLAB_HOST")
 
     # Proxy env vars fall back unless NO_PROXY matches
@@ -389,7 +389,7 @@ hosts:
     gitlab.local:
         api_host: 127.0.0.1:{port}
         subfolder: sub
-        token: example-tok-123
+        token: dummy-123
 """)
         pool = glab_http.GlabHttpPool(
             max_idle=2,
@@ -409,8 +409,8 @@ hosts:
             assert p3 is not None and json.loads(p3.stdout) == {"data": {"ok": True}}
             assert p4 is not None and json.loads(p4.stdout) == {"path": "/sub/api/v4/projects/1/merge_requests"}
             assert srv.accepted_sockets == 1, f"expected 1 keep-alive TCP socket, got {srv.accepted_sockets}"
-            assert seen_reqs[0][:3] == ("GET", "/sub/api/v4/user", "example-tok-123")
-            assert seen_reqs[2][:3] == ("POST", "/sub/api/graphql", "example-tok-123")
+            assert seen_reqs[0][:3] == ("GET", "/sub/api/v4/user", "dummy-123")
+            assert seen_reqs[2][:3] == ("POST", "/sub/api/graphql", "dummy-123")
             assert json.loads(seen_reqs[2][3])["variables"] == {"path": "a/b"}
 
             # Stale pooled socket drops mid-request -> transparent 1-shot reconnect succeeds
@@ -428,7 +428,7 @@ hosts:
 
 def test_http_status_mapping_privacy_fallback_and_proc_retries(tmp_path):
     counts = {"429": 0, "502": 0}
-    token = "example-tok-redact-xyz"
+    token = "dummy-redact-xyz"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -660,7 +660,7 @@ def test_real_loopback_tls_verification_rejects_untrusted_cert(tmp_path):
 
 def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_path, monkeypatch):
     """Covers token boundary/reason redaction, gzip bomb cap, truncated body/gzip, 401 memoization, and overall deadline."""
-    token = "example-tok-boundary-987654321"
+    token = "dummy-boundary-value"
     unauth_hits = 0
 
     class Handler(http.server.BaseHTTPRequestHandler):
