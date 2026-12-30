@@ -295,17 +295,25 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
     }
 
-    private func turn(_ from: String, to: String) throws {
-        app.buttons["Host: \(from)"].tap()
-        let choice = app.buttons[to]
-        // Tap the row's frame, once it is still: an open menu's row can have no hit point for a while. A menu that keeps being drawn again never gets that far.
+    /// Tap an open menu row by its settled frame: on iOS simulators XCTest can fail to compute a hit point for a context menu button.
+    private func tapMenuRow(_ label: String) throws {
+        let choice = app.buttons[label]
         var spot = CGRect.null
-        try until("the host menu is open and still") {
+        try until("\(label) menu row is open and still", 10) {
             let last = spot
-            spot = choice.exists ? choice.frame : .null
+            let frame = choice.exists ? choice.frame : .null
+            let valid = !frame.isEmpty
+                && frame.origin.x.isFinite && frame.origin.y.isFinite
+                && frame.width.isFinite && frame.height.isFinite
+            spot = valid ? frame : .null
             return !spot.isEmpty && spot == last
         }
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: spot.midX, dy: spot.midY)).tap()
+    }
+
+    private func turn(_ from: String, to: String) throws {
+        app.buttons["Host: \(from)"].tap()
+        try tapMenuRow(to)
         see(app.buttons["Host: \(to)"])
     }
 
@@ -424,16 +432,14 @@ import XCTest
         // Rearrange tabs via long-press context menu ("Move Left") and verify order updates and persists
         XCTAssertLessThan(app.buttons["chief-tab-main"].frame.minX, app.buttons["chief-tab-tab-1"].frame.minX)
         app.buttons["chief-tab-tab-1"].press(forDuration: 0.8)
-        see(app.buttons["Move Left"])
-        app.buttons["Move Left"].tap()
+        try tapMenuRow("Move Left")
         try until("Tab 2 moved left of Main", 10) {
             app.buttons["chief-tab-tab-1"].frame.minX < app.buttons["chief-tab-main"].frame.minX
         }
 
         // Fork Main via long-press context menu ("Fork Tab"): opens beside Main with Main's copied conversation history
         app.buttons["chief-tab-main"].press(forDuration: 1.0)
-        try until("Fork Tab menu item is hittable", 10) { app.buttons["Fork Tab"].isHittable }
-        app.buttons["Fork Tab"].tap()
+        try tapMenuRow("Fork Tab")
         see(app.buttons["chief-tab-tab-2"], 15)
         try until("Forked tab is selected and shows copied Main history", 15) {
             app.buttons["chief-tab-tab-2"].isSelected && text("Where are we? please wait").exists

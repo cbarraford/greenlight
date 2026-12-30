@@ -259,14 +259,14 @@ private struct Talk: View {
         ChiefTabStrip(
             tabs: tabs,
             selected: selectedTab,
-            hasNewAnswer: hasNewAnswer,
+            freshIDs: Set(tabs.filter(hasNewAnswer).map(\.id)),
             canMutate: host.trouble == nil && !mutatingTab,
             select: { selectTab($0) },
             add: { addTab() },
             fork: { forkTab($0) },
             close: { closeTab($0) },
             move: { moveTab($0, to: $1) }
-        )
+        ).equatable()
     }
 
     private var name: some View {
@@ -748,16 +748,21 @@ private struct Talk: View {
 }
 
 /// Shared horizontal tab strip for Chief typed chat and Live Chat (DESIGN.md §10.6, 44pt iOS touch targets).
-private struct ChiefTabStrip: View {
+/// Conforms to `Equatable` so periodic conversation refreshes do not redraw an open tab context menu and drop taps.
+private struct ChiefTabStrip: View, Equatable {
     let tabs: [ChatTab]
     let selected: String
-    let hasNewAnswer: (ChatTab) -> Bool
+    let freshIDs: Set<String>
     let canMutate: Bool
     let select: (String) -> Void
     let add: () -> Void
     let fork: (String) -> Void
     let close: (String) -> Void
     let move: (String, Int) -> Void
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.tabs == b.tabs && a.selected == b.selected && a.freshIDs == b.freshIDs && a.canMutate == b.canMutate
+    }
 
     var body: some View {
         HStack(spacing: DS.Space.s4) {
@@ -830,7 +835,7 @@ private struct ChiefTabStrip: View {
 
     private func pill(_ tab: ChatTab, index: Int) -> some View {
         let isSelected = tab.id == selected
-        let fresh = hasNewAnswer(tab)
+        let fresh = freshIDs.contains(tab.id)
         let canMoveLeft = canMutate && index > 0
         let canMoveRight = canMutate && index < tabs.count - 1
         let canFork = canMutate && tabs.count < 12
