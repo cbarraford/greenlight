@@ -466,3 +466,234 @@ def test_snapshot_built_holds_across_an_agent_turn(gl_home):
     row["next"]["step"] = "review"
     (gl_home / "last.json").write_text(json.dumps({"ts": 2, "rows": [row]}))
     assert puck("done")["built"] is False
+
+
+# ---- quick page open: single-workspace cached/local facts, bounded subprocesses, no live forge
+
+
+def _init_git_repo(repo: Path, remote_url: str) -> None:
+    import subprocess
+
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", remote_url], check=True)
+    (repo / "README.md").write_text("init\n")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+
+def _quick_row(path: str, name: str, *, project: str = "acme/demo", iid: int = 7, said: str = "") -> dict:
+    return {
+        "id": path,
+        "name": name,
+        "path": path,
+        "project": project,
+        "forge": "github",
+        "goal": f"Goal for {name}",
+        "mr": {
+            "iid": iid,
+            "ref": f"#{iid}",
+            "forge": "github",
+            "web_url": f"https://github.com/{project}/pull/{iid}",
+            "title": f"Fix {name}",
+            "role": "author",
+            "draft": False,
+            "author": "octo",
+            "state": "opened",
+            "pipeline": "success",
+            "pipeline_url": f"https://github.com/{project}/actions/runs/{iid}",
+            "conflicts": False,
+            "threads": 2,
+            "threads_total": 3,
+            "approvals": 1,
+            "approvals_required": 1,
+            "approved_by": ["rev1"],
+            "mergeable": True,
+            "source_branch": f"feat-{name}",
+            "target_branch": "main",
+            "labels": ["bug", "fast"],
+            "milestone": "v1.0",
+            "sha": "abc1234",
+            "updated_at": "2026-12-29T12:00:00Z",
+        },
+        "next": {"step": "merge", "owner": "me", "action": "approved and mergeable"},
+        "agent": {
+            "state": "done",
+            "type": "claude",
+            "last": (said or "All checks pass.")[-400:],
+            **({"said": said} if said else {}),
+        },
+    }
+
+
+def test_page_quick_skips_fleet_scan_and_live_forge_calls(gl_home, tmp_path, monkeypatch):
+    """dash.py page --quick stays local to one workspace: no fleet live_agents/ps/lsof/tmux and no live forge calls."""
+    import os
+    import subprocess
+    from dash_rpc import page_design, snapshot as snap_mod
+
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    _init_git_repo(repo_a, "https://github.com/acme/demo.git")
+    _init_git_repo(repo_b, "https://github.com/acme/other.git")
+    (gl_home / "repos.json").write_text(json.dumps([str(repo_a.resolve()), str(repo_b.resolve())]))
+    (gl_home / "imported.json").write_text("{}")
+
+    rows = []
+    wt_paths = {}
+    long_said = "First paragraph of agent output. " * 20 + "Final summary line."
+    for i in range(1, 13):
+        name = f"wt-{i:02d}"
+        repo = repo_a if i <= 8 else repo_b
+        project = "acme/demo" if i <= 8 else "acme/other"
+        wt = tmp_path / name
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", f"feat-{name}", str(wt)], check=True)
+        (wt / "README.md").write_text(f"change {i}\n")
+        subprocess.run(["git", "-C", str(wt), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-qm", f"commit for {name}"], check=True)
+        p = str(wt.resolve())
+        wt_paths[name] = p
+        rows.append(_quick_row(p, name, project=project, iid=i, said=long_said if name == "wt-01" else ""))
+
+    wt01 = wt_paths["wt-01"]
+    shot = gl_home / "verify" / "shot.png"
+    shot.parent.mkdir(parents=True, exist_ok=True)
+    # Minimal 1x1 PNG bytes so _verify_thumbs and dashboard_thumbs produce a valid data_uri
+    shot.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    rows[0]["mr"]["verify"] = {"verdict": "pass", "phase": "pass", "sha": "abc1234", "screenshots": [str(shot)]}
+    (gl_home / "verify.json").write_text(json.dumps({
+        "acme/demo#1": {"verdict": "pass", "phase": "pass", "sha": "abc1234", "screenshots": [str(shot)]},
+    }))
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1767000000, "rows": rows}))
+    (gl_home / "goals.json").write_text(json.dumps({wt01: "Updated live goal"}))
+    card = dash.ws_state.path("wt-01")
+    card.parent.mkdir(parents=True, exist_ok=True)
+    card.write_text(json.dumps({"ws": "wt-01", "id": wt01, "failed_approaches": ["tried old approach"]}))
+    hist = dash.greenlight.history_file("wt-01")
+    hist.parent.mkdir(parents=True, exist_ok=True)
+    hist.write_text("- 2026-12-29 12:00 opened PR\n")
+    monkeypatch.setattr(dash.greenlight, "REPO_MAIN", {})
+
+    cmds: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def traced_run(cmd, *a, **kw):
+        cmds.append([str(c) for c in cmd] if isinstance(cmd, list | tuple) else [str(cmd)])
+        return orig_run(cmd, *a, **kw)
+
+    with (
+        mock.patch.object(subprocess, "run", side_effect=traced_run),
+        mock.patch.object(snap_mod, "live_agents", side_effect=AssertionError("quick must not run fleet live_agents")),
+        mock.patch.object(page_design, "mr_facts", side_effect=AssertionError("quick must not call live mr_facts")),
+    ):
+        out = dash.page("wt-01", quick=True, path=wt01)
+
+    exes = [os.path.basename(c[0]) for c in cmds]
+    assert len(cmds) <= 3, f"expected <=3 O(1) git subprocesses for quick page, got {len(cmds)}: {cmds}"
+    assert all(e == "git" for e in exes), cmds
+    assert not any(str(repo_b.resolve()) in arg for c in cmds for arg in c), f"touched unrelated repo: {cmds}"
+    assert not any("worktree" in c or "--numstat" in c for c in cmds), cmds
+
+    f = out["facts"]
+    assert f["puck"]["name"] == "wt-01" and f["puck"]["path"] == wt01
+    assert f["puck"]["goal_live"] == "Updated live goal"
+    assert f["puck"]["agent"]["last"] == long_said
+    assert f["puck"]["mr"]["verify"]["thumbs"]
+    assert f["verify"]["thumbs"]
+    assert f["failed_approaches"] == ["tried old approach"]
+    assert any("opened PR" in e["text"] for e in f["history"])
+    assert any("commit for wt-01" in c["subject"] for c in f["git"]["commits"])
+    assert f["git"]["files"] == []
+    assert f["mr_live"] == {
+        "pipeline": "success",
+        "pipeline_url": "https://github.com/acme/demo/actions/runs/1",
+        "jobs": [],
+        "unresolved": 2,
+        "approved_by": ["rev1"],
+        "conflicts": False,
+        "milestone": "v1.0",
+        "updated": "2026-12-29T12:00:00Z",
+        "labels": ["bug", "fast"],
+    }
+
+    # Non-quick page still calls live mr_facts and includes numstat files
+    live = {
+        r["id"]: (
+            {"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "repo": "demo", "branch": f"refs/heads/feat-{r['name']}", "comment": r["goal"], "agents": []},
+            {},
+        )
+        for r in rows
+    }
+    live_mr = {"pipeline": "success", "jobs": [{"name": "lint", "stage": "test", "status": "success"}]}
+    with (
+        mock.patch.object(dash, "live_agents", return_value=live),
+        mock.patch.object(dash, "mr_facts", return_value=live_mr) as mr_mock,
+        mock.patch.object(dash, "design", return_value=LAYOUT),
+    ):
+        full_out = dash.page("wt-01", quick=False, path=wt01)
+    assert mr_mock.call_count == 1
+    assert full_out["facts"]["mr_live"] == live_mr
+    assert full_out["facts"]["git"]["files"]
+
+
+def test_page_quick_handles_twins_board_sample_and_fallbacks(gl_home, tmp_path, monkeypatch):
+    """Same-name twins keep distinct page_ids, fresh board-agents.json overlays state, and missing/deleted rows fall back."""
+    import time
+    from dash_rpc import snapshot as snap_mod
+
+    pa, pb = tmp_path / "repo-a" / "twin", tmp_path / "repo-b" / "twin"
+    pa.mkdir(parents=True)
+    pb.mkdir(parents=True)
+    rows = [
+        _quick_row(str(pa), "twin", project="acme/a", iid=1),
+        _quick_row(str(pb), "twin", project="acme/b", iid=2),
+    ]
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1767000000, "rows": rows}))
+    monkeypatch.setattr(dash.greenlight, "REPO_MAIN", {"acme/a": (time.monotonic(), ""), "acme/b": (time.monotonic(), "")})
+
+    # Fresh board-agents.json overlays agent state for pb without running live_agents
+    board_agents = dash.DASH / "board-agents.json"
+    board_agents.parent.mkdir(parents=True, exist_ok=True)
+    sock = dash.os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
+    board_agents.write_text(json.dumps({
+        "observed": time.time(),
+        "socket": sock,
+        "rows": {
+            str(pb): {
+                "path": str(pb),
+                "displayName": "twin",
+                "repo": "b",
+                "branch": "refs/heads/feat-twin",
+                "comment": "Live twin goal",
+                "agents": [{"state": "working"}],
+            }
+        },
+    }))
+
+    with mock.patch.object(snap_mod, "live_agents", side_effect=AssertionError("quick twin with path must not call live_agents")):
+        out = dash.page("twin", quick=True, path=str(pb))
+    puck = out["facts"]["puck"]
+    assert puck["path"] == str(pb)
+    assert puck["page_id"] == f"twin@{dash.ws_state.digest(str(pb))}"
+    assert puck["agent"]["state"] == "working"
+    assert puck["goal_live"] == "Live twin goal"
+    assert "failed_approaches" not in out["facts"]
+
+    # Ambiguous twin without path falls back to snapshot
+    fallback = mock.Mock(return_value={"pucks": [puck]})
+    with mock.patch.object(dash, "snapshot", fallback):
+        dash.page("twin", quick=True)
+    assert fallback.call_count == 1
+
+    # Deleted worktree on disk falls back to snapshot -> SystemExit
+    pb.rmdir()
+    with mock.patch.object(snap_mod, "live_agents", return_value={}), pytest.raises(SystemExit):
+        dash.page("twin", quick=True, path=str(pb))
+
+    # Unknown workspace (not in last.json) falls back to snapshot
+    with mock.patch.object(snap_mod, "live_agents", return_value={}), pytest.raises(SystemExit):
+        dash.page("brand-new", quick=True)

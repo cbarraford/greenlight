@@ -7,6 +7,8 @@ injected via `gl` so `scripts/greenlight.py` monkeypatches intercept all calls.
 from __future__ import annotations
 
 import contextlib
+import copy
+import datetime
 import fcntl
 import json
 import os
@@ -15,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,38 @@ GH_LIVE_FIELDS = """state isDraft url updatedAt headRefOid baseRefName mergeable
         ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
         ... on StatusContext { context state targetUrl } } } } } } }"""
 GH_LIVE_BATCH = 20  # five lists each: 20 PRs are one point
+GL_LIVE_BATCH = 20  # batched GitLab GraphQL live-status query size
+GL_LIVE_FIELDS = (
+    "iid state updatedAt draft conflicts detailedMergeStatus diffHeadSha "
+    "userNotesCount resolvableDiscussionsCount resolvedDiscussionsCount "
+    "headPipeline { id status path } approvalsRequired approvalsLeft "
+    "approvedBy { pageInfo { hasNextPage } nodes { username } }"
+)
+# Explicit GitLab GraphQL DetailedMergeStatus enum -> REST detailed_merge_status mapping.
+# Unknown values fail closed to a full REST read so renewal never invents or loses blocker state.
+GL_DETAILED_MERGE_STATUS: dict[str, str] = {
+    "APPROVALS_SYNCING": "approvals_syncing",
+    "BLOCKED_STATUS": "merge_request_blocked",
+    "BROKEN_STATUS": "broken_status",
+    "CHECKING": "checking",
+    "CI_MUST_PASS": "ci_must_pass",
+    "CI_STILL_RUNNING": "ci_still_running",
+    "COMMITS_STATUS": "commits_status",
+    "CONFLICT": "conflict",
+    "DISCUSSIONS_NOT_RESOLVED": "discussions_not_resolved",
+    "DRAFT_STATUS": "draft_status",
+    "EXTERNAL_STATUS_CHECKS": "status_checks_must_pass",
+    "JIRA_ASSOCIATION": "jira_association_missing",
+    "MERGEABLE": "mergeable",
+    "NEED_REBASE": "need_rebase",
+    "NOT_APPROVED": "not_approved",
+    "NOT_OPEN": "not_open",
+    "PREPARING": "preparing",
+    "REQUESTED_CHANGES": "requested_changes",
+    "SECURITY_POLICY_VIOLATIONS": "security_policy_violations",
+    "TITLE_REGEX": "title_regex",
+    "UNCHECKED": "unchecked",
+}
 # GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
 # point (100 made it two), and gh_pr() pages on when a PR has more.
 GH_OPEN_PRS = 60  # ... and with this many open PRs listed beside it, still one
@@ -84,6 +119,23 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
+
+
+class _InFlight[T]:
+    """Single-flight coordination cell shared by concurrent callers for the same key."""
+
+    __slots__ = ("done", "value", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: T
+        self.error: BaseException | None = None
+
+
+_APPROVAL_RULES_INFLIGHT_LOCK = threading.Lock()
+_APPROVAL_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[dict[str, Any] | None]] = {}
+_BRANCH_RULES_INFLIGHT_LOCK = threading.Lock()
+_BRANCH_RULES_INFLIGHT: dict[tuple[int, str, str], _InFlight[list[Any] | None]] = {}
 GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
@@ -301,10 +353,29 @@ def _blocker_project(b_mr: dict[str, Any], mr: dict[str, Any], project: str) -> 
     return project
 
 
+def _gl_discussions_counts(discussions: list[Any]) -> tuple[int, int]:
+    """Count (resolvable, resolved) discussions from GitLab REST `/discussions`."""
+    resolvable = resolved = 0
+    for d in discussions:
+        if not isinstance(d, dict):
+            continue
+        rnotes = [n for n in d.get("notes") or () if isinstance(n, dict) and n.get("resolvable")]
+        if not rnotes:
+            continue
+        resolvable += 1
+        if all(n.get("resolved") for n in rnotes):
+            resolved += 1
+    return resolvable, resolved
+
+
 def _apply_gl_subfetches(
     mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str, project: str = "",
 ) -> None:
     mr["_discussions"] = res["discussions"]
+    unc = _nn_int(mr.get("user_notes_count"))
+    if unc is not None and isinstance(mr["_discussions"], list):
+        rc, rsc = _gl_discussions_counts(mr["_discussions"])
+        mr["_gl_seen"] = [unc, rc, rsc]
     ap = res["approvals"]
     mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
     mr["_approvals_required"] = ap.get("approvals_required") or 0
@@ -452,9 +523,9 @@ class MrCache:
             self.hits += 1
             return json.loads(json.dumps(e["mr"]))
 
-    def held(self, project: str, iid: Any, fp: Any) -> dict[str, Any] | None:
-        """The GitHub PR last read at this fingerprint, and in full within RENEW_TTL, for gh_renew() to bring up to date."""
-        e = self.entries.get(self.key("github", project, iid))
+    def held(self, project: str, iid: Any, fp: Any, forge: str = "github") -> dict[str, Any] | None:
+        """The open PR/MR last read at this fingerprint, and in full within RENEW_TTL, for live renewal."""
+        e = self.entries.get(self.key(forge, project, iid))
         if not (isinstance(e, dict) and e.get("fp") == fp and isinstance(e.get("mr"), dict)):
             return None
         read = e.get("read")
@@ -463,6 +534,18 @@ class MrCache:
         now = time.time()
         return e["mr"] if now - RENEW_TTL < read <= now else None
 
+    def needs_renew(self, forge: str, project: str, iid: Any, fp: Any) -> dict[str, Any] | None:
+        """Held open MR whose cache entry would miss (live pipeline/merge, expired TTL, or periodic refresh)."""
+        mr = self.held(project, iid, fp, forge=forge)
+        if mr is None:
+            return None
+        e = self.entries.get(self.key(forge, project, iid))
+        at = e.get("at") if isinstance(e, dict) else 0
+        limit = min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl
+        if not self.refresh and isinstance(at, int | float) and not isinstance(at, bool) and at > 0 and time.time() - at <= limit:
+            return None
+        return mr
+
     def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any], *, live: bool = False) -> None:
         k = self.key(forge, project, iid)
         with self.lock:
@@ -470,8 +553,8 @@ class MrCache:
             if live:
                 self.live.add(k)
             reusable = mr_reusable(mr, forge) or fp == MERGED_FP
-            if fp and (reusable or (forge == "github" and mr.get("state") == "opened")):
-                # at 0: its CI or merge check is still moving, so only a renewal (gh_renew) makes it usable again
+            if fp and (reusable or mr.get("state") == "opened"):
+                # at 0: its CI or merge check is still moving, so only a renewal (gh_renew/gl_renew) makes it usable again
                 now = int(time.time())
                 prev = self.entries.get(k)
                 read = (prev.get("read") if isinstance(prev, dict) else None) if live else now  # a renewal isn't a full read
@@ -533,7 +616,7 @@ def cached_mr_details(
     full: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     fp = mr_fingerprint(listed) if cache is not None else None
-    if cache is not None and listed is None and forge == "github":
+    if cache is not None and listed is None:
         fp = MERGED_FP
     listed_full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
     pre = listed_full or full
@@ -611,14 +694,68 @@ def gh_open_prs_with(project: str, number: Any, *, gl: Any) -> tuple[list[dict[s
         return None, None
 
 
+_KNOWN_MR_STATES = frozenset({"opened", "merged", "closed"})
+
+
+def _norm_mr_state(forge: Any, item: Any, *, strict: bool = False) -> dict[str, Any] | None:
+    """Normalize one forge MR/PR payload to `{state, target, sha}`; `strict=True` rejects unknown or malformed fields."""
+    if not isinstance(item, dict):
+        return None
+    raw_state = item.get("state")
+    if forge == "github":
+        state = GH_STATE.get(raw_state, raw_state.lower()) if isinstance(raw_state, str) else None
+        target, sha = item.get("baseRefName"), item.get("headRefOid")
+    else:
+        state = raw_state if isinstance(raw_state, str) else None
+        target, sha = item.get("target_branch"), item.get("sha")
+    if strict:
+        if state not in _KNOWN_MR_STATES:
+            return None
+        if (target is not None and not isinstance(target, str)) or (state == "merged" and not target):
+            return None
+        if sha is not None and not isinstance(sha, str):
+            return None
+    return {"state": state, "target": target, "sha": sha}
+
+
 def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] | None:
     """`{state, target, sha}` of one MR/PR by number, or None when the forge cannot say."""
     try:
         if forge == "github":
             p = gl.gh("pr", "view", str(iid), "-R", gl.forge_repo(project), "--json", "state,baseRefName,headRefOid")
-            return {"state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()), "target": p.get("baseRefName"), "sha": p.get("headRefOid")}
+            return _norm_mr_state(forge, p)
         m = gl.gl(f"projects/{gl.pid(project)}/merge_requests/{iid}")
-        return {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")}
+        return _norm_mr_state(forge, m)
+    except (RuntimeError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _pick_branch_mr(forge: Any, hits: Any) -> dict[str, Any] | None:
+    """Validate a single-branch listing: normalized first entry, `{"state": "none"}` when empty, or None on bad payload."""
+    if not isinstance(hits, list):
+        return None
+    if not hits:
+        return {"state": "none"}
+    return _norm_mr_state(forge, hits[0], strict=True)
+
+
+def branch_mr_state(forge: Any, project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
+    """`{state, target, sha}` of an open (else newest) MR/PR from `branch`, `{state: 'none'}` when none, or None on error."""
+    try:
+        if forge == "github":
+            base = ("pr", "list", "-R", gl.forge_repo(project), "--head", branch,
+                    "--limit", "1", "--json", "state,baseRefName,headRefOid")
+            opened = _pick_branch_mr(forge, gl.gh(*base, "--state", "open"))
+            if opened is None or opened["state"] != "none":
+                return opened
+            return _pick_branch_mr(forge, gl.gh(*base, "--state", "all"))
+        pid = gl.pid(project)
+        q_open = urllib.parse.urlencode({"source_branch": branch, "state": "opened", "per_page": "1"})
+        opened = _pick_branch_mr(forge, gl.gl(f"projects/{pid}/merge_requests?{q_open}"))
+        if opened is None or opened["state"] != "none":
+            return opened
+        q_all = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at", "per_page": "1"})
+        return _pick_branch_mr(forge, gl.gl(f"projects/{pid}/merge_requests?{q_all}"))
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return None
 
@@ -665,15 +802,39 @@ def save_approval_rules(f: Path, key: str, entry: dict[str, Any], *, state_dir_f
             os.replace(tmp, f)
 
 
-def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
-    with contextlib.suppress(Exception):
-        pages = gl.gh(
-            "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
-            f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
-        )
-        if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
-            return [r for pg in pages for r in pg]
-    return None
+def _single_flight[T](
+    table: dict[Any, _InFlight[T]],
+    guard: threading.Lock,
+    key: Any,
+    fn: Callable[[], T],
+) -> T:
+    """Run `fn` once per concurrent `key`, sharing the outcome with waiters and cleaning up on any exit."""
+    with guard:
+        existing = table.get(key)
+        if existing is None:
+            flight: _InFlight[T] = _InFlight()
+            table[key] = flight
+        else:
+            flight = existing
+    if existing is not None:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+    try:
+        res = fn()
+        flight.value = res
+        return res
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        try:
+            with guard:
+                if table.get(key) is flight:
+                    table.pop(key, None)
+        finally:
+            flight.done.set()
 
 
 def _valid_policy_hit(hit: Any) -> bool:
@@ -688,28 +849,59 @@ def _valid_policy_hit(hit: Any) -> bool:
     )
 
 
+def _cached_approval_rules(f: Path, key: str) -> tuple[bool, dict[str, Any] | None]:
+    raw = load_approval_rules(f).get(key)
+    hit = raw if isinstance(raw, dict) else {}
+    age = time.time() - (hit.get("at") or 0)
+    if _valid_policy_hit(hit) and age < APPROVAL_RULES_TTL:
+        return True, hit
+    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
+        return True, (hit if hit.get("valid") is False else None)
+    return False, None
+
+
+def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
+    def _fetch() -> list[Any] | None:
+        with contextlib.suppress(Exception):
+            pages = gl.gh(
+                "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
+                f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
+            )
+            if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
+                return [r for pg in pages for r in pg]
+        return None
+
+    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (id(gl), project, branch), _fetch)
+    return copy.deepcopy(res) if isinstance(res, list) else None
+
+
 def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
     """Summary of GitHub branch rulesets on `branch`, cached in `approval_rules.json`:
     valid `{"n", "linear", "methods", "at"}`, invalid `{"n": None, "valid": False, "at"}`, or `None` on fetch failure."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
-    hit = load_approval_rules(f).get(key) or {}
-    age = time.time() - (hit.get("at") or 0)
-    if _valid_policy_hit(hit) and age < APPROVAL_RULES_TTL:
-        return hit
-    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
-        return hit if hit.get("valid") is False else None
-    rules = gl.gh_branch_rules(project, branch)
-    if not isinstance(rules, list):
-        save_approval_rules(f, key, {"n": None, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
-        return None
-    pol = gh_rules_policy(rules)
-    if not pol["valid"]:
-        invalid_entry: dict[str, Any] = {"n": None, "valid": False, "at": int(time.time())}
-        save_approval_rules(f, key, invalid_entry, state_dir_fn=gl._ensure_state_dir)
-        return invalid_entry
-    entry = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": int(time.time())}
-    save_approval_rules(f, key, entry, state_dir_fn=gl._ensure_state_dir)
-    return entry
+    found, cached = _cached_approval_rules(f, key)
+    if found:
+        return cached
+
+    def _fetch() -> dict[str, Any] | None:
+        hit_now, val = _cached_approval_rules(f, key)
+        if hit_now:
+            return val
+        rules = gl.gh_branch_rules(project, branch)
+        if not isinstance(rules, list):
+            save_approval_rules(f, key, {"n": None, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
+            return None
+        pol = gh_rules_policy(rules)
+        if not pol["valid"]:
+            invalid_entry: dict[str, Any] = {"n": None, "valid": False, "at": int(time.time())}
+            save_approval_rules(f, key, invalid_entry, state_dir_fn=gl._ensure_state_dir)
+            return invalid_entry
+        entry = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": int(time.time())}
+        save_approval_rules(f, key, entry, state_dir_fn=gl._ensure_state_dir)
+        return entry
+
+    res = _single_flight(_APPROVAL_RULES_INFLIGHT, _APPROVAL_RULES_INFLIGHT_LOCK, (str(f), key), _fetch)
+    return copy.deepcopy(res) if isinstance(res, dict) else None
 
 
 def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
@@ -1057,3 +1249,236 @@ def gh_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> 
         for n, p in gh_live(project, prs, gl=gl).items():
             with contextlib.suppress(RuntimeError, KeyError, TypeError, AttributeError):  # one PR's odd answer isn't the scan's
                 _gh_renew_one(cache, project, n, *prs[n], p, gl=gl)
+
+
+def _gl_host_flags(project: str, *, gl: Any) -> list[str]:
+    h = gitlab_host(project, gl=gl) or _public_host("glab", project, gl=gl)
+    return ["--hostname", h] if h else []
+
+
+def _parse_gl_iid(raw: Any) -> int | None:
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        val = int(raw)
+        return val if val > 0 else None
+    return None
+
+
+def _gl_graphql_project(project: str, query: str, *, gl: Any) -> dict[str, Any] | None:
+    """Execute a read-only GitLab GraphQL query and return validated `data.project`, else None."""
+    with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        hflags = _gl_host_flags(project, gl=gl)
+        payload = json.loads(gl.run(
+            ["glab", "api", *hflags, "graphql", "-f", f"path={project}", "-f", f"query={query}"],
+            timeout=45,
+        ))
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        data = payload.get("data")
+        proj = data.get("project") if isinstance(data, dict) else None
+        return proj if isinstance(proj, dict) else None
+    return None
+
+
+def _iso_sec(raw: Any) -> int | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return int(datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _gl_gid_int(raw: Any) -> int | None:
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str):
+        tail = raw.rsplit("/", 1)[-1]
+        if tail.isascii() and tail.isdigit() and len(tail) <= 18:
+            return int(tail)
+    return None
+
+
+def _gl_web_origin(url: Any) -> str:
+    if not isinstance(url, str) or "://" not in url:
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+def gl_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]:
+    """{iid: GL_LIVE_FIELDS} for many GitLab MRs in one batched GraphQL call per GL_LIVE_BATCH."""
+    todo = sorted({int(n) for n in numbers})
+    out: dict[int, dict[str, Any]] = {}
+    for i in range(0, len(todo), GL_LIVE_BATCH):
+        batch = todo[i:i + GL_LIVE_BATCH]
+        iids_lit = ", ".join(json.dumps(str(n)) for n in batch)
+        query = (
+            f"query($path: ID!) {{ project(fullPath: $path) {{ "
+            f"mergeRequests(iids: [{iids_lit}], first: {len(batch)}) {{ nodes {{ {GL_LIVE_FIELDS} }} }} }} }}"
+        )
+        proj = _gl_graphql_project(project, query, gl=gl)
+        conn = proj.get("mergeRequests") if isinstance(proj, dict) else None
+        nodes = conn.get("nodes") if isinstance(conn, dict) else None
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if (iid := _parse_gl_iid(node.get("iid"))) is not None:
+                out[iid] = node
+    return out
+
+
+def _gl_live_pipeline(p: dict[str, Any], mr: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    if "headPipeline" not in p:
+        return False, None
+    pl = p["headPipeline"]
+    if pl is None:
+        return True, None
+    if not isinstance(pl, dict):
+        return False, None
+    pl_id = _gl_gid_int(pl.get("id"))
+    status = str(pl.get("status") or "").lower()
+    if pl_id is None or not status:
+        return False, None
+    raw_old = mr.get("head_pipeline")
+    old_pl: dict[str, Any] = raw_old if isinstance(raw_old, dict) else {}
+    path = pl.get("path")
+    origin = _gl_web_origin(mr.get("web_url"))
+    web_url = f"{origin}{path}" if isinstance(path, str) and path.startswith("/") and origin else (
+        old_pl.get("web_url", "") if old_pl.get("id") == pl_id else ""
+    )
+    return True, {"id": pl_id, "status": status, "web_url": web_url}
+
+
+def _gl_live_approvals(p: dict[str, Any]) -> tuple[list[str], int, int] | None:
+    req = _nn_int(p.get("approvalsRequired"))
+    left = _nn_int(p.get("approvalsLeft"))
+    ab = p.get("approvedBy")
+    pi = ab.get("pageInfo") if isinstance(ab, dict) else None
+    nodes = ab.get("nodes") if isinstance(ab, dict) else None
+    if req is None or left is None or not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
+        return None
+    users = [u["username"] for u in nodes if isinstance(u, dict) and isinstance(u.get("username"), str) and u["username"]]
+    if len(users) != len(nodes):
+        return None
+    return users, req, left
+
+
+def _gl_pipeline_needs_full(
+    new_pl: dict[str, Any] | None, mr: dict[str, Any], need_checks: bool,
+) -> bool:
+    raw_old = mr.get("head_pipeline")
+    old_pl: dict[str, Any] = raw_old if isinstance(raw_old, dict) else {}
+    new_id = new_pl["id"] if new_pl else None
+    new_st = new_pl["status"] if new_pl else None
+    if new_st == "failed" and (old_pl.get("id") != new_id or old_pl.get("status") != "failed" or "_failed_jobs" not in mr):
+        return True
+    if not need_checks:
+        return False
+    return old_pl.get("id") != new_id or old_pl.get("status") != new_st or new_st in LIVE_PIPELINE
+
+
+def _gl_renew_one(
+    cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, need_checks: bool,
+) -> None:
+    if str(p.get("state") or "").lower() != "opened":
+        return
+    sha = p.get("diffHeadSha")
+    if not isinstance(sha, str) or not sha or sha != mr.get("sha"):
+        return
+    upd_new, upd_old = _iso_sec(p.get("updatedAt")), _iso_sec(mr.get("updated_at"))
+    if upd_new is None or upd_old is None or upd_new != upd_old:
+        return
+    if not isinstance(p.get("conflicts"), bool) or not isinstance(p.get("draft"), bool):
+        return
+    seen = [_nn_int(p.get("userNotesCount")), _nn_int(p.get("resolvableDiscussionsCount")), _nn_int(p.get("resolvedDiscussionsCount"))]
+    if any(v is None for v in seen) or seen != mr.get("_gl_seen"):
+        return
+    approvals = _gl_live_approvals(p)
+    dms_raw = p.get("detailedMergeStatus")
+    dms = GL_DETAILED_MERGE_STATUS.get(dms_raw) if isinstance(dms_raw, str) else None
+    if approvals is None or not dms:
+        return
+    if dms == "merge_request_blocked":
+        return
+    pl_ok, new_pl = _gl_live_pipeline(p, mr)
+    if not pl_ok or _gl_pipeline_needs_full(new_pl, mr, need_checks):
+        return
+    approved_by, req, left = approvals
+    updated = dict(mr) | {
+        "head_pipeline": new_pl,
+        "detailed_merge_status": dms,
+        "has_conflicts": p["conflicts"],
+        "draft": p["draft"],
+        "blocking_discussions_resolved": seen[1] == seen[2],
+        "_approved_by": approved_by,
+        "_approvals_required": req,
+        "_approvals_left": left,
+    }
+    if not new_pl or new_pl["status"] != "failed":
+        updated.pop("_failed_jobs", None)
+    updated.pop("_blocked_by", None)
+    updated.pop("_blocked_by_refs", None)
+    cache.put("gitlab", project, n, fp, updated, live=True)
+
+
+def gl_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> None:
+    """Refresh held GitLab MRs whose cache entry would miss (live pipeline, expired TTL, periodic refresh)
+    in one batched GraphQL call per project. Any MR it cannot vouch for falls back to full `mr_details()`."""
+    if cache.force:
+        return
+    due: dict[str, dict[int, tuple[Any, dict[str, Any]]]] = {}
+    for (project, iid), row in listed.items():
+        fp = mr_fingerprint(row)
+        if fp and fp[0] == "gitlab" and (mr := cache.needs_renew("gitlab", project, iid, fp)):
+            if isinstance(mr.get("_gl_seen"), list):
+                due.setdefault(project, {})[int(iid)] = (fp, mr)
+    for project, mrs in due.items():
+        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError):
+            need_checks = any(s["done"].startswith("check=") for s in gl.lifecycle_doc(project)["stages"])
+            for n, p in gl_live(project, mrs, gl=gl).items():
+                with contextlib.suppress(RuntimeError, KeyError, TypeError, AttributeError):
+                    _gl_renew_one(cache, project, n, *mrs[n], p, need_checks=need_checks)
+
+
+def gl_branch_mrs(project: str, branches: Any, *, gl: Any) -> dict[str, int | None]:
+    """{branch: newest MR iid of any state, or None} for many GitLab source branches in one GraphQL call per batch."""
+    todo = sorted({str(b) for b in branches if b})
+    out: dict[str, int | None] = {}
+    for i in range(0, len(todo), GL_LIVE_BATCH):
+        batch = todo[i:i + GL_LIVE_BATCH]
+        b_lit = ", ".join(json.dumps(b, ensure_ascii=False) for b in batch)
+        query = (
+            f"query($path: ID!) {{ project(fullPath: $path) {{ "
+            f"mergeRequests(sourceBranches: [{b_lit}], first: 100) {{ "
+            f"pageInfo {{ hasNextPage }} nodes {{ iid sourceBranch createdAt }} }} }} }}"
+        )
+        proj = _gl_graphql_project(project, query, gl=gl)
+        conn = proj.get("mergeRequests") if isinstance(proj, dict) else None
+        pi = conn.get("pageInfo") if isinstance(conn, dict) else None
+        nodes = conn.get("nodes") if isinstance(conn, dict) else None
+        if not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
+            continue
+        parsed = _newest_gl_branch_iids(batch, nodes)
+        if parsed is not None:
+            out |= parsed
+    return out
+
+
+def _newest_gl_branch_iids(batch: list[str], nodes: list[Any]) -> dict[str, int | None] | None:
+    best: dict[str, tuple[str, int]] = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            return None
+        br = node.get("sourceBranch")
+        iid = _parse_gl_iid(node.get("iid"))
+        if not isinstance(br, str) or not br or iid is None:
+            return None
+        stamp = str(node.get("createdAt") or "")
+        prev = best.get(br)
+        if prev is None or (stamp, iid) > prev:
+            best[br] = (stamp, iid)
+    return {b: (best[b][1] if b in best else None) for b in batch}

@@ -1,6 +1,8 @@
 """python3 test_greenlight.py: lifecycle decisions on canned MRs (no network)."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
-import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
+import os, tempfile; _tmp = tempfile.mkdtemp(); os.environ.update(GREENLIGHT_HOME=_tmp, GLAB_CONFIG_DIR=os.path.join(_tmp, "no-glab-cfg"), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
+for _v in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"):
+    os.environ.pop(_v, None)
 import shutil, sys
 import greenlight
 import audit
