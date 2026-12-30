@@ -278,7 +278,7 @@ def version():
                 _ver = ""
         if not _ver:
             with contextlib.suppress(OSError):
-                _ver = (root / "VERSION").read_text().strip()
+                _ver = (root / "VERSION").read_text(errors="replace").strip()
         _ver = _ver if TOKEN.fullmatch(_ver or "") else "unknown"
     return _ver
 
@@ -572,18 +572,47 @@ def since(s):
 _TS_RE = re.compile(r'"ts"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[,\s}])')
 
 
+def _matching_lines(raw, needles):
+    """Yield lines from `raw` bytes containing any needle, scanning in C without splitting non-matching lines."""
+    found = [raw.find(nb) for nb in needles]
+    pos, n = 0, len(raw)
+    while pos < n:
+        nxt = -1
+        for i, nb in enumerate(needles):
+            idx = found[i]
+            if idx != -1 and idx < pos:
+                idx = raw.find(nb, pos)
+                found[i] = idx
+            if idx != -1 and (nxt == -1 or idx < nxt):
+                nxt = idx
+        if nxt == -1:
+            break
+        nl = raw.rfind(b"\n", pos, nxt)
+        start = pos if nl == -1 else nl + 1
+        stop = raw.find(b"\n", nxt)
+        if stop == -1:
+            stop = n
+        yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
+        pos = stop + 1
+
+
+def _read_lines(f, needles):
+    return _matching_lines(f.read_bytes(), needles) if needles is not None else f.read_text(errors="replace").splitlines()
+
+
 def read(after=0, *, include_flow=False, kinds=()):
     """Every event (or only these kinds), backend and (when it's on this machine) app, oldest first."""
     out = []
     fast_filter = after > 0 and not include_flow
     mtime_filter = fast_filter and after <= time.time() + 60
+    needles = tuple(f'"{k}"'.encode() for k in kinds) if kinds and all(isinstance(k, str) and "\ufffd" not in k for k in kinds) else None
     for base in (path(), app_path()):
         for f in [Path(f"{base}.{i}") for i in range(KEEP, 0, -1)] + [base]:
             with contextlib.suppress(OSError):
                 if mtime_filter and f != base and f.stat().st_mtime < after - 60:
                     continue
-                for line in f.read_text(errors="replace").splitlines():
-                    if kinds and not any(f'"{k}"' in line for k in kinds):
+                for line in _read_lines(f, needles):
+                    if kinds and needles is None and not any(f'"{k}"' in line for k in kinds):
                         continue
                     if fast_filter:
                         m = _TS_RE.search(line)
@@ -659,7 +688,7 @@ def config_shape():
 def automations(n=10):
     out = []
     with contextlib.suppress(OSError):
-        for line in (home() / "auto" / "runs.jsonl").read_text().splitlines()[-n:]:
+        for line in (home() / "auto" / "runs.jsonl").read_text(errors="replace").splitlines()[-n:]:
             with contextlib.suppress(ValueError):
                 r = json.loads(line)
                 if not isinstance(r, dict):
@@ -1810,7 +1839,7 @@ def main(argv=None):
     at.add_argument("size", type=int)
     a = ap.parse_args(raw_args)
     if a.cmd == "tail":
-        ev = [e for e in read(since(a.since)) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
+        ev = [e for e in read(since(a.since), kinds=(a.kind,) if a.kind else ()) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
         for e in (ev[-a.n:] if a.n > 0 else []):
             print(json.dumps(e))
     elif a.cmd == "errors":
@@ -1840,7 +1869,7 @@ def main(argv=None):
             if a.json:
                 res = report_json(sys.stdin.read(), a.execute)
             else:
-                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text() if a.body_file else ""
+                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text(errors="replace") if a.body_file else ""
                 res = report(a.title, text, execute=a.execute)
         except OSError as e:
             res = {"ok": False, "reason": f"can't read the description: {e.strerror or type(e).__name__}"}

@@ -1600,6 +1600,71 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     assert branch_fix.index("save any commits") < branch_fix.index("switch back")  # switching away from a detached HEAD strands them
 
 
+def test_automations_and_report_tolerate_invalid_utf8_in_runs_jsonl(diag_env, monkeypatch, capsys):
+    """command-line-5: a stray non-UTF-8 byte in auto/runs.jsonl must not crash automations(), summary(), bundle(), or report."""
+    auto_dir = diag_env / "auto"
+    auto_dir.mkdir(exist_ok=True)
+    runs_path = auto_dir / "runs.jsonl"
+    runs_path.write_bytes(
+        b'{"ts":1700000000,"name":"nightly","status":"ok","engine":"claude","secs":1.5}\n'
+        b"\xff\xfe\n"
+        b'{"ts":1700000060,"name":"nightly","status":"ok","engine":"claude","secs":2.0}\n'
+    )
+
+    rows = diag.automations()
+    assert len(rows) == 2 and [r["ts"] for r in rows] == [1700000000, 1700000060]
+
+    summ = diag.summary(0)
+    assert len(summ["automations"]) == 2
+
+    monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
+    monkeypatch.setattr(diag, "find_gh", lambda: None)
+    bd = diag.bundle(0)
+    assert len(bd["summary"]["automations"]) == 2
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"title": "test bug", "body": "steps to repro"})))
+    with pytest.raises(SystemExit) as exc:
+        diag.main(["report", "--json"])
+    assert exc.value.code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["preview"] is True
+
+    # Also tolerate non-UTF-8 bytes in --body-file
+    bad_body = diag_env / "bad_body.txt"
+    bad_body.write_bytes(b"steps\xffto repro\n")
+    with pytest.raises(SystemExit) as exc2:
+        diag.main(["report", "--title", "test bug", "--body-file", str(bad_body)])
+    assert exc2.value.code == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is True
+
+
+def test_read_kinds_fast_scan_matches_unfiltered_read(diag_env):
+    """diag.read(..., kinds=...) fast-scans lines without losing edge cases (EOF, CRLF, bad UTF-8, multiple matches)."""
+    p = diag.path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Write rotated .1 with zero matching kinds and current file with mixed lines + bad UTF-8 + CRLF + no trailing newline
+    p1 = Path(f"{p}.1")
+    p1.write_bytes(b'{"ts":100,"kind":"cmd","ok":true}\n' * 20)
+    lines = [
+        b'{"ts":101,"kind":"uncaught","err":"KeyError","where":["a.py:1:f"]}',
+        b'{"ts":102,"kind":"cmd","ok":true}\xff\xfe',
+        b'{"ts":103,"kind":"js_error","name":"TypeError","page":"terminal","line":5,"v":"abc1234"}\r',
+        b'{"ts":104,"kind":"uncaught","err":"ValueError","extra":"uncaught","where":["b.py:2:g"]}',
+        b'{"ts":105,"kind":"cmd","note":"mentions \\"uncaught\\" in text"}',
+        b'{"ts":106,"kind":"uncaught","err":"RuntimeError","where":["c.py:3:h"]}',  # no trailing newline
+    ]
+    p.write_bytes(b"\n".join(lines))
+
+    got = diag.read(after=102, kinds=("uncaught", "js_error"))
+    all_ev = [e for e in diag.read(after=102) if e.get("kind") in ("uncaught", "js_error")]
+    assert got == all_ev
+    assert [e["ts"] for e in got] == [103, 104, 106]
+
+    got_all = diag.read(after=0, kinds=("uncaught", "js_error"))
+    assert [e["ts"] for e in got_all] == [101, 103, 104, 106]
+
+
 def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):
     sha_loose = "19ff206fe3d2966cdef7bcd662e040d6569f82a4"
     sha_packed = "abcdef1234567890abcdef1234567890abcdef12"
