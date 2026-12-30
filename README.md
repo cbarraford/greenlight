@@ -642,10 +642,10 @@ Every PR runs Python checks. [GitHub Actions](.github/workflows/tests.yml) also 
 Each iPhone matrix waits for Python and uses at most two hosted Macs at a time. A new revision cancels the old PR run.
 The required `ci-gate` checks the selected jobs. Local verification still needs every shard before reusing a full UI suite.
 
-**After merge**, Linux checks run on each push. A scheduled run tests the latest `main` on desktop Macs every three hours.
-The 05:17 UTC run includes all five simulator shards. Notification tests still need a push token on the test Mac.
-Nightly Swift coverage on the test Mac includes real audio hardware. Set the repository variable `CI_SCHEDULE_MAC=false`
-to restore desktop jobs on each main push. Rerunning a main push also requests desktop checks.
+**After merge**, Linux and desktop checks run on each main push. A newer push replaces pending desktop jobs.
+Set the repository variable `CI_SCHEDULE_MAC=true` to batch desktop checks on the latest main every three hours.
+Intermediate commits can go untested in this mode. Rerunning a main push requests desktop checks in either mode.
+The 05:17 UTC sweep includes desktop and all five simulator shards. Notification tests need a push token on the test Mac.
 
 **Measure throughput** with `uv run --no-project python scripts/ci_bench.py --hours 6` from a checkout with `gh` signed in.
 Use `--end 2026-12-30T16:50:00Z` to fix the UTC window. This reads one jobs page per attempt plus PR metadata and can

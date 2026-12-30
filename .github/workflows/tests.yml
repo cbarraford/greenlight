@@ -22,7 +22,7 @@ concurrency:
 # read a fork PR's .github/ diff before approving its run.
 jobs:
   changes:
-    if: github.event_name != 'schedule' || github.event.schedule == '17 5 * * *' || vars.CI_SCHEDULE_MAC != 'false'
+    if: github.event_name != 'schedule' || github.event.schedule == '17 5 * * *' || vars.CI_SCHEDULE_MAC == 'true'
     permissions:
       contents: read
       actions: read
@@ -52,7 +52,7 @@ jobs:
       - id: filter
         env:
           CRON: ${{ github.event.schedule }}
-          SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC != 'false' }}
+          SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC == 'true' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # A failed diff runs the checks too. Include both paths of a rename.

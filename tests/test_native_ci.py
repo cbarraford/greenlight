@@ -105,6 +105,10 @@ def test_native_ci(tmp_path):
 
 
 def test_main_and_nightly(tmp_path):
+    assert "SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC == 'true' }}" in WORKFLOW
+    iphone = WORKFLOW.split("\n  iphone:\n")[1].split("    steps:")[0]
+    assert "max-parallel: 2" in iphone and "needs.python-and-lint.result == 'success'" in iphone
+    assert iphone.index("shard: remaining") < iphone.index("shard: board")
     output = tmp_path / "result"
     for event, cron, attempt, desktop, ios in [
         ("push", "", "", "false", "false"),
