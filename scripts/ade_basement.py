@@ -1169,14 +1169,26 @@ def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False):
     return owned, owned_panes, skipped_keys
 
 
-def _attach_live_sessions(out, start, live_panes, pm, recs, owned_panes, status_by_handle, *, scope=None):
+def _attach_live_sessions(
+    out,
+    start,
+    live_panes,
+    pm,
+    recs,
+    owned_panes,
+    status_by_handle,
+    *,
+    scope=None,
+    all_panes=None,
+    revive_before=None,
+):
     """Attach live session IDs/cwds to worktree agent rows via _note_live (scoped merge when `scope` is set)."""
     with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
         for p, _ in owned_panes:
             if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
                 p["updating"] = True
         live = (
-            _note_live(start, live_panes, pm, recs, scope=scope)
+            _note_live(start, live_panes, pm, recs, scope=scope, all_panes=all_panes, revive_before=revive_before)
             if scope is not None
             else _note_live(start, live_panes, pm, recs)
         ) or {}
@@ -1197,6 +1209,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     except OSError:  # a read-only or full GREENLIGHT_HOME: a listing never fails over it
         start = None
     before, run_before = _load_starts(), _load_run_starts()
+    revive_before = _load_revive_agents(start) if target is not None and not display else None
     ps, g = panes(), goals()
     scoped_res = _scoped_repo_paths(target, ps) if target is not None and not display else None
     if scoped_res is not None:
@@ -1250,7 +1263,18 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     _sync_run_starts(run_before, seen_runs, now_ms)
     remaining = [p for p in ps if p["handle"] not in gone_handles]
     live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
-    _attach_live_sessions(out, start, live_panes, pm, recs, owned_panes, status_by_handle, scope=scope if scoped else None)
+    _attach_live_sessions(
+        out,
+        start,
+        live_panes,
+        pm,
+        recs,
+        owned_panes,
+        status_by_handle,
+        scope=scope if scoped else None,
+        all_panes=remaining if scoped else None,
+        revive_before=revive_before if scoped else None,
+    )
     for row in out:
         _attach_agy_said(row)
         _attach_own_said(row)
@@ -2182,6 +2206,27 @@ def _merge_previous_live(agents, previous):
     _retain_sids(agents, previous)
 
 
+_REVIVE_UNAVAILABLE = object()
+
+
+def _load_revive_agents(start: int | None) -> dict[str, Any] | object | None:
+    """Snapshot recorded agents in revive.<socket>.json before panes(), for concurrent-write preservation."""
+    if start is None:
+        return None
+    try:
+        raw = json.loads(_revive_file().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return _REVIVE_UNAVAILABLE
+    if not isinstance(raw, dict):
+        return _REVIVE_UNAVAILABLE
+    if raw.get("server") != start:
+        return {}
+    agents = raw.get("agents")
+    return dict(agents) if isinstance(agents, dict) else _REVIVE_UNAVAILABLE
+
+
 def _in_revive_scope(entry: Any, scope_keys: set[str]) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -2189,10 +2234,107 @@ def _in_revive_scope(entry: Any, scope_keys: set[str]) -> bool:
     return isinstance(path, str) and (path in scope_keys or os.path.realpath(path) in scope_keys)
 
 
-def _note_live(start, ps, pm, recs, *, scope=None):
+def _has_nested_worktree_between(cwd: str, real_path: str, ceilings: set[str]) -> bool:
+    """Whether `cwd` sits inside a non-agent git worktree strictly beneath `real_path` (0 subprocesses in common case)."""
+    clean = (cwd or "").removesuffix(" (deleted)")
+    if not clean:
+        return False
+    prefix = real_path if real_path == os.sep else real_path + os.sep
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        probe = _nearest_existing_dir(clean)
+        if probe:
+            cand = git(probe, "rev-parse", "--show-toplevel") if os.environ.get("GIT_WORK_TREE") else ""
+            if not cand:
+                _, cand = ade_common.git_roots(probe)
+            if cand and not agent_worktree(cand):
+                real_cand = os.path.realpath(cand)
+                if real_cand != real_path and real_cand.startswith(prefix):
+                    return True
+    probe = _nearest_existing_dir(clean, ceilings)
+    cur = os.path.realpath(probe) if probe else ""
+    while cur and cur != real_path and cur.startswith(prefix):
+        if _is_git_worktree_root(cur) and not agent_worktree(cur):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur or parent in ceilings:
+            break
+        cur = parent
+    return False
+
+
+def _revive_entry_live(
+    session: str,
+    entry: Any,
+    by_session: dict[str, list[dict[str, Any]]],
+    pm: _WorktreePaths,
+    ceilings: set[str],
+) -> bool:
+    """Whether an out-of-scope revive entry still has a matching live agent pane in the fleet snapshot."""
+    if not isinstance(session, str) or not last_agent.SESSION_RE.fullmatch(session) or not isinstance(entry, dict):
+        return False
+    path, kind = entry.get("path"), entry.get("harness")
+    if not isinstance(path, str) or not path or not isinstance(kind, str) or kind not in last_agent.CMDS:
+        return False
+    sess_panes = by_session.get(session)
+    if not sess_panes:
+        return False
+    allowed_cmds = last_agent.CMDS[kind]
+    entry_pm = _path_map([path])
+    real_path = os.path.realpath(path)
+    for p in sess_panes:
+        cmd = last_agent.cmd(p)
+        if cmd not in allowed_cmds:
+            continue
+        detected = agent_type(p.get("title", ""), p.get("cmd", ""))
+        if detected and detected != kind and cmd in last_agent.CMDS.get(detected, ()):
+            continue
+        cwd = p.get("cwd", "")
+        if not _owner_of(cwd, entry_pm):
+            continue
+        owner = _owner_of(cwd, pm)
+        if owner is not None and _owner_of(owner, entry_pm) and os.path.realpath(owner) != real_path:
+            continue
+        if _has_nested_worktree_between(cwd, real_path, ceilings):
+            continue
+        return True
+    return False
+
+
+def _merge_scoped_revive(
+    agents: dict[str, Any],
+    previous: dict[str, Any],
+    scope_keys: set[str],
+    pm: _WorktreePaths,
+    all_panes: list[dict[str, Any]] | None,
+    revive_before: dict[str, Any] | object | None,
+) -> dict[str, Any]:
+    """Merge freshly scanned scoped agents with still-live (or concurrently added/replaced) out-of-scope entries."""
+    by_session: dict[str, list[dict[str, Any]]] | None = None
+    if all_panes is not None:
+        by_session = {}
+        for p in all_panes:
+            sess = p.get("session")
+            if isinstance(sess, str) and sess:
+                by_session.setdefault(sess, []).append(p)
+    ceilings = _git_ceilings() if by_session is not None else set()
+    concurrent: set[str] = set()
+    merged: dict[str, Any] = {}
+    for s, a in previous.items():
+        if _in_revive_scope(a, scope_keys):
+            continue
+        if isinstance(revive_before, dict) and revive_before.get(s) != a:
+            concurrent.add(s)
+            merged[s] = a
+        elif by_session is None or revive_before is _REVIVE_UNAVAILABLE or _revive_entry_live(s, a, by_session, pm, ceilings):
+            merged[s] = a
+    merged.update({s: a for s, a in agents.items() if s not in concurrent})
+    return merged
+
+
+def _note_live(start, ps, pm, recs, *, scope=None, all_panes=None, revive_before=None):
     """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
     listed the old server's panes and finished after the new one started), or once this server is gone.
-    When `scope` is set, update only entries under `scope` while preserving all other fleet entries."""
+    When `scope` is set, update entries under `scope` and retain only out-of-scope entries still live in `all_panes`."""
     if start is None:
         return
     agents = _live(ps, pm, recs)
@@ -2203,8 +2345,7 @@ def _note_live(start, ps, pm, recs, *, scope=None):
         previous = previous if isinstance(previous, dict) else {}
         _merge_previous_live(agents, previous)
         if scope_keys is not None:
-            merged = {s: a for s, a in previous.items() if not _in_revive_scope(a, scope_keys)}
-            merged.update(agents)
+            merged = _merge_scoped_revive(agents, previous, scope_keys, pm, all_panes, revive_before)
         else:
             merged = agents
         new = {"server": start, "agents": merged}
