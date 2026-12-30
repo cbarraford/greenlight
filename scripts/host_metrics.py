@@ -515,6 +515,9 @@ def collect(
 
 
 def main() -> int:
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return 0
     diag.install("host_metrics")
     fresh = "--fresh" in sys.argv[1:]
     print(json.dumps(collect(force=fresh)))

@@ -112,6 +112,15 @@ def valid_timeout(minutes):
         return False
 
 
+def valid_provider(value):
+    """Unset, or a known coding-agent harness name (or alias, see harness.py)."""
+    if value is True or isinstance(value, list | dict):
+        return False
+    if not value:
+        return value in (None, False, "")
+    return _text(value) and harness.canonical(value) in harness.H
+
+
 def _unset_or_text(v, errors="strict"):
     """Text, or null or false for unset. An empty list or object is damage, not "unset"."""
     return v in (None, False) or _text(v, errors)
@@ -127,7 +136,8 @@ def faults(a):
         ("prompt", orch or bool(a.get("prompt")) and _text(a["prompt"])),
         ("cwd", _unset_or_text(a.get("cwd"), "surrogateescape")),  # a folder's name may not be UTF-8
         ("precheck", _unset_or_text(a.get("precheck"))),
-        *((k, orch or _unset_or_text(a.get(k))) for k in ("provider", "model", "effort")),
+        ("provider", orch or valid_provider(a.get("provider"))),
+        *((k, orch or _unset_or_text(a.get(k))) for k in ("model", "effort")),
         ("timeout", valid_timeout(a.get("timeout")))) if not ok]
 
 
@@ -585,8 +595,8 @@ def execute(name):
                     with contextlib.suppress(Exception), diag.span("attention", op="check"):
                         import attention  # noqa: PLC0415
                         attention.check()
-            elif rec["status"] == "ok" and fail_key in pinged():
-                resolve(fail_key, f"automation {name} succeeded")
+            elif rec["status"] == "ok":
+                _resolve_fail_ping(name, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
 
@@ -1005,6 +1015,47 @@ def _one_editor(fn):
     return run
 
 
+def _resolve_fail_ping(name: str, why: str) -> None:
+    fail_key = f"@auto-fail:{name}"
+    if fail_key in pinged():
+        resolve(fail_key, why)
+
+
+def _cmd_add_edit(cmd: str, name: str, args: list[str], autos: dict, opt) -> None:
+    try:
+        valid_name(name)
+    except ValueError as e:
+        sys.exit(str(e))
+    if (cmd == "add") == (name in autos):
+        sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
+    had = autos.get(name)
+    on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
+    a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
+    if "--enabled" in args or "--disabled" in args:
+        a["enabled"] = "--enabled" in args
+    if "--orchestrator" in args:
+        a["kind"] = "orchestrator"
+    elif "--agentic" in args:
+        a.pop("kind", None)
+    if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
+        sys.exit("--schedule and --prompt (or --orchestrator) are required")
+    if not valid_cron(a["schedule"]):
+        sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
+    if not valid_timeout(opt("timeout")):
+        sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
+    if not valid_provider(opt("provider")):
+        sys.exit(f"{name}: invalid provider {opt('provider')!r}: use one of {', '.join(harness.H)}")
+    autos[name] = a
+    save(autos)
+    if not a["enabled"]:
+        _resolve_fail_ping(name, f"automation {name} disabled")
+    print(json.dumps({name: a}, indent=2))
+    if bad := faults(a):
+        print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
+    elif cmd == "edit" and not runnable(had) and not a["enabled"]:
+        print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
+
+
 @_one_editor
 def main():
     args = sys.argv[1:]
@@ -1030,41 +1081,17 @@ def main():
             print(f"{n:24} {'on ' if diag.automation_on(a) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
                   f" {'running' if alive(n) else ''}\n    {'orchestrate.py tick' if orch else a['prompt'][:100]}")
     elif cmd in ("add", "edit"):
-        try:
-            valid_name(name)
-        except ValueError as e:
-            sys.exit(str(e))
-        if (cmd == "add") == (name in autos):
-            sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        had = autos.get(name)
-        on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
-        a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
-        if "--enabled" in args or "--disabled" in args:
-            a["enabled"] = "--enabled" in args
-        if "--orchestrator" in args:
-            a["kind"] = "orchestrator"
-        elif "--agentic" in args:
-            a.pop("kind", None)
-        if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
-            sys.exit("--schedule and --prompt (or --orchestrator) are required")
-        if not valid_cron(a["schedule"]):
-            sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
-        if not valid_timeout(opt("timeout")):
-            sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
-        autos[name] = a
-        save(autos)
-        print(json.dumps({name: a}, indent=2))
-        if bad := faults(a):
-            print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
-        elif cmd == "edit" and not runnable(had) and not a["enabled"]:
-            print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
+        assert name is not None
+        _cmd_add_edit(cmd, name, args, autos, opt)
     elif cmd == "show":
         a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
         # the app reads this: an odd "enabled" says what the tick makes of it
         print(json.dumps(a | {"enabled": diag.automation_on(a)} if isinstance(a, dict) and "enabled" in a else a))
     elif cmd == "rm":
+        assert name is not None
         autos.pop(name) if name in autos else sys.exit(f"{name}: no such automation")
         save(autos)
+        _resolve_fail_ping(name, f"automation {name} removed")
         print(f"removed {name}")
     elif cmd == "run":
         if name not in autos:
