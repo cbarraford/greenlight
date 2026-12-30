@@ -1075,6 +1075,191 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
+_HEX_OID_RE = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_ASCII_WS = b" \t\r\n\v\f"
+_REF_META_BYTES = frozenset(b" ~^:?*[\\")
+_PER_WORKTREE_PREFIXES = (b"refs/bisect/", b"refs/worktree/", b"refs/rewritten/")
+_REF_FALLBACK = object()
+_PackedCache = list[tuple[tuple[int, int, int] | None, dict[bytes, bytes]]]
+
+
+def _ref_bytes(ref: str | bytes) -> bytes:
+    return ref if isinstance(ref, bytes) else os.fsencode(ref)
+
+
+def _read_packed_refs(common_dir: Path) -> tuple[tuple[int, int, int] | None, dict[bytes, bytes]] | None:
+    pf = common_dir / "packed-refs"
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(pf, flags)
+    except FileNotFoundError:
+        return None, {}
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fh:
+            data = fh.read()
+    except OSError:
+        return None
+    packed: dict[bytes, bytes] = {}
+    for line in data.split(b"\n"):
+        if line and line[0] not in (35, 94):  # '#' or '^'
+            oid, sep, name = line.partition(b" ")
+            if sep and name:
+                packed[name] = oid
+    return (st.st_mtime_ns, st.st_size, st.st_ino), packed
+
+
+def _is_safe_ref_name(cur: bytes, *, allow_top: bool = False) -> bool:
+    if cur == b"HEAD":
+        return True
+    if not cur or (not allow_top and not cur.startswith(b"refs/")) or cur.startswith(b"/"):
+        return False
+    if any(b < 0x20 or b == 0x7F or b in _REF_META_BYTES for b in cur) or b"@{" in cur or b".." in cur:
+        return False
+    return all(part and part not in (b".", b"..") for part in cur.split(b"/"))
+
+
+def _read_loose_ref(git_dir: Path, common_dir: Path, cur: bytes, *, allow_top: bool = False) -> bytes | None | object:
+    if not _is_safe_ref_name(cur, allow_top=allow_top):
+        return _REF_FALLBACK
+    per_wt = cur == b"HEAD" or cur.startswith(_PER_WORKTREE_PREFIXES)
+    base_b = os.fsencode(git_dir if per_wt else common_dir)
+    target_b = os.path.join(base_b, cur)
+    try:
+        real_base = os.path.realpath(base_b)
+        real_target = os.path.realpath(target_b)
+        if os.path.commonpath([real_base, real_target]) != real_base:
+            return _REF_FALLBACK
+    except (OSError, ValueError):
+        return _REF_FALLBACK
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target_b, flags)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except OSError:
+        return _REF_FALLBACK
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return _REF_FALLBACK
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    except OSError:
+        return _REF_FALLBACK
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fh:
+            raw = fh.read(4097)
+    except OSError:
+        return _REF_FALLBACK
+    if len(raw) > 4096:
+        return _REF_FALLBACK
+    return raw.strip(_ASCII_WS)
+
+
+def _lookup_packed_ref(common_dir: Path, cur: str | bytes, cache: _PackedCache) -> str | None | object:
+    cur_b = _ref_bytes(cur)
+    pf = common_dir / "packed-refs"
+    try:
+        st = pf.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return _REF_FALLBACK
+        stamp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        cache[:] = [(None, {})]
+        return None
+    except OSError:
+        return _REF_FALLBACK
+    if not cache or cache[0][0] != stamp:
+        loaded = _read_packed_refs(common_dir)
+        if loaded is None:
+            return _REF_FALLBACK
+        cache[:] = [loaded]
+    raw = cache[0][1].get(cur_b)
+    if raw is None:
+        return None
+    return raw.decode("ascii") if _HEX_OID_RE.fullmatch(raw) else _REF_FALLBACK
+
+
+def _resolve_git_ref(
+    git_dir: Path, common_dir: Path, ref: str | bytes, packed_cache: _PackedCache, *, allow_top: bool = False
+) -> str | None | object:
+    cur = _ref_bytes(ref)
+    top = allow_top
+    for _ in range(8):
+        val = _read_loose_ref(git_dir, common_dir, cur, allow_top=top)
+        if val is _REF_FALLBACK:
+            return _REF_FALLBACK
+        if val is None:
+            return _lookup_packed_ref(common_dir, cur, packed_cache)
+        if not isinstance(val, bytes) or not val:
+            return None
+        if val.startswith(b"ref:"):
+            cur = val[4:].strip(_ASCII_WS)
+            top = False
+            continue
+        return val.decode("ascii") if _HEX_OID_RE.fullmatch(val) else _REF_FALLBACK
+    return _REF_FALLBACK
+
+
+def _resolve_dwim_ref(git_dir: Path, common_dir: Path, ref: str, packed_cache: _PackedCache) -> str | None | object:
+    """Resolve a short refname following gitrevisions(7) 6-step precedence order."""
+    ref_b = _ref_bytes(ref)
+    for cur, allow_top in (
+        (ref_b, True),
+        (b"refs/" + ref_b, False),
+        (b"refs/tags/" + ref_b, False),
+        (b"refs/heads/" + ref_b, False),
+        (b"refs/remotes/" + ref_b, False),
+        (b"refs/remotes/" + ref_b + b"/HEAD", False),
+    ):
+        oid = _resolve_git_ref(git_dir, common_dir, cur, packed_cache, allow_top=allow_top)
+        if oid is _REF_FALLBACK or isinstance(oid, str):
+            return oid
+    return None
+
+
+def _branch_base_fast(path: str, candidates: tuple[str, ...], git_fn: Any) -> tuple[str, str] | None:
+    import ade_common  # noqa: PLC0415
+
+    dirs = ade_common.git_dirs(path)
+    if dirs is None or (dirs[1] / "reftable").exists():
+        return None
+    git_dir, common_dir = dirs
+    packed_cache: _PackedCache = []
+    head_oid = _resolve_git_ref(git_dir, common_dir, b"HEAD", packed_cache)
+    if head_oid is _REF_FALLBACK or not isinstance(head_oid, str):
+        return None
+    for ref in candidates:
+        oid = _resolve_dwim_ref(git_dir, common_dir, ref, packed_cache)
+        if oid is _REF_FALLBACK:
+            return None
+        if not isinstance(oid, str):
+            continue
+        if oid == head_oid:
+            return head_oid, ref
+        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+            return base, ref
+    return "", ""
+
+
 def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
     remote's default branch. ("", "") when there's no such ref here."""
@@ -1082,7 +1267,10 @@ def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
 
     mr = _scanned_row_for(path=path).get("mr") or {}
     target = ade_common.target_refs(path, mr["target_branch"]) if mr.get("target_branch") else []
-    for ref in (*target, *ade_common.default_branch_refs(path), "origin/develop"):
+    candidates = (*target, *ade_common.default_branch_refs(path), "origin/develop")
+    if (fast := _branch_base_fast(path, candidates, git_fn)) is not None:
+        return fast
+    for ref in candidates:
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""
@@ -1107,7 +1295,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
 
     cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
     main_fn = resolve("main_of", main_of, source=source)
-    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=6) as pool:
+    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=7) as pool:
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
@@ -1161,7 +1349,6 @@ def tree_session(path: str, *, source: DashDataSource | None = None) -> dict[str
 
 
 def outside_agent(path: str) -> str | None:
-    import cleanup  # noqa: PLC0415
     import external  # noqa: PLC0415
 
     p = external.real(path).rstrip("/")
@@ -1176,6 +1363,8 @@ def outside_agent(path: str) -> str | None:
         return "an agent (the process check failed, so it can't be ruled out)"
     if not near:
         return None
+    import cleanup  # noqa: PLC0415
+
     try:
         ab = importlib.import_module("ade_basement")
         if ab.worktrees is getattr(ab, "_WORKTREES_FN", None):
@@ -1451,7 +1640,7 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
 def main_of(path: str) -> str | None:
     import ade_common  # noqa: PLC0415
 
-    return ade_common.git_info(path)["repoId"] or None
+    return ade_common.git_roots(path)[1] or None
 
 
 def hook(cmd: str, path: str) -> str | None:
@@ -1893,8 +2082,18 @@ def ports(path: str) -> list[tuple[int, str]]:
     if not roots:
         return []
     pids = under(external.ps_pairs(), roots)
-    lsof_out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], capture_output=True, text=True, timeout=10).stdout
-    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps})
+    ordered = sorted(pids)
+    found: set[tuple[int, str]] = set()
+    for i in range(0, len(ordered), 256):
+        pid_arg = ",".join(str(p) for p in ordered[i : i + 256])
+        lsof_out = subprocess.run(
+            ["lsof", "-b", "-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn", "-p", pid_arg],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        found.update((p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps)
+    return sorted(found)
 
 
 def _call_frame(fn: Any, default_fn: Any, *args: Any, active_frame: Any, explicit_frame: bool) -> Any:
