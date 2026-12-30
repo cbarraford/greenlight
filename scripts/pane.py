@@ -205,16 +205,25 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
         return []
 
 
+NON_POSIX_SHELLS = frozenset({"", "fish", "csh", "tcsh", "nu", "xonsh"})
+
+
+def _command_runner(shell: str | None = None) -> str:
+    """Shell prefix for running a POSIX-quoted command string (matches ade_basement._spawn)."""
+    raw = os.environ.get("SHELL") if shell is None else shell
+    return "/bin/sh -lc" if Path(raw or "").name.lower() in NON_POSIX_SHELLS else '"$sh_bin" -lic'
+
+
 def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
     # set -m: a plain zsh or bash execs its last command, so nobody gives the terminal back and the shell after it dies
     # DISABLE_AUTO_UPDATE: as ade_basement._spawn
-    inner_sh = (
+    runner = _command_runner()
+    return (
         f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; '
-        f'DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
+        f'DISABLE_AUTO_UPDATE=true {runner} {shlex.quote(joined)}; rc=$?; '
         f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
         f'exec "$sh_bin" -l'
     )
-    return "/bin/sh -c " + shlex.quote(inner_sh)
 
 
 def _spawn_session(
@@ -240,20 +249,21 @@ def _spawn_session(
             wait_dir = Path(tempfile.mkdtemp(prefix=f"gl-wait-{session}-"))
             os.chmod(wait_dir, 0o700)
             done_file = wait_dir / "rc"
-            shell_cmd = _wrap_rc_cmd(joined, wait_dir / "rc.tmp", done_file)
+            inner_sh = _wrap_rc_cmd(joined, wait_dir / "rc.tmp", done_file)
         elif rc_file is not None:
             rc_target = Path(rc_file)
             rc_target.parent.mkdir(parents=True, exist_ok=True)
-            shell_cmd = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
+            inner_sh = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
         else:
-            shell_cmd = '/bin/sh -c ' + shlex.quote(f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
+            runner = _command_runner()
+            inner_sh = f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true {runner} {shlex.quote(joined)}; exec "$sh_bin" -l'
     else:
-        shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
-    shell_cmd = f"cd {shlex.quote(work_str)} || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
+        inner_sh = 'exec "${SHELL:-/bin/sh}" -l'
+    shell_cmd = f"cd {shlex.quote(work_str)} || cd; {inner_sh}"  # -c alone: term_bridge._in_dir
     tmux_args = [
         "new-session", "-d", "-s", session, "-c", work_str.replace("#", "##"),  # a format: ade_basement._spawn
         "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={ade_basement.TMUX_SOCKET}",
-        shell_cmd,
+        "/bin/sh", "-c", shell_cmd,  # separate words: tmux execs /bin/sh instead of $SHELL -c (term_bridge._pane_argv)
     ]
     tmux_args.extend(_attach_recorder_args(session, work_str))
     try:
