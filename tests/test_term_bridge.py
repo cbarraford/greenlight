@@ -185,30 +185,34 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
             self.terminated = True
             self.rc = -15
 
-    # Rename succeeds: session is claimed and retired proc is reaped without spawning kill-session.
+    # Pre-assigned warm_session == session: single rename-session (no respawn) and retired proc reaped cleanly.
     pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-test", {})
     name = "gl-warm-123-deadbeef"
     proc = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed"
     pool.warm_proc = proc  # type: ignore[assignment]
     quick_calls: list[list[str]] = []
     monkeypatch.setattr(pool, "has_session", lambda session: session == name)
     monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 0)[1])
 
+    # Mismatched pre-assigned session leaves standby untouched and returns False.
+    assert pool.claim(str(tmp_path), "mc-other") is False
+    assert pool.warm_name == name and pool.warm_session == "mc-claimed" and quick_calls == []
+
     assert pool.claim(str(tmp_path), "mc-claimed") is True
     assert pool._retired == [(proc, "")] and proc in pool._retired_at
-    assert quick_calls[0] == ["rename-session", "-t", f"={name}", "mc-claimed"]
-    assert len(quick_calls) == 2 and quick_calls[1][:5] == ["set-environment", "-t", "=mc-claimed", "GREENLIGHT_SESSION", "mc-claimed"]
-    assert "GREENLIGHT_SESSION=mc-claimed" in quick_calls[1] and "GREENLIGHT_TMUX_SOCKET=gl-test" in quick_calls[1]
+    assert quick_calls == [["rename-session", "-t", f"={name}", "mc-claimed"]]
     proc.rc = 0
     pool.tick()
-    assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 2
+    assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 1
 
-    # Hung claimed-and-retired proc past WARM_DEADLINE is SIGKILLed and reaped by tick() without kill-session.
+    # Legacy warm_session == "": single atomic command configures/respawns private `={name}` before renaming.
     proc_hung = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = ""
     pool.warm_proc = proc_hung  # type: ignore[assignment]
     pool.warm_at = time.monotonic() - term_bridge.WARM_DEADLINE - 1.0
     quick_calls.clear()
@@ -216,13 +220,16 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     assert pool._retired == [(proc_hung, "")]
     pool.tick()
     assert proc_hung.killed and pool._retired == [] and not pool._retired_at
-    assert len(quick_calls) == 2 and quick_calls[0] == ["rename-session", "-t", f"={name}", "mc-claimed-hung"]
-    assert "GREENLIGHT_SESSION=mc-claimed-hung" in quick_calls[1]
+    assert len(quick_calls) == 1
+    assert quick_calls[0][:5] == ["set-environment", "-t", f"={name}", "GREENLIGHT_SESSION", "mc-claimed-hung"]
+    assert "GREENLIGHT_SESSION=mc-claimed-hung" in quick_calls[0] and "GREENLIGHT_TMUX_SOCKET=gl-test" in quick_calls[0]
+    assert quick_calls[0][-4:] == ["rename-session", "-t", f"={name}", "mc-claimed-hung"]
 
     # If the client finishes before rename completes, claim() does not append a dead proc to _retired.
     proc_done = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed-fast"
     pool.warm_proc = proc_done  # type: ignore[assignment]
     pool.warm_at = time.monotonic()
 
@@ -245,10 +252,11 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     pool.cleanup()
     assert proc_clean.terminated and pool._retired == [] and not pool._retired_at and quick_calls == []
 
-    # Rename fails: retired proc is SIGKILLed, retired with empty name, session killed once, and tick() reaps cleanly.
+    # Claim fails (pre-assigned or legacy): retired proc is SIGKILLed, only private `={name}` is killed, never `={session}`.
     proc2 = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed"
     pool.warm_proc = proc2  # type: ignore[assignment]
     pool.warm_at = time.monotonic()
     quick_calls.clear()
@@ -263,19 +271,19 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     pool.tick()
     assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 2
 
-    # Rename succeeds but applying claimed env/respawn fails: renamed session is killed and proc is SIGKILLed.
+    # Legacy claim failure: only private `={name}` is cleaned up, never `={session}`.
     proc3 = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = ""
     pool.warm_proc = proc3  # type: ignore[assignment]
     pool.warm_at = time.monotonic()
     quick_calls.clear()
-    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 0 if args[0] == "rename-session" else 1)[1])
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 1)[1])
     assert pool.claim(str(tmp_path), "mc-env-fail") is False
     assert proc3.killed and pool._retired == [(proc3, "")]
-    assert quick_calls[0] == ["rename-session", "-t", f"={name}", "mc-env-fail"]
-    assert quick_calls[1][0] == "set-environment"
-    assert quick_calls[2] == ["kill-session", "-t", "=mc-env-fail"]
+    assert len(quick_calls) == 2 and quick_calls[0][0] == "set-environment"
+    assert quick_calls[1] == ["kill-session", "-t", f"={name}"]
     pool.tick()
     assert pool._retired == [] and not pool._retired_at
 
@@ -350,6 +358,7 @@ def test_term_bridge_multiplex_standby_claim_run_and_cleanup(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         env=env,
     )
     try:
@@ -762,6 +771,7 @@ def test_term_bridge_kill_op_live_reattach_and_sigterm(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         env=env,
     )
     try:
@@ -1499,6 +1509,7 @@ def test_term_bridge_sets_session_and_socket_env_on_cold_warm_and_run_panes(tmp_
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            bufsize=0,
             env=bridge_env,
         )
         ready = _read_event(proc)
@@ -1517,14 +1528,14 @@ def test_term_bridge_sets_session_and_socket_env_on_cold_warm_and_run_panes(tmp_
         assert cold_env.get("GREENLIGHT_TMUX_SOCKET") == sock
         assert "GREENLIGHT_SESSION" not in _tmux_show_env(sock)
 
-        # 2. Wait for standby replenishment, then warm-claim it
+        # 2. Wait for standby replenishment (legacy unnamed warm), then warm-claim it
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline:
             if any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)):
                 break
             time.sleep(0.05)
         assert any(s.startswith("gl-warm-") for s in _tmux_sessions(sock))
-        assert _open_and_wait(proc, {"id": "0:2", "session": "mc-warm2", "cwd": str(ws)}) is True
+        assert _open_and_wait(proc, {"id": "0:2", "session": "mc-warm2", "cwd": str(ws), "next_session": "mc-pre3"}) is True
         time.sleep(0.15)
         _send_cmd(proc, {"op": "in", "id": "0:2", "d": base64.b64encode(probe).decode()})
         warm_want = f"S=<mc-warm2> T=<{sock}>".encode()
@@ -1532,6 +1543,35 @@ def test_term_bridge_sets_session_and_socket_env_on_cold_warm_and_run_panes(tmp_
         warm_env = _tmux_show_env(sock, "mc-warm2")
         assert warm_env.get("GREENLIGHT_SESSION") == "mc-warm2"
         assert warm_env.get("GREENLIGHT_TMUX_SOCKET") == sock
+
+        # 2b. Pre-assigned standby (next_session="mc-pre3") claims with ZERO respawn (same login shell PID)
+        deadline = time.monotonic() + 4.0
+        warm_name = ""
+        while time.monotonic() < deadline:
+            warms = [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]
+            if warms:
+                warm_name = warms[0]
+                break
+            time.sleep(0.05)
+        assert warm_name
+        pre_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", f"={warm_name}:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert pre_pid.isdigit()
+        assert _open_and_wait(proc, {"id": "0:2b", "session": "mc-pre3", "cwd": str(ws), "next_session": "mc-pre4"}) is True
+        post_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-pre3:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert post_pid == pre_pid, "pre-assigned warm claim must preserve the pre-warmed shell PID without respawning"
+        time.sleep(0.15)
+        _send_cmd(proc, {"op": "in", "id": "0:2b", "d": base64.b64encode(probe).decode()})
+        pre_want = f"S=<mc-pre3> T=<{sock}>".encode()
+        assert pre_want in _read_until(proc, "0:2b", pre_want)
+        pre_env = _tmux_show_env(sock, "mc-pre3")
+        assert pre_env.get("GREENLIGHT_SESSION") == "mc-pre3"
+        assert pre_env.get("GREENLIGHT_TMUX_SOCKET") == sock
 
         # 3. Cold open with `run` command
         run_out = ws / "run_env.txt"
@@ -1569,6 +1609,7 @@ def test_term_bridge_no_tmux_fallback_sets_session_and_socket_env(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         env=env,
     )
     try:
@@ -1599,3 +1640,69 @@ def test_term_bridge_no_tmux_fallback_sets_session_and_socket_env(tmp_path):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_standby_claim_collision_preserves_live_session_and_cold_bridge_never_leaks_global(tmp_path):
+    """Real tmux: claiming into an existing live session name never respawns or kills that session,
+    and a cold tmux server started by term_bridge.py never leaks outer GREENLIGHT_SESSION into -g."""
+    sock = f"gl-tb-collide-{os.getpid()}"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    gl_home = tmp_path / "gl-home"
+    gl_home.mkdir()
+    tmux_bin = shutil.which("tmux")
+    assert tmux_bin
+    env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_TMUX_SOCKET", "GREENLIGHT_SESSION", "TMUX")}
+    env.update(GREENLIGHT_HOME=str(gl_home), GREENLIGHT_TMUX_SOCKET=sock, GREENLIGHT_SESSION="mc-outer",
+               SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        # 1. Cold server started directly by term_bridge.py must never leak GREENLIGHT_SESSION into -g.
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts/term_bridge.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            env=env,
+        )
+        ready = _read_event(proc)
+        assert ready and ready["e"] == "ready" and ready["tmux"] is True
+        assert _open_and_wait(proc, {"id": "0:1", "session": "mc-cold-only", "cwd": str(ws)}) is False
+        assert "GREENLIGHT_SESSION" not in _tmux_show_env(sock)
+
+        # 2. Existing live session survives colliding StandbyPool.claim() untouched (both legacy and pre-assigned).
+        subprocess.run(
+            [tmux_bin, "-L", sock, "new-session", "-d", "-s", "mc-live", "-e", "SENTINEL=keep", "/bin/sh", "-c", "sleep 30"],
+            check=True, timeout=5,
+        )
+        live_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-live:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert live_pid.isdigit()
+        pool = term_bridge.StandbyPool(tmux_bin, sock, term_bridge.build_env(env))
+        for target_session in ("", "mc-live"):
+            pool.warm(str(ws), target_session=target_session)
+            assert pool.warm_proc is not None and pool.warm_name
+            pool.warm_proc.wait(timeout=5)
+            warm_name = pool.warm_name
+            assert pool.claim(str(ws), "mc-live") is False
+            assert warm_name not in _tmux_sessions(sock)
+            assert "mc-live" in _tmux_sessions(sock)
+            after_pid = subprocess.run(
+                [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-live:", "#{pane_pid}"],
+                capture_output=True, text=True, check=True, timeout=5,
+            ).stdout.strip()
+            assert after_pid == live_pid
+            assert _tmux_show_env(sock, "mc-live").get("SENTINEL") == "keep"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)

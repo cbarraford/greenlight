@@ -1385,12 +1385,26 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         pool.registerReadyBridgeForTesting(host: "devbox", primaryHost: "devbox") { sentMsgs.append($0) }
         let primedOnReady = sentMsgs.count == 1 && sentMsgs[0]["op"] as? String == "warm"
         let hooks = TermBridgePool.PaneHooks(onOpened: { _ in }, onOutput: { _, _ in }, onExit: { _ in })
-        let opened = pool.open(id: "0:1", host: "devbox", session: "mc-test01", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "mc-prev", hooks: hooks)
+        let opened = pool.open(id: "0:1", host: "devbox", session: "mc-test01", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "mc-prev", nextSession: "mc-next02", hooks: hooks)
         let replenishedAfterOpen = opened && sentMsgs.count == 3
             && sentMsgs[1]["op"] as? String == "open"
+            && sentMsgs[1]["next_session"] as? String == "mc-next02"
             && sentMsgs[2]["op"] as? String == "warm"
             && sentMsgs[2]["cwd"] as? String == "/w/repo"
             && sentMsgs[2]["from"] as? String == "mc-prev"
+            && sentMsgs[2]["next_session"] as? String == "mc-next02"
+        let decodedOpenNext: Bool = {
+            if case .open(_, let s, _, _, _, _, _, _, let nxt) = TerminalCommand.decode(["cmd": "open", "id": 1, "session": "mc-test01", "ws": "/w/repo", "nextSession": "mc-next02"]) {
+                return s == "mc-test01" && nxt == "mc-next02"
+            }
+            return false
+        }()
+        let decodedFocusNext: Bool = {
+            if case .focusWs(let w, let s, let nxt) = TerminalCommand.decode(["cmd": "focusWs", "ws": "/w/repo", "session": "mc-test01", "nextSession": "mc-next02"]) {
+                return w == "/w/repo" && s == "mc-test01" && nxt == "mc-next02"
+            }
+            return false
+        }()
         let pauseOn = pool.pause(id: "0:1", true)
         let pauseOff = pool.pause(id: "0:1", false)
         let pauseMissing = !pool.pause(id: "0:99", true)
@@ -1401,7 +1415,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let pauseClosed = !pool.pause(id: "0:1", true)
         check("perf: TermBridgePool primes warm shell on ready for local/primary, replenishes after open(), and routes pause()",
               readyLocal?["op"] == "warm" && readyPrimary?["op"] == "warm" && readyOther == nil
-                && primedOnReady && replenishedAfterOpen && pauseSentOk && pauseClosed)
+                && primedOnReady && replenishedAfterOpen && decodedOpenNext && decodedFocusNext && pauseSentOk && pauseClosed)
 
         // 14i. Diag screen-off hang suppression & 200-entry in-memory js_error ring buffer
         let hangFilterOk =

@@ -42,9 +42,10 @@ def test_plist_runs_tmux_in_the_foreground_with_the_callers_path_and_no_keepaliv
     p = ts.plist("/opt/homebrew/bin/tmux", "greenlight", {"PATH": "/x/bin:/usr/bin", "HOME": "/h", "SECRET_TOKEN": "s",
                                                            "GREENLIGHT_HOME": "/custom/gl"})
     assert p["ProgramArguments"] == ["/opt/homebrew/bin/tmux", "-L", "greenlight", "-f", "/dev/null", "-D"]
-    assert p["EnvironmentVariables"] == {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_HOME": "/custom/gl"}  # only allowlisted keys
+    assert p["EnvironmentVariables"] == {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_HOME": "/custom/gl",
+                                         "GREENLIGHT_TMUX_SOCKET": "greenlight"}  # allowlisted keys + socket bound unconditionally
     assert "KeepAlive" not in p  # `-D` against a live server exits 1: KeepAlive would respawn it forever
-    p2 = ts.plist("/opt/homebrew/bin/tmux", "greenlight", {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_TMUX_SOCKET": "greenlight"})
+    p2 = ts.plist("/opt/homebrew/bin/tmux", "greenlight", {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_TMUX_SOCKET": "other-sock"})
     assert p2["EnvironmentVariables"] == {"PATH": "/x/bin:/usr/bin", "GREENLIGHT_TMUX_SOCKET": "greenlight"}
 
 
@@ -303,7 +304,8 @@ def test_a_server_a_launch_starts_gets_the_raised_open_file_limit(tmp_path):
 
 
 LEAK = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_CHILD_SESSION": "1", "CODEX_THREAD_ID": "t",
-        "AI_AGENT": "claude-code", "GREENLIGHT_REQUEST": "nobody is watching; don't ask", "GREENLIGHT_RUN": "r1", "GIT_EDITOR": "true"}
+        "AI_AGENT": "claude-code", "GREENLIGHT_REQUEST": "nobody is watching; don't ask", "GREENLIGHT_RUN": "r1",
+        "GREENLIGHT_SESSION": "mc-outer", "GIT_EDITOR": "true"}
 USERS = {"CLAUDE_CONFIG_DIR": "/srv/claude", "CLAUDE_CODE_USE_BEDROCK": "1", "CODEX_HOME": "/srv/codex", "GREENLIGHT_HOME": "/srv/gl"}
 
 
