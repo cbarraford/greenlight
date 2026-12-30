@@ -1915,10 +1915,8 @@ def _file_sid(f, kind):
     return None
 
 
-def _updating_sid(pids, kids=None):
+def _updating_sid(pids, kids):
     """Codex can stop for an update before opening its rollout. Only trust resume argv at that gate."""
-    if kids is None:
-        kids = _kids()
     pattern = r"^(?:\S*/)?codex(?: --no-daemon)? resume (\S+)(?: |$)"
     ids = {m[1] for children in kids.values() for pid, _, args in children
            if pid in pids and (m := re.match(pattern, args))}
@@ -2009,13 +2007,11 @@ def _live(ps, pm, recs):
             out[s]["sid"] = sids[s]
     if roots:
         kids = _identify_writers(out, roots)
-        for p in ps:
-            a = out.get(p.get("session"), {})
-            if p.get("updating") and a.get("harness") == "codex" and "sid" not in a and a.get("pids"):
-                try:
+        if kids is not None:
+            for p in ps:
+                a = out.get(p.get("session"), {})
+                if p.get("updating") and a.get("harness") == "codex" and "sid" not in a and a.get("pids"):
                     a["sid"] = _updating_sid(a["pids"], kids)
-                except (OSError, subprocess.SubprocessError):
-                    a["lookup_failed"] = True
     return out
 
 

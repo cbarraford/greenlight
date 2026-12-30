@@ -810,8 +810,8 @@ def test_restore_paused_at_codex_update_before_writer_opens(home, monkeypatch):
     [subprocess.TimeoutExpired(["ps"], 10), OSError("ps exited 1")],
     ids=["timeout", "oserror"],
 )
-def test_updating_codex_reuses_kids_snapshot_and_retains_sid_on_failure(home, monkeypatch, exc):
-    """_live reuses _identify_writers' ps snapshot for _updating_sid and retains prior sid on transient failures."""
+def test_updating_codex_reuses_kids_snapshot_and_degrades_on_ps_failure(home, monkeypatch, exc):
+    """_live reuses _identify_writers' ps snapshot for _updating_sid and degrades cleanly when ps_kids fails."""
     monkeypatch.setattr(ab, "_server_start", lambda: 10)
     monkeypatch.setattr(ab, "_KIDS", ab._KIDS_INIT)
     monkeypatch.setattr(ab.external, "TTL", 0)
@@ -833,19 +833,17 @@ def test_updating_codex_reuses_kids_snapshot_and_retains_sid_on_failure(home, mo
     assert after_writers_err["mc-one"]["sid"] == "original"
     assert ps_mock.call_count == 2
 
-    # If _updating_sid itself has to query _kids() and hits TimeoutExpired/OSError, prior retained sid is preserved
-    def fake_identify(agents, roots):
-        for s in roots:
-            agents[s]["pids"] = list(saved[s]["pids"])
-        return None
-
-    monkeypatch.setattr(ab, "_identify_writers", fake_identify)
-    monkeypatch.setattr(ab.external, "ps_kids", mock.Mock(side_effect=exc))
-    retained_after_ps = ab._note_live(10, [p], pm, {})
-    assert retained_after_ps["mc-one"]["sid"] == "original"
-    assert retained_after_ps["mc-one"].get("lookup_failed") is True
+    # Through the real _identify_writers path, a ps_kids failure degrades cleanly without a second ps call or sid=None
+    ps_fail = mock.Mock(side_effect=exc)
+    monkeypatch.setattr(ab.external, "ps_kids", ps_fail)
+    after_ps_err = ab._note_live(10, [p], pm, {})
+    assert ps_fail.call_count == 1
+    assert after_ps_err["mc-one"].get("lookup_failed") is True
+    assert "pids" not in after_ps_err["mc-one"]
+    assert "sid" not in after_ps_err["mc-one"]
     on_disk = json.loads(ab._revive_file().read_text())
-    assert on_disk["agents"]["mc-one"]["sid"] == "original"
+    assert on_disk["agents"]["mc-one"].get("lookup_failed") is True
+    assert "sid" not in on_disk["agents"]["mc-one"]
 
 
 @pytest.mark.parametrize("both", [True, False])
