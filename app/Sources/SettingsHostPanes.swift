@@ -451,7 +451,7 @@ extension SettingsView {
     /// Already-registered repos inside a parent folder keep their existing project; only newly added repos,
     /// unassigned repos, or a single explicitly targeted repo (matched by host-resolved path) are assigned.
     static func resolveAddRepo(response j: [String: Any], typedPath path: String, hasProject: (String) -> Bool) -> AddRepoPlan {
-        let validName: (String) -> Bool = { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
+        let validName: (String) -> Bool = { !$0.hasPrefix(".") && $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
         var seen = Set<String>()
         let strList: (String) -> [String] = { (j[$0] as? [String]) ?? [] }
         let added = strList("repos").map(repoFolderName).filter { validName($0) && seen.insert($0).inserted }
@@ -925,14 +925,23 @@ extension SettingsView {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.horizontal, DS.Space.s12).padding(.vertical, 10)
             VStack(alignment: .leading, spacing: DS.Space.s8) {
-                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
+                let promptStem = rs.repo.replacingOccurrences(of: "/", with: "__")
+                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(promptStem)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
                 if rs.reviewOwn { editor($rs.review, "\(kindName) prompt for \(rs.repo)", height: 240) }
                 else {
-                    ScrollView { Text(rs.reviewDefault).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    if !rs.reviewInheritedFrom.isEmpty {
+                        note("Currently using the inherited prompt from \(rs.reviewInheritedFrom). Switch to Your own to override only \(rs.repo).")
+                    }
+                    let shownPrompt = rs.reviewInheritedFrom.isEmpty ? rs.reviewDefault : rs.reviewInheritedText
+                    ScrollView { Text(shownPrompt).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                         .padding(DS.Space.s8).frame(height: 240).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface)).overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
                 }
             }.padding(DS.Space.s12).overlay(alignment: .top) { Rectangle().fill(line).frame(height: 1) }
-            row("Agent", "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model.") {
+            let inheritedEffortSuffix = rs.promptInheritedEffort.isEmpty ? "" : " (\(rs.promptInheritedEffort))"
+            let agentHint = rs.promptModel.isEmpty && !rs.promptInheritedAgentFrom.isEmpty
+                ? "Currently using \(rs.promptInheritedModel)\(inheritedEffortSuffix) inherited from \(rs.promptInheritedAgentFrom). Choose overrides only \(rs.repo)."
+                : "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model."
+            row("Agent", agentHint) {
                 Picker("Agent", selection: Binding(get: { !rs.promptModel.isEmpty }, set: { on in
                     if on { rs.promptModel = c.model.isEmpty ? models[0].1 : c.model; rs.promptEffort = c.effort } else { rs.promptModel = ""; rs.promptEffort = "" }
                 })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(!rs.promptLoaded)
