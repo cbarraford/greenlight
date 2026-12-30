@@ -4902,7 +4902,7 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
       : exact ? exact.filter(x => x.k === k).map(x => x.host).filter(Boolean)  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];
-    if (on) to.push({k, host: hosts[0]});
+    if (on) to.push({k, name: n, host: hosts[0]});
     ui.fsing[n] = on;
     const kept = (hosts.length || on || !exact) && ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold. An Undo that names no host holds them all until the app's word
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
@@ -10139,12 +10139,18 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   const seen = stripSeen(), up = document.body.classList.contains("stripon"), from = seen ? one.map(p => landFrom(p, o.at)) : [];
   if (seen) { free.forEach(p => LAND.away.add(hexKey(p))); LAND.at = hcPt }
   const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(one, from, up, free.map(hexKey)) : () => {};
-  note("Sent to the Runway", `${sent.length === 1 ? sent[0] : nWs(sent.length)}: Chief drives ${sent.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}`, false, {label: "Undo", go: () => {
-    stop(true); fullSend(one.map(p => p.name), false, one, sent.to);
-    if (o.offer) { for (const p of free) OFFER.no.delete(fsTwin(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
-    if (o.id) post({cmd: "sendBack", id: o.id});
-    if (free.length === 1) ringBack(free[0].name);
-  }});
+  const left = sent.to, live = () => one.filter(p => left.some(x => x.k === fsTwin(p)));
+  const say = () => { const ws = live(); return ws.length ? `${ws.length === 1 ? ws[0].name : nWs(ws.length)}: Chief drives ${ws.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}` : "" };
+  note("Sent to the Runway", say(), false, {label: "Undo",
+    line: () => { const s = say(); return s && `Sent to the Runway: ${s}` },
+    drop: (name, host) => { const i = left.findIndex(x => x.name === name && (!x.host || !host || x.host === host)); if (i >= 0) left.splice(i, 1); return left.length > 0 },
+    go: () => {
+      const ws = live(); if (!ws.length) return;
+      stop(true); fullSend(ws.map(p => p.name), false, ws, left);
+      if (o.offer) { for (const p of ws) OFFER.no.delete(fsTwin(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
+      if (o.id) post({cmd: "sendBack", id: o.id});
+      if (ws.length === 1) ringBack(ws[0].name);
+    }});
   return {sent: sent.length, asks: []};
 }
 function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
@@ -10304,13 +10310,20 @@ function sendReply(ps, o){  // sends, and what Chief says about it in the chat
 ui.toast = {done: null, t: 0};
 let noteSeq = 0;  // act: {label, go}, the toast's one button (Undo); each such toast is its own, however alike they read
 function note(title, detail, bad, act){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
-  const was = ui.toast.done?.error ? ui.toast.done : null;
+  const prev = ui.toast.done, was = prev?.error ? prev : null;
   if (bad) detail = detail.length > 600 ? "…" + detail.slice(-600) : detail;  // each error's end (stderr's cause), before any join
   if (!bad && was && !act) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
-  if (!bad && was) [title, detail] = [was.title, `${was.error}\n${title}: ${detail}`];  // but one you can undo joins it
-  if (bad && was) [title, detail] = [`${(was.n || 1) + 1} actions failed`, `${was.n ? "" : was.title + ": "}${was.error}\n${title}: ${detail}`];  // and a second joins it
-  if (bad) act = was?.act;
-  ui.toast.done = {title, detail, error: bad || was ? detail : null, n: bad && was ? (was.n || 1) + 1 : was?.n || 0, ...(act ? {act, id: ++noteSeq} : {})}; toastTimer(act ? 2 * NOTE_MS : NOTE_MS); render();
+  if (bad) act = prev?.act;
+  let errs = was ? was.errs ?? was.error : null, n = was?.n || 0;
+  const actLine = act ? (act.line ? act.line() : bad ? prev?.actLine || "" : `${title}: ${detail}`) : "";
+  if (bad) {
+    if (was) { errs = `${was.n ? "" : was.title + ": "}${errs}\n${title}: ${detail}`; title = `${(was.n || 1) + 1} actions failed`; n = (was.n || 1) + 1 }
+    else errs = detail;
+  } else if (was) {
+    title = was.title;
+  }
+  const error = errs ? (actLine ? `${errs}\n${actLine}` : errs) : null;
+  ui.toast.done = {title, detail: error || detail, error, errs, n, ...(act ? {act, actLine, id: ++noteSeq} : {})}; toastTimer(act ? 2 * NOTE_MS : NOTE_MS); render();
 }
 function toastEl(){
   const d = ui.toast.done; if (!d) return null;
@@ -11327,6 +11340,7 @@ window.mc = {
         if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
         else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
       }
+      if (r.op !== "off" && ui.toast.done?.act?.drop && !ui.toast.done.act.drop(r.name, r.host)) ui.toast.done.act = null;
       note("The Runway didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to

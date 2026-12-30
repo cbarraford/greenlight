@@ -4721,6 +4721,38 @@ test("landing strip: sent while an error shows, the toast keeps the error and st
   await page.evaluate(() => note("Couldn't park it", "offline", true)); assert.match(await page.locator(".toast").innerText(), /offline/, "a second error joins it");
   await page.click("#toast-act"); assert.deepEqual(await fsOps(page), ["on ws-a", "off ws-a"]);
 });
+test("landing strip: an error after a send keeps Undo for what went, and drops any that failed", async page => {
+  // unrelated error within 10s of a send: keeps the send line and its Undo
+  await upTo(page, 2, threeWs); await tell(page, "send ws-a");
+  await page.evaluate(() => note("Couldn't park it", "offline", true));
+  let t = await page.locator(".toast").innerText(); assert.match(t, /offline/); assert.match(t, /Sent to the Runway: ws-a/);
+  await page.click("#toast-act"); assert.deepEqual(await fsOps(page), ["on ws-a", "off ws-a"]);
+  // "send everything" with three workspaces and one host refuses one: Undo updates to 2 and never names the failed one
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null });
+  await upTo(page, 3, threeWs.map((p, i) => ({...p, _runHost: `h${i}`}))); await tell(page, "send everything");
+  await page.evaluate(() => mc.fullsend({ok: false, op: "on", name: "ws-b", host: "h1", error: "host refused"}));
+  t = await page.locator(".toast").innerText(); assert.match(t, /ws-b: host refused/); assert.match(t, /Sent to the Runway: 2 workspaces/); assert.doesNotMatch(t, /3 workspaces/);
+  await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).filter(m => m.op === "off").map(m => `${m.name}@${m.host}:${!!m.undo}`).sort(), ["ws-a@h0:true", "ws-c@h2:true"]);
+  // two of three fail: wording narrows to the lone survivor; all fail: Undo disappears
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null });
+  await upTo(page, 4, threeWs.map((p, i) => ({...p, _runHost: `h${i}`}))); await tell(page, "send everything");
+  await page.evaluate(() => {
+    mc.fullsend({ok: false, op: "on", name: "ws-b", host: "h1", error: "host refused"});
+    mc.fullsend({ok: false, op: "on", name: "ws-c", host: "h2", error: "offline"});
+  });
+  t = await page.locator(".toast").innerText(); assert.match(t, /2 actions failed/); assert.match(t, /Sent to the Runway: ws-a:/);
+  await page.evaluate(() => mc.fullsend({ok: false, op: "on", name: "ws-a", host: "h0", error: "denied"}));
+  t = await page.locator(".toast").innerText(); assert.match(t, /3 actions failed/); assert.doesNotMatch(t, /Sent to the Runway/); assert.equal(await page.locator("#toast-act").count(), 0);
+  // one workspace sent to two hosts and one host refuses it: Undo only names the host that went
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null });
+  const twin = h => ({...threeWs[0], _runHost: h, path: `/${h}/ws-a`});
+  await upTo(page, 5, [twin("hosta"), twin("hostc")]); await tell(page, "send everything");
+  await page.evaluate(() => mc.fullsend({ok: false, op: "on", name: "ws-a", host: "hostc", error: "offline"}));
+  assert.match(await page.locator(".toast").innerText(), /Sent to the Runway: ws-a:/);
+  await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).filter(m => m.op === "off").map(m => `${m.name}@${m.host}`), ["ws-a@hosta"]);
+});
 const pressA = async (page, n) => { await page.focus(`#main .cell[data-name='${n}']`); await page.keyboard.press("a"); await page.waitForSelector(".sheet .abox") };
 test("landing strip: a sheet opened with A is the send's as well: closed, it stays closed and the rest go", async page => {
   const q = ping("q1", ["ws-a"]);
