@@ -1,5 +1,6 @@
 """external.py: agents outside greenlight's tmux, by worktree, and what the scan, cleanup and native rows do with them (#195)."""
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -498,6 +499,46 @@ def test_unified_ps_snapshot_shared_between_external_and_kids(monkeypatch):
     finally:
         external.clear_ps_cache()
         monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [subprocess.TimeoutExpired, OSError],
+    ids=["timeout", "oserror"],
+)
+def test_snapshot_scope_bounds_failed_ps_and_retries_next_scope(monkeypatch, exc_cls):
+    """Within one snapshot_scope(), a failed ps read is cached and replayed with fresh error instances; the next scope retries."""
+    external.clear_ps_cache()
+    calls = 0
+
+    def fake_read(mac):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if exc_cls is subprocess.TimeoutExpired:
+                raise subprocess.TimeoutExpired(["ps"], 10)
+            raise OSError("ps exited 1")
+        return {"at": 1.0, "procs": {}, "kids": {1: [(2, "00:01", "sleep 1")]}, "pairs": [(2, 1)]}
+
+    monkeypatch.setattr(external, "_read_ps_snapshot", fake_read)
+    try:
+        with external.snapshot_scope():
+            with pytest.raises(exc_cls) as e1:
+                external.ps_kids()
+            with pytest.raises(exc_cls) as e2:
+                external.ps_pairs()
+            with external.snapshot_scope(), pytest.raises(exc_cls) as e3:  # nested scope shares the outer scope's failure
+                external.ps_snapshot()
+            assert calls == 1
+            assert e1.value is not e2.value and e2.value is not e3.value
+
+        # Next scope retries and succeeds
+        with external.snapshot_scope():
+            assert external.ps_kids() == {1: [(2, "00:01", "sleep 1")]}
+            assert external.ps_pairs() == [(2, 1)]
+            assert calls == 2
+    finally:
+        external.clear_ps_cache()
 
 
 def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):

@@ -823,3 +823,289 @@ def test_codex_agents_md_isnt_something_you_said(isolated_env: dict[str, Path]) 
     _write_codex_rollout(isolated_env["codex"], ws, _sid(1), said)
     assert mod.search("linter")["hits"] == []
     assert len(mod.search("login")["hits"]) == 1
+
+
+def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolated_env: dict[str, Path]) -> None:
+    """Warm Cmd+K search/recent (--sync-ttl) must skip heavy harness/session imports and spawn zero subprocesses."""
+    tmp, gl, claude = isolated_env["tmp"], isolated_env["gl"], isolated_env["claude"]
+    ws = tmp / "ws"
+    ws.mkdir(exist_ok=True)
+    (gl / "config.json").write_text(json.dumps({"harnesses": {"claude": {"bin": "/usr/local/bin/claude"}}}), encoding="utf-8")
+    _write_claude_session(claude, ws, _sid(1), [_say("warm-fast-path-token")])
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp),
+        "GREENLIGHT_HOME": str(gl),
+        "CLAUDE_CONFIG_DIR": str(claude),
+        "CODEX_HOME": str(isolated_env["codex"]),
+        "AGY_HOME": str(isolated_env["agy"]),
+        "OPENCODE_DATA_HOME": str(isolated_env["opencode"]),
+        "GEMINI_HOME": str(isolated_env["gemini"]),
+        "PI_CODING_AGENT_DIR": str(isolated_env["pi"]),
+    }
+    # Build & warm index so sync_ttl skips discovery/sync
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "index", "--days", "30", "--budget", "10"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+
+    # Controlled files-based .git fixture so the zero-subprocess check does not depend on checkout ref format
+    fake_repo = tmp / "fake_repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (fake_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (fake_repo / ".git" / "refs" / "heads" / "main").write_text("a" * 40 + "\n", encoding="utf-8")
+
+    probe = (
+        "import io, json, pathlib, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "if sys.argv[2]:\n"
+        "    sys.stdin = io.StringIO(sys.argv[2])\n"
+        "import diag, transcript_search\n"
+        "diag.HERE = pathlib.Path(sys.argv[4])\n"
+        "diag._ver = None\n"
+        "diag.install('transcript_search')\n"
+        "buf = io.StringIO()\n"
+        "orig = sys.stdout\n"
+        "sys.stdout = buf\n"
+        "try:\n"
+        "    transcript_search.main(json.loads(sys.argv[3]))\n"
+        "finally:\n"
+        "    sys.stdout = orig\n"
+        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight', 'argparse', 'dataclasses', 'shutil', 'secrets', 'hashlib', 'subprocess', 'typing', 'unicodedata']\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "print(json.dumps({'loaded': loaded, 'out': json.loads(buf.getvalue())}))\n"
+    )
+    for cmd_args, stdin_text in (
+        (["search", "--stdin", "--limit", "25", "--budget", "0.4", "--sync-ttl", "60"], "warm-fast-path-token\n"),
+        (["recent", "--sync-ttl", "60"], ""),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", probe, str(ROOT / "scripts"), stdin_text, json.dumps(cmd_args), str(fake_repo / "scripts")],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["loaded"] == [], f"{cmd_args[0]} imported heavy/deferred modules: {res['loaded']}"
+        assert len(res["out"]["hits"]) == 1
+        assert res["out"]["hits"][0]["session_id"] == _sid(1)
+        assert res["out"]["hits"][0]["bin"] == "/usr/local/bin/claude"
+
+
+def test_thin_cli_entrypoint_and_non_ascii_query_and_trailing_slash_cwd(isolated_env: dict[str, Path]) -> None:
+    tmp = isolated_env["tmp"]
+    ws = tmp / "proj-cafe"
+    ws.mkdir()
+    _write_claude_session(
+        isolated_env["claude"],
+        ws,
+        _sid(77),
+        [{"type": "user", "cwd": f"{ws}/", "sessionId": _sid(77),
+          "timestamp": "2026-12-30T10:00:00Z", "message": {"content": "Fix café résumé search pipeline"}}],
+    )
+    env = {
+        **os.environ,
+        "HOME": str(tmp),
+        "GREENLIGHT_HOME": str(isolated_env["gl"]),
+        "CLAUDE_CONFIG_DIR": str(isolated_env["claude"]),
+        "CODEX_HOME": str(isolated_env["codex"]),
+        "AGY_HOME": str(isolated_env["agy"]),
+        "OPENCODE_DATA_HOME": str(isolated_env["opencode"]),
+        "GEMINI_HOME": str(isolated_env["gemini"]),
+        "PI_CODING_AGENT_DIR": str(isolated_env["pi"]),
+    }
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "index", "--days", "30", "--budget", "10"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "search", "--stdin", "--sync-ttl", "60"],
+        input="café\n", env=env, capture_output=True, text=True, check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert len(out["hits"]) == 1
+    hit = out["hits"][0]
+    assert hit["session_id"] == _sid(77)
+    assert hit["workspace"] == "proj-cafe"
+    assert hit["exists"] is True
+    assert "café" in hit["snippet"]
+
+    # ASCII query matching diacritic text exercises lazy unicodedata fallback in _fold_diacritics
+    proc2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "search", "--stdin", "--sync-ttl", "60"],
+        input="resume\n", env=env, capture_output=True, text=True, check=True,
+    )
+    out2 = json.loads(proc2.stdout)
+    assert len(out2["hits"]) == 1
+    assert "résumé" in out2["hits"][0]["snippet"]
+
+
+def test_format_hit_dot_cwd_and_per_query_isdir_cache(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = isolated_env["tmp"]
+    ts = isolated_env["mod"]
+    ws_live = tmp / "proj-live"
+    ws_live.mkdir()
+    ws_gone = tmp / "proj-gone"
+
+    for i, cwd_val in enumerate((f"{ws_live}/.", f"{ws_live}/.", str(ws_gone), str(ws_gone)), start=80):
+        _write_claude_session(
+            isolated_env["claude"],
+            ws_live,
+            _sid(i),
+            [{"type": "user", "cwd": cwd_val, "sessionId": _sid(i),
+              "timestamp": "2026-12-30T10:00:00Z", "message": {"content": f"shared-cache-token session {i}"}}],
+        )
+
+    ts.build_index(days=30)
+
+    calls: list[str] = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p: str | os.PathLike[str]) -> bool:
+        calls.append(os.fspath(p))
+        return real_isdir(p)
+
+    monkeypatch.setattr(ts.os.path, "isdir", counting_isdir)
+
+    ws_targets = {f"{ws_live}/.", str(ws_gone)}
+    res1 = ts.search("shared-cache-token", limit=10, sync=False)
+    assert len(res1["hits"]) == 4
+    # Two sessions share ws_live/. and two share ws_gone -> exactly 1 stat per distinct cwd
+    assert sorted(c for c in calls if c in ws_targets) == sorted(ws_targets)
+    by_cwd = {h["cwd"]: (h["workspace"], h["exists"]) for h in res1["hits"]}
+    assert by_cwd[f"{ws_live}/."] == ("proj-live", True)
+    assert by_cwd[str(ws_gone)] == ("proj-gone", False)
+
+    # Removing ws_live must be observed on the next query (cache is per-query, never stale across calls)
+    ws_live.rmdir()
+    calls.clear()
+    res2 = ts.recent_sessions(limit=10, sync=False)
+    assert len(res2["hits"]) == 4
+    assert sorted(c for c in calls if c in ws_targets) == sorted(ws_targets)
+    assert all(h["exists"] is False for h in res2["hits"])
+
+
+def test_local_regexes_match_canonical_definitions() -> None:
+    import agent_sessions
+    import harness
+    import transcript_search
+
+    assert transcript_search._SESSION_ID_RE.pattern == harness.SESSION_ID_RE.pattern
+    assert transcript_search._BIN_RE.pattern == agent_sessions.BIN_RE.pattern
+
+
+def test_harness_bins_respects_shared_config_tilde_and_rejects_bad_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import _gl.config_store as config_store
+    import transcript_search as ts
+
+    # Shared config override when greenlight/harness aren't overriding CONFIG
+    monkeypatch.delitem(sys.modules, "greenlight", raising=False)
+    monkeypatch.delitem(sys.modules, "harness", raising=False)
+    monkeypatch.setattr(
+        config_store,
+        "_SHARED_CONFIG",
+        {
+            "harnesses": {
+                "claude": {"bin": "/opt/bin/claude"},
+                "codex": {"bin": "/opt/../evil/codex"},
+                "agy": {"bin": "relative/agy"},
+                "gemini": {"bin": "/bin/sh;id"},
+            }
+        },
+    )
+    assert ts._harness_bins({"claude", "codex", "agy", "gemini"}) == {"claude": "/opt/bin/claude"}
+
+    # Fallback to config.json expands ~ in GREENLIGHT_HOME and tolerates unresolvable ~user
+    monkeypatch.setattr(config_store, "_SHARED_CONFIG", None)
+    fake_home = tmp_path / "home"
+    gl_dir = fake_home / ".gl-custom"
+    gl_dir.mkdir(parents=True)
+    (gl_dir / "config.json").write_text(json.dumps({"harnesses": {"codex": {"bin": "/usr/bin/codex"}}}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("GREENLIGHT_HOME", "~/.gl-custom")
+    assert ts._harness_bins({"codex"}) == {"codex": "/usr/bin/codex"}
+    assert ts._harness_bins(set()) == {}
+    monkeypatch.setenv("GREENLIGHT_HOME", "~nonexistent_greenlight_user_xyz/.gl")
+    assert ts._harness_bins({"codex"}) == {}
+
+
+def test_lazy_module_getattr_and_unknown_attr() -> None:
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import transcript_search as ts\n"
+        "before = [m for m in ('agent_sessions', 'subscriptions') if m in sys.modules]\n"
+        "a = ts.agent_sessions\n"
+        "s = ts.subscriptions\n"
+        "same = (a is sys.modules['agent_sessions']) and (s is sys.modules['subscriptions']) and (ts.agent_sessions is a)\n"
+        "try:\n"
+        "    _ = ts.nonexistent_lazy_attr_xyz\n"
+        "    err = ''\n"
+        "except AttributeError as e:\n"
+        "    err = str(e)\n"
+        "print(json.dumps({'before': before, 'same': same, 'err': err}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(ROOT / "scripts")],
+        capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["before"] == []
+    assert res["same"] is True
+    assert "nonexistent_lazy_attr_xyz" in res["err"]
+
+
+def test_fast_parse_args_matches_argparse_and_falls_back() -> None:
+    import transcript_search as ts
+
+    valid_cases = [
+        ["search", "--stdin", "--limit=12", "--days", "7", "--budget=0.4", "--sync-ttl=5", "--no-sync", "--", "-dash"],
+        ["search", "foo", "--", "-dash"],
+        ["search", "--limit", "5", "foo", "--no-sync"],
+        ["search", "--harness=-h", "--budget=-1e3"],
+        ["recent", "--limit=5", "--harness=claude", "--sync-ttl", "5"],
+        ["index", "--days", "14", "--budget", "12.5", "--harness", "codex"],
+        ["status"],
+    ]
+    for argv in valid_cases:
+        fast = ts._parse_args(argv)
+        ref = ts._parse_args_argparse(argv)
+        for attr, expected in vars(ref).items():
+            assert getattr(fast, attr) == expected, (argv, attr)
+
+    error_cases = [
+        ["--help"],
+        ["search", "--limit=notanint"],
+        ["search", "--stdin=1"],
+        ["search", "--limit"],
+        ["search", "--harness", "--no-sync"],
+        ["index", "--harness", "-h"],
+        ["search", "foo", "--limit", "5", "bar"],
+        ["search", "foo", "--limit", "5", "--", "-dash"],
+        ["search", "--budget", "-inf"],
+        ["recent", "--"],
+        ["status", "extra"],
+    ]
+    for argv in error_cases:
+        with pytest.raises(SystemExit) as fast_exc:
+            ts._parse_args(argv)
+        with pytest.raises(SystemExit) as ref_exc:
+            ts._parse_args_argparse(argv)
+        assert fast_exc.value.code == ref_exc.value.code, argv
+
+    # Python 3.12 rejects `-1e3` in argparse while 3.13+ accepts it; fast parser must match argparse either way
+    for argv in (["search", "--budget", "-1e3"], ["search", "--limit", "-5"]):
+        try:
+            ref = ts._parse_args_argparse(argv)
+        except SystemExit as ref_exc:
+            with pytest.raises(SystemExit) as fast_exc:
+                ts._parse_args(argv)
+            assert fast_exc.value.code == ref_exc.code, argv
+        else:
+            fast = ts._parse_args(argv)
+            for attr, expected in vars(ref).items():
+                assert getattr(fast, attr) == expected, (argv, attr)
+
+

@@ -8,15 +8,28 @@ an absolute path, config.json's "bins" ({"wt": "/path/to/wt"}) first.
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
-import shlex
-import shutil
 import sys
 import threading
 from pathlib import Path
+
+
+def _shutil():
+    m = globals().get("shutil")
+    if m is None:
+        import shutil as mod
+
+        globals()["shutil"] = mod
+        return mod
+    return m
+
+
+def __getattr__(name):
+    if name == "shutil":
+        return _shutil()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Where `npm i -g` (or mise, asdf, `pnpm add -g`) puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
 # is the same list.
@@ -52,6 +65,8 @@ DIRS = (
 
 def _versions(pattern):
     """The folders a `*` pattern matches: nvm's default version first when its alias names one, then the newest first."""
+    import glob
+
     try:
         default = Path("~/.nvm/alias/default").expanduser().read_text().strip().lstrip("v")
     except (OSError, ValueError, RuntimeError):
@@ -135,7 +150,7 @@ def find(name, env=None, override=None):
 
 
 def _lookup(name):
-    return shutil.which(name) or next((p for d in _dirs() if is_executable(p := os.path.join(d, name))), None)
+    return _shutil().which(name) or next((p for d in _dirs() if is_executable(p := os.path.join(d, name))), None)
 
 
 def _abs_executable(p):
@@ -158,7 +173,7 @@ def python():
         p = _lookup("python3")
         return p if _abs_executable(p) else None
     exe_real = os.path.realpath(exe)
-    candidates = (shutil.which("python3"), *(os.path.join(d, "python3") for d in _dirs()))
+    candidates = (_shutil().which("python3"), *(os.path.join(d, "python3") for d in _dirs()))
     for cand in candidates:
         if cand and _abs_executable(cand) and os.path.realpath(cand) == exe_real:
             return cand
@@ -170,6 +185,8 @@ def python_script_cmd(script: str, *args: str) -> str:
 
     Skips silently if `script` is gone; preserves the script's exit code via `exec`.
     """
+    import shlex
+
     py = str(python() or "")
     return shlex.join([
         "/bin/sh", "-c",

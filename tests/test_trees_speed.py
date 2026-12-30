@@ -176,14 +176,16 @@ def test_parse_sh_session_env_rejects_malformed_and_handles_multiline() -> None:
         'unset CLAUDE_CONFIG_DIR;\n'
         'NOTES="line 1\nGREENLIGHT_SUBSCRIPTION=evil\nunset CODEX_HOME;\n\\"; export FAKE;\n"; export NOTES;\n'
         'GREENLIGHT_SUBSCRIPTION="work"; export GREENLIGHT_SUBSCRIPTION;\n'
-        'QUOTED="a\\"b\\\\c\\`d"; export QUOTED;\n'
+        'QUOTED="a\\"b\\\\c\\`d\\$e"; export QUOTED;\n'
+        'CTRL="foo\\rbar"; export CTRL;\n'
     )
     env = ade_basement._parse_sh_session_env(raw)
     assert env["CLAUDE_CONFIG_DIR"] == ""
     assert env["GREENLIGHT_SUBSCRIPTION"] == "work"
     assert "CODEX_HOME" not in env
     assert "FAKE" not in env
-    assert env["QUOTED"] == 'a"b\\c`d'
+    assert env["QUOTED"] == 'a"b\\c`d$e'
+    assert env["CTRL"] == "foo\\rbar"
     assert "GREENLIGHT_SUBSCRIPTION=evil" in env["NOTES"]
 
     with pytest.raises(ValueError):
