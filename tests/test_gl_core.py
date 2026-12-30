@@ -893,3 +893,120 @@ def test_parse_quality():
     for bad in ("speed=part", "speed=good:x", "taste=full:x", "speed"):
         with pytest.raises(ValueError):
             verify_store.parse_quality([bad])
+
+
+def test_gh_merge_methods_respects_rulesets_and_linear_history(tmp_path: Path) -> None:
+    every = dict.fromkeys(("mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"), True)
+    # 1. Pure gh_merge_methods narrowing: single ruleset, intersecting rulesets, linear history, classic linear history
+    assert forge.gh_merge_methods(
+        every, rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
+    ) == ["squash"]
+    assert forge.gh_merge_methods(
+        every, rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    ) == ["rebase"]
+    assert forge.gh_merge_methods(
+        every,
+        rules=[
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}},
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
+        ],
+    ) == ["squash"]
+    assert forge.gh_merge_methods(
+        {**every, "viewerDefaultMergeMethod": "REBASE"},
+        rules=[{"type": "required_linear_history"}],
+    ) == ["rebase", "squash"]
+    assert forge.gh_merge_methods(every, linear_history=True) == ["squash", "rebase"]
+    assert forge.gh_merge_methods(
+        {"mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": True},
+        rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}}],
+    ) == ["merge"]
+    assert "requiresLinearHistory" in forge.GH_LIVE_FIELDS
+
+    # 2. End-to-end gh_pr() -> evaluator.check_merge() for ruleset allowed_merge_methods, required_linear_history, classic requiresLinearHistory
+    def run_pr(
+        project: str,
+        rules: list[Any],
+        *,
+        classic_linear: bool = False,
+        default_method: str = "MERGE",
+    ) -> tuple[dict[str, Any], list[str], int]:
+        calls = 0
+
+        def fake_branch_rules(_p: str, _b: str) -> list[Any]:
+            nonlocal calls
+            calls += 1
+            return rules
+
+        graphql_resp = {
+            "data": {
+                "viewer": {"login": "alice"},
+                "repository": {
+                    "defaultBranchRef": {"name": "main"},
+                    "viewerDefaultMergeMethod": default_method,
+                    "mergeCommitAllowed": True,
+                    "squashMergeAllowed": True,
+                    "rebaseMergeAllowed": True,
+                    "pullRequest": {
+                        "number": 42, "url": f"https://github.com/{project}/pull/42", "title": "PR 42", "body": "",
+                        "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
+                        "author": {"login": "alice", "avatarUrl": None},
+                        "headRefName": "feat", "headRefOid": "sha42", "isCrossRepository": False,
+                        "baseRefName": "main",
+                        "baseRef": {
+                            "target": {"oid": "base42"},
+                            "branchProtectionRule": {"requiredApprovingReviewCount": 0, "requiresLinearHistory": classic_linear},
+                        },
+                        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+                        "labels": {"nodes": []}, "milestone": None, "assignees": {"nodes": []},
+                        "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
+                        "myReviews": {"totalCount": 0, "nodes": []}, "reviewThreads": {"nodes": []},
+                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+                    },
+                },
+            }
+        }
+        state = tmp_path / "state"
+        gl_fake = SimpleNamespace(
+            STATE=state, CONFIG={}, PROJECT_HOST={}, repo_main=lambda _p: None, forge_host=lambda _p: "",
+            _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True), _me=lambda: "alice",
+            gh_branch_rules=fake_branch_rules, run=lambda *_a, **_kw: json.dumps(graphql_resp),
+        )
+        gl_fake.gh_required_approvals = lambda p, b: forge.gh_required_approvals(p, b, gl=gl_fake)
+        gl_fake.gh_branch_policy = lambda p, b: forge.gh_branch_policy(p, b, gl=gl_fake)
+        pr = forge.gh_pr(project, 42, gl=gl_fake)
+        eval_gl = _fake_eval_gl(
+            lifecycle_opts=lambda _p: {},
+            repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"),
+        )
+        owner, _, cmd = evaluator.check_merge(pr, {"project": project, "forge": "github", "goal": "Ship it"}, gl=eval_gl)
+        assert owner == "me"
+        return pr, cmd, calls
+
+    pr_sq, cmd_sq, calls_sq = run_pr("acme/squash-rule", [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}])
+    assert pr_sq["_merge_methods"] == ["squash"]
+    assert cmd_sq == ["gh", "pr", "merge", "42", "-R", "acme/squash-rule", "--squash"]
+    assert calls_sq == 1
+
+    pr_rb, cmd_rb, _ = run_pr(
+        "acme/intersect-rule",
+        [
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "rebase"]}},
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
+        ],
+    )
+    assert pr_rb["_merge_methods"] == ["rebase"]
+    assert cmd_rb == ["gh", "pr", "merge", "42", "-R", "acme/intersect-rule", "--rebase"]
+
+    pr_lin, cmd_lin, _ = run_pr("acme/linear-rule", [{"type": "required_linear_history"}])
+    assert pr_lin["_merge_methods"] == ["squash", "rebase"]
+    assert cmd_lin == ["gh", "pr", "merge", "42", "-R", "acme/linear-rule", "--squash"]
+
+    pr_cls, cmd_cls, _ = run_pr("acme/classic-linear", [], classic_linear=True, default_method="REBASE")
+    assert pr_cls["_merge_methods"] == ["rebase", "squash"]
+    assert cmd_cls == ["gh", "pr", "merge", "42", "-R", "acme/classic-linear", "--rebase"]
+
+    # Legacy approval_rules.json cache entry without linear/methods refreshes once instead of keeping stale merge methods
+    state = tmp_path / "state"
+    (state / "approval_rules.json").write_text(json.dumps({"acme/legacy@main": {"n": 1, "at": int(time.time())}}))
+    pr_leg, cmd_leg, calls_leg = run_pr("acme/legacy", [{"type": "pull_request", "parameters": {"required_approving_review_count": 1, "allowed_merge_methods": ["squash"]}}])
+    assert calls_leg == 1 and pr_leg["_merge_methods"] == ["squash"] and cmd_leg[-1] == "--squash"

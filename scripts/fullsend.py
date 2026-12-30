@@ -882,6 +882,7 @@ def conflict_target(row):
 
 def _github_integration_policy(project, target):
     """Read both classic protection and active rulesets at integration time."""
+    from gl_core.lifecycle import gh_rules_policy  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     owner, _, name = project.partition("/")
     query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
@@ -893,9 +894,18 @@ def _github_integration_policy(project, target):
         raise ValueError("Cannot confirm the default branch")
     classic = ref.get("branchProtectionRule", {})
     rules = greenlight.gh_branch_rules(project, target)
-    non_rebase = repo.get("mergeCommitAllowed") is not False or repo.get("squashMergeAllowed") is not False
-    allowed = (repo.get("viewerPermission") == "ADMIN" and non_rebase and (classic is None or classic.get("requiresLinearHistory") is False)
-               and rules is not None and all(isinstance(r, dict) and r.get("type") and r["type"] != "required_linear_history" for r in rules))
+    policy = gh_rules_policy(rules) if isinstance(rules, list) else None
+    repo_non_rebase = {m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed")) if repo.get(k) is not False}
+    rule_methods = policy["methods"] if policy else None
+    non_rebase = bool(repo_non_rebase if rule_methods is None else (repo_non_rebase & set(rule_methods)))
+    allowed = (
+        repo.get("viewerPermission") == "ADMIN"
+        and non_rebase
+        and (classic is None or classic.get("requiresLinearHistory") is False)
+        and policy is not None
+        and policy["valid"]
+        and not policy["linear"]
+    )
     return ref["name"], allowed
 
 

@@ -597,6 +597,40 @@ def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
     return how if how in allowed or how not in MERGE_METHODS else str(allowed[0])
 
 
+def _parse_pr_rule(params: Any) -> tuple[int, set[str] | None, bool]:
+    """Parse a GitHub `pull_request` ruleset's parameters -> `(approvals, allowed_methods_or_None, valid)`."""
+    if params is None:
+        return 0, None, True
+    if not isinstance(params, dict):
+        return 0, None, False
+    cnt = params.get("required_approving_review_count")
+    approvals = cnt if type(cnt) is int and cnt > 0 else 0
+    raw = params.get("allowed_merge_methods")
+    if raw is None:
+        return approvals, None, True
+    if not isinstance(raw, list) or not all(isinstance(m, str) for m in raw):
+        return approvals, None, False
+    return approvals, {m.strip().lower() for m in raw if m.strip().lower() in MERGE_METHODS}, True
+
+
+def gh_rules_policy(rules: list[Any]) -> dict[str, Any]:
+    """Summarize GitHub branch rulesets into approvals, linear-history, merge-method restriction, and validity."""
+    approvals, linear, valid = 0, False, True
+    restricted: set[str] | None = None
+    for r in rules:
+        if not isinstance(r, dict) or not r.get("type"):
+            valid = False
+        elif r["type"] == "required_linear_history":
+            linear = True
+        elif r["type"] == "pull_request":
+            n, got, ok = _parse_pr_rule(r.get("parameters"))
+            approvals, valid = max(approvals, n), valid and ok
+            if got is not None:
+                restricted = got if restricted is None else (restricted & got)
+    methods = None if restricted is None else [m for m in MERGE_METHODS if m in restricted]
+    return {"approvals": approvals, "linear": linear, "methods": methods, "valid": valid}
+
+
 def repo_auto_stack(opts: Any, *, config: dict[str, Any]) -> bool:
     if "auto_stack" in opts:
         return flag_on(opts, "auto_stack")

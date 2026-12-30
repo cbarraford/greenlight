@@ -6234,6 +6234,52 @@ def test_stack_root_and_rebase_only_repo_stay_on_managed_rebase(monkeypatch):
     assert fullsend._integration_method(base_row) == "rebase"
 
 
+def test_github_integration_policy_respects_ruleset_allowed_merge_methods(monkeypatch):
+    base_row = {"forge": "github", "project": "acme/repo", "mr": {"target_branch": "main", "source_branch": "feat", "sha": "abc", "fork": False}}
+    monkeypatch.setattr(greenlight, "repo_merge_method", lambda *a: "merge")
+    allow_all = {"data": {"repository": {"viewerPermission": "ADMIN", "mergeCommitAllowed": True, "squashMergeAllowed": True,
+                                         "defaultBranchRef": {"name": "main", "branchProtectionRule": {"requiresLinearHistory": False}}}}}
+    merge_only_repo = {"data": {"repository": {"viewerPermission": "ADMIN", "mergeCommitAllowed": True, "squashMergeAllowed": False,
+                                               "defaultBranchRef": {"name": "main", "branchProtectionRule": {"requiresLinearHistory": False}}}}}
+
+    def set_env(repo_resp, rules):
+        monkeypatch.setattr(greenlight, "gh", lambda *a: {"protected": False, "commit": {"sha": "abc"}} if "branches/" in a[-1] else repo_resp)
+        monkeypatch.setattr(greenlight, "gh_branch_rules", lambda *a: rules)
+
+    # Single ruleset restricting to rebase-only -> must rebase
+    set_env(allow_all, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Intersecting rulesets leaving only rebase -> must rebase
+    set_env(allow_all, [
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "rebase"]}},
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
+    ])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Repo disables squash while ruleset disables merge -> only rebase left -> must rebase
+    set_env(merge_only_repo, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Empty or malformed allowed_merge_methods fails closed to rebase
+    for bad_rules in (
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": []}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": "rebase"}}],
+        [{"type": "pull_request", "parameters": "bad"}],
+    ):
+        set_env(allow_all, bad_rules)
+        assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+        assert fullsend._integration_method(base_row) == "rebase"
+
+    # Ruleset allowing squash when repo allows squash -> non-rebase merge still permitted
+    set_env(allow_all, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", True)
+    assert fullsend._integration_method(base_row) == "merge"
+
+
 def test_undo_already_done_publication_revokes_push_approval(rewritten, gl_home, monkeypatch):
     import autonomy
     r, git, _ = rewritten

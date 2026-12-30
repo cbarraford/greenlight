@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .lifecycle import opt_val
+from .lifecycle import gh_rules_policy, opt_val
 
 MR_CACHE = "mr_cache.json"
 GITHUB_CACHE_TTL = 120
@@ -36,7 +36,7 @@ GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: S
 # the rest of one PR; gh_live() reads only this, for many PRs at once.
 GH_REPO_FIELDS = "defaultBranchRef { name } viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed"
 GH_LIVE_FIELDS = """state isDraft url updatedAt headRefOid baseRefName mergeable mergeStateStatus isInMergeQueue reviewDecision
-      baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } }
+      baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount requiresLinearHistory } }
       reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
       latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename
@@ -676,22 +676,40 @@ def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
     return None
 
 
-def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
-    """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
+def _valid_policy_hit(hit: Any) -> bool:
+    if not isinstance(hit, dict):
+        return False
+    n, linear, methods = hit.get("n"), hit.get("linear"), hit.get("methods")
+    return (
+        type(n) is int
+        and isinstance(linear, bool)
+        and (methods is None or (isinstance(methods, list) and all(isinstance(m, str) for m in methods)))
+    )
+
+
+def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
+    """Summary of GitHub branch rulesets on `branch` (`n`, `linear`, `methods`), cached in `approval_rules.json`."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
     hit = load_approval_rules(f).get(key) or {}
     age = time.time() - (hit.get("at") or 0)
-    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
-        return hit["n"]
+    if _valid_policy_hit(hit) and age < APPROVAL_RULES_TTL:
+        return hit
     if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
         return None
     rules = gl.gh_branch_rules(project, branch)
-    n = None if not isinstance(rules, list) else max(
-        [(r.get("parameters") or {}).get("required_approving_review_count") or 0
-         for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
-    )
-    save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
-    return n
+    if not isinstance(rules, list):
+        save_approval_rules(f, key, {"n": None, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
+        return None
+    pol = gh_rules_policy(rules)
+    entry = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": int(time.time())}
+    save_approval_rules(f, key, entry, state_dir_fn=gl._ensure_state_dir)
+    return entry
+
+
+def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
+    """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
+    pol = gh_branch_policy(project, branch, gl=gl)
+    return pol["n"] if isinstance(pol, dict) and type(pol.get("n")) is int else None
 
 
 def approvals_needed(mr: dict[str, Any]) -> bool:
@@ -735,10 +753,30 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
     return "checking", conflicts
 
 
-def gh_merge_methods(repo: dict[str, Any]) -> list[str]:
-    """The merge methods a GitHub repository allows, your default there first ([]: it didn't say)."""
+def gh_merge_methods(
+    repo: dict[str, Any],
+    *,
+    rules: list[Any] | None = None,
+    linear_history: bool = False,
+    allowed_methods: list[str] | None = None,
+) -> list[str]:
+    """The merge methods a GitHub repository and branch rules allow, your default there first ([]: it didn't say)."""
     default = str(repo.get("viewerDefaultMergeMethod") or "").lower()
-    allowed = [m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed")) if repo.get(k)]
+    allowed = [
+        m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed"))
+        if repo.get(k)
+    ]
+    rule_methods = allowed_methods
+    if isinstance(rules, list):
+        pol = gh_rules_policy(rules)
+        linear_history = linear_history or pol["linear"]
+        if pol["methods"] is not None:
+            rule_methods = pol["methods"] if rule_methods is None else [m for m in rule_methods if m in pol["methods"]]
+    if rule_methods is not None:
+        rule_set = {m.strip().lower() for m in rule_methods if isinstance(m, str)}
+        allowed = [m for m in allowed if m in rule_set]
+    if linear_history:
+        allowed = [m for m in allowed if m != "merge"]
     return sorted(allowed, key=lambda m: m != default)
 
 
@@ -765,18 +803,30 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
     ]
     statuses = {c.get("status") for c in contexts}
     decision, base = p["reviewDecision"], p.get("baseRef") or {}
+    protection = base.get("branchProtectionRule") or {}
+    is_open = p["state"] == "OPEN"
+    rule_policy = (
+        (gl.gh_branch_policy(project, p["baseRefName"]) if hasattr(gl, "gh_branch_policy") else gh_branch_policy(project, p["baseRefName"], gl=gl))
+        if is_open else None
+    )
+    linear = bool(protection.get("requiresLinearHistory")) or bool(isinstance(rule_policy, dict) and rule_policy.get("linear"))
     return {
         "has_conflicts": conflicts, "detailed_merge_status": status,
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
         "target_oid": (base.get("target") or {}).get("oid"), "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         "_approvals_required": max(
-            ((base.get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
-            (gl.gh_required_approvals(project, p["baseRefName"]) or 0) if p["state"] == "OPEN" else 0,
+            (protection.get("requiredApprovingReviewCount") or 0),
+            (gl.gh_required_approvals(project, p["baseRefName"]) or 0) if is_open else 0,
             int(decision == "REVIEW_REQUIRED"),
         ),
         "_approvals_left": int(decision == "REVIEW_REQUIRED"),
-        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"), "_merge_methods": gh_merge_methods(repo),
+        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
+        "_merge_methods": gh_merge_methods(
+            repo,
+            linear_history=linear,
+            allowed_methods=rule_policy.get("methods") if isinstance(rule_policy, dict) else None,
+        ),
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
         "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
     }

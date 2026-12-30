@@ -1307,6 +1307,10 @@ def gh_branch_rules(project, branch):
     return _forge.gh_branch_rules(project, branch, gl=_SELF)
 
 
+def gh_branch_policy(project, branch):
+    return _forge.gh_branch_policy(project, branch, gl=_SELF)
+
+
 def gh_required_approvals(project, branch):
     return _forge.gh_required_approvals(project, branch, gl=_SELF)
 
