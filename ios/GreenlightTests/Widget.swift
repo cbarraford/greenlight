@@ -119,6 +119,6 @@ import WidgetKit
         try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
         let locked = await Glance.ask(nil, file: file)
         #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
-        #expect(locked.detail?.hasPrefix("As of ") == true)
+        #expect(locked.detail?.hasPrefix("As of ") == true && locked.detail?.contains("waiting") == false)
     }
 }
