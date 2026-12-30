@@ -606,20 +606,25 @@ def test_vanished_pane_mid_read():
 
 
 @pytest.mark.parametrize(
-    ("shell", "non_posix"),
+    ("shell_name", "expect_posix"),
     [
-        ("/bin/tcsh", True),
-        ("/bin/csh", True),
-        ("/usr/bin/fish", True),
-        ("/usr/local/bin/nu", True),
-        ("/tmp/xonsh", True),
-        ("", True),
-        ("/bin/zsh", False),
-        ("/bin/bash", False),
+        ("tcsh", False),
+        ("csh", False),
+        ("fish", False),
+        ("nu", False),
+        ("xonsh", False),
+        ("pwsh", False),
+        ("elvish", False),
+        ("", False),
+        ("zsh", True),
+        ("bash", True),
+        ("dash", True),
+        ("ksh", True),
+        ("sh", True),
     ],
 )
-def test_spawn_session_argv_for_posix_and_non_posix_shells(tmp_path, monkeypatch, shell, non_posix):
-    """tmux execs /bin/sh directly (never $SHELL -c), and non-POSIX shells run commands via /bin/sh -lc."""
+def test_spawn_session_argv_and_runtime_shell_dispatch(tmp_path, monkeypatch, shell_name, expect_posix):
+    """tmux execs /bin/sh directly and dispatches on runtime $SHELL (independent of client $SHELL)."""
     work = tmp_path / "it's a folder"
     work.mkdir()
     calls: list[tuple[str, ...]] = []
@@ -630,12 +635,16 @@ def test_spawn_session_argv_for_posix_and_non_posix_shells(tmp_path, monkeypatch
 
     monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
     monkeypatch.setattr(pane, "_attach_recorder_args", lambda _s, _c: [])
-    if shell:
-        monkeypatch.setenv("SHELL", shell)
-    else:
-        monkeypatch.delenv("SHELL", raising=False)
+    # Client $SHELL intentionally disagrees with the pane's runtime $SHELL below.
+    monkeypatch.setenv("SHELL", "/bin/tcsh" if expect_posix else "/bin/bash")
 
-    for cmd, rc_file in ((["echo", "hi"], tmp_path / "out.rc"), (["echo", "hi"], None), ([], None)):
+    rc_out = tmp_path / "out.rc"
+    plain_marker = tmp_path / "plain.ran"
+    for cmd, rc_file in (
+        (["/bin/sh", "-c", "exit 7"], rc_out),
+        (["/bin/sh", "-c", f"echo ok > {shlex.quote(str(plain_marker))}"], None),
+        ([], None),
+    ):
         calls.clear()
         pane._spawn_session(str(work), cmd, rc_file=rc_file)
         new_sess = calls[0]
@@ -643,14 +652,50 @@ def test_spawn_session_argv_for_posix_and_non_posix_shells(tmp_path, monkeypatch
         script = new_sess[-1]
         if not cmd:
             assert 'exec "${SHELL:-/bin/sh}" -l' in script
-        elif non_posix:
-            assert "/bin/sh -lc " in script and "-lic" not in script, script
+            continue
+        env = {k: v for k, v in os.environ.items() if k != "SHELL"}
+        log = tmp_path / f"probe-{'rc' if rc_file else 'plain'}.log"
+        log.unlink(missing_ok=True)
+        if shell_name:
+            probe = tmp_path / shell_name
+            probe.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+                'if [ "$1" = "-lic" ]; then exit 9; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            env["SHELL"] = str(probe)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", script],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0, proc.stderr
+        if rc_file is not None:
+            got_rc = int(rc_out.read_text(encoding="utf-8").strip())
+            if expect_posix:
+                assert got_rc == 9, f"expected POSIX shell {shell_name} to receive -lic, got rc={got_rc}"
+                assert "-lic " in log.read_text(encoding="utf-8")
+            else:
+                assert got_rc == 7, f"expected non-POSIX shell {shell_name!r} to run via /bin/sh -lc, got rc={got_rc}"
+                if shell_name:
+                    assert "-lic" not in log.read_text(encoding="utf-8")
+        elif expect_posix:
+            assert "-lic " in log.read_text(encoding="utf-8")
+            assert not plain_marker.exists()
         else:
-            assert '"$sh_bin" -lic ' in script, script
+            assert plain_marker.exists()
+            if shell_name:
+                assert "-lic" not in log.read_text(encoding="utf-8")
 
 
 def test_pane_runs_commands_when_login_shell_is_non_posix(tmp_path, monkeypatch):
-    """pane new/split/run work when $SHELL rejects -c/-lic (tcsh, csh, fish, nu, xonsh), even in quoted dirs."""
+    """pane new/split/run work when tmux $SHELL rejects -c/-lic, including client/server $SHELL mismatch."""
     if not shutil.which("tmux"):
         pytest.skip("needs tmux")
     fake_shell = tmp_path / "tcsh"
@@ -664,7 +709,7 @@ def test_pane_runs_commands_when_login_shell_is_non_posix(tmp_path, monkeypatch)
     fake_shell.chmod(0o755)
     work = tmp_path / "it's a folder"
     work.mkdir()
-    sock = f"gl-pane-nonposix-{os.getpid()}"
+    sock = f"gl-pane-nonposix-{os.getpid()}-{pane.secrets.token_hex(4)}"
     monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
     monkeypatch.setattr(pane, "_attach_recorder_args", lambda _s, _c: [])
     monkeypatch.setenv("SHELL", str(fake_shell))
@@ -683,6 +728,13 @@ def test_pane_runs_commands_when_login_shell_is_non_posix(tmp_path, monkeypatch)
         assert res_wait["exit_code"] == 3 and not res_wait["timed_out"] and not res_wait["exited"], res_wait
         assert "ok-wait" in res_wait["output"] and "it's a folder" in res_wait["output"], res_wait
         assert "login shell in" in wait_for_screen(res_wait["pane_id"], "login shell in")
+
+        # Client SHELL disagrees with the running tmux server's non-POSIX SHELL (e.g. bash caller -> tcsh server).
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        res_mismatch = pane._spawn_session(str(work), ["/bin/sh", "-c", "echo ok-mismatch; exit 5"], wait=True, timeout=15)
+        assert res_mismatch["exit_code"] == 5 and not res_mismatch["timed_out"] and not res_mismatch["exited"], res_mismatch
+        assert "ok-mismatch" in res_mismatch["output"] and "Unknown option" not in res_mismatch["output"], res_mismatch
+        assert "login shell in" in wait_for_screen(res_mismatch["pane_id"], "login shell in")
 
         marker = work / "ran-plain"
         res_plain = pane._spawn_session(str(work), ["touch", str(marker)])

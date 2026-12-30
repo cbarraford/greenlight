@@ -205,22 +205,29 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
         return []
 
 
-NON_POSIX_SHELLS = frozenset({"", "fish", "csh", "tcsh", "nu", "xonsh"})
+_POSIX_SHELL_CASE = (
+    "[Ss][Hh]|[Bb][Aa][Ss][Hh]|[Zz][Ss][Hh]|[Dd][Aa][Ss][Hh]|"
+    "[Kk][Ss][Hh]|[Kk][Ss][Hh]93|[Mm][Kk][Ss][Hh]|[Aa][Ss][Hh]|[Yy][Aa][Ss][Hh]"
+)
 
 
-def _command_runner(shell: str | None = None) -> str:
-    """Shell prefix for running a POSIX-quoted command string (matches ade_basement._spawn)."""
-    raw = os.environ.get("SHELL") if shell is None else shell
-    return "/bin/sh -lc" if Path(raw or "").name.lower() in NON_POSIX_SHELLS else '"$sh_bin" -lic'
+def _run_cmd_sh(joined: str) -> str:
+    """In-shell command dispatch using the pane's runtime $SHELL (POSIX allowlist, else /bin/sh -lc)."""
+    q = shlex.quote(joined)
+    return (
+        'case "${SHELL##*/}" in '
+        f'{_POSIX_SHELL_CASE}) DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {q} ;; '
+        f'*) DISABLE_AUTO_UPDATE=true /bin/sh -lc {q} ;; '
+        "esac"
+    )
 
 
 def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
     # set -m: a plain zsh or bash execs its last command, so nobody gives the terminal back and the shell after it dies
     # DISABLE_AUTO_UPDATE: as ade_basement._spawn
-    runner = _command_runner()
     return (
         f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; '
-        f'DISABLE_AUTO_UPDATE=true {runner} {shlex.quote(joined)}; rc=$?; '
+        f'{_run_cmd_sh(joined)}; rc=$?; '
         f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
         f'exec "$sh_bin" -l'
     )
@@ -255,8 +262,7 @@ def _spawn_session(
             rc_target.parent.mkdir(parents=True, exist_ok=True)
             inner_sh = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
         else:
-            runner = _command_runner()
-            inner_sh = f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true {runner} {shlex.quote(joined)}; exec "$sh_bin" -l'
+            inner_sh = f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; {_run_cmd_sh(joined)}; exec "$sh_bin" -l'
     else:
         inner_sh = 'exec "${SHELL:-/bin/sh}" -l'
     shell_cmd = f"cd {shlex.quote(work_str)} || cd; {inner_sh}"  # -c alone: term_bridge._in_dir
