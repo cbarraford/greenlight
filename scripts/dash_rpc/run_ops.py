@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from dash_rpc.page_design import _clear_suggest_cache
-from dash_rpc.source import DashDataSource, _last_rows, _scanned_row_for, resolve
+from dash_rpc.source import DashDataSource, _scanned_row_for, resolve
 from orch.briefs import with_test_rig_safety
 from prompt_store import KINDS, PUSH_RULE, filled_prompt, launch_flags, moves, prompt_agent
 
@@ -137,6 +137,31 @@ def verify_sig(row: dict[str, Any], kind: str, step: str) -> str:
     return ws_state.attempt_sig(row)
 
 
+def _saved_fix_peers() -> list[dict[str, Any]] | None:
+    """Validated peer rows from ``last.json``, [] when no scan exists, or None when ``last.json`` is damaged."""
+    import greenlight  # noqa: PLC0415
+
+    p = greenlight.STATE / "last.json"
+    try:
+        snap = json.loads(p.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    rows = snap.get("rows") if isinstance(snap, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for r in rows:
+        if (
+            not isinstance(r, dict)
+            or not (isinstance(r.get("id"), str) and r["id"])
+            or not isinstance(r.get("mr"), dict | None)
+            or not isinstance(r.get("card"), str | None)
+        ):
+            return None
+    return rows
+
+
 def _check_saved_fix(row: dict[str, Any], w: dict[str, Any]) -> str:
     import fullsend  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
@@ -157,7 +182,10 @@ def _check_saved_fix(row: dict[str, Any], w: dict[str, Any]) -> str:
         return "Answer the pending decision before starting a Full send fix."
     if orchestrate.target_unconfirmed(row):
         return "Confirm the request's new target branch before starting a Full send fix."
-    if orchestrate.peer_left_push(row, _last_rows()):
+    peers = _saved_fix_peers()
+    if peers is None:
+        return "Could not confirm peer workspaces. Refresh before starting a fix."
+    if orchestrate.peer_left_push(row, peers):
         return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):

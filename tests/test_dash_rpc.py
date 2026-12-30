@@ -1107,7 +1107,17 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
     last_file = tmp_path / "last.json"
     last_file.write_text(json.dumps({
         "ts": 1700,
-        "rows": [123, None, {"id": 5, "name": None}, {"id": "w-partial", "name": None}, valid_row],
+        "rows": [
+            123,
+            None,
+            {"id": 5, "name": None},
+            {"id": 5, "name": "int-id"},
+            {"id": ["bad"], "name": "list-id"},
+            {"id": True, "name": "bool-id"},
+            {"id": "w-bad-card", "name": "bad-card", "card": ["bad"]},
+            {"id": "w-partial", "name": None},
+            valid_row,
+        ],
     }))
     src_mod.clear_caches()
 
@@ -1141,6 +1151,12 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
     assert snap_mod.window_scope_projects({"paths": ["/srv/w/good"], "repos": []}) is not None
     assert "error" in trees_mod.tree_ready("/srv/w/missing")
 
+    # Missing or non-numeric scan timestamps fall back to 0 in snapshot()
+    for ts_payload in ({}, {"ts": "bad"}, {"ts": True}):
+        last_file.write_text(json.dumps({**ts_payload, "rows": []}))
+        src_mod.clear_caches()
+        assert snap_mod.snapshot(source=empty_hooks)["scanned"] == 0
+
     # Bad top-level shapes: '[]' and '{"ts": 1700, "rows": null}'
     for bad_payload in ("[]", '{"ts": 1700, "rows": null}'):
         last_file.write_text(bad_payload)
@@ -1155,3 +1171,113 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
         with pytest.raises(SystemExit) as exc:
             dash._cli_board_or_forge(["board"])
         assert "no scan yet" in str(exc.value)
+
+
+def test_branch_base_prefers_non_origin_target_and_ignores_non_string_target(tmp_path, monkeypatch):
+    """MR target on a non-origin remote beats origin/main; non-string target_branch in last.json does not crash."""
+    import greenlight
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state_dir)
+    src_mod.clear_caches()
+
+    # Repo with origin/main and upstream/release (diverged from main); MR targets release.
+    origin_src = tmp_path / "origin-src"
+    _init_committed_repo(origin_src, "main")
+    upstream_src = tmp_path / "upstream-src"
+    subprocess.run(["git", "clone", "-q", str(origin_src), str(upstream_src)], check=True, capture_output=True)
+    _git_run(upstream_src, "checkout", "-q", "-b", "release")
+    (upstream_src / "rel.txt").write_text("release\n")
+    _git_run(upstream_src, "add", "rel.txt")
+    _git_run(upstream_src, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "rel")
+
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(origin_src), str(work)], check=True, capture_output=True)
+    _git_run(work, "remote", "add", "upstream", str(upstream_src))
+    _git_run(work, "fetch", "-q", "upstream")
+    _git_run(work, "checkout", "-q", "-b", "feat-rel", "upstream/release")
+    (work / "feat.txt").write_text("feat\n")
+    _git_run(work, "add", "feat.txt")
+    _git_run(work, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "feat")
+
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [{"id": "w-rel", "name": "work", "path": str(work), "mr": {"target_branch": "release"}}],
+    }))
+    d_rel = trees_mod.tree_diff(str(work), "branch")
+    assert "error" not in d_rel, d_rel
+    assert d_rel["base"] == "release"
+    assert d_rel["files"] == [["feat.txt", "1", "0"]]
+
+    # Local-only repo with non-string target_branch (list/int) in last.json falls back cleanly to local main.
+    local = tmp_path / "local-bad-target"
+    _init_committed_repo(local, "main")
+    _git_run(local, "checkout", "-q", "-b", "feat-bad-target")
+    (local / "local.txt").write_text("ok\n")
+    _git_run(local, "add", "local.txt")
+    _git_run(local, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "feat")
+    for bad_target in (["main"], 123):
+        (state_dir / "last.json").write_text(json.dumps({
+            "ts": 1700,
+            "rows": [{"id": "w-loc", "name": "local", "path": str(local), "mr": {"target_branch": bad_target}}],
+        }))
+        d_loc = trees_mod.tree_diff(str(local), "branch")
+        assert "error" not in d_loc, d_loc
+        assert d_loc["base"] == "main"
+        assert d_loc["files"] == [["local.txt", "1", "0"]]
+
+
+def test_saved_fix_and_merge_snapshot_tolerate_damaged_peer_rows(tmp_path, monkeypatch):
+    """Damaged peer rows fail closed in _check_saved_fix and never block _record_merged_snapshot persistence."""
+    import fullsend
+    import greenlight
+    import orchestrate
+    import ws_state
+    from dash_rpc import run_ops
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    monkeypatch.setattr(ws_state, "STATE", tmp_path)
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(fullsend, "relation", lambda _r: "clean")
+
+    row = {
+        "id": "w-1",
+        "name": "feat",
+        "path": str(tmp_path / "feat"),
+        "forge": "github",
+        "project": "acme/widgets",
+        "branch": "feat",
+        "comment": "ship",
+        "mr": {"iid": 7, "sha": "abc123", "role": "author", "state": "open", "ref": "#7"},
+        "next": {"step": "merge", "owner": "me", "action": "merge"},
+    }
+    live = {"branch": "feat", "comment": "ship"}
+    last_file = tmp_path / "last.json"
+
+    for bad_rows in ([{}], [{"id": "w-2", "mr": "broken"}], [123]):
+        last_file.write_text(json.dumps({"ts": 1700, "rows": bad_rows}))
+        err = run_ops._check_saved_fix(row, live)
+        assert "Refresh before starting a fix." in err, (bad_rows, err)
+
+    last_file.write_text(json.dumps({"ts": 1700, "rows": [row, {"id": "w-2", "mr": None}]}))
+    assert run_ops._check_saved_fix(row, live) == ""
+
+    # _record_merged_snapshot skips damaged peer MR values and persists merged row + scan_id marker.
+    last_file.write_text(json.dumps({
+        "ts": 1700,
+        "scan_id": "old-scan",
+        "rows": [row, {"id": "w-broken-mr", "forge": "github", "project": "acme/widgets", "mr": "broken"}, 99],
+        "row_patches": [{"row": {"id": "w-patch-bad", "mr": "broken"}}],
+    }))
+    trees_mod._record_merged_snapshot(
+        {**row, "mr": dict(row["mr"])},
+        ("w-1", "github", "acme/widgets", 7, "abc123"),
+    )
+    saved = json.loads(last_file.read_text())
+    assert saved["scan_id"] != "old-scan"
+    assert saved["rows"][0]["mr"]["state"] == "merged"
+    assert (tmp_path / "scan_id").read_text().startswith(saved["scan_id"] + " ")

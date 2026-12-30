@@ -284,7 +284,10 @@ def _read_board_rows(
             if quick and live is not None:
                 _remember_board_agents(live, at)
     if live is not None:
-        scanned_ids = {r.get("id") for r in rows if r.get("id")}
+        scanned_ids = {
+            r["id"] for r in rows
+            if isinstance(r.get("id"), str | int) and not isinstance(r.get("id"), bool) and r["id"]
+        }
         rows = live_rows(rows, live)
         for r in rows:
             _normalize_row(r)
@@ -301,7 +304,12 @@ def _read_board_rows(
                     and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
                 r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
     else:
-        rows = [_normalize_row(r) for r in rows if isinstance(r.get("id"), str) and r["id"] and isinstance(r.get("name"), str) and r["name"]]
+        rows = [
+            _normalize_row(r) for r in rows
+            if isinstance(r.get("id"), str) and r["id"]
+            and isinstance(r.get("name"), str) and r["name"]
+            and isinstance(r.get("card"), str | None)
+        ]
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
@@ -753,8 +761,7 @@ def snapshot(
     live = live_fn(frame=frame) if live is None else live
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
-    snap_rows = [r for r in snap.get("rows") or [] if isinstance(r, dict)]
-    fleet = frame.cards.keyed(live_rows(snap_rows, live, bases=frame.bases))
+    fleet = frame.cards.keyed(live_rows(snap.get("rows"), live, bases=frame.bases))
     frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
@@ -1150,8 +1157,7 @@ def _board_snapshot(
         ),
         key=lambda x: (not x["main"], x["project"], x["name"]),
     )
-    raw_ts = snap.get("ts")
-    scanned_ts = raw_ts if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) else 0
+    scanned_ts = _valid_scan_ts(snap.get("ts")) or 0
     hm = resolve("host_metrics_now", host_metrics_now, source=source)()
     ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or scanned_ts)
     cap = _max_concurrent_agents()

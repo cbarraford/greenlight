@@ -264,6 +264,8 @@ def live_rows(rows, live, *, bases=None):
             r["name"] = w.get("displayName") or ""
         if not isinstance(r.get("goal"), str):
             r["goal"] = (w.get("comment") or "").strip()
+        if not isinstance(r.get("card"), str | None):
+            r.pop("card", None)
     return rows
 
 

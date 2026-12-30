@@ -268,9 +268,12 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
         }
         snap["dashboard_merges"] = (snap.get("dashboard_merges") or []) + [patch]
         patched = [pt["row"] for pt in snap.get("row_patches") or [] if isinstance(pt, dict) and isinstance(pt.get("row"), dict)]
-        snap_rows = [row for row in (snap.get("rows") or []) if isinstance(row, dict)]
+        raw_rows = snap.get("rows")
+        snap_rows = [row for row in raw_rows if isinstance(row, dict)] if isinstance(raw_rows, list) else []
         for peer in snap_rows + patched:
-            pmr = peer.get("mr") or {}
+            pmr = peer.get("mr")
+            if not isinstance(pmr, dict):
+                continue
             if (peer.get("forge"), peer.get("project"), pmr.get("iid")) != mr_identity[1:4] or pmr.get("state") == "merged":
                 continue
             peer["mr"] = pmr | {"state": "merged"}
@@ -317,6 +320,10 @@ def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dic
     return None
 
 
+def _last_row_at(path: str) -> dict[str, Any]:
+    return {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}.get(path) or {}
+
+
 def tree_merge(
     path: str,
     automatic: bool = False,
@@ -330,8 +337,7 @@ def tree_merge(
 
     if phone_origin.here():
         return {"error": phone_origin.WHY}
-    rows = {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}
-    r = rows.get(path) or {}
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
@@ -361,7 +367,7 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
     """The card's Mark ready: greenlight's own ready cmd for this workspace's draft."""
     import greenlight  # noqa: PLC0415
 
-    r = {x["path"]: x for x in _last_rows() if isinstance(x.get("path"), str)}.get(path) or {}
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
     if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
@@ -376,7 +382,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
     if phone_origin.here():
         return {"error": phone_origin.WHY}
 
-    r = {x["path"]: x for x in _last_rows() if isinstance(x.get("path"), str)}.get(path) or {}
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
     base = {
@@ -743,35 +749,55 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _is_bare_repo(path: str) -> bool:
+_BARE_DIFF_ERROR = "this is a bare clone, with no files of its own: open one of its worktrees"
+
+
+def _is_bare_repo(path: str, git_fn: Any = None) -> bool:
     """True when ``path`` is a bare git repository (no working tree)."""
     try:
-        r = subprocess.run(
-            ["git", "-C", path, "rev-parse", "--is-bare-repository"],
-            capture_output=True, text=True, errors="replace", timeout=10,
+        r = (
+            git_fn("rev-parse", "--is-bare-repository")
+            if git_fn is not None
+            else subprocess.run(
+                ["git", "-C", path, "rev-parse", "--is-bare-repository"],
+                capture_output=True, text=True, errors="replace", timeout=10,
+            )
         )
         return r.returncode == 0 and r.stdout.strip() == "true"
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def _non_origin_remotes(path: str, git_fn: Any) -> list[str]:
+def _non_origin_remotes(path: str, git_fn: Any, *, exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
     import ade_common  # noqa: PLC0415
 
+    r = git_fn("remote")
+    if r.returncode != 0:
+        return []
+    remotes = [name for line in r.stdout.splitlines() if (name := line.strip()) and name != "origin" and name not in exclude]
+    if len(remotes) <= 1:
+        return remotes
+
+    def _ok_git(_p: str, *a: str) -> str:
+        res = git_fn(*a)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
     ordered: list[str] = []
-    base_rem = ade_common.base_remote(path, git_fn=lambda _p, *a: git_fn(*a).stdout.strip())[0]
-    if base_rem and base_rem != "origin":
+    base_rem = ade_common.base_remote(path, git_fn=_ok_git)[0]
+    if base_rem in remotes:
         ordered.append(base_rem)
-    for rem in git_fn("remote").stdout.splitlines():
-        name = rem.strip()
-        if name and name != "origin" and name not in ordered:
+    if "upstream" in remotes and "upstream" not in ordered:
+        ordered.append("upstream")
+    for name in remotes:
+        if name not in ordered:
             ordered.append(name)
     return ordered
 
 
 def _first_merge_base(git_fn: Any, refs: list[str] | tuple[str, ...]) -> tuple[str, str]:
     for ref in refs:
-        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+        r = git_fn("merge-base", "HEAD", ref)
+        if r.returncode == 0 and (base := r.stdout.strip()):
             return base, ref
     return "", ""
 
@@ -782,22 +808,36 @@ def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     another branch. ("", "") when there's no such ref here."""
     import ade_common  # noqa: PLC0415
 
-    mr = _scanned_row_for(path=path).get("mr") or {}
-    target_branch = mr.get("target_branch") if isinstance(mr, dict) else None
-    target = ade_common.target_refs(path, target_branch) if target_branch else []
-    base, ref = _first_merge_base(git_fn, (*target, *ade_common.default_branch_refs(path), "origin/develop"))
-    if base:
-        return base, ref
-    for rem in _non_origin_remotes(path, git_fn):
-        cands = ([f"{rem}/{target_branch}"] if target_branch else []) + [
-            f"{rem}/HEAD", f"{rem}/main", f"{rem}/master", f"{rem}/develop",
-        ]
-        base, ref = _first_merge_base(git_fn, cands)
+    mr = _scanned_row_for(path=path).get("mr")
+    raw_target = mr.get("target_branch") if isinstance(mr, dict) else None
+    target_branch = raw_target if isinstance(raw_target, str) and raw_target else None
+    tried = {"origin", ade_common.base_remote_name(path)}
+    other_remotes: list[str] | None = None
+
+    if target_branch:
+        base, ref = _first_merge_base(git_fn, ade_common.target_refs(path, target_branch))
         if base:
             return base, ref
-    cur = git_fn("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
-    local_refs = [f"refs/heads/{b}" for b in dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"]) if b != cur]
-    return _first_merge_base(git_fn, local_refs)
+        other_remotes = _non_origin_remotes(path, git_fn, exclude=tried)
+        base, ref = _first_merge_base(git_fn, [f"{rem}/{target_branch}" for rem in other_remotes])
+        if base:
+            return base, ref
+
+    base, ref = _first_merge_base(git_fn, (*ade_common.default_branch_refs(path), "origin/develop"))
+    if base:
+        return base, ref
+
+    if other_remotes is None:
+        other_remotes = _non_origin_remotes(path, git_fn, exclude=tried)
+    for rem in other_remotes:
+        base, ref = _first_merge_base(git_fn, (f"{rem}/HEAD", f"{rem}/main", f"{rem}/master", f"{rem}/develop"))
+        if base:
+            return base, ref
+
+    cur_res = git_fn("symbolic-ref", "--quiet", "--short", "HEAD")
+    cur = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+    local_cands = dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"])
+    return _first_merge_base(git_fn, [f"refs/heads/{b}" for b in local_cands if b != cur])
 
 
 def _tree_info_shortstat(path: str, git_fn: Any) -> str:
@@ -819,6 +859,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
 
     cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
     main_fn = resolve("main_of", main_of, source=source)
+    bare = False
     with external.snapshot_scope(), ThreadPoolExecutor(max_workers=6) as pool:
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
@@ -829,28 +870,17 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
         st = f_st.result()
         if st.returncode:
-            if git("rev-parse", "--is-bare-repository").stdout.strip() != "true":
+            if not _is_bare_repo(path, git):
                 return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
+            bare = True
             last, lp, out_ag, cmd = f_last.result(), f_ports.result(), f_out.result(), f_cmd.result()
-            return {
-                "bare": True,
-                "dirty": 0,
-                "unpushed": 0,
-                "commit": int(last) * 1000 if last.isdigit() else None,
-                "ports": [p for p, _ in lp],
-                "procs": {str(p): c for p, c in lp},
-                "untracked": 0,
-                "files": [],
-                "commits": [],
-                "teardown": cmd if isinstance(cmd, str) else "",
-                "outside": out_ag,
-                "added": 0,
-                "removed": 0,
-            }
-        last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
-    lines = st.stdout.splitlines()
+            ahead, sh = [], ""
+        else:
+            last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
+    lines = [] if bare else st.stdout.splitlines()
     n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
     return {
+        **({"bare": True} if bare else {}),
         "dirty": len(lines),
         "unpushed": len(ahead),
         "commit": int(last) * 1000 if last.isdigit() else None,
@@ -1458,8 +1488,8 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     if mode == "branch":
         base, ref = _branch_base(path, git)
         if not base:
-            if git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
-                return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
+            if _is_bare_repo(path, git):
+                return {"error": _BARE_DIFF_ERROR}
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
         if ref.startswith("refs/heads/"):
             label = ref.removeprefix("refs/heads/")
@@ -1468,8 +1498,8 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
-    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
-        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
+    if num.returncode and _is_bare_repo(path, git):
+        return {"error": _BARE_DIFF_ERROR}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
