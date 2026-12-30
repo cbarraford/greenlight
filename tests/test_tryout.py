@@ -2185,6 +2185,7 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     selected = [test for row in rows if row["flag"] == "--only" for test in row["tests"].split(",")]
     excluded = [row["tests"] for row in rows if row["flag"] == "--skip"]
     assert len(selected) == len(set(selected)) and len(excluded) == 1
+    assert tryout.GATE_CMDS["test-ios-push"][-1] in excluded[0].split(",")
     assert sorted(excluded[0].split(",")) == sorted([*selected, tryout.GATE_CMDS["test-ios-push"][-1]])
     answers = iter([set(), checks])
 
