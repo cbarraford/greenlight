@@ -1148,3 +1148,143 @@ def test_rm_guard_direct_import_and_tee_passthrough(tmp_path):
     assert rm_guard.detect_unsafe_rm(f"echo 'rm -rf $E/srv' | tee {out}; bash {out}")
     assert rm_guard.detect_unsafe_rm(f"cat {bad} | tee -a {out} | bash")
     assert rm_guard.detect_unsafe_rm(f"echo 'set -u; rm -rf \"${{E:?}}/srv\"' | tee {out} | bash") is None
+
+
+def test_hook_modules_stay_python39_compatible():
+    """Hook-path modules run under bare macOS `/usr/bin/python3` (3.9.6): forbid 3.10+ AST grammar (`feature_version=(3, 9)`) and runtime constructs."""
+    import ast
+    from pathlib import Path
+
+    def _runtime_ann_assigns(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, ast.AnnAssign):
+                yield stmt.annotation
+            elif not isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                for field in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, field, None)
+                    if isinstance(sub, list):
+                        yield from _runtime_ann_assigns(sub)
+                for handler in getattr(stmt, "handlers", ()):
+                    yield from _runtime_ann_assigns(handler.body)
+
+    scripts_dir = Path(agent_hook.__file__).resolve().parent
+    for name in ("agent_hook.py", "rm_guard.py", "hook_relay.py", "diag.py", "bins.py"):
+        src = (scripts_dir / name).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=name, feature_version=(3, 9))
+        has_future_ann = any(
+            isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+            for n in tree.body
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == "zip":
+                    assert not any(kw.arg == "strict" for kw in node.keywords), f"{name}:{node.lineno}: zip(strict=...) requires 3.10+"
+                if node.func.id in ("isinstance", "issubclass") and len(node.args) >= 2:
+                    assert not any(isinstance(s, ast.BinOp) and isinstance(s.op, ast.BitOr) for s in ast.walk(node.args[1])), (
+                        f"{name}:{node.lineno}: {node.func.id}(..., A | B) requires 3.10+"
+                    )
+            if not has_future_ann:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                    if node.args.vararg is not None:
+                        args.append(node.args.vararg)
+                    if node.args.kwarg is not None:
+                        args.append(node.args.kwarg)
+                    anns = [node.returns, *(a.annotation for a in args)]
+                elif isinstance(node, ast.Module | ast.ClassDef):
+                    anns = list(_runtime_ann_assigns(node.body))
+                else:
+                    anns = []
+                for ann in anns:
+                    if ann is not None:
+                        assert not any(isinstance(s, ast.BinOp) and isinstance(s.op, ast.BitOr) for s in ast.walk(ann)), (
+                            f"{name}:{ann.lineno}: runtime X | Y annotation requires 3.10+ or future annotations"
+                        )
+
+
+def test_full_send_reason_degrades_cleanly_on_python_version_system_exit(tmp_path, monkeypatch):
+    """`_full_send_reason` catches SystemExit from `_gl`'s Python 3.12 guard so `--claude-stop-ask` degrades to ASK_REASON."""
+    import builtins
+
+    real_import = builtins.__import__
+    attempted: list[str] = []
+
+    def fake_import(name, *args, **kwargs):
+        if name == "fullsend":
+            attempted.append(name)
+            raise SystemExit("greenlight requires Python 3.12+")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "fullsend", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert agent_hook._full_send_reason(str(tmp_path)) == ""
+    assert agent_hook.handle_claude_stop_ask({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}) == {
+        "decision": "block",
+        "reason": agent_hook.ASK_REASON,
+    }
+    assert attempted == ["fullsend", "fullsend"]
+
+
+def test_agent_hook_works_under_system_python3(tmp_path, monkeypatch):
+    """Running agent_hook.py directly under /usr/bin/python3 (macOS 3.9.6) preserves exit-2 rm denials and relay hooks."""
+    import tempfile
+    from pathlib import Path
+
+    import hook_relay
+
+    sys_py = "/usr/bin/python3"
+    if not (os.path.isfile(sys_py) and os.access(sys_py, os.X_OK)):
+        pytest.skip("/usr/bin/python3 not available")
+    ver = subprocess.run([sys_py, "-c", "import sys; print(sys.version_info[:2])"], capture_output=True, text=True, check=False)
+    if ver.returncode != 0:
+        pytest.skip("/usr/bin/python3 is not a usable interpreter")
+
+    script = str(Path(agent_hook.__file__).resolve())
+    base_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+    # Unsafe rm (variable-built path + heredoc exercising _attach_pending_heredocs) must deny with exit code 2.
+    for cmd in ("rm -rf $FOO/bar", "bash <<'EOF'\nrm -rf $FOO/bar\nEOF"):
+        res = subprocess.run(
+            [sys_py, script, "--claude-guard-rm"],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            capture_output=True, text=True, env=base_env, check=False,
+        )
+        assert res.returncode == 2 and "Blocked:" in res.stderr, (cmd, res.returncode, res.stderr)
+
+    # Guarded rm is allowed cleanly (exit 0).
+    ok = subprocess.run(
+        [sys_py, script, "--claude-guard-rm"],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": 'set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"'}}),
+        capture_output=True, text=True, env=base_env, check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    # Antigravity rm guard denies with JSON decision=deny.
+    agy = subprocess.run(
+        [sys_py, script, "--agy-guard-rm"],
+        input=json.dumps({"toolCall": {"args": {"CommandLine": "rm -rf $FOO/bar"}}}),
+        capture_output=True, text=True, env=base_env, check=False,
+    )
+    assert agy.returncode == 0 and json.loads(agy.stdout)["decision"] == "deny", (agy.stdout, agy.stderr)
+
+    # Stop-ask must not crash with SystemExit from _gl's 3.12 check when importing fullsend under Python 3.9.
+    stop = subprocess.run(
+        [sys_py, script, "--claude-stop-ask"],
+        input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
+        capture_output=True, text=True, env=base_env, check=False,
+    )
+    assert stop.returncode == 0 and json.loads(stop.stdout)["decision"] == "block", (stop.stdout, stop.stderr)
+
+    # Relay hook delivers wakeup packet under /usr/bin/python3.
+    with tempfile.TemporaryDirectory(prefix="gl-py39-", dir="/tmp") as home:
+        monkeypatch.setenv("GREENLIGHT_HOME", home)
+        Path(home, "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+        sock = hook_relay.listen()
+        assert sock is not None
+        try:
+            relay_env = {**base_env, "GREENLIGHT_HOME": home, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"}
+            relay = subprocess.run([sys_py, script, "--relay", "permission"], input="", capture_output=True, text=True, env=relay_env, check=False)
+            assert relay.returncode == 0 and relay.stdout == "{}\n", (relay.returncode, relay.stdout, relay.stderr)
+            assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+        finally:
+            hook_relay.close(sock)
