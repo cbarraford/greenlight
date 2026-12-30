@@ -339,3 +339,145 @@ def test_graphql_lookups_ask_the_self_hosted_server(monkeypatch):
         fullsend._github_integration_policy(project, "main")
         dash.forge(project)
     assert [a[1:3] for a in ran] == [("--hostname", "github.corp.com")] * 2 + [("graphql", "-f")] * 2
+
+
+def test_whoami_uses_configured_self_hosted_forges_and_falls_back(tmp_path, monkeypatch):
+    """Self-hosted GitLab/GHE in config.json `forges` pass `--hostname` in whoami(), with clean fallback to defaults."""
+    import json
+    import os
+
+    import greenlight
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state)
+    for var in ("GH_HOST", "GITLAB_HOST", "GITLAB_URI", "GL_HOST"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Self-hosted GitLab via stub glab binary (only succeeds with --hostname git.example.com)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    glab_stub = bin_dir / "glab"
+    glab_stub.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "api" ] && [ "$2" = "--hostname" ] && [ "$3" = "git.example.com" ] && [ "$4" = "user" ]; then\n'
+        '  echo \'{"username":"alice"}\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "HTTP 401 Unauthorized" >&2\n'
+        'exit 1\n'
+    )
+    glab_stub.chmod(0o755)
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "api" ] && [ "$2" = "--hostname" ] && [ "$3" = "ghe.example.com" ] && [ "$4" = "user" ]; then\n'
+        '  echo \'{"login":"bob"}\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "To get started with GitHub CLI, please run: gh auth login" >&2\n'
+        'exit 4\n'
+    )
+    gh_stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("GREENLIGHT_GLAB_HTTP", "0")
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab"})
+    assert greenlight.whoami() == "alice"
+    assert json.loads((state / "me.json").read_text()) == {"me": "alice"}
+
+    # 2. Self-hosted GitHub Enterprise via stub gh binary (only succeeds with --hostname ghe.example.com)
+    (state / "me.json").unlink()
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"ghe.example.com": "github"})
+    assert greenlight.whoami() == "bob"
+    assert json.loads((state / "me.json").read_text()) == {"me": "bob"}
+
+    # 3. Falls back cleanly when configured self-hosted server fails and default host works
+    (state / "me.json").unlink()
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"down.example.com": "gitlab", "-bad": "gitlab"})
+    seen: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        seen.append(list(cmd))
+        if cmd == ["glab", "api", "user"]:
+            return json.dumps({"username": "public-gl"})
+        raise greenlight._cmd_error("auth failed", tool="glab", msg_class="auth")
+
+    monkeypatch.setattr(greenlight, "run", fake_run)
+    assert greenlight.whoami() == "public-gl"
+    assert seen == [
+        ["glab", "api", "--hostname", "down.example.com", "user"],
+        ["glab", "api", "user"],
+    ]
+
+
+def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
+    """Auth/SSO failure hints name the configured server host rather than hardcoded gitlab.com / github.com."""
+    import greenlight
+
+    # Direct _gl_host on cmd_error
+    gl_err = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth")
+    gl_err._gl_host = "git.example.com"  # type: ignore[attr-defined]
+    assert greenlight.scan_failure(gl_err)["fix"] == "run glab auth login --hostname git.example.com, then ↻"
+
+    gh_err = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth")
+    gh_err._gl_host = "ghe.example.com"  # type: ignore[attr-defined]
+    assert greenlight.scan_failure(gh_err)["fix"] == "run gh auth login --hostname ghe.example.com, then ↻"
+
+    gh_sso = greenlight._cmd_error("gh api: SAML enforcement", tool="gh", msg_class="sso")
+    gh_sso._gl_host = "ghe.example.com"  # type: ignore[attr-defined]
+    assert greenlight.scan_failure(gh_sso)["fix"] == (
+        "open ghe.example.com/orgs/<your organization>/sso, run gh auth login --hostname ghe.example.com, then ↻"
+    )
+
+    # Default/public and untrusted hosts fall back to the safe defaults
+    gh_pub = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth")
+    gh_pub._gl_host = "github.com"  # type: ignore[attr-defined]
+    assert greenlight.scan_failure(gh_pub)["fix"] == "run gh auth login, then ↻"
+
+    bad_host = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth")
+    bad_host._gl_host = "git.example.com; rm -rf /"  # type: ignore[attr-defined]
+    assert greenlight.scan_failure(bad_host)["fix"] == "run glab auth login --hostname gitlab.com, then ↻"
+
+    # End-to-end greenlight.run() attaches _gl_host on auth failures for self-hosted GitLab & GHE
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab", "ghe.example.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"team/app": "git.example.com", "org/svc": "ghe.example.com"})
+    monkeypatch.setenv("GREENLIGHT_GLAB_HTTP", "0")
+
+    monkeypatch.setattr(
+        greenlight.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", 'Oauth2: "invalid_grant"'),
+    )
+    with pytest.raises(RuntimeError) as gl_exc:
+        greenlight.run(["glab", "api", "projects/team%2Fapp/merge_requests"])
+    assert getattr(gl_exc.value, "_gl_host", None) == "git.example.com"
+    assert greenlight.scan_failure(gl_exc.value)["fix"] == "run glab auth login --hostname git.example.com, then ↻"
+
+    monkeypatch.setattr(
+        greenlight.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 4, "", "To get started with GitHub CLI, please run: gh auth login"),
+    )
+    with pytest.raises(RuntimeError) as gh_exc:
+        greenlight.run(["gh", "pr", "list", "-R", "org/svc"])
+    assert getattr(gh_exc.value, "_gl_host", None) == "ghe.example.com"
+    assert greenlight.scan_failure(gh_exc.value)["fix"] == "run gh auth login --hostname ghe.example.com, then ↻"
+
+    # stale_forge_row SSO action includes --hostname for self-hosted GHE
+    row = {"id": "w1", "name": "feat", "project": "org/svc", "forge": "github", "agent": {"state": "none"}, "goal": ""}
+    stale = greenlight.stale_forge_row(row, None, "sso")
+    assert "open ghe.example.com/orgs/org/sso, then run gh auth login --hostname ghe.example.com" in stale["next"]["action"]
+
+    # _sync_forge_outage_pings uses self-hosted hostname when all failed repos share it
+    sent: list[str] = []
+    monkeypatch.setattr(greenlight, "pinged", dict)
+    monkeypatch.setattr(greenlight, "_sync_open_outage", lambda key, cls, open_pings: "ask")
+    monkeypatch.setattr(greenlight, "ping", lambda text, **_kw: sent.append(text))
+    greenlight._sync_forge_outage_pings(
+        [("gitlab", "team/app"), ("github", "org/svc")],
+        {("gitlab", "team/app"): "auth", ("github", "org/svc"): "auth"},
+    )
+    assert any("glab auth login --hostname git.example.com" in t for t in sent), sent
+    assert any("gh auth login --hostname ghe.example.com" in t for t in sent), sent
+

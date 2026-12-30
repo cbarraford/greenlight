@@ -86,19 +86,65 @@ def classify_error(err: Any) -> str:
     return next((c for c, r in CLASS_RES if r.search(text)), "other")
 
 
+_HOST_TOKEN_RE = re.compile(r"^[a-z0-9\[][a-z0-9._:\[\]-]*$")
+
+
+def _normalize_host(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    h = re.sub(r"^https?://", "", raw.strip().lower()).rstrip("/")
+    return h if h and _HOST_TOKEN_RE.fullmatch(h) else ""
+
+
+def _flag_value(cmd: Sequence[str], *names: str) -> str:
+    for i, a in enumerate(cmd):
+        if a in names and i + 1 < len(cmd):
+            return str(cmd[i + 1])
+        for n in names:
+            if a.startswith(f"{n}="):
+                return str(a.split("=", 1)[1])
+    return ""
+
+
+def cmd_host(cmd: Sequence[str], tool: str, *, use_env: bool = False) -> str | None:
+    """Target forge hostname for a `gh`/`glab` command, or None when using the CLI's default server."""
+    if tool not in FORGE_TOOLS:
+        return None
+    if h := _normalize_host(_flag_value(cmd[1:], "--hostname")):
+        return h
+    repo = _flag_value(cmd[1:], "-R", "--repo")
+    if repo.count("/") >= 2:
+        first = _normalize_host(repo.split("/", 1)[0])
+        if first and (tool == "gh" or "." in first or ":" in first or first == "localhost"):
+            return first
+        if first and tool == "glab":
+            custom = config_store.config().get("forges")
+            if isinstance(custom, dict) and any(_normalize_host(k) == first for k in custom):
+                return first
+    if use_env:
+        env_vars = ("GH_HOST",) if tool == "gh" else ("GITLAB_HOST", "GITLAB_URI", "GL_HOST")
+        for var in env_vars:
+            if h := _normalize_host(os.environ.get(var, "")):
+                return h
+    return None
+
+
 def cmd_error(
     msg: str,
     tool: str = "",
     msg_class: str | None = None,
     rc: int | None = None,
     err: str = "",
+    host: str | None = None,
 ) -> RuntimeError:
-    """RuntimeError carrying tool metadata (`_gl_tool`, `_gl_class`, `_gl_rc`, `_gl_err`)."""
+    """RuntimeError carrying tool metadata (`_gl_tool`, `_gl_class`, `_gl_rc`, `_gl_err`, optional `_gl_host`)."""
     exc = RuntimeError(msg)
     exc._gl_tool = tool  # type: ignore[attr-defined]
     exc._gl_class = msg_class  # type: ignore[attr-defined]
     exc._gl_rc = rc  # type: ignore[attr-defined]
     exc._gl_err = err  # type: ignore[attr-defined]
+    if host:
+        exc._gl_host = host  # type: ignore[attr-defined]
     return exc
 
 
@@ -350,6 +396,7 @@ def run_with_retries(
             msg_class=cls,
             rc=p.returncode,
             err=err[:2000],
+            host=cmd_host(cmd, tool, use_env=True),
         )
         if tool in FORGE_TOOLS and is_rate_limited(err):
             limited += 1

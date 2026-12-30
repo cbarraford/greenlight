@@ -288,11 +288,15 @@ def whoami():
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
     limited = False
-    for cmd, key in ((["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")):
+    for cmd, key in _forge.whoami_cmds(CONFIG):
         try:
-            me = json.loads(run(cmd, timeout=20, limit_tries=1))[key]
+            data = json.loads(run(cmd, timeout=20, limit_tries=1))
+            val = data.get(key) if isinstance(data, dict) else None
+            if not isinstance(val, str) or not val.strip():
+                continue
+            me = val.strip()
         except Exception as e:  # noqa: BLE001 - not installed or not logged in: try the next
-            limited = getattr(e, "_gl_class", "") == "rate_limit"
+            limited = limited or getattr(e, "_gl_class", "") == "rate_limit"
             continue
         _ensure_state_dir()
         from _gl import state_io  # noqa: PLC0415
@@ -2893,7 +2897,11 @@ def _sync_forge_outage_pings(pairs, failed):
             cls = _outage_class(classes)
             if how := _sync_open_outage(key, cls, open_pings):
                 why = SCAN_WHY.get(cls, "unreachable")
-                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
+                default_host = "gitlab.com" if forge == "gitlab" else "github.com"
+                hosts = {(gitlab_host(proj) if forge == "gitlab" else forge_host(proj)) or default_host
+                         for _, proj in fpairs if (forge, proj) in failed}
+                host = next(iter(hosts)) if len(hosts) == 1 else None
+                fix = _forge.auth_fix(tool, host) if cls == "auth" else _class_fix(cls, tool, host) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls}, quiet=how == "quiet")
@@ -3024,7 +3032,8 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         if cls == "sso" and not reason:
             host, org = forge_host(r["project"]) or "github.com", r["project"].split("/")[0]
-            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run gh auth login"
+            login = f"gh auth login --hostname {host}" if host != "github.com" else "gh auth login"
+            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run {login}"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         ls = _mod("lifestage")
         out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
@@ -5274,6 +5283,8 @@ def _class_fix(cls, tool, host=None):
     """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
     if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held(host or forge_limit.HOST)):
         return f"its hourly limit resets at {forge_limit.clock(hold['reset'])}, and Greenlight tries again then"
+    if cls == "sso":
+        return _forge.sso_fix(host)
     return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
 
@@ -5294,6 +5305,7 @@ def _scan_error_newer(f, started_ns):
 
 def scan_failure(e):
     """A failure as scan_error.json holds it: {class, tool, msg, fix}, never the message (it has argv: project paths)."""
+    host = getattr(e, "_gl_host", None)
     if isinstance(e, subprocess.TimeoutExpired):
         cmd0 = getattr(e, "_gl_tool", None) or (e.cmd[0] if isinstance(e.cmd, (list, tuple)) and e.cmd else str(e.cmd or "").split(" ", 1)[0])
         cand = str(cmd0).rsplit("/", 1)[-1]
@@ -5309,13 +5321,15 @@ def scan_failure(e):
         tool = cand if cand in SCAN_TOOLS else ""
         # classify stderr only when the message carries argv (same rule as _run): a repo named "token-*" isn't auth
         cls = diag.classify(err if tool and sep else text)
+        if not host and tool in FORGE_TOOLS and sep:
+            host = _proc.cmd_host(head.split(), tool)
     why = SCAN_WHY.get(cls, "failed")
     if cls == "auth":
-        fix = SCAN_FIX_AUTH.get(tool, "")
+        fix = _forge.auth_fix(tool, host)
     elif tool in ("orca", "orca-ide") and cls in ("network", "timeout", "not_found", "other"):
         fix = "check Orca is running, then ↻"
     else:
-        fix = _class_fix(cls, tool, getattr(e, "_gl_host", None))
+        fix = _class_fix(cls, tool, host)
     msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
     return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
 

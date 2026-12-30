@@ -893,3 +893,52 @@ def test_parse_quality():
     for bad in ("speed=part", "speed=good:x", "taste=full:x", "speed"):
         with pytest.raises(ValueError):
             verify_store.parse_quality([bad])
+
+
+def test_self_hosted_whoami_cmds_and_auth_fixes(monkeypatch):
+    from _gl import proc
+
+    assert forge.clean_host("https://Git.Example.COM/") == "git.example.com"
+    assert forge.clean_host("git.example.com:8443") == "git.example.com:8443"
+    assert forge.clean_host("-evil") == ""
+    assert forge.clean_host("git.example.com; id") == ""
+
+    assert forge.whoami_cmds({}) == [(["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")]
+    assert forge.whoami_cmds({
+        "forges": {
+            "https://Git.Example.com/": "gitlab",
+            "git.example.com": "gitlab",
+            "ghe.example.com": "github",
+            "gitlab.com": "gitlab",
+            "github.com": "github",
+            "-bad": "gitlab",
+            "other.example": "bitbucket",
+        }
+    }) == [
+        (["glab", "api", "--hostname", "git.example.com", "user"], "username"),
+        (["gh", "api", "--hostname", "ghe.example.com", "user"], "login"),
+        (["glab", "api", "user"], "username"),
+        (["gh", "api", "user"], "login"),
+    ]
+
+    assert forge.auth_fix("glab", "git.example.com") == "run glab auth login --hostname git.example.com, then ↻"
+    assert forge.auth_fix("glab", None) == "run glab auth login --hostname gitlab.com, then ↻"
+    assert forge.auth_fix("gh", "ghe.example.com") == "run gh auth login --hostname ghe.example.com, then ↻"
+    assert forge.auth_fix("gh", "github.com") == "run gh auth login, then ↻"
+    assert forge.auth_fix("gh", None) == "run gh auth login, then ↻"
+    assert forge.auth_fix("orca", "git.example.com") == ""
+
+    assert forge.sso_fix("ghe.example.com") == (
+        "open ghe.example.com/orgs/<your organization>/sso, run gh auth login --hostname ghe.example.com, then ↻"
+    )
+    assert forge.sso_fix("github.com") == "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻"
+
+    assert proc.cmd_host(["glab", "api", "--hostname=git.example.com", "user"], "glab") == "git.example.com"
+    assert proc.cmd_host(["gh", "pr", "list", "-R", "ghe.example.com/org/repo"], "gh") == "ghe.example.com"
+    assert proc.cmd_host(["glab", "mr", "list", "-R", "git.example.com/group/sub/repo"], "glab") == "git.example.com"
+    assert proc.cmd_host(["glab", "mr", "list", "-R", "group/sub/repo"], "glab") is None
+    assert proc.cmd_host(["git", "status"], "git") is None
+    monkeypatch.setenv("GH_HOST", "ghe.env.example")
+    assert proc.cmd_host(["gh", "api", "user"], "gh", use_env=False) is None
+    assert proc.cmd_host(["gh", "api", "user"], "gh", use_env=True) == "ghe.env.example"
+

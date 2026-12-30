@@ -166,6 +166,57 @@ def forge_repo(project: str, *, gl: Any) -> str:
 
 # Variables that send `gh` or `glab` to another server than its own
 _SERVER_VARS = {"gh": ("github.com", ("GH_HOST",)), "glab": ("gitlab.com", ("GITLAB_HOST", "GITLAB_URI", "GL_HOST"))}
+_HOST_RE = re.compile(r"^[a-z0-9\[][a-z0-9._:\[\]-]*$")
+
+
+def clean_host(raw: Any) -> str:
+    """Normalize a forge hostname (`strip`, lowercase, drop scheme/slash); '' if empty or invalid."""
+    if not isinstance(raw, str):
+        return ""
+    h = re.sub(r"^https?://", "", raw.strip().lower()).rstrip("/")
+    return h if h and _HOST_RE.fullmatch(h) else ""
+
+
+def whoami_cmds(config: dict[str, Any]) -> list[tuple[list[str], str]]:
+    """Ordered `(argv, json_key)` probes for `whoami()`: configured self-hosted forges first, then public defaults."""
+    cmds: list[tuple[list[str], str]] = []
+    seen: set[tuple[str, str]] = set()
+    custom = config.get("forges") if isinstance(config, dict) else None
+    if isinstance(custom, dict):
+        for raw_host, kind in custom.items():
+            if kind not in ("gitlab", "github"):
+                continue
+            h = clean_host(raw_host)
+            if not h or h in ("gitlab.com", "github.com") or (kind, h) in seen:
+                continue
+            seen.add((kind, h))
+            if kind == "gitlab":
+                cmds.append((["glab", "api", "--hostname", h, "user"], "username"))
+            else:
+                cmds.append((["gh", "api", "--hostname", h, "user"], "login"))
+    cmds.append((["glab", "api", "user"], "username"))
+    cmds.append((["gh", "api", "user"], "login"))
+    return cmds
+
+
+def auth_fix(tool: str, host: Any = None) -> str:
+    """Human-facing sign-in fix for a forge CLI, naming `host` when self-hosted (or gitlab.com for glab)."""
+    h = clean_host(host)
+    if tool == "glab":
+        return f"run glab auth login --hostname {h or 'gitlab.com'}, then ↻"
+    if tool == "gh":
+        if h and h != "github.com":
+            return f"run gh auth login --hostname {h}, then ↻"
+        return "run gh auth login, then ↻"
+    return ""
+
+
+def sso_fix(host: Any = None) -> str:
+    """Human-facing SSO fix for GitHub, naming `host` when self-hosted."""
+    h = clean_host(host)
+    if h and h != "github.com":
+        return f"open {h}/orgs/<your organization>/sso, run gh auth login --hostname {h}, then ↻"
+    return "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻"
 
 
 def _public_host(tool: str, project: str, *, gl: Any) -> str:
