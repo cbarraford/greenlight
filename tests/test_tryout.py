@@ -2561,24 +2561,23 @@ def test_load_config_blocks_sensitive_repo_overrides_and_untrusted_worktrees(iso
          mock.patch.object(tryout, "_ssh_run", return_value=subprocess.CompletedProcess([], 0, b"", b"")):
         tryout._run_remote_tryout("mini", pr_wt, tmp_path / "rem-out", ["typecheck"], "swift", "~/.gl", pr_cfg, False, False)
     assert 'GREENLIGHT_TRYOUT_GATE_SECS=' in ssh_cmds[0] and '{"test-ios":12900}' in ssh_cmds[0]
-    monkeypatch.setenv("GREENLIGHT_TRYOUT_GATE_SECS", json.dumps(tryout._effective_gate_secs(pr_cfg)))
-    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
-         mock.patch.object(tryout, "_stop_when_client_goes"):
-        assert tryout.main([
-            "_exec-local", "--cwd", str(mirror), "--out", str(tmp_path / "ex-out"),
-            "--slot-dir", str(tmp_path / "ex-locks"), "--gates", "lint", "--min-free-gb", "0.01",
-        ]) == 0
-    assert seen_timeouts["lint"] == tryout.GATE_SECS.get("lint") or seen_timeouts["lint"] is None
-    seen_timeouts.clear()
-    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
-         mock.patch.object(tryout, "sys") as fake_sys:
-        fake_sys.platform = "darwin"
-        tryout.exec_local(
-            mirror, tmp_path / "ex-out2", ["test-ios", "typecheck"], "ios", tmp_path / "ex-locks2",
-            min_free_gb=0.01, gate_secs_override=tryout._effective_gate_secs(pr_cfg),
-        )
-    assert seen_timeouts["test-ios"] == 12900
-    assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
+    for env_val, want_ios in (
+        (json.dumps(tryout._effective_gate_secs(pr_cfg)), 12900),
+        ("{}", tryout.GATE_SECS["test-ios"]),
+        ("{not-json", tryout.GATE_SECS["test-ios"]),
+        ("[" * 5000 + "]" * 5000, tryout.GATE_SECS["test-ios"]),
+    ):
+        seen_timeouts.clear()
+        monkeypatch.setenv("GREENLIGHT_TRYOUT_GATE_SECS", env_val)
+        with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
+             mock.patch.object(tryout, "_stop_when_client_goes"), \
+             mock.patch.object(tryout.sys, "platform", "darwin"):
+            assert tryout.main([
+                "_exec-local", "--cwd", str(mirror), "--out", str(tmp_path / "ex-out"),
+                "--slot-dir", str(tmp_path / "ex-locks"), "--gates", "test-ios,typecheck", "--min-free-gb", "0.01",
+            ]) == 0
+        assert seen_timeouts["test-ios"] == want_ios
+        assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
 
     # Worker job spec carries trusted gate_secs and execute_worker_job forwards gate_secs_override.
     enqueued_specs: list[dict] = []

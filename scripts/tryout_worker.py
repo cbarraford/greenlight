@@ -1164,7 +1164,8 @@ def execute_worker_job(
         "slot_wait_secs": job.get("slot_wait_secs"),
     }
     if "gate_secs" in job:
-        common["gate_secs_override"] = tryout._sanitize_gate_secs(job.get("gate_secs"))
+        raw_gs = job.get("gate_secs")
+        common["gate_secs_override"] = raw_gs if isinstance(raw_gs, dict) else {}
     wl_gates = [g for g in gates if g in WINDOWLESS_GATES]
     win_gates = [g for g in gates if g not in WINDOWLESS_GATES]
 

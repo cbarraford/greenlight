@@ -290,7 +290,7 @@ def _parse_env_gate_secs() -> dict[str, int] | None:
         return None
     try:
         parsed = json.loads(os.environ["GREENLIGHT_TRYOUT_GATE_SECS"])
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return _sanitize_gate_secs(parsed)
 
