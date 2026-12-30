@@ -575,7 +575,7 @@ def _escalate(r, rec, term, opts, mins, card=None):
     import fullsend  # noqa: PLC0415
     card = card or {}
     member = fullsend.is_member(r)
-    if rec.get("pinged") and (asked := _question(rec["pinged"])) in ("answered", "closed"):
+    if rec.get("pinged") and (asked := _question(rec["pinged"])) != "open":
         del rec["pinged"]
         if asked == "answered":  # you saw it: ask again only after another full stall, and never end the session by itself
             rec.update(answered=True, changed=rec["sampled"])
@@ -585,7 +585,8 @@ def _escalate(r, rec, term, opts, mins, card=None):
         rec["changed"] = rec["sampled"]  # teardown may still be visible on the immediate rescan
         return [f"ended stalled agent on {r['name']} for one retry"]
     tracked = any(d.get("generation") and d.get("session") for d in card.get("dispatches", [])[:1])
-    ended = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and not rec.get("killed") and _kill(term)
+    ended = (not tracked and opts.get("watchdog_action") == "kill" and not any(rec.get(k) for k in ("pinged", "answered", "killed"))
+             and _kill(term))
     killed = bool(rec.get("killed") or ended)
     action = (f"agent stalled in {term.get('handle')}: no commit, diff or screen change for {mins}+ min"
               + (": greenlight ended its session, look at it before re-dispatching" if killed else ": look at it, then stop or redirect it"))
@@ -598,7 +599,7 @@ def _escalate(r, rec, term, opts, mins, card=None):
     sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member, verbatim=member)
     if (asked := _question(key)) == "open" or (not asked and isinstance(sent, dict) and sent.get("asked")):
         rec["pinged"] = key
-    if rec.get("reported"):  # each pass tries to ask until a question opens; one stall is reported once
+    if rec.get("reported") and not ended:  # each pass tries to ask until a question opens; one stall is reported once, and its end
         return []
     rec["reported"] = True
     diag.event("guard", guard="watchdog", did="kill" if ended else "escalate",

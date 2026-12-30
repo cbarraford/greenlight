@@ -217,7 +217,7 @@ def advice(r, attempts=None):
             return f"A prior attempt left local work ({ws_state.local_summary(local)}) without advancing this stage — inspect the workspace or push before retrying."
         return f"A prior attempt failed without moving this stage ({attempts['reason'].lower()}) — ask Chief or inspect the last run before retrying."
     if r.get("_watchdog"):
-        return "Look at the agent, then stop it or tell it what to do."
+        return lifestage.stall_advice(ag.get("state"))
     if nxt["owner"] == "me":
         return _advice_me(r)
     if nxt["owner"] == "agent" and ag.get("state") != "working":  # owner is the scan's; the agent state is live
@@ -354,7 +354,8 @@ def update_agent(r, w, ag, now, full):
 def live_stage(row, life, blocks):
     agent = row["agent"]
     logged_out = "logged out" in row["next"].get("action", "")
-    return lifestage.now(life, agent["state"], logged_out, lifestage.block_of(row, blocks), agent.get("asking"))
+    return lifestage.now(life, agent["state"], logged_out, lifestage.block_of(row, blocks), agent.get("asking"),
+                         stalled=bool(row.get("_watchdog")))
 
 
 class WorkspaceHosts:

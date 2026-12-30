@@ -1553,6 +1553,7 @@ def test_fullsend_stall_retries_once_then_asks_in_yolo(watch, cfg, monkeypatch):
     monkeypatch.setattr(orchestrate, "launch", lambda _agent, _id, prompt, **kw: prompts.append(prompt) or {"terminal": term})
     ping = mock.Mock(return_value={"asked": "1"})
     monkeypatch.setattr(greenlight, "ping", ping)
+    monkeypatch.setattr(greenlight, "pinged", lambda: {"@watchdog:ws": 1} if ping.called else {})
     start = int(time.time()) - 20000
     sig = orchestrate.sig(idle)
     assignment = orchestrate.record_dispatch(idle, sig)
@@ -1663,9 +1664,13 @@ def test_watchdog_asks_again_only_when_nobody_answered(gl_home, monkeypatch, how
     monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
     key = "@watchdog:ws"
 
-    def look(mins):
+    killed = []
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+
+    def look(mins, opts=OPTS_W):
         r = _working()
-        said = guardrails.watchdog([r], {}, OPTS_W, now=t0 + mins * 60)
+        said = guardrails.watchdog([r], {}, opts, now=t0 + mins * 60)
+        assert bool(guardrails.stalls()) == bool(r.get("_watchdog"))  # what every other view reads
         return said, bool(r.get("_watchdog")), sum(decisions.is_open(d) for d in decisions.load() if d.get("key") == key)
 
     assert look(0) == ([], False, 0)
@@ -1673,6 +1678,8 @@ def test_watchdog_asks_again_only_when_nobody_answered(gl_home, monkeypatch, how
     if how == "resolved":
         greenlight.resolve(key, "head moved")
         assert look(32) == ([], True, 1) and len(notes) == 1  # asked again at once, reported once
+        greenlight.resolve(key, "head moved")
+        assert look(33, OPTS_W | {"watchdog_action": "kill"})[0] == ["killed stalled agent on ws"] and len(killed) == 1  # nobody answered it
         return
     question = decisions.load()[-1]["question"]
     if how == "answered":
@@ -1683,9 +1690,40 @@ def test_watchdog_asks_again_only_when_nobody_answered(gl_home, monkeypatch, how
     assert look(32) == look(60) == ([], False, 0)  # you saw it: quiet for another full stall
     rec = guardrails._load_watch()[_working()["id"]]
     assert not guardrails._restart(_working(), rec | {"job": {"root": 1, "waits": [], "cpu": {}}, "root": 1}, {}, {})
-    said, stalled, n = look(63)
+    said, stalled, n = look(63, OPTS_W | {"watchdog_action": "kill"})  # turned on since: you've seen this one, so it isn't ended
+    assert not killed
     assert (said, stalled, n) == (["escalated stalled agent on ws"], True, how == "answered")
     assert look(64) == look(70) == ([], True, n) and len(notes) == 2  # a dismissed question stays muted, and unreported
+
+
+def test_watchdog_asks_when_the_question_it_recorded_never_opened(gl_home, monkeypatch):
+    """What an older greenlight left for an untracked Full send stall: `pinged`, and no question anywhere."""
+    import decisions
+
+    t0 = time.time()
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    state = guardrails._load_watch()
+    state[_working()["id"]]["pinged"] = "@watchdog:ws"
+    guardrails._save_watch(state)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60)
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@watchdog:ws"]
+
+
+@pytest.mark.parametrize(("state", "says"), [("working", "stop it or tell it"), ("none", "Greenlight ended the stalled agent")])
+def test_a_stall_on_the_ready_step_offers_no_mark_ready(gl_home, state, says):
+    import dashboard_rows
+    import prompt_store
+
+    r = _working() | {"project": "you/x", "mr": {"iid": 7, "sha": "a" * 40, "role": "author", "state": "opened"}}
+    r["agent"] = r["agent"] | {"state": state}
+    r["next"] = {"step": "ready", "owner": "me", "action": "mark it ready", "cmd": ["gh", "pr", "ready", "7"]}
+    assert [m["kind"] for m in prompt_store.moves(r, {})] == ["ready"]
+    r["next"]["owner"] = "working"  # the scan's own: an agent is still on it
+    guardrails.mark_stalled(r, {r["id"]: {"pane": r["agent"].get("pane_key"), "stalled": "agent stalled", "killed": state == "none"}})
+    assert r["next"]["owner"] == "me" and says in dashboard_rows.advice(r)
+    assert prompt_store.moves(r, {}) == []
 
 
 def test_a_stalled_agent_reads_the_same_in_every_view(gl_home, monkeypatch):
@@ -1710,7 +1748,10 @@ def test_a_stalled_agent_reads_the_same_in_every_view(gl_home, monkeypatch):
         puck = snapshot.snapshot(live=live)["pucks"][0]
         item = {"name": "ws", "agent": state, "path": saved["path"]}
         trees._apply_sidebar_scan(item, json.loads(json.dumps(saved)), w, ag, snapshot.DisplayFrame(), {})
-        assert "stalled" in (text := snapshot.board()) if board["state"] == "raised" else "stalled" not in snapshot.board(), text
+        text = snapshot.board()
+        assert ("stalled" in text) == (board["state"] == "raised"), text
+        for life in (puck["life"], item["life"]):  # Chief's idle board and "what needs me" go by the pile
+            assert (life["pile"], life["by"]) == ("yours", "you") if puck["state"] == "raised" else life["pile"] != "yours", life
         return rows[0], [(board["state"], board["owner"], board["detail"]), (puck["state"], puck["owner"], puck["why"]),
                          (item["state"], item["owner"], item["why"])]
 
