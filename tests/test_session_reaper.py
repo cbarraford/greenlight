@@ -760,6 +760,14 @@ def test_question_footers_opencode_drafts_and_prompt_border_shadows(monkeypatch)
     screens["%1"] = 'Done.\n' + "─" * 20 + '\n❯ \x1b[2mTry "run tests"\x1b[0m\n'
     assert sr.screen_safe_to_close("%1", "✳ Claude", "claude") == (True, "")
 
+    # Bannerless Claude first-run theme picker with SGR-dim footer/subtitle is a setup prompt, not an unsent draft
+    screens["%1"] = "\n".join([
+        " \x1b[2m\x1b[37mTo change this later, run /theme\x1b[0m",
+        " ❯   Dark mode (ANSI colors only)",
+        " \x1b[2m\x1b[37m↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting\x1b[0m",
+    ])
+    assert sr.screen_safe_to_close("%1", "host.local", "claude") == (False, "waiting on prompt")
+
 
 def test_shell_and_mcp_classification_and_proc_fallbacks(tmp_path, monkeypatch):
     # Non-interactive shell scripts/commands under agent or in orphan pane -> BLOCKED (#7.3)

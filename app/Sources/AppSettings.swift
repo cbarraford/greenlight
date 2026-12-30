@@ -171,10 +171,23 @@ final class AppSettings: ObservableObject {
 
     // MARK: Chat, appearance & keyboard preferences
 
-    @Published var name: String = ud.string(forKey: "name") ?? "Greenlight" {
+    static let defaultAssistantName = "Greenlight"
+
+    static func normalizedAssistantName(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultAssistantName : trimmed
+    }
+
+    private var lastPersistedName: String = ud.string(forKey: "name") ?? ""
+
+    @Published var name: String = AppSettings.normalizedAssistantName(ud.string(forKey: "name")) {
         didSet {
-            ud.set(name, forKey: "name")
-            nameDidChange.send(name)
+            let clean = Self.normalizedAssistantName(name)
+            if name != clean { name = clean; return }
+            if clean == lastPersistedName, ud.string(forKey: "name") == clean { return }
+            lastPersistedName = clean
+            ud.set(clean, forKey: "name")
+            nameDidChange.send(clean)
         }
     }
     @Published var liveLine: Bool = ud.object(forKey: "liveLine") as? Bool ?? true {
@@ -416,5 +429,10 @@ final class AppSettings: ObservableObject {
     // Settings' own light/dark toggle is gone: appearance is one setting for every window (§2.2).
     @Published var settingsRepo: String = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
 
-    init() {}
+    init() {
+        if let raw = ud.string(forKey: "name"), raw != name {
+            ud.set(name, forKey: "name")
+            lastPersistedName = name
+        }
+    }
 }

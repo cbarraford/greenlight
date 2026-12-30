@@ -1721,8 +1721,7 @@ final class Core: ObservableObject {
     }
 
     func doneNaming() {
-        name = name.trimmingCharacters(in: .whitespaces)
-        if name.isEmpty { name = "Greenlight" }
+        name = AppSettings.normalizedAssistantName(name)
         editingName = false
     }
 

@@ -6,10 +6,13 @@ manager's folder (`npm i -g @openai/codex` under nvm) on PATH.
 ensure_path() appends those folders to os.environ's PATH, so every subprocess finds them; find() resolves one tool to
 an absolute path, config.json's "bins" ({"wt": "/path/to/wt"}) first.
 """
+from __future__ import annotations
+
 import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 
@@ -96,15 +99,45 @@ def _clean_override(val):
     return s
 
 
+_CONF_LOCK = threading.Lock()
+_CONF_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, object] | None]] = {}
+
+
+def _bins_config() -> dict[str, object] | None:
+    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag; open+fstat avoids extra stat() calls
+    cfg = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "config.json"
+    cfg_key = str(cfg)
+    try:
+        with cfg.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            with _CONF_LOCK:
+                cached = _CONF_CACHE.get(cfg_key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+            data = fh.read()
+    except OSError:
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
+    try:
+        raw = json.loads(data).get("bins")
+    except (ValueError, AttributeError):
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
+    conf = raw if isinstance(raw, dict) else None
+    with _CONF_LOCK:
+        if len(_CONF_CACHE) >= 32:
+            _CONF_CACHE.clear()
+        _CONF_CACHE[cfg_key] = (sig, conf)
+    return conf
+
+
 def configured(name):
     """config.json's bins.<name>, "~" expanded; None when unset, invalid, or relative."""
-    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag
-    home = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-    try:
-        conf = json.loads((home / "config.json").read_text()).get("bins")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return _clean_override(conf.get(name)) if isinstance(conf, dict) else None
+    conf = _bins_config()
+    return _clean_override(conf.get(name)) if conf is not None else None
 
 
 def find(name, env=None, override=None):
