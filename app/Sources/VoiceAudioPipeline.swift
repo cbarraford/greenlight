@@ -355,8 +355,9 @@ extension Voice {
             }
         }  // the reply (or anything said) takes over from the status line; the wait word doesn't
         if isLive {  // GPT-Live and Gemini Live acknowledge by themselves (no filler); without a hand-off (a typed message) they can't speak, and Apple's voice doesn't stand in
-            guard !filler, let id = readCall else { return }
+            guard !filler else { return }
             liveDrop = false
+            guard let id = readCall else { return }
             if live.api.holdsCalls { queueRead(id, [t]) } else { liveBuf.append(t) }
             return DispatchQueue.main.async { [weak self] in self?.flushLive() }  // the lines of one burst (a finished reply) go as one
         }
@@ -371,13 +372,13 @@ extension Voice {
             guard let out else {
                 let why = raw == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
                 return DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.gen == g, self.on else { return }
                     self.fellBack(why)
                     filler ? self.play(nil, end: true, g) : self.apple(t, g)
                 }
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.gen == g, self.on else { return }
                 self.fallback = ""
                 self.play(out, end: true, g)
             }
@@ -443,7 +444,10 @@ extension Voice {
     /// Pre-decoded Live audio path (audible RMS + 24 kHz Float32 conversion already completed off the main thread on `live.q`).
     func liveAudioReady(byteCount: Int, isAudible: Bool, buf: AVAudioPCMBuffer?) {
         quietFor = isAudible ? 0 : quietFor + Double(byteCount) / 48000
-        guard !liveDrop, on, engine.attachedNodes.contains(player) else { if speaking > 0 { speaking = 0; newCaption = true }; return }
+        guard !liveDrop, on, engine.attachedNodes.contains(player), !live.api.holdsCalls || engine.isRunning else {
+            if speaking > 0 { speaking = 0; newCaption = true }
+            return
+        }
         if speaking == 0 {
             guard quietFor == 0 else { return }
             speaking = 1
@@ -451,7 +455,7 @@ extension Voice {
             cushion.frameLength = 960
             player.scheduleBuffer(cushion)
         }
-        liveAudioSeq += 1
+        if isAudible { liveAudioSeq += 1 }
         if let buf { player.scheduleBuffer(buf) }
         if !player.isPlaying && engine.isRunning { try? player.start() }
         if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
@@ -466,7 +470,12 @@ extension Voice {
     /// Gemini Live's turn is over: speaking ends immediately when hardware AEC (`vp`) is active, or 0.5 s after what it sent
     /// has played when echo cancellation is off (to cover room echo for the mic gate), unless more came meanwhile.
     func liveTurnDone() {
-        guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
+        liveDrop = false
+        guard speaking > 0 else { return moveIfIdle() }
+        guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
+            if engine.attachedNodes.contains(player) { player.stop() }
+            return quiet()
+        }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
         player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in

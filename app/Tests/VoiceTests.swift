@@ -931,6 +931,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: Speech.kokoro reads length-prefixed PCM and recovers cleanly on EOF",
               gotPCM == pcm && afterEOF == nil)
     }
+    runVoicePipelineReliabilityTests(check: check)
 
     // 6. LivePreview full playback & refusal paths against loopback fake WebSocket server
     do {
@@ -1708,6 +1709,183 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
         agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
         check("audio devices: a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
               both == true && listed == false)
+    }
+}
+
+/// Regression tests for Kokoro stop deadlock, stale async TTS callbacks, Gemini Live speaking wedges, and quick-type liveDrop.
+func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
+    func spin(_ secs: Double, until: () -> Bool = { false }) {
+        let end = Date() + secs
+        while !until() && Date() < end { RunLoop.main.run(until: min(end, Date() + 0.005)) }
+    }
+    let tone = (0..<2400).map { Int16(10000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
+
+    // 1. voice-1: Speech.stop() must terminate a stalled Kokoro process immediately and unblock Speech.q
+    do {
+        let s = Speech()
+        let p = Process(), inPipe = Pipe(), outPipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-c", "import sys, time; sys.stdin.readline(); time.sleep(30)"]
+        p.standardInput = inPipe; p.standardOutput = outPipe
+        try? p.run()
+        defer {
+            if p.isRunning { p.terminate(); p.waitUntilExit() }
+            try? inPipe.fileHandleForWriting.close(); try? outPipe.fileHandleForReading.close()
+        }
+        s.proc = p; s.kin = inPipe.fileHandleForWriting; s.kout = outPipe.fileHandleForReading; s.ready = true; s.status = ""
+        let kokoroDone = DispatchSemaphore(value: 0), nextDone = DispatchSemaphore(value: 0)
+        s.q.async { _ = s.kokoro("stalled synthesis"); kokoroDone.signal() }
+        Thread.sleep(forTimeInterval: 0.12)
+        s.stop()
+        s.q.async { nextDone.signal() }
+        let unblocked = kokoroDone.wait(timeout: .now() + 1.5) == .success && nextDone.wait(timeout: .now() + 1.5) == .success
+        if unblocked && p.isRunning { p.waitUntilExit() }
+        check("voice: Speech.stop() terminates a stalled Kokoro process and unblocks Speech.q (unblocked \(unblocked), running \(p.isRunning), ready \(s.ready), status \(s.status))",
+              unblocked && !p.isRunning && !s.ready && s.proc == nil && s.status.isEmpty)
+    }
+
+    // 2. voice-2: stale Kokoro/ElevenLabs async callbacks after stopAll() / hush() must not emit fallback notes or wipe a new turn's banner
+    do {
+        let sp = Speech.shared
+        let savedKind = ud.string(forKey: "speech")
+        let c = Core(session: -9013)
+        let v = c.voice
+        defer {
+            sp.stop()
+            sp.q.sync {}
+            ud.set(savedKind, forKey: "speech")
+            sp.status = ""
+            v.stopAll()
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        ud.set("kokoro", forKey: "speech")
+
+        // 2a: late failure after stopAll() must not post a chat fallback message or set fallback
+        let pFail = Process(), inFail = Pipe(), outFail = Pipe()
+        pFail.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        pFail.arguments = ["-c", "import sys, time, struct; sys.stdin.readline(); time.sleep(0.15); sys.stdout.buffer.write(struct.pack('<I', 0)); sys.stdout.buffer.flush()"]
+        pFail.standardInput = inFail; pFail.standardOutput = outFail
+        try? pFail.run()
+        defer { if pFail.isRunning { pFail.terminate(); pFail.waitUntilExit() } }
+        sp.proc = pFail; sp.kin = inFail.fileHandleForWriting; sp.kout = outFail.fileHandleForReading; sp.ready = true; sp.status = ""
+        v.on = true; v.isLive = false; v.muted = false; v.fallback = ""; v.toldFallback = ""
+        let msgsBefore = c.msgs.count
+        v.say("Stale failing line.")
+        Thread.sleep(forTimeInterval: 0.04)
+        v.stopAll()
+        sp.q.sync {}
+        spin(0.1)
+        let noSpuriousFallback = !v.on && v.fallback.isEmpty && v.toldFallback.isEmpty && c.msgs.count == msgsBefore
+
+        // 2b: late success after hush() must not wipe a newer turn's fallback banner
+        let pOk = Process(), inOk = Pipe(), outOk = Pipe()
+        pOk.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        pOk.arguments = ["-c", "import sys, time, struct; sys.stdin.readline(); time.sleep(0.15); pcm = b'\\x01\\x00' * 8; sys.stdout.buffer.write(struct.pack('<I', len(pcm)) + pcm); sys.stdout.buffer.flush()"]
+        pOk.standardInput = inOk; pOk.standardOutput = outOk
+        try? pOk.run()
+        defer { if pOk.isRunning { pOk.terminate(); pOk.waitUntilExit() } }
+        sp.proc = pOk; sp.kin = inOk.fileHandleForWriting; sp.kout = outOk.fileHandleForReading; sp.ready = true; sp.status = ""
+        v.on = true; v.isLive = false; v.muted = false; v.fallback = ""
+        v.say("Stale succeeding line.")
+        Thread.sleep(forTimeInterval: 0.04)
+        v.hush()
+        v.fallback = "New turn fallback reason"
+        sp.q.sync {}
+        spin(0.1)
+        let keptNewBanner = v.fallback == "New turn fallback reason"
+        check("voice: stale Kokoro callbacks after stopAll() or hush() do not post fallback messages or wipe a new turn's banner (stopClean \(noSpuriousFallback), keptBanner \(keptNewBanner))",
+              noSpuriousFallback && keptNewBanner)
+    }
+
+    // 3. voice-3: Gemini Live speaking must clear when !engine.isRunning or when trailing quiet PCM arrives after liveTurnDone()
+    do {
+        let v3a = Voice()
+        defer { v3a.stopAll(); v3a.freshEngine() }
+        v3a.on = true; v3a.isLive = true; v3a.live.api = .gemini
+        v3a.engine.attach(v3a.player)
+        try? v3a.engine.link(v3a.player, to: v3a.engine.mainMixerNode, format: v3a.speechFormat)
+        v3a.liveAudio(tone)
+        v3a.liveTurnDone()
+        spin(0.1)
+        let stoppedEngineClear = !v3a.engine.isRunning && v3a.speaking == 0 && !v3a.holdsFloor
+        v3a.speaking = 1
+        v3a.liveTurnDone()
+        spin(0.05)
+        let manualSpeakingClear = v3a.speaking == 0 && !v3a.holdsFloor
+
+        let v3b = Voice()
+        defer { v3b.stopAll(); v3b.freshEngine() }
+        v3b.on = true; v3b.isLive = true; v3b.live.api = .gemini; v3b.vp = false
+        v3b.engine.attach(v3b.player)
+        try? v3b.engine.link(v3b.player, to: v3b.engine.mainMixerNode, format: v3b.speechFormat)
+        v3b.engine.mainMixerNode.outputVolume = 0
+        try? v3b.engine.start()
+        var trailingQuietClear = true
+        var nextAudibleKept = true
+        if v3b.engine.isRunning {
+            v3b.liveAudio(tone)
+            let started = v3b.speaking == 1
+            v3b.liveTurnDone()
+            v3b.liveAudio(Data(count: 1920))  // trailing 960-frame silent chunk after turnComplete
+            spin(1.2) { v3b.speaking == 0 }
+            trailingQuietClear = started && v3b.speaking == 0 && !v3b.holdsFloor
+
+            // Positive case: genuinely audible next turn during the 0.5s tail keeps speaking active until its own turnDone
+            v3b.liveAudio(tone)
+            v3b.liveTurnDone()
+            spin(0.15)
+            v3b.liveAudio(tone)
+            spin(0.55)
+            let stayedForAudible = v3b.speaking == 1
+            v3b.liveTurnDone()
+            spin(1.2) { v3b.speaking == 0 }
+            nextAudibleKept = stayedForAudible && v3b.speaking == 0
+        }
+        check("voice: Gemini Live speaking clears on stopped engine and after trailing silent PCM past liveTurnDone (stopped \(stoppedEngineClear), manual \(manualSpeakingClear), trailing \(trailingQuietClear), audibleKept \(nextAudibleKept))",
+              stoppedEngineClear && manualSpeakingClear && trailingQuietClear && nextAudibleKept)
+    }
+
+    // 4. voice-4: quick-type while Gemini Live is speaking drops old speech without stranding liveDrop = true for future audio
+    do {
+        let c4 = Core(session: -9014)
+        let v4 = c4.voice
+        let savedSSH = sshOverride
+        var finishTurn: ((Int32) -> Void)?
+        sshOverride = { _, _, _, _, onExit in finishTurn = onExit; return Process() }
+        defer {
+            finishTurn?(0)
+            sshOverride = savedSSH
+            v4.stopAll(); v4.freshEngine()
+            try? FileManager.default.removeItem(at: c4.transcriptFile)
+            try? FileManager.default.removeItem(at: c4.questionsURL)
+        }
+        v4.on = true; v4.isLive = true; v4.live.api = .gemini
+        v4.engine.attach(v4.player)
+        try? v4.engine.link(v4.player, to: v4.engine.mainMixerNode, format: v4.speechFormat)
+        v4.engine.mainMixerNode.outputVolume = 0
+        try? v4.engine.start()
+        v4.speaking = 1
+        v4.typed("check PR 42")
+        let droppedOld = v4.liveDrop && v4.speaking == 0
+        v4.say("PR 42 has green CI.")
+        let clearedOnSay = !v4.liveDrop
+        var nextSpoke = true
+        if v4.engine.isRunning {
+            v4.liveAudio(tone)
+            nextSpoke = v4.speaking == 1
+        }
+        // Also verify .turnDone clears liveDrop after hush()
+        v4.hush()
+        let droppedOnHush = v4.liveDrop
+        v4.onLive(.turnDone)
+        let clearedOnTurnDone = !v4.liveDrop
+        // And stopAll() + openLive() starts with liveDrop == false
+        v4.stopAll()
+        v4.on = true; v4.isLive = true; v4.openLive()
+        let clearedOnReopen = !v4.liveDrop
+        check("voice: quick-type in Gemini Live drops old speech then clears liveDrop on reply, turnDone, and reopen (droppedOld \(droppedOld), clearedOnSay \(clearedOnSay), nextSpoke \(nextSpoke), turnDone \(droppedOnHush && clearedOnTurnDone), reopen \(clearedOnReopen))",
+              droppedOld && clearedOnSay && nextSpoke && droppedOnHush && clearedOnTurnDone && clearedOnReopen)
     }
 }
 

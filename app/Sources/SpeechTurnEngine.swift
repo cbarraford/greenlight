@@ -304,7 +304,7 @@ extension Voice {
     // GPT-Live and Gemini Live turn & call routing
 
     func openLive() {
-        toldLive = []; newCaption = true; quietFor = 0; forgetCalls(); lastResume = .distantPast
+        toldLive = []; newCaption = true; quietFor = 0; liveDrop = false; forgetCalls(); lastResume = .distantPast
         let api = live.api
         if api.kind == "live", let known = cachedOpenAIKey() { return finishOpenLive(known) }
         let g = startGen
@@ -349,7 +349,9 @@ extension Voice {
             calls.remove(id); reads.removeAll { $0.call == id }
             if awaiting != nil, awaitCall == id { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
             moveIfIdle()
-        case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
+        case .interrupted:
+            liveDrop = false
+            if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
         case .goAway:
             liveMoving = true; moveIfIdle()

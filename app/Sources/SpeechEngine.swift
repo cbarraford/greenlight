@@ -26,8 +26,19 @@ final class Speech {
     var kind: String { ud.string(forKey: "speech") ?? "apple" }
     var kokoroVoice: String { ud.string(forKey: "kokoroVoice") ?? "af_heart" }
     var elevenVoice: String { ud.string(forKey: "elevenVoice").flatMap { $0.isEmpty ? nil : $0 } ?? "EXAVITQu4vr4xnSDxMaL" }  // "Sarah", a premade voice
-    var proc: Process?, kin: FileHandle?, kout: FileHandle?
-    var ready = false  // Kokoro has loaded (the first start installs ~1 GB through uv)
+    private let procLock = NSLock()
+    private var _proc: Process?
+    private var _ready = false  // Kokoro has loaded (the first start installs ~1 GB through uv)
+    private var _stopGen = 0
+    var proc: Process? {
+        get { procLock.withLock { _proc } }
+        set { procLock.withLock { _proc = newValue } }
+    }
+    var kin: FileHandle?, kout: FileHandle?
+    var ready: Bool {
+        get { procLock.withLock { _ready } }
+        set { procLock.withLock { _ready = newValue } }
+    }
     private let statusLock = NSLock()
     private var _status = ""  // why the last line wasn't in the chosen voice, "" when it was
     var status: String {
@@ -151,17 +162,24 @@ final class Speech {
 
     func kokoro(_ text: String) -> Data? {
         guard let kin, let kout else { return nil }
-        let p = proc
+        let (p, g) = procLock.withLock { (_proc, _stopGen) }
         do {
             return try kokoroRead(text, kin: kin, kout: kout, voice: kokoroVoice)
         } catch {  // it died: restart it once it had been working (a failed start stays failed, no respawn loop)
-            let was = ready
-            if proc === p {
-                ready = false; status = was ? "Kokoro stopped, restarting" : "Kokoro didn't start: ~/Library/Logs/Greenlight-kokoro.log says why"
-                proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
-                proc = nil; self.kin = nil; self.kout = nil
+            let owned: (matched: Bool, wasReady: Bool) = procLock.withLock {
+                guard _stopGen == g, _proc === p else { return (false, false) }
+                let was = _ready
+                _ready = false
+                _proc = nil
+                return (true, was)
             }
-            if was { warm() }
+            if owned.matched {
+                status = owned.wasReady ? "Kokoro stopped, restarting" : "Kokoro didn't start: ~/Library/Logs/Greenlight-kokoro.log says why"
+                if let p, p.isRunning { p.terminate() }
+                try? self.kin?.close(); try? self.kout?.close()
+                self.kin = nil; self.kout = nil
+                if owned.wasReady { warm() }
+            }
             return nil
         }
     }
@@ -169,8 +187,10 @@ final class Speech {
     /// Start Kokoro if it's the voice (at launch, on picking it, and as voice mode starts); a warm-up line loads the model before the first real one.
     /// It also clears a stuck ElevenLabs failure: you may have fixed it (a new key, voice ID or plan).
     func warm() {
+        let warmG = procLock.withLock { _stopGen }
         q.async {
             if self.stuck != nil { self.stuck = nil; self.status = "" }
+            guard self.procLock.withLock({ self._stopGen == warmG }) else { return }
             let k = self.kind
             if let a = LiveAPI.of(k) { _ = a.key(); return }
             if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
@@ -186,33 +206,62 @@ final class Speech {
             self.status = "Kokoro is loading (the first time downloads about 1 GB)"
             do { try p.run() } catch { self.status = "Kokoro: \(error.localizedDescription)"; return }
             let wIn = i.fileHandleForWriting, wOut = o.fileHandleForReading, v = self.kokoroVoice
-            self.proc = p  // kin/kout stay owned by warm() until kokoroRead finishes so stop() never closes handles while readExact is blocked on them
+            // Publish proc under procLock so stop() can terminate p immediately even if q is blocked in kokoroRead.
+            // kin/kout stay owned by warm() until kokoroRead finishes so stop() never closes handles while readExact is blocked on them.
+            let installed: Bool = self.procLock.withLock {
+                guard self._stopGen == warmG else { return false }
+                self._proc = p
+                return true
+            }
+            guard installed else {
+                if p.isRunning { p.terminate() }
+                try? wIn.close(); try? wOut.close()
+                return
+            }
             DispatchQueue.global().async {
                 let ok = (try? self.kokoroRead("Ready.", kin: wIn, kout: wOut, voice: v)) != nil
                 self.q.async {
-                    guard self.proc === p else {
+                    let keep: Bool = self.procLock.withLock {
+                        guard self._stopGen == warmG, self._proc === p else { return false }
+                        if ok {
+                            self._ready = true
+                        } else {
+                            self._ready = false
+                            self._proc = nil
+                        }
+                        return true
+                    }
+                    guard keep else {
                         if p.isRunning { p.terminate() }
                         try? wIn.close(); try? wOut.close()
                         return
                     }
                     if ok {
                         self.kin = wIn; self.kout = wOut
-                        self.ready = true
                         self.status = ""
                     } else {
-                        self.ready = false
                         self.status = "Kokoro didn't start: ~/Library/Logs/Greenlight-kokoro.log says why"
-                        self.proc?.terminate(); try? wIn.close(); try? wOut.close()
-                        self.proc = nil; self.kin = nil; self.kout = nil
+                        if p.isRunning { p.terminate() }
+                        try? wIn.close(); try? wOut.close()
+                        self.kin = nil; self.kout = nil
                     }
                 }
             }
         }
     }
     func stop() {
+        let (p, stopG): (Process?, Int) = procLock.withLock {
+            _stopGen += 1
+            _ready = false
+            let old = _proc
+            _proc = nil
+            return (old, _stopGen)
+        }
+        if let p, p.isRunning { p.terminate() }
         q.async {
-            self.proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
-            self.proc = nil; self.kin = nil; self.kout = nil; self.ready = false
+            guard self.procLock.withLock({ self._stopGen == stopG && self._proc == nil }) else { return }
+            try? self.kin?.close(); try? self.kout?.close()
+            self.kin = nil; self.kout = nil
         }
     }
 
