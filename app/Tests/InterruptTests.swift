@@ -310,6 +310,72 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     c.ping(#"{"text": "CI is down. Wait?\nOptions: Yes | No", "key": "ws-d", "record": "r5c", "ws": ["ws-d"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
     check("interrupt: another kind of question doesn't inherit it", open("ws-d").count == 1 && open("ws-d")[0].interrupt == nil && c.lastBanner == nil)
 
+    // Same text and options moving to a new kind & record at night invalidates the old interrupt, away hold, and banner
+    reset(); clock = at(4)
+    c.ping(#"{"text": "Needs attention?\nOptions: Yes | No", "key": "@moved", "record": "r-m1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    interrupt("r-m1", "blocking", 2)
+    let heldMoved = open("@moved").first?.awayHeldAt == at(4) && open("@moved").first?.interrupt?.stuck == 2
+    c.retractedBannerIDs = []
+    c.ping(#"{"text": "Needs attention?\nOptions: Yes | No", "key": "@moved", "record": "r-m2", "ws": ["fix-auth"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let moved = open("@moved").first
+    clock = at(9); c.lastBanner = nil
+    check("interrupt: same-text repeat under a new kind clears old interrupt, hold, and banner (stays silent at 09:00)",
+          heldMoved && open("@moved").count == 1 && moved?.record == "r-m2" && moved?.kind == "ci-outage"
+          && moved?.ws == ["fix-auth"] && moved?.interrupt == nil && moved?.awayHeldAt == nil && moved?.bannerReason == nil
+          && c.retractedBannerIDs.contains("@moved") && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    // The host keeps its record when only the kind changes: the old reason goes, and the one it then sends for that record notifies
+    reset(); clock = at(14)
+    for kind in ["agent-stalled", "agent-stuck"] {
+        c.lastBanner = nil
+        c.ping(#"{"text": "Agent stuck?\nOptions: Yes | No", "key": "ws-same", "record": "r-same", "ws": ["ws-same"], "ping_kind": "\#(kind)", "delivery": "banner"}"#)
+        let silent = c.lastBanner == nil && open("ws-same").first?.interrupt == nil
+        interrupt("r-same", "blocking", 2)
+        check("interrupt: on one host record, asked as \(kind): silent until its host interrupts, then it notifies",
+              silent && open("ws-same").count == 1 && open("ws-same")[0].interrupt?.stuck == 2 && shown() == open("ws-same")[0].id.uuidString)
+    }
+    // Daytime active banner + same-text kind change retracts the active banner; adding a deadline invalidates too
+    reset(); clock = at(14)
+    c.ping(#"{"text": "Retry now?\nOptions: Yes | No", "key": "@moved-day", "record": "r-md1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    interrupt("r-md1", "blocking", 2); c.lastBanner = nil; c.retractedBannerIDs = []
+    c.ping(#"{"text": "Retry now?\nOptions: Yes | No", "key": "@moved-day", "record": "r-md2", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let dayRetracted = open("@moved-day").first?.interrupt == nil && open("@moved-day").first?.bannerReason == nil && c.retractedBannerIDs.contains("@moved-day") && c.lastBanner == nil
+    clock = at(4)
+    c.ping(#"{"text": "Auto-merge soon?\nOptions: Yes | No", "key": "@moved-dl", "record": "r-dl1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    interrupt("r-dl1", "blocking", 2)
+    c.ping(#"{"text": "Auto-merge soon?\nOptions: Yes | No", "key": "@moved-dl", "record": "r-dl2", "ping_kind": "agent-stuck", "delivery": "banner", "deadline": {"at": 1798000000, "label": "in 5m", "choice": "Yes"}}"#)
+    clock = at(9); c.lastBanner = nil
+    check("interrupt: daytime kind change retracts active banner, and adding a deadline on same-text clears the hold",
+          dayRetracted && open("@moved-dl").first?.interrupt == nil && open("@moved-dl").first?.awayHeldAt == nil && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    // Same-text, same-kind workspace move invalidates the cached HeldBanner (so project B still notifies at 09:00),
+    // and omitting ws on a grouped @ repeat clears stale project membership so it stays projectless.
+    let prevScopes = c.visibleScopes, prevOwn = c.ownScope, prevPucks = c.pucks
+    let projA = ProjectScope(paths: ["/wt/a/ws-a"], repos: ["a"], dirs: ["/wt/a"])
+    let projB = ProjectScope(paths: ["/wt/b/ws-b"], repos: ["b"], dirs: ["/wt/b"])
+    c.pucks = [
+        ["name": "ws-a", "path": "/wt/a/ws-a", "repo": "a", "_runHost": host],
+        ["name": "ws-b", "path": "/wt/b/ws-b", "repo": "b", "_runHost": host],
+    ]
+    var openScopes = [projA, projB]
+    c.visibleScopes = { openScopes }; c.ownScope = { projB }
+    reset(); clock = at(4)
+    c.ping(#"{"text": "Outage active?\nOptions: Yes | No", "key": "@moved-ws", "record": "r-ws1", "ws": ["ws-a"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    interrupt("r-ws1", "blocking", 2)
+    c.ping(#"{"text": "Outage active?\nOptions: Yes | No", "key": "@moved-ws", "record": "r-ws2", "ws": ["ws-b"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    openScopes = [projB]  // only project B is open in the morning
+    clock = at(9); c.lastBanner = nil
+    let movedWsFlushed = c.flushAwayHeld() == 1 && shown() == open("@moved-ws").first?.id.uuidString
+        && (c.lastBanner?["ws"] as? [String]) == ["ws-b"]
+    reset(); clock = at(14); openScopes = [projB]
+    c.ping(#"{"text": "Forge down?\nOptions: Yes | No", "key": "@moved-proj", "record": "r-p1", "ws": ["ws-a"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.ping(#"{"text": "Forge down?\nOptions: Yes | No", "key": "@moved-proj", "record": "r-p2", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let clearedWs = open("@moved-proj").first?.ws == nil && c.scopedWaiting.contains { $0.key == "@moved-proj" }
+    interrupt("r-p2", "stopped", 0)
+    let projectlessNotified = shown() == open("@moved-proj").first?.id.uuidString
+    c.visibleScopes = prevScopes; c.ownScope = prevOwn; c.pucks = prevPucks
+    check("interrupt: same-text workspace move refreshes held banner scope, and omitting ws clears stale project scope",
+          movedWsFlushed && clearedWs && projectlessNotified)
+    clock = at(14)
+
     // Resolved, then reopened: its host starts over, so the old reason goes until it interrupts again
     reset(); ask("ws-g", "r8"); interrupt("r8", "blocking", 2)
     c.ping(#"{"resolve": "ws-g", "why": "green"}"#); c.lastBanner = nil

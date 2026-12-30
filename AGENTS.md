@@ -30,6 +30,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `ping_open {ping_kind, via, age_s}` (first open of a ping from a `banner`, `glance`, `queue`, `inbox` or `board`),
   `round {n, settled, answered, secs}` (a Desk decision round finished or closed),
   `canvas_reset {page, reason, scale}` (a terminal pane repaired its canvas: `restored` after WebKit's GPU process restarted, `scale` when only its transform was lost),
+  `page_hang {page, secs}` (a terminal page answered nothing for that long with the app in front, so its process was ended and WebKit reloaded it),
   `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
   answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;
   no `op`: stuck outside every wrapped handler; `last`… the last actions/RPC exits/floor moves before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
@@ -95,6 +96,7 @@ make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz
 - **Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn):** Build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 - **Swift ↔ JS bridge:** Never use raw string interpolation inside `evaluateJavaScript(...)`. Always use `WKWebView.callJS(_:_:)` (`app/Sources/Config.swift`), or document genuinely raw expressions with `// safety-ok`.
 - **Swift preferences & shell paths:** Always use `ud` instead of `UserDefaults.standard` (so `--uitest` stays isolated), `shellPath(_:)` for paths that may start with `~`, and `shellQuote(_:)` for arbitrary arguments.
+- **Pure core:** every module in `scripts/_gl/`, `scripts/gl_core/` and `scripts/orch/` is pure unless `EFFECT_MODULES` (`scripts/check_safety.py`) lists it: no process, network or lock imports, and no importing an effect module or a top-level script. Take what it needs as an argument, or as a Protocol from `scripts/gl_core/capabilities.py`.
 - **Python subprocesses:** Use argv lists; never add `shell=True` without owner-config justification and `# noqa: S602`.
 - **HTML/CSP:** Keep `<meta http-equiv="Content-Security-Policy">` intact on `app/dashboard.html`, `app/terminal.html`, and `app/stage.html`. Never add inline event handlers (`onclick=`, etc.), and keep `stageWeb` free of `WKScriptMessageHandler`.
 - **Modularity & tests:** Keep newly added Python functions in `scripts/` at or under **100 lines** and low complexity (`C901 <= 15`, enforced by `make check-diff`). Use `with open(...)` (`SIM115`), never leave `breakpoint()`/`pdb` (`T10`), and add tests in `tests/test_<module>.py` (script or `pytest` style — `scripts/run_py_tests.py` runs both and fails on empty files). Never weaken or skip existing assertions. `make typecheck-py` runs strict zero-error mypy across all of `scripts/` and `app/kokoro.py`.
