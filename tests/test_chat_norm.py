@@ -261,9 +261,9 @@ def test_numeric_and_unhashable_tool_ids_mask_attachments_safely(tmp_path):
         "type": "user",
         "message": {"content": [{"type": "tool_result", "tool_use_id": 42, "content": "PIN 1234"}]},
     })
-    assert step[0]["id"] == 42 and done[0]["id"] == 42
+    assert step[0]["id"] == "42" and done[0]["id"] == "42"
 
-    private: set[Any] = set()
+    private: set[str | None] = set()
     needles = attach.needles(chat_dir)
     mask_attachment_events(
         step + done, True, needles, private,
@@ -272,23 +272,37 @@ def test_numeric_and_unhashable_tool_ids_mask_attachments_safely(tmp_path):
     assert done[0]["out"] == attach.HIDDEN
     assert "full" not in done[0]
 
+    # Float 42.0 pairs with int 42, and reordered-key dict IDs normalize identically
+    g_step = norm.gemini({"type": "tool_use", "tool_id": 42, "tool_name": "read_file", "parameters": {"path": str(secret_file)}})
+    g_done = norm.gemini({"type": "tool_result", "tool_id": 42.0, "status": "success", "output": "PIN 1234"})
+    assert g_step[0]["id"] == g_done[0]["id"] == "42"
+    mask_attachment_events(
+        g_step + g_done, True, needles, set(),
+        chat_dir=chat_dir, mentions_fn=attach.mentions, hide_fn=attach.hide, hidden_text=attach.HIDDEN,
+    )
+    assert g_done[0]["out"] == attach.HIDDEN
+
     # Unhashable tool IDs in Norm.more() and Codex direct step emitters normalize cleanly without crashing masking
     unhashable_done = norm.claude({
         "type": "user",
-        "message": {"content": [{"type": "tool_result", "tool_use_id": {"k": 1}, "content": "ok"}]},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": {"b": 2, "a": 1}, "content": "ok"}]},
+    })
+    unhashable_reordered = norm.claude({
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": {"a": 1, "b": 2}, "content": "ok"}]},
     })
     codex_fc = norm.codex({
         "type": "item.completed",
         "item": {"id": ["fc", 1], "type": "file_change", "status": "completed", "changes": [{"path": "/w/a.py"}]},
     })
-    assert isinstance(unhashable_done[0]["id"], str)
-    assert isinstance(codex_fc[0]["id"], str)
+    assert unhashable_done[0]["id"] == unhashable_reordered[0]["id"] == '{"a": 1, "b": 2}'
+    assert codex_fc[0]["id"] == '["fc", 1]'
     mask_attachment_events(
         unhashable_done + codex_fc, True, needles, private,
         chat_dir=chat_dir, mentions_fn=attach.mentions, hide_fn=attach.hide, hidden_text=attach.HIDDEN,
     )
     # Non-string shell in Norm.more() never raises
-    assert norm.more({"e": "step", "id": ["s"]}, shell=123)["id"] == "['s']"
+    assert norm.more({"e": "step", "id": ["s"]}, shell=123)["id"] == '["s"]'
 
 
 def test_codex_structured_error_preserves_fallback_across_events_and_auto(gl_home, tmp_path, monkeypatch):
@@ -311,7 +325,7 @@ def test_codex_structured_error_preserves_fallback_across_events_and_auto(gl_hom
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     script = (
         "import json\n"
-        "print(json.dumps({'type': 'error', 'message': 'session sess-1 not found'}), flush=True)\n"
+        "print(json.dumps({'type': 'error', 'message': 'no rollout found for thread id: sess-1'}), flush=True)\n"
         "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'Try again later.', 'code': 'insufficient_quota'}}), flush=True)\n"
     )
     _, err = chat.run([sys.executable, "-c", script], "codex", "", n_rev, defer_done=True)
@@ -342,8 +356,23 @@ def test_codex_structured_error_preserves_fallback_across_events_and_auto(gl_hom
     assert recorded and recorded[0][0] == "codex" and "usage_limit_reached" in recorded[0][1]
     assert "Request rejected" in log.getvalue() and "{" not in log.getvalue()
 
+    # Recovered Gemini severity=error on stdout or JSON error on stderr must NOT cause false automation rate-limit fallback
+    gemini_bin = _write_stub(
+        tmp_path / "gemini",
+        "emit(type='error', severity='error', message='HTTP 429 rate limit exceeded, retrying')\n"
+        "emit(type='result', status='error', error={'message': 'disk full'})\n"
+        "print(json.dumps({'type': 'error', 'severity': 'error', 'message': 'HTTP 429 on stderr'}), file=sys.stderr, flush=True)\n"
+        "sys.exit(1)\n",
+    )
+    bins["gemini"] = gemini_bin
+    monkeypatch.setattr(auto, "_auto_chain", lambda _a: [("gemini", None, None), ("claude", None, None)])
+    recorded.clear()
+    rec_gem = auto._run_candidates({"prompt": "hi", "cwd": str(tmp_path), "provider": "gemini"}, io.StringIO())
+    assert rec_gem["status"] == "failed" and rec_gem["engine"] == "gemini"
+    assert recorded == []
 
-def test_structured_tool_outputs_preserve_all_fields():
+
+def test_structured_tool_outputs_preserve_all_fields_and_mask_non_ascii(tmp_path):
     n = Norm(verbose=True)
     payload = {"message": "ok", "files": ["a.py", "b.py"]}
 
@@ -358,6 +387,21 @@ def test_structured_tool_outputs_preserve_all_fields():
         "step_update": {"step_type": "tool", "state": "DONE", "step_index": 1, "tool_name": "read_file", "tool_info": {"output": payload}},
     })
     assert "a.py" in agy[0]["out"] and "b.py" in agy[0]["full"]
+
+    # Non-ASCII attached content inside a structured tool output is NOT \uXXXX-escaped, so attach.hide() masks it
+    att_dir = tmp_path / "attachments"
+    att_dir.mkdir()
+    secret_line = "Kaffee für Büro, Türcode 4711-0815"
+    (att_dir / "note.txt").write_text(secret_line + "\n", encoding="utf-8")
+    needles = attach.needles(str(tmp_path))
+    non_ascii_ev = n.gemini({"type": "tool_result", "tool_id": "g2", "status": "success", "output": {"content": secret_line}})
+    assert "für Büro" in non_ascii_ev[0]["full"]
+    mask_attachment_events(
+        non_ascii_ev, True, needles, set(),
+        chat_dir=str(tmp_path), mentions_fn=attach.mentions, hide_fn=attach.hide, hidden_text=attach.HIDDEN,
+    )
+    assert "4711-0815" not in non_ascii_ev[0]["out"]
+    assert "4711-0815" not in non_ascii_ev[0].get("full", "")
 
 
 def test_codex_resumed_usage_never_goes_negative():
@@ -381,6 +425,9 @@ def test_agy_non_finite_duration_and_terminal_norm_crash_never_fakes_success(gl_
     done_nan = n.agy({"event": "result", "result": {"status": "ERROR", "error": "bad", "duration_seconds": float("nan")}})
     assert done_nan[0]["ms"] is None
 
+    done_bigint = n.agy({"event": "result", "result": {"status": "SUCCESS", "response": "answer", "duration_seconds": 10**310}})
+    assert done_bigint[0]["ok"] is True and done_bigint[0]["text"] == "answer" and done_bigint[0]["ms"] == 10**313
+
     # An unforeseen normalizer exception on a terminal error event on an exit-0 harness must never emit ok=True
     norm = Norm()
     orig_agy = norm.agy
@@ -402,6 +449,40 @@ def test_agy_non_finite_duration_and_terminal_norm_crash_never_fakes_success(gl_
     _, err = chat.run([sys.executable, "-c", script], "agy", "", norm)
     assert err is not None and "quota exceeded" in err
     assert not any(e.get("e") == "done" and e.get("ok") is True for e in events), events
+
+    # A mid-stream crash on OpenCode (no final success event) still completes cleanly on exit 0
+    oc_norm = Norm()
+    orig_oc = oc_norm.opencode
+
+    def flaky_oc(d: dict[str, Any]) -> list[dict[str, Any]]:
+        if d.get("type") == "tool_use":
+            raise RuntimeError("quirk")
+        return orig_oc(d)
+
+    monkeypatch.setattr(oc_norm, "opencode", flaky_oc)
+    oc_events: list[dict[str, Any]] = []
+    monkeypatch.setattr(chat, "emit", lambda **e: oc_events.append(e))
+    oc_script = (
+        "import json\n"
+        "print(json.dumps({'type': 'tool_use', 'part': {'id': 'p1'}}), flush=True)\n"
+        "print(json.dumps({'type': 'text', 'part': {'text': 'All fixed.'}}), flush=True)\n"
+    )
+    _, oc_err = chat.run([sys.executable, "-c", oc_script], "opencode", "", oc_norm)
+    assert oc_err is None
+    assert oc_events[-1]["e"] == "done" and oc_events[-1]["ok"] is True and oc_events[-1]["text"] == "All fixed."
+
+    # Deeply nested error array raising RecursionError inside reason_text must not abort _stream_run_stdout
+    rec_norm = Norm()
+    rec_events: list[dict[str, Any]] = []
+    monkeypatch.setattr(chat, "emit", lambda **e: rec_events.append(e))
+    rec_script = (
+        "import json\n"
+        "print('{\"type\":\"turn.failed\",\"error\":' + '[' * 1200 + '\"deep\"' + ']' * 1200 + '}', flush=True)\n"
+        "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'clean fail'}}), flush=True)\n"
+    )
+    _, rec_err = chat.run([sys.executable, "-c", rec_script], "codex", "", rec_norm)
+    assert rec_err == "model failed"
+    assert any(e.get("e") == "done" and e.get("text") == "clean fail" for e in rec_events)
 
 
 def test_image_events_and_remaining_norm_guards(tmp_path, monkeypatch):
@@ -427,10 +508,12 @@ def test_image_events_and_remaining_norm_guards(tmp_path, monkeypatch):
     )
     assert real_img not in unread
 
-    # Remaining defensive branches: Norm.todos, _claude_system, _claude_result dict errors/result
+    # Remaining defensive branches: Norm.todos, _claude_system (incl. numeric tool_use_id -> cmd lookup), _claude_result
     n = Norm()
     assert n.todos("bad") == [{"e": "plan", "done": 0, "total": 0, "title": "", "eta": None}]
-    assert n.claude({"type": "system", "subtype": "task_started", "is_backgrounded": True, "task_id": "t1", "tool_use_id": 42, "description": None})[0]["e"] == "bg"
+    n.claude({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": 42, "name": "Bash", "input": {"command": "sleep 5"}}]}})
+    bg = n.claude({"type": "system", "subtype": "task_started", "is_backgrounded": True, "task_id": "t1", "tool_use_id": 42, "description": None})
+    assert bg[0]["e"] == "bg" and bg[0]["shells"][0]["cmd"] == "sleep 5"
     assert n.claude({"type": "system", "subtype": "background_tasks_changed", "tasks": "bad"}) == [{"e": "bg", "shells": []}]
     res = n.claude({"type": "result", "is_error": True, "result": {"message": "bad req"}, "errors": [{"detail": "extra"}]})
     assert res[0]["ok"] is False and res[0]["text"] == "bad req"

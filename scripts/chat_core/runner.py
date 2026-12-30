@@ -5,7 +5,9 @@ the exact NDJSON event schema expected by all Swift and Web callers.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -124,11 +126,25 @@ def clean_error_event(
     return {**event, "message": said}
 
 
+def step_id(value: Any) -> str | None:
+    """Normalize a tool/step ID to a canonical hashable string (or None)."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, dict | list):
+        with contextlib.suppress(TypeError, ValueError, RecursionError):
+            return json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return str(value)
+
+
 def mask_attachment_events(
     raw: list[dict[str, Any]],
     hiding: bool,
     needles: Any,
-    private: set[Any],
+    private: set[str | None],
     *,
     chat_dir: str,
     mentions_fn: Any,
@@ -137,8 +153,7 @@ def mask_attachment_events(
 ) -> None:
     """Mask attachment paths and hidden step outputs in-place before emitting events."""
     for e in raw:
-        eid = e.get("id")
-        key = eid if eid is None or isinstance(eid, str) or (isinstance(eid, int) and not isinstance(eid, bool)) else str(eid)
+        key = step_id(e.get("id"))
         if hiding and e["e"] == "step" and mentions_fn(chat_dir, e):
             private.add(key)
         elif hiding and e["e"] == "step_done" and key in private:

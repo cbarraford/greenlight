@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from chat_core.runner import reason_text, said_text
+from chat_core.runner import reason_text, said_text, step_id
 
 CODEX_SESSIONS = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
 
@@ -88,20 +88,12 @@ def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _step_id(value: Any) -> str | int | None:
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    return str(value)
-
-
 def _output_text(value: Any) -> str:
     if not value:
         return ""
     if isinstance(value, str):
         return value
-    return json.dumps(value) if isinstance(value, dict | list) else str(value)
+    return json.dumps(value, ensure_ascii=False) if isinstance(value, dict | list) else str(value)
 
 
 def _blocks_text(blocks: Any, sep: str = " ") -> str:
@@ -436,7 +428,7 @@ class Norm:
         self.thread = None
         self.text = ""
         self.reply = None
-        self.cmds: dict[Any, str] = {}
+        self.cmds: dict[str | None, str] = {}
         self.reads: dict[Any, str] = {}  # the steps going now that read agents' screens: id -> the command
         self.shells: dict[str, dict[str, Any]] = {}
         self.running: list[tuple[Any, str]] = []
@@ -469,7 +461,7 @@ class Norm:
 
     def more(self, e, shell="", **kw):
         """A step's event, with the agents' screens it read (`shell`: the command it runs), and verbose activity's `input` or `full`."""
-        key = _step_id(e.get("id"))
+        key = step_id(e.get("id"))
         if "id" in e:
             e["id"] = key
         if isinstance(shell, str) and _screen_calls(shell):
@@ -546,10 +538,10 @@ class Norm:
         if sub == "status" and d.get("status"):
             return [{"e": "status", "text": str(d["status"]).capitalize()}]
         if sub == "task_started" and d.get("is_backgrounded") and isinstance(tid := d.get("task_id"), str) and tid:
-            tuid = _step_id(d.get("tool_use_id"))
+            tuid = step_id(d.get("tool_use_id"))
             self.shells[tid] = {
                 "id": tid, "title": _as_str(d.get("description")) or "Background shell",
-                "cmd": self.cmds.get(tuid if tuid is not None else "", ""), "started": time.time(),
+                "cmd": self.cmds.get(tuid, ""), "started": time.time(),
             }
             return [{"e": "bg", "shells": list(self.shells.values())}]
         if sub == "background_tasks_changed":
@@ -596,9 +588,7 @@ class Norm:
                 continue
             if c.get("type") == "tool_use":
                 inp = _as_dict(c.get("input"))
-                raw_cid = _step_id(c.get("id"))
-                cid: str | int = "" if raw_cid is None else raw_cid
-                cname = _as_str(c.get("name")) or "tool"
+                cid, cname = step_id(c.get("id")), _as_str(c.get("name")) or "tool"
                 self.cmds[cid] = _as_str(inp.get("command"))
                 title, detail = step_title(cname, inp)
                 out.append(self.more({"e": "step", "id": cid, "title": short(title, 80), "detail": short(detail), "call": call(cname, inp)},
@@ -677,13 +667,13 @@ class Norm:
             mcp = itype == "mcp_tool_call"
             title, detail = ((_as_str(it.get("tool")) or "tool").replace("_", " "), _as_str(it.get("server"))) if mcp else ("Searched the web", _as_str(it.get("query")))
             if t == "item.started":
-                return [{"e": "step", "id": _step_id(it.get("id")), "title": short(title, 80), "detail": short(detail)}]
+                return [{"e": "step", "id": step_id(it.get("id")), "title": short(title, 80), "detail": short(detail)}]
             res = it.get("error") or it.get("result") or ""
-            return [{"e": "step_done", "id": _step_id(it.get("id")), "ok": it.get("status") != "failed" and not it.get("error"),
-                     "out": short(res if isinstance(res, str) else json.dumps(res), 120)}]
+            return [{"e": "step_done", "id": step_id(it.get("id")), "ok": it.get("status") != "failed" and not it.get("error"),
+                     "out": short(res if isinstance(res, str) else json.dumps(res, ensure_ascii=False), 120)}]
         if t == "item.completed" and itype == "file_change":
             names = [os.path.basename(p) for c in _as_list(it.get("changes")) if isinstance(c, dict) and (p := _as_str(c.get("path")))]
-            fid = _step_id(it.get("id"))
+            fid = step_id(it.get("id"))
             return [{"e": "step", "id": fid, "title": short("Edited " + (", ".join(names) or "files"), 80), "detail": ""},
                     {"e": "step_done", "id": fid, "ok": it.get("status") != "failed", "out": ""}]
         if t == "item.started":
@@ -929,7 +919,12 @@ class Norm:
             self.last_error = detail
             self.note_error(detail)
             reason = said_text(raw_err) or ("agy was denied permission for " + ", ".join(str(x.get("action") or "a tool") for x in denied) if denied else "")
-            ms = round(duration * 1000) if isinstance(duration, int | float) and not isinstance(duration, bool) and math.isfinite(duration * 1000) else None
+            if isinstance(duration, int) and not isinstance(duration, bool):
+                ms: int | None = duration * 1000
+            elif isinstance(duration, float) and math.isfinite(duration * 1000):
+                ms = round(duration * 1000)
+            else:
+                ms = None
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
                         "context": self.context, "window": None, "ms": ms})
         elif event == "error":

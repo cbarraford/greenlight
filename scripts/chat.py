@@ -1296,7 +1296,7 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
             _write_bg_shells(e["shells"], hiding, needles)
             continue
         if e["e"] == "done" and not e["ok"]:
-            norm.last_failure = "\n".join(filter(None, (str(e["text"] or ""), str(getattr(norm, "last_error", "") or ""))))
+            norm.last_failure = "\n".join(filter(None, (str(e["text"] or ""), str(norm.last_error or ""))))
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -1395,20 +1395,28 @@ def _apply_warm_sentinel(p, d, stderr_buf):
 
 
 def _record_norm_error(norm, engine, event, exc, state):
-    """Record an unforeseen normalizer crash without leaking attachment paths or losing terminal error hints."""
+    """Record an unforeseen normalizer crash; fail the turn only when the skipped event was terminal."""
     diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+    et, ev = event.get("type"), event.get("event")
+    if et not in ("result", "turn.failed", "error", "agent_end") and ev not in ("result", "error"):
+        return
     state["norm_error"] = True
-    res = event.get("result")
-    err_obj = event.get("error") or (res.get("error") if isinstance(res, dict) else None)
-    if err_obj:
-        hint = _reason_text(err_obj)
-        if norm.images:
-            hint = attach.without_paths(DIR, hint, norm.stored)
-        norm.note_error(hint)
+    with contextlib.suppress(Exception):
+        res = event.get("result")
+        err_obj = event.get("error") or (res.get("error") if isinstance(res, dict) else None)
+        if not err_obj and (et in ("turn.failed", "error") or ev == "error"):
+            err_obj = event.get("message")
+        elif not err_obj and et == "result" and event.get("is_error"):
+            err_obj = event.get("errors") or res
+        if err_obj:
+            hint = _reason_text(err_obj)
+            if norm.images:
+                hint = attach.without_paths(DIR, hint, norm.stored)
+            norm.note_error(hint)
 
 
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
-    sid, private = None, set[Any]()
+    sid, private = None, set[str | None]()
     state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": "", "norm_error": False}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
