@@ -7,6 +7,7 @@ injected via `gl` so `scripts/greenlight.py` monkeypatches intercept all calls.
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime
 import fcntl
 import json
@@ -134,7 +135,7 @@ class _InFlight[T]:
 _APPROVAL_RULES_INFLIGHT_LOCK = threading.Lock()
 _APPROVAL_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[int | None]] = {}
 _BRANCH_RULES_INFLIGHT_LOCK = threading.Lock()
-_BRANCH_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[list[Any] | None]] = {}
+_BRANCH_RULES_INFLIGHT: dict[tuple[int, str, str], _InFlight[list[Any] | None]] = {}
 GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
@@ -828,10 +829,12 @@ def _single_flight[T](
         flight.error = exc
         raise
     finally:
-        with guard:
-            if table.get(key) is flight:
-                table.pop(key, None)
-        flight.done.set()
+        try:
+            with guard:
+                if table.get(key) is flight:
+                    table.pop(key, None)
+        finally:
+            flight.done.set()
 
 
 def _cached_approval_rules(f: Path, key: str) -> tuple[bool, int | None]:
@@ -855,8 +858,8 @@ def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
                 return [r for pg in pages for r in pg]
         return None
 
-    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (project, branch), _fetch)
-    return list(res) if isinstance(res, list) else None
+    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (id(gl), project, branch), _fetch)
+    return copy.deepcopy(res) if isinstance(res, list) else None
 
 
 def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
