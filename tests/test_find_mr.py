@@ -463,3 +463,160 @@ assert greenlight._list_one_project(("gitlab", "octo/app"))[1] == {("octo/app", 
 p = workspace("feature", track="develop")
 assert greenlight.lookup_branch(row("feature", p)) == ("feature", False)
 assert scanner({("octo/app", "develop"): 50}).find_mr(row("feature", p)) is None
+
+# 17. Stacked branch cut from origin/parent-feat (git autoSetupMerge sets branch.<child>.merge=refs/heads/parent-feat):
+# pushed under its own name without -u -> looked up by its own name, prefers its own open PR, never adopts parent's PR,
+# and isn't marked branch_gone when only origin/parent-feat is deleted.
+parent_p = workspace("parent-feat")
+git(parent_p, "push", "-q", "-u", "origin", "parent-feat")
+child_p = f"{T}/child-feat"
+git(main, "worktree", "add", "-q", "-b", "child-feat", child_p, "origin/parent-feat")
+commit(child_p, "child work")
+git(child_p, "push", "-q", "origin", "child-feat")  # no -u: still tracks refs/heads/parent-feat
+assert greenlight.lookup_branch(row("child-feat", child_p)) == ("child-feat", True)
+PRS.update({400: ("opened", git(parent_p, "rev-parse", "HEAD")), 500: ("opened", git(child_p, "rev-parse", "HEAD"))})
+assert scanner({("octo/app", "parent-feat"): 400, ("octo/app", "child-feat"): 500}).find_mr(row("child-feat", child_p))["iid"] == 500
+PRS.update({"parent-feat": 400, 400: ("merged", git(parent_p, "rev-parse", "HEAD"))})
+assert scanner().find_mr(row("child-feat", child_p)) is None
+git(main, "push", "-q", "origin", ":parent-feat")
+git(main, "fetch", "-q", "--prune", "origin")
+assert greenlight.upstream_gone(row("child-feat", child_p)) is False
+
+# A branch cut from a different non-base branch AFTER that branch's PR ended isn't matched to that old PR.
+after_p = workspace("cut-after", commits=0, track="parent-feat")
+EXTRA[400] = {"merged_at": "2024-01-02T03:04:05Z"}
+assert greenlight.born_after(after_p, "cut-after", "2024-01-02T03:04:05Z") is True
+assert scanner().find_mr(row("cut-after", after_p)) is None
+
+# 18. Review regressions: local-only remote=".", fork-clone upstream ref, unpushed stacked child not adopting
+# merged parent PR, open_br > open_up when upstream != branch, rejected branch PR falling back to upstream, and
+# look_up_branches batching both branch and upstream.
+# 18a. Local-only tracking (branch.<local>.remote == "."): keeps own branch name, untrusted (holds_tip required).
+dot_p = f"{T}/child-dot"
+git(main, "worktree", "add", "-q", "--track", "-b", "child-dot", dot_p, "parent-feat")
+assert git(dot_p, "config", "branch.child-dot.remote") == "."
+assert greenlight.lookup_branch(row("child-dot", dot_p)) == ("child-dot", False)
+
+# 18b. Unpushed stacked child (local commits on top of origin/parent-feat, no origin/unpushed-child):
+# MUST NOT adopt parent-feat's merged PR #400 (neither when parent merged at parent_sha nor when parent was amended).
+p2 = workspace("parent-unpushed")
+git(p2, "push", "-q", "-u", "origin", "parent-unpushed")
+p2_sha = git(p2, "rev-parse", "HEAD")
+unpushed_child = f"{T}/child-unpushed"
+git(main, "worktree", "add", "-q", "-b", "child-unpushed", unpushed_child, "origin/parent-unpushed")
+commit(unpushed_child, "child local work")
+PRS.update({"parent-unpushed": 401, 401: ("merged", p2_sha)})
+assert scanner().find_mr(row("child-unpushed", unpushed_child)) is None
+PRS[401] = ("merged", "e" * 40)  # parent amended/rebased before merge
+assert scanner().find_mr(row("child-unpushed", unpushed_child)) is None
+
+# 18c. Fresh 0-commit stacked child (before parent merged): MUST NOT adopt parent-unpushed's merged PR #401.
+fresh_child = f"{T}/child-fresh-scan"
+git(main, "worktree", "add", "-q", "-b", "child-fresh-scan", fresh_child, "origin/parent-unpushed")
+PRS[401] = ("merged", p2_sha)
+assert scanner().find_mr(row("child-fresh-scan", fresh_child)) is None
+
+# 18d. upstream != r["branch"]: open_br preferred over open_up; own merged PR preferred when valid; rejected own PR
+# falls back to valid upstream PR instead of returning None!
+ren_p = workspace("pushed-ren")
+git(ren_p, "push", "-q", "-u", "origin", "pushed-ren")
+ren_sha = git(ren_p, "rev-parse", "HEAD")
+git(ren_p, "branch", "-m", "pushed-ren", "local-ren")
+assert greenlight.lookup_branch(row("local-ren", ren_p)) == ("pushed-ren", True)
+PRS.update({501: ("opened", ren_sha), 502: ("opened", ren_sha)})
+assert scanner({("octo/app", "pushed-ren"): 501, ("octo/app", "local-ren"): 502}).find_mr(row("local-ren", ren_p))["iid"] == 502
+# Own PR #503 matches tip -> preferred over upstream PR #504
+PRS.update({"local-ren": 503, 503: ("merged", ren_sha), "pushed-ren": 504, 504: ("merged", ren_sha)})
+assert scanner().find_mr(row("local-ren", ren_p))["iid"] == 503
+# Own PR #505 is an unrelated older merged PR (fails born_after) -> falls back to upstream PR #504!
+PRS.update({"local-ren": 505, 505: ("merged", "d" * 40)})
+EXTRA[505] = {"merged_at": "2024-01-02T03:04:05Z"}
+assert scanner().find_mr(row("local-ren", ren_p))["iid"] == 504
+
+# 18e. look_up_branches batches BOTH r["branch"] and upstream when upstream != r["branch"].
+seen_batches = []
+orig_gh_branch_prs = greenlight.gh_branch_prs
+
+
+class _MissCache:
+    def get_branch(self, *_a):
+        return greenlight._BRANCH_MISS
+
+
+try:
+    greenlight.gh_branch_prs = lambda proj, branches, head_repo="": (seen_batches.append(set(branches)), {})[1]
+    sc = greenlight.RowScanner(({}, {}, {}, {}), _MissCache(), {}, {}, {}, False)
+    sc.look_up_branches([row("local-ren", ren_p)])
+    assert seen_batches == [{"local-ren", "pushed-ren"}], seen_batches
+finally:
+    greenlight.gh_branch_prs = orig_gh_branch_prs
+
+# 18f. Fork clone: refs/remotes/upstream/<branch> MUST NOT fool upstream_gone or lookup_branch when origin/<branch> is gone!
+upstream_bare = f"{T}/upstream.git"
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", upstream_bare], check=True, env=ENV)
+git(main, "remote", "add", "upstream", upstream_bare)
+git(main, "push", "-q", "upstream", "main")
+fork_br = workspace("fork-gone")
+git(fork_br, "push", "-q", "-u", "origin", "fork-gone")
+git(fork_br, "push", "-q", "upstream", "fork-gone")
+git(main, "push", "-q", "origin", ":fork-gone")
+git(main, "fetch", "-q", "--prune", "origin")
+git(main, "fetch", "-q", "upstream")
+fork_row = row("fork-gone", fork_br) | {"_base_remote": "upstream", "_head_repo": "octo/app"}
+assert greenlight.upstream_gone(fork_row) is True
+org_child = f"{T}/org-child"
+git(main, "worktree", "add", "-q", "-b", "org-child", org_child, "origin/parent-unpushed")
+git(org_child, "push", "-q", "upstream", "org-child")
+git(main, "fetch", "-q", "upstream")
+assert greenlight.lookup_branch(row("org-child", org_child) | {"_base_remote": "upstream", "_head_repo": "octo/app"}) == (
+    "parent-unpushed", True,
+)
+
+# 18g. Stacked child reset onto origin/parent (with OR without a later commit) or created from a commit SHA:
+# MUST NOT adopt parent's merged PR (neither at parent_sha nor when parent was amended/rebased)!
+reset_zero = f"{T}/child-reset-zero"
+git(main, "worktree", "add", "-q", "-b", "child-reset-zero", reset_zero, "origin/parent-unpushed")
+commit(reset_zero, "wip")
+git(reset_zero, "reset", "-q", "--hard", "origin/parent-unpushed")
+PRS.update({"parent-unpushed": 402, 402: ("merged", p2_sha)})
+assert scanner().find_mr(row("child-reset-zero", reset_zero)) is None
+
+reset_child = f"{T}/child-reset"
+git(main, "worktree", "add", "-q", "-b", "child-reset", reset_child, "origin/parent-unpushed")
+commit(reset_child, "wip")
+git(reset_child, "reset", "-q", "--hard", "origin/parent-unpushed")
+commit(reset_child, "child after reset")
+PRS.update({"parent-unpushed": 402, 402: ("merged", "e" * 40)})
+assert scanner().find_mr(row("child-reset", reset_child)) is None
+
+switch_child = f"{T}/child-from-head"
+git(main, "worktree", "add", "-q", "-b", "child-from-head", switch_child, p2_sha)
+git(switch_child, "branch", "-q", "-u", "origin/parent-unpushed")
+commit(switch_child, "child from sha")
+assert scanner().find_mr(row("child-from-head", switch_child)) is None
+
+# 18h. Slash-named parent ending in a BASE_NAMES segment (`feat/next`): unpushed child with local commit MUST NOT
+# be treated as created from base and adopt the amended merged parent PR!
+slash_parent = workspace("feat/next")
+git(slash_parent, "push", "-q", "-u", "origin", "feat/next")
+slash_child = f"{T}/child-slash-next"
+git(main, "worktree", "add", "-q", "-b", "child-slash-next", slash_child, "origin/feat/next")
+commit(slash_child, "child on feat/next")
+PRS.update({"feat/next": 404, 404: ("merged", "d" * 40)})
+assert scanner().find_mr(row("child-slash-next", slash_child)) is None
+
+# 18i. Branch cut from origin/feat under another local name (e.g. local alias), committed and pushed to origin/feat,
+# where GitLab rebased before merging -> VERSIONS holds local tip -> MUST still resolve!
+gl_feat = workspace("gl-up-feat")
+git(gl_feat, "push", "-q", "-u", "origin", "gl-up-feat")
+gl_alias = f"{T}/gl-local-alias"
+git(main, "worktree", "add", "-q", "-b", "gl-local-alias", gl_alias, "origin/gl-up-feat")
+alias_tip = commit(gl_alias, "alias work pushed to gl-up-feat")
+PRS.update({"gl-up-feat": 403, 403: ("merged", "a" * 40)})
+VERSIONS[403] = ["a" * 40, alias_tip]
+assert scanner().find_mr(row("gl-local-alias", gl_alias, forge="gitlab"))["iid"] == 403
+# Negative: unpushed stacked child whose parent was rebased before merge (VERSIONS only has parent's commit, not child's)
+gl_unpushed = f"{T}/gl-stacked-unpushed"
+git(main, "worktree", "add", "-q", "-b", "gl-stacked-unpushed", gl_unpushed, "origin/gl-up-feat")
+commit(gl_unpushed, "unpushed stacked child work")
+assert scanner().find_mr(row("gl-stacked-unpushed", gl_unpushed, forge="gitlab")) is None
