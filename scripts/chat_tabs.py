@@ -33,6 +33,7 @@ import greenlight
 import window_scope
 import _gl.paths as paths
 import _gl.state_io as state_io
+import chat_core.scope as _cc_scope
 
 MAIN_ID = "main"
 DEFAULT_TITLE = "Main"
@@ -507,20 +508,30 @@ def _materialize_phone_thread(source_id: str) -> None:
 def _merge_source_fork_marker(src: Path, fork_claude: dict[str, str]) -> None:
     """Mark `src` so its next Claude turn also runs `--fork-session`, freezing the shared snapshot for all forks."""
     marker = src / ".fork-claude"
-    existing_sids: dict[str, str] = {}
-    role = "source"
-    if marker.exists():
-        raw = json.loads(marker.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            if isinstance(raw.get("sids"), dict):
-                existing_sids = {str(k): str(v) for k, v in raw["sids"].items()}
-                if raw.get("role") == "fork":
-                    role = "fork"
-            else:
-                existing_sids = {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+    with _cc_scope.scope_lock(str(src)):
+        existing_sids: dict[str, str] = {}
+        role = "source"
+        if marker.exists():
+            try:
+                raw = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
                 role = "fork"
-    existing_sids.update(fork_claude)
-    state_io.write_private_atomic(marker, json.dumps({"sids": existing_sids, "role": role}))
+            if isinstance(raw, dict):
+                if "sids" in raw:
+                    if isinstance(raw.get("sids"), dict):
+                        existing_sids = {str(k): str(v) for k, v in raw["sids"].items()}
+                        if raw.get("role") == "fork":
+                            role = "fork"
+                    else:
+                        role = "fork"
+                else:
+                    existing_sids = {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+                    role = "fork"
+            elif raw is not None:
+                role = "fork"
+        existing_sids.update(fork_claude)
+        state_io.write_private_atomic(marker, json.dumps({"sids": existing_sids, "role": role}))
 
 
 def _scan_fork_sources(src: Path) -> tuple[dict[str, str], dict[str, str], dict[str, bytes]]:
@@ -595,7 +606,7 @@ def fork_dir(src_name: str, dst_name: str) -> dict[str, Any]:
             return {"ok": False, "error": "Destination directory already exists."}
         try:
             _fork_chat_dir(paths.state_path(src_name), dst, phone=False)
-        except OSError:
+        except (OSError, ValueError):
             shutil.rmtree(dst, ignore_errors=True)
             return {"ok": False, "error": "Couldn't copy tab context."}
     return {"ok": True}
@@ -630,7 +641,7 @@ def fork(source_id: str, title: str | None = None, *, select: bool = False) -> d
             try:
                 _fork_chat_dir(mac_dir(source_id), mac_dst, phone=False)
                 _fork_chat_dir(phone_dir(source_id), phone_dst, phone=True)
-            except OSError:
+            except (OSError, ValueError):
                 shutil.rmtree(mac_dst, ignore_errors=True)
                 shutil.rmtree(phone_dst, ignore_errors=True)
                 return {"ok": False, "error": "Couldn't copy tab context."}

@@ -932,23 +932,47 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
         assert chat._fork_claude_state(src_sid) == "source"
         chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
         assert "--fork-session" in seen_cmds[-1] and "--resume" in seen_cmds[-1]
-        # Unsupported --fork-session on forked tab drops sid BEFORE building message (so continuation is injected)
+        # Unsupported --fork-session on both forked and source tabs drops sid BEFORE building message
         mc.setattr(chat, "DIR", str(dst_mac))
         mc.setattr(harness, "_takes_flag", lambda _b, _flag, _sub=None: False)
         chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
         assert "--resume" not in seen_cmds[-1] and "--fork-session" not in seen_cmds[-1]
         assert seen_msg_sids[-1] is None
-        # Corrupt .fork-claude fails closed (drops sid instead of plain-resuming source)
-        (dst_mac / ".fork-claude").write_text("{corrupt", encoding="utf-8")
+        mc.setattr(chat, "DIR", str(src_mac))
+        chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
+        assert "--resume" not in seen_cmds[-1] and "--fork-session" not in seen_cmds[-1]
+        assert seen_msg_sids[-1] is None
+        # Failed image turn on a forked source tab after init (new_sid != src_sid) must NOT retry as lost session
         mc.setattr(harness, "_takes_flag", lambda _b, flag, _sub=None: flag == "--fork-session")
+        img_attempt = chat._ChatAttempt("claude", chat.Norm(False), None, new_sid="forked-img-sid", err="exit 1", forked=True)
+        img_attempt.norm.images = ["/tmp/fake.png"]
+        assert chat._session_lost(img_attempt, src_sid) is False
+        # In-flight plain-resume source turn saving the SAME src_sid must NOT erase the source fork marker
+        chat.session("claude", src_sid)
+        assert chat._fork_claude_state(src_sid) == "source"
+        # Corrupt .fork-claude (invalid JSON and non-dict sids) fails closed and preserves sibling session_window protection on recovery
+        mc.setattr(chat, "DIR", str(dst_mac))
+        (dst_mac / ".fork-claude").write_text('{"sids": "bad"}', encoding="utf-8")
         assert chat._fork_claude_state(src_sid) == "corrupt"
         chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
         assert "--resume" not in seen_cmds[-1] and seen_msg_sids[-1] is None
-    # Saving a new session id clears .fork-claude (even if corrupt) so future turns resume normally
-    chat.session("claude", "99999999-aaaa-bbbb-cccc-dddddddddddd")
-    assert not (dst_mac / ".fork-claude").exists()
-    assert chat._should_fork_claude("99999999-aaaa-bbbb-cccc-dddddddddddd") is False
-    # Source tab's session was untouched
+        chat.session("claude", "88888888-aaaa-bbbb-cccc-dddddddddddd")
+        # Recovering unscoped session preserves fail-closed marker for sibling session_window
+        rebuilt = json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8"))
+        assert rebuilt == {"sids": {"session_window": "win-sid-1"}, "role": "fork"}
+        assert chat._should_fork_claude("88888888-aaaa-bbbb-cccc-dddddddddddd") is False
+        # Corrupt JSON marker also preserves sibling session_window on recovery
+        (dst_mac / ".fork-claude").write_text("{corrupt", encoding="utf-8")
+        assert chat._fork_claude_state("88888888-aaaa-bbbb-cccc-dddddddddddd") == "corrupt"
+        chat.session("claude", "99999999-aaaa-bbbb-cccc-dddddddddddd")
+        assert json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session_window": "win-sid-1"}, "role": "fork"}
+        # Now recovering session_window removes the marker completely
+        mc.setenv("GREENLIGHT_ONLY", "ws-1")
+        assert chat._fork_claude_state("win-sid-1") == "fork"
+        chat.session("claude", "win-sid-2")
+        assert not (dst_mac / ".fork-claude").exists()
+        assert chat._should_fork_claude("win-sid-2") is False
+    # Source tab's session and source fork marker were untouched
     assert (src_mac / "session").read_text(encoding="utf-8") == src_sid
 
     # 5. fork-dir for secondary Center windows validates dir names, rejects shared/existing/cross-window dirs, and copies context
@@ -962,7 +986,16 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     assert chat_tabs.fork_dir("chat-5", "chat-5-tab-1")["ok"] is False  # rejects existing dst
     assert (home / "chat-5-tab-1" / "session").read_text(encoding="utf-8") == "sec-sid-1"
     assert json.loads((home / "chat-5-tab-1" / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session": "sec-sid-1"}, "role": "fork"}
-    # Copy failure in fork_dir or fork cleans up dst and does not commit a half-copied tab
+    # Corrupt source .fork-claude does not crash fork() or fork_dir() and fails closed as role=fork
+    (sec_src / ".fork-claude").write_text("{broken json", encoding="utf-8")
+    assert chat_tabs.fork_dir("chat-5", "chat-5-tab-3")["ok"] is True
+    assert json.loads((sec_src / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session": "sec-sid-1"}, "role": "fork"}
+    (src_mac / ".fork-claude").write_text("{broken json", encoding="utf-8")
+    corrupt_fk = chat_tabs.fork("main")
+    assert corrupt_fk["ok"] is True
+    assert json.loads((src_mac / ".fork-claude").read_text(encoding="utf-8"))["role"] == "fork"
+    assert chat_tabs.close(corrupt_fk["tab"]["id"])["ok"] is True
+    # Copy failure (OSError or ValueError) in fork_dir or fork cleans up dst and does not commit a half-copied tab
     with monkeypatch.context() as mc:
         mc.setattr(chat_tabs, "_fork_chat_dir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         tabs_before = [t["id"] for t in chat_tabs.load()]

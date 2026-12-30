@@ -33,6 +33,8 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
         var failForkDir = false
         var deferReorders = false
         var deferredReorderFinishes: [() -> Void] = []
+        var deferForkDir = false
+        var deferredForkDirFinishes: [() -> Void] = []
         var hostTabList: [ChatTabInfo] = [ChatTabInfo.mainDefault()]
         var manualTitles: Set<String> = []
         var runCalls: [(cmd: String, host: String)] = []
@@ -75,10 +77,17 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
                 return Process()
             }
             if remote.contains("chat_tabs.py fork-dir ") {
-                if failForkDir {
-                    onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 1))
+                let complete = {
+                    if self.failForkDir {
+                        onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 1))
+                    } else {
+                        onFinish(RPCResult(stdout: "{\"ok\":true}", stderrTail: "", exitCode: 0))
+                    }
+                }
+                if deferForkDir {
+                    deferredForkDirFinishes.append(complete)
                 } else {
-                    onFinish(RPCResult(stdout: "{\"ok\":true}", stderrTail: "", exitCode: 0))
+                    complete()
                 }
                 return Process()
             }
@@ -865,15 +874,21 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let varTabs = Array(dragTabs.prefix(2))
     let maxLeftDx = ChatTabDrag.clampedTranslation(for: "tab-1", raw: -999, tabs: varTabs, frames: varFrames)
     let dragState = ChatTabDrag()
+    let startA = CGPoint(x: 20, y: 12)
+    let startB = CGPoint(x: 90, y: 12)
+    dragState.dragStart = startA
     dragState.draggingID = "main"
     dragState.cancel()
-    check("variable-width ChatTabDrag reaches narrow ends, aligns rightward wellX, and latches cancel()",
+    check("variable-width ChatTabDrag reaches narrow ends, aligns rightward wellX, suppresses cancelled gesture, and recovers on next drag",
           ChatTabDrag.targetIndex(for: "tab-1", translationX: maxLeftDx, tabs: varTabs, frames: varFrames) == 0
           && ChatTabDrag.wellX(from: 0, target: 1, dragWidth: 60, targetFrame: varFrames["tab-1"]!) == 164
           && ChatTabDrag.wellX(from: 1, target: 0, dragWidth: 160, targetFrame: varFrames["main"]!) == 0
-          && dragState.draggingID == nil && dragState.cancelled)
+          && dragState.draggingID == nil
+          && dragState.isCancelledGesture(startA)
+          && !dragState.isCancelledGesture(startB)
+          && dragState.cancelledStart == nil)
 
-    // Overlapping Mac reorders serialize per host so the latest user order always wins
+    // Overlapping Mac reorders serialize per host, roll back to last acknowledged order on double failure, and keep committed order on success+failure
     let serExec = ChatTabsExec()
     let serCore = Core(session: 0, executor: serExec)
     serCore.chatHost = "local"
@@ -893,6 +908,24 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     serExec.deferredReorderFinishes.removeFirst()()
     check("serialized reorders settle on latest order",
           serCore.tabs.map(\.id) == ["tab-1", "tab-2", "main"])
+    // Double failure: A -> B -> C where both fail rolls back to A (last acknowledged)
+    serExec.failReorder = true
+    serCore.moveTab("main", to: 0)     // B: [main, tab-1, tab-2]
+    serCore.moveTab("tab-2", to: 0)    // C: [tab-2, main, tab-1]
+    serExec.deferredReorderFinishes.removeFirst()()
+    serExec.deferredReorderFinishes.removeFirst()()
+    check("consecutive failed overlapping reorders roll back to last acknowledged order",
+          serCore.tabs.map(\.id) == ["tab-1", "tab-2", "main"])
+    // Success followed by failure: A -> B succeeds, B -> C fails -> rolls back to B
+    serExec.failReorder = false
+    serCore.moveTab("main", to: 0)     // B: [main, tab-1, tab-2]
+    serCore.moveTab("tab-2", to: 0)    // C: [tab-2, main, tab-1]
+    serExec.deferredReorderFinishes.removeFirst()()  // B succeeds
+    serExec.failReorder = true
+    serExec.deferredReorderFinishes.removeFirst()()  // C fails
+    serExec.failReorder = false
+    check("success then failed overlapping reorder rolls back to the committed intermediate order",
+          serCore.tabs.map(\.id) == ["main", "tab-1", "tab-2"])
 
     // 7. Fork tab: copies visible history (sanitized) beside source tab and runs host fork / secondary fork-dir
     let fkExec = ChatTabsExec()
@@ -929,19 +962,33 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     fkExec.failForkDir = false
     check("secondary window forkTab does not create tab when fork-dir fails",
           secFk.tabs.map(\.id) == ["main", "tab-1"] && secFk.msgs.last?.role == .note)
+    // Closing secondary window while fork-dir is in flight cleans up the copied host directory
+    fkExec.deferForkDir = true
+    let callsBeforeCloseFork = fkExec.runCalls.count
+    secFk.forkTab("main")
+    secFk.closed = true
+    fkExec.deferredForkDirFinishes.removeFirst()()
+    fkExec.deferForkDir = false
+    check("closing secondary window during fork-dir cleans up the copied host directory",
+          fkExec.runCalls[callsBeforeCloseFork...].contains(where: { $0.cmd.contains("chat-12-tab-3") && $0.cmd.contains("rm -rf") }))
 
-    // Cross-device fork: meetTabs with forked_from copies local Mac transcript from source tab
+    // Cross-device fork: meetTabs with forked_from copies local Mac transcript even for reordered nested forks
     let xdCore = Core(session: 0, executor: ChatTabsExec())
     xdCore.chatHost = "local"
     xdCore.msgs = [Msg(.you, "From Mac"), Msg(.greenlight, "Mac answer")]
     xdCore.meetTabs([
-        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "tab-8", title: "Nested (fork)", created: 2, updated: 2, forked_from: "tab-7"),
         ChatTabInfo(id: "tab-7", title: "Main (fork)", created: 1, updated: 1, forked_from: "main"),
+        ChatTabInfo.mainDefault(),
     ], rev: 2, from: "local")
     xdCore.switchTab(to: "tab-7")
-    check("meetTabs with forked_from copies local Mac transcript for cross-device fork",
-          xdCore.msgs.map(\.text) == ["From Mac", "Mac answer"])
+    let t7Msgs = xdCore.msgs.map(\.text)
+    xdCore.switchTab(to: "tab-8")
+    let t8Msgs = xdCore.msgs.map(\.text)
+    check("meetTabs with forked_from copies local Mac transcript in parent-first order for reordered nested forks",
+          t7Msgs == ["From Mac", "Mac answer"] && t8Msgs == ["From Mac", "Mac answer"])
     try? FileManager.default.removeItem(at: xdCore.tabTranscriptFile(for: "tab-7", on: "local"))
+    try? FileManager.default.removeItem(at: xdCore.tabTranscriptFile(for: "tab-8", on: "local"))
 
     // 8. Background tab with unanswered plain question highlights immediately after relaunch / host switch (before opening it)
     let bgQExec = ChatTabsExec()

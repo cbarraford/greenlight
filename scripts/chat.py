@@ -1261,8 +1261,44 @@ def _should_fork_claude(sid, subscription=None):
     return _fork_claude_state(sid, subscription) != "none"
 
 
-def _clear_fork_claude(path):
-    """Clear the one-shot Claude fork marker for `path` once the tab has saved its own session id."""
+_CLAUDE_SESSION_FILE_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?(?:_window)?$")
+
+
+def _remaining_claude_sessions(chat_dir, exclude_name):
+    """Return `{filename: sid}` for any other Claude session files in `chat_dir`."""
+    remaining: dict[str, str] = {}
+    try:
+        entries = os.listdir(chat_dir)
+    except OSError:
+        return remaining
+    for name in entries:
+        if name == exclude_name or not _CLAUDE_SESSION_FILE_RE.fullmatch(name):
+            continue
+        p = os.path.join(chat_dir, name)
+        try:
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding="utf-8") as fh:
+                sid = fh.read().strip()
+            if sid:
+                remaining[name] = sid
+        except OSError:
+            continue
+    return remaining
+
+
+def _recover_corrupt_fork_marker(marker, path):
+    """Preserve fail-closed protection for any sibling Claude sessions when clearing a corrupt `.fork-claude`."""
+    others = _remaining_claude_sessions(os.path.dirname(path), os.path.basename(path))
+    if others:
+        _write_private(marker, json.dumps({"sids": others, "role": "fork"}))
+    else:
+        with contextlib.suppress(OSError):
+            os.remove(marker)
+
+
+def _clear_fork_claude(path, saved_sid=None):
+    """Clear the one-shot Claude fork marker for `path` once the tab has saved its own diverged session id."""
     marker = _fork_claude_path()
     try:
         with open(marker, encoding="utf-8") as fh:
@@ -1270,28 +1306,17 @@ def _clear_fork_claude(path):
     except FileNotFoundError:
         return
     except (OSError, ValueError):
-        with contextlib.suppress(OSError):
-            os.remove(marker)
+        _recover_corrupt_fork_marker(marker, path)
         return
-    if not isinstance(data, dict):
-        with contextlib.suppress(OSError):
-            os.remove(marker)
+    if not isinstance(data, dict) or ("sids" in data and not isinstance(data.get("sids"), dict)):
+        _recover_corrupt_fork_marker(marker, path)
         return
+    mapping = data.get("sids", data)
     key = os.path.basename(path)
-    if "sids" in data and isinstance(data.get("sids"), dict):
-        if key not in data["sids"]:
-            return
-        data["sids"].pop(key, None)
-        if data["sids"]:
-            _write_private(marker, json.dumps(data))
-        else:
-            with contextlib.suppress(OSError):
-                os.remove(marker)
+    if key not in mapping or (saved_sid is not None and mapping.get(key) == saved_sid):
         return
-    if key not in data:
-        return
-    data.pop(key, None)
-    if data:
+    mapping.pop(key, None)
+    if mapping:
         _write_private(marker, json.dumps(data))
     else:
         with contextlib.suppress(OSError):
@@ -1305,7 +1330,7 @@ def session(engine, val=None, subscription=None):
             if scope_current_unlocked():
                 _write_private(f, val)
                 if engine == "claude":
-                    _clear_fork_claude(f)
+                    _clear_fork_claude(f, val)
     try:
         with open(f, encoding="utf-8") as fh:
             sid = fh.read().strip()
@@ -2814,6 +2839,7 @@ class _ChatAttempt:
     missing_bin: bool = False
     unusable: bool = False
     start_failed: bool = False
+    forked: bool = False
 
 
 def _turn_progressed(norm):
@@ -2845,7 +2871,8 @@ def _session_lost(result, sid):
         return not progressed and bool(lost)
     if progressed and not result.norm.images:
         return False
-    return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid
+    unresumed = result.new_sid is None if result.forked else result.new_sid != sid
+    return not result.norm.plain_exit and result.err != "model failed" and unresumed
 
 
 def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
@@ -2857,8 +2884,8 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     elif fork_state in ("fork", "source"):
         if harness._takes_flag(harness.binary("claude"), "--fork-session"):
             fork_claude = True
-        elif fork_state == "fork":
-            sid = None  # never resume & mutate the source tab's Claude session; build prompt with continuation
+        else:
+            sid = None  # never resume & mutate the shared Claude session; build prompt with continuation
     key = f"{engine}:{sid or 'new'}"
     seen = None if request.compact else seen_load(key)
     emit(e="start", engine=engine, model=model or "default")
@@ -2895,7 +2922,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
                     said = f"{engine} isn't installed where Greenlight runs, or isn't on its PATH."
             return _ChatAttempt(engine, norm, seen, err=said, missing_bin=missing,
                                 unusable=isinstance(exc, ValueError), start_failed=True)
-        return _ChatAttempt(engine, norm, seen, new_sid, err)
+        return _ChatAttempt(engine, norm, seen, new_sid, err, forked=use_fork)
 
     result = invoke(sid, text, first=True)
     if result.start_failed:

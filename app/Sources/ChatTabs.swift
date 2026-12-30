@@ -346,7 +346,8 @@ extension Core {
             guard let self else { return }
             self.reorderInFlightByHost.remove(hk)
             if let next = self.pendingReorderByHost.removeValue(forKey: hk) {
-                self.sendReorder(next.0, previous: next.1, revAtStart: next.2, on: targetHost)
+                let committed = r.succeeded && (r.decode(ChatTabsReply.self)?.ok == true)
+                self.sendReorder(next.0, previous: committed ? next.1 : previous, revAtStart: committed ? next.2 : revAtStart, on: targetHost)
                 return
             }
             if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true,
@@ -461,8 +462,12 @@ extension Core {
                 guard let self else { return }
                 self.addingTab = false
                 if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true {
-                    finish()
-                } else {
+                    if self.closed {
+                        self.cleanupSecondaryTabDir(tid, on: targetHost)
+                    } else {
+                        finish()
+                    }
+                } else if !self.closed {
                     self.msgs.append(Msg(.note, "Couldn't fork tab on host."))
                 }
             }
@@ -642,7 +647,18 @@ extension Core {
         let oldTabs = hostTabs[hk] ?? [ChatTabInfo.mainDefault()]
         let oldIDs = Set(oldTabs.map(\.id))
         let newIDs = Set(incoming.map(\.id))
-        for tab in incoming where !oldIDs.contains(tab.id) {
+        let incomingByID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        var visited = Set<String>()
+        var orderedNew: [ChatTabInfo] = []
+        func visitNew(_ tab: ChatTabInfo) {
+            guard !oldIDs.contains(tab.id), visited.insert(tab.id).inserted else { return }
+            if let srcID = tab.forked_from, let parent = incomingByID[srcID], !oldIDs.contains(srcID) {
+                visitNew(parent)
+            }
+            orderedNew.append(tab)
+        }
+        for tab in incoming { visitNew(tab) }
+        for tab in orderedNew {
             if let srcID = tab.forked_from, newIDs.contains(srcID) || oldIDs.contains(srcID) {
                 let key = tabStateKey(tab.id, on: h)
                 let dstFile = tabTranscriptFile(for: tab.id, on: h)
@@ -814,18 +830,27 @@ final class ChatTabDrag: ObservableObject {
     @Published var draggingID: String?
     @Published var translationX: CGFloat = 0
     @Published var targetIndex: Int?
-    var cancelled = false
+    var dragStart: CGPoint?
+    var cancelledStart: CGPoint?
     var frames: [String: CGRect] = [:]
 
     func reset() {
         draggingID = nil
         translationX = 0
         targetIndex = nil
+        dragStart = nil
     }
 
     func cancel() {
+        cancelledStart = dragStart
         reset()
-        cancelled = true
+    }
+
+    /// True if a drag event with `startLocation` belongs to a gesture that was cancelled mid-flight.
+    func isCancelledGesture(_ startLocation: CGPoint) -> Bool {
+        if let cs = cancelledStart, cs == startLocation { return true }
+        cancelledStart = nil
+        return false
     }
 
     /// Compute the landing index for `draggingID` shifted by `translationX` across `tabs` using measured strip frames.
@@ -905,7 +930,7 @@ struct ChatTabStrip: View, Looked {
                 }
                 .coordinateSpace(name: "chat-tab-strip")
                 .onPreferenceChange(ChatTabFrameKey.self) { next in
-                    if drag.draggingID == nil, drag.frames != next { drag.frames = next }
+                    if drag.frames != next { drag.frames = next }
                 }
             }
             addButton
@@ -914,7 +939,7 @@ struct ChatTabStrip: View, Looked {
         .frame(height: DS.Layout.controlHeightMd + DS.Space.s8)
         .background(chrome)
         .onChange(of: c.tabs.map(\.id)) { _, ids in
-            if let activeDrag = drag.draggingID, !ids.contains(activeDrag) { drag.cancel() }
+            if let activeDrag = drag.draggingID, !ids.contains(activeDrag) { drag.reset() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             if drag.draggingID != nil { drag.cancel() }
@@ -1043,11 +1068,11 @@ struct ChatTabStrip: View, Looked {
         .frame(height: DS.Layout.controlHeightSm)
         .background(RoundedRectangle(cornerRadius: corner).fill(fill))
         .overlay(RoundedRectangle(cornerRadius: corner).stroke(strokeColor, lineWidth: strokeWidth))
+        .scaleEffect(isDragging ? 1.04 : 1.0)
+        .offset(x: isDragging ? drag.translationX : siblingShift, y: isDragging ? -3 : 0)
         .background(GeometryReader { g in
             Color.clear.preference(key: ChatTabFrameKey.self, value: [tab.id: g.frame(in: .named("chat-tab-strip"))])
         })
-        .scaleEffect(isDragging ? 1.04 : 1.0)
-        .offset(x: isDragging ? drag.translationX : siblingShift, y: isDragging ? -3 : 0)
         .shadow(color: isDragging ? Color.black.opacity(lk.dark ? 0.45 : 0.14) : .clear, radius: isDragging ? 8 : 0, y: isDragging ? 4 : 0)
         .zIndex(isDragging ? 10 : 0)
         .animation(isDragging || reduceMotion ? nil : .easeOut(duration: 0.15), value: siblingShift)
@@ -1061,8 +1086,9 @@ struct ChatTabStrip: View, Looked {
     private func tabDragGesture(for tab: ChatTabInfo) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named("chat-tab-strip"))
             .onChanged { val in
-                guard c.tabs.count > 1, !drag.cancelled else { return }
+                guard c.tabs.count > 1, !drag.isCancelledGesture(val.startLocation) else { return }
                 if drag.draggingID == nil {
+                    drag.dragStart = val.startLocation
                     drag.draggingID = tab.id
                     if c.activeTabID != tab.id { c.switchTab(to: tab.id) }
                 }
@@ -1071,9 +1097,9 @@ struct ChatTabStrip: View, Looked {
                 drag.translationX = dx
                 drag.targetIndex = ChatTabDrag.targetIndex(for: tab.id, translationX: dx, tabs: c.tabs, frames: drag.frames)
             }
-            .onEnded { _ in
-                if drag.cancelled {
-                    drag.cancelled = false
+            .onEnded { val in
+                if let cs = drag.cancelledStart, cs == val.startLocation {
+                    drag.cancelledStart = nil
                     return
                 }
                 guard drag.draggingID == tab.id else { return }
