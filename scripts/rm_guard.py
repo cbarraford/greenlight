@@ -473,7 +473,7 @@ def _attach_pending_heredocs(
     """Read queued heredoc bodies starting at `i` (right after a newline) and attach them to their `_Redir` tokens."""
     specs = [(st, q, d) for _, st, q, d in pending_hd]
     bodies, next_i = _consume_heredoc_bodies(lex, i, specs)
-    for (idx, _, _, _), body in zip(pending_hd, bodies, strict=True):
+    for (idx, _, _, _), body in zip(pending_hd, bodies):
         if body is not None:
             r = out[idx][1]
             out[idx] = ("REDIR", r._replace(heredoc=body))
@@ -556,7 +556,7 @@ class _UnitParser:
         if self.closed is not None and not rest:
             self.closed.extend(self.redirs)
         opens: list[list[_Redir]] = [[] for _ in range(opened)]
-        self.open.extend(zip(prefix[-opened:] if opened else [], opens, strict=False))
+        self.open.extend(zip(prefix[-opened:] if opened else [], opens))
         self.units.append(("CMD", _Cmd(self.words, self.redirs, opens)))
         self.words, self.redirs, self.closed = [], [], None
 

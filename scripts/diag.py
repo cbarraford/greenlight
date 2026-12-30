@@ -471,7 +471,7 @@ def read(after=0, *, include_flow=False, kinds=()):
                             continue
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
-                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float) and (not kinds or e.get("kind") in kinds)
+                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), (int, float)) and (not kinds or e.get("kind") in kinds)  # noqa: UP038 - diag runs on Python 3.9
                                 and (e.get("ts", 0) >= after or include_flow and e.get("kind") in ("flow", "full_send"))):
                             out.append(e)
     return sorted(out, key=lambda e: e.get("ts", 0))
@@ -1199,7 +1199,7 @@ def app_health(events):
     hangs = [e for e in events if e.get("kind") == "hang"]
 
     def nums(xs, k):
-        return [e[k] for e in xs if isinstance(e.get(k), int | float) and not isinstance(e.get(k), bool)]
+        return [e[k] for e in xs if isinstance(e.get(k), (int, float)) and not isinstance(e.get(k), bool)]  # noqa: UP038 - diag runs on Python 3.9
 
     def tally(xs, k):
         out: dict[str, int] = {}
@@ -1223,7 +1223,7 @@ def app_health(events):
 
 def _is_real(x):
     """True for a finite int or float representable as a finite float (never bool)."""
-    if isinstance(x, bool) or not isinstance(x, int | float):
+    if isinstance(x, bool) or not isinstance(x, (int, float)):  # noqa: UP038 - diag runs on Python 3.9
         return False
     try:
         return math.isfinite(float(x))
