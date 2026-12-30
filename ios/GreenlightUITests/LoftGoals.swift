@@ -141,6 +141,7 @@ import XCTest
             shot("loft-goals-" + look)
             found += try audit("loft-goals", look, wide: true, known: readable())
             app.swipeUp()
+            clearOfTheClock()
             shot("loft-goals-lower-" + look)
             found += try audit("loft-goals-lower", look, wide: true, known: readable())
             app.swipeDown(velocity: .fast)

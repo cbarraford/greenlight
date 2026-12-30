@@ -20,7 +20,11 @@ import sys
 import time
 import urllib.parse
 import uuid
+from typing import Any
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import diag
+import phone_origin
 import subscriptions
 from _gl import paths as _gl_paths
 from _gl import state_io
@@ -53,6 +57,9 @@ WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo
                       "timeout", "command", "builtin", "source", ".", "ssh", "watch", "parallel", "find", "awk", "sed", "perl", "ruby"})
 INTERPRETERS = frozenset({"python", "python3", "node", "uv", "deno", "bun"})
 SPLIT_OPS = frozenset({"&&", "||", ";", "|"})
+SECRET_DIRS = ("secrets", "webhooks")
+SECRET_NAMES = ("salt",)
+SECRET_EXTS = (".token", ".key", ".p8")
 
 
 def home():
@@ -102,8 +109,11 @@ def valid_rule(rule):
 
 
 def _read_rules(wts):
-    allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
-    allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in GIT_READS]
+    # a prefix rule lets through every flag: --jq prints the environment, --output writes a file and branch -D deletes. So from a phone
+    # the forge's reads go through hook(), and git's are asked about
+    allow = [] if phone_origin.here() else [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
+    git = ("status", "rev-parse") if phone_origin.here() else GIT_READS
+    allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in git]
     # claude matches a rule on the command as typed: SKILL.md writes these paths with ~, and SCRIPTS is what they resolve to
     dirs = []
     if _safe_dir(SCRIPTS):
@@ -115,6 +125,15 @@ def _read_rules(wts):
     allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys(dirs)
               for s in (*SCRIPT_READS, *(HOST_READS if window_only() is None else ()))]
     return allow
+
+
+def _secret_rules():
+    """What's in the state folder that Chief never reads: tokens, keys and what the diagnostics' hashes are made with."""
+    if not _safe_dir(home()):
+        return []
+    pats = [*(f"*{ext}" for ext in SECRET_EXTS), *(f"**/*{ext}" for ext in SECRET_EXTS),
+            *(f"{d}/**" for d in SECRET_DIRS), *(f"**/{n}" for n in SECRET_NAMES), *SECRET_NAMES, "diag/salt"]
+    return [f"Read(/{home()}/{p})" for p in dict.fromkeys(pats)]
 
 
 def _deny_rules(wts, extra):
@@ -135,23 +154,48 @@ def profile(wts=None):
     # Pin the configured transcript destinations at launch. The reader refuses links below a root.
     logs = [os.path.realpath(d) for d in logs if _safe_dir(d) and os.path.isdir(d) and _safe_dir(os.path.realpath(d))]
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
-    allow = [r for r in (*_read_rules(wts), *load_always()) if valid_rule(r)]
-    deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded]
-    return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
+    always = () if phone_origin.here() else load_always()  # "Always" was said on the Mac, about the Mac
+    allow = [r for r in (*_read_rules(wts), *always) if valid_rule(r)]
+    deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded] + _secret_rules()
+    out: dict[str, Any] = {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
+    if phone_origin.here():
+        cmd = shlex.join([sys.executable, os.path.join(SCRIPTS, "chief_perms.py"), "hook"])
+        out["hooks"] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]}
+    return out
 
 
-def _segments(cmd):
-    """The command's simple commands, split on && || ; | (each with whether a pipe feeds it), or None: a redirect,
-    subshell, substitution, background job or anything else shlex can't read plainly."""
+def excluded_dirs(permissions):
+    """The folders this profile keeps Chief out of: other windows' workspaces, and those that hold secrets."""
+    return [r[6:-4] for r in permissions.get("deny", ()) if r.startswith("Read(/") and r.endswith("/**)")]
+
+
+def hook(event):
+    """Claude's PreToolUse answer for a Bash call from the phone: allow a plain forge read, ask about what could print a secret (with
+    nobody there to ask, that's a no), and leave every other call to the rules."""
+    if not phone_origin.here() or not isinstance(event, dict) or event.get("tool_name") != "Bash":
+        return None
+    tool_input = event.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    cwd = str(event.get("cwd") or home())
+    limits = phone_origin.walk_limits()
+    says = "allow" if phone_origin.free(cmd, cwd, limits=limits) else "ask" if phone_origin.may_tell(cmd, cwd, limits=limits) else None
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
+
+
+def _segments_with_ops(cmd):
+    """The command's simple commands (each with whether a pipe feeds it) and the joining operators between them,
+    or None on a redirect, subshell, substitution, background job, or anything else shlex can't read plainly."""
     if "$(" in cmd or "`" in cmd or "\n" in cmd or "<<" in cmd:
         return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    lex.commenters = ""  # `echo PR#12 && …`: to a shell that # is a letter, so what follows it runs
     try:
         toks = list(lex)
     except ValueError:
         return None
     segs: list[tuple[list[str], bool]] = []
+    ops: list[str] = []
     cur: list[str] = []
     piped = False
     for t in toks:
@@ -159,6 +203,7 @@ def _segments(cmd):
             if not cur:
                 return None
             segs.append((cur, piped))
+            ops.append(t)
             cur, piped = [], t == "|"
         elif t and set(t) <= set("();<>&|"):
             return None
@@ -166,7 +211,14 @@ def _segments(cmd):
             cur.append(t)
     if not cur:
         return None
-    return segs + [(cur, piped)]
+    return segs + [(cur, piped)], ops
+
+
+def _segments(cmd):
+    """The command's simple commands, split on && || ; | (each with whether a pipe feeds it), or None: a redirect,
+    subshell, substitution, background job or anything else shlex can't read plainly."""
+    res = _segments_with_ops(cmd)
+    return None if res is None else res[0]
 
 
 def _prefix(argv):
@@ -239,7 +291,19 @@ def short_json(inp, n):
 
 
 def denial_item(tool, inp, dirs=()):
-    """One denied call → {"kind", "what", ...}: exec (command, always), rule (rule, prefix) or blocked."""
+    """One denied call → {"kind", "what", ...}: exec (command, always), rule (rule, prefix) or blocked. From a phone, what it may
+    not approve is blocked too, so it's never stored to approve."""
+    item = _denial_item(tool, inp, dirs)
+    if not phone_origin.here() or item["kind"] == "blocked":
+        return item
+    if item["kind"] == "exec" and not phone_origin.held_command(item["command"]):
+        return item | {"always": []}
+    if item["kind"] == "rule" and not MCP_TOOL_RE.fullmatch(item["rule"]) and not item["rule"].startswith("Read("):  # it has its folders
+        return item
+    return {"kind": "blocked", "what": item["what"][:600]}
+
+
+def _denial_item(tool, inp, dirs):
     inp = inp if isinstance(inp, dict) else {}
     item = None
     if tool == "Bash":
@@ -328,7 +392,7 @@ def remove_always(rule):
 def chief_args(engine, settings):
     """Translate the read profile at each attempt, including resume and fallback. Only Claude understands stored Bash rules."""
     roots = settings["permissions"]["additionalDirectories"]
-    excluded = [rule.removeprefix("Read(/").removesuffix("/**)") for rule in settings["permissions"].get("deny", ()) if rule.startswith("Read(/") and rule.endswith("/**)")]
+    excluded = excluded_dirs(settings["permissions"])
     if engine == "agy":
         reads = [f"command({cli} {group} {verb})" for cli, group, verbs in FORGE_READS for verb in verbs]
         # The provider may auto-read temporary directories, even outside --add-dir.
@@ -339,10 +403,20 @@ def chief_args(engine, settings):
     # Scoped read-only filesystem, no general shell. The MCP child alone can contact the forge.
     fs = ", ".join(f'{json.dumps(root)}="read"' for root in [":minimal", *roots])
     nested = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})
-    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested)
+    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested if os.path.isdir(wt))  # chief_read refuses one made later
     args = [os.path.join(SCRIPTS, "chief_read.py"), json.dumps(roots), json.dumps(nested)]
     config = ['default_permissions="chief"', f"permissions.chief.filesystem={{{fs}}}",
               "features.shell_tool=false", "features.unified_exec=false", "features.apps=false",
               f"mcp_servers.chief.command={json.dumps(sys.executable)}", f"mcp_servers.chief.args={json.dumps(args)}",
-              "mcp_servers.chief.required=true"]
+              f"mcp_servers.chief.env.GREENLIGHT_HOME={json.dumps(home())}", "mcp_servers.chief.required=true"]
     return ["--ignore-user-config", *[a for setting in config for a in ("-c", setting)]]
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["hook"]:
+    try:
+        diag.install("chief_perms")
+        answer = hook(json.load(sys.stdin))
+    except Exception:  # noqa: BLE001 - fail closed so Claude asks instead of auto-allowing
+        answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+    if answer:
+        print(json.dumps(answer))

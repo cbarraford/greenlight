@@ -597,27 +597,27 @@ def _typed(ui1: uitest.UITestSession, ws: str) -> dict:
 
 
 def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
-    """A run's steps (RunLooks.swift): dots before the first, a card stack, a time strip once a step runs long, a line map for steps at
-    the same time, the agents' screens it read, and a slim strip kept on the reply; a real click on the strip shows the step under it."""
+    """A run's steps (RunLooks.swift): dots before the first, a card stack however long a step runs, a line map for steps at the same
+    time and the agents' screens it read; a real click on the map shows the step under it."""
     n = ui.state()["chatMsgCount"]
-    runs = (("stack", "stack", ()), ("record", "stack", (1, 2)), ("parallel", "strip", (4,)), ("strip", "strip", (3,)), ("reply", "", (3,)))
-    # Phosphor has the first two looks only; "asked" and "count" are the reply to the run before them
+    runs = (("stack", "stack", ()), ("parallel", "stack", ()), ("long", "stack", ()), ("reply", "", ()))
+    # Phosphor lists its steps whatever they are; "asked" and "count" are the reply to the run before them
     new = (("think", "stack", ()), ("parallel", "line", (2, 3)), ("screens", "screens", ()), ("ask", "screens", ()), ("asked", "", ()), ("ask", "screens", ()), ("count", "", ()))
     for style, to, look, picks in [("default", *r) for r in (*new, *(r for r in runs if r[0] != "parallel"))] + [("phosphor", *r) for r in runs]:
         if to not in ("reply", "asked", "count"):  # a reply ends the run on show
             assert ui.action("runDemo", to="off", look=style)["ok"]
         assert ui.action("runDemo", to=to)["ok"]
-        if to == "reply":  # finishing a run keeps its picked step open; Escape closes it
-            wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == 3, f"the {to} look keeps picked step, {style}")
-            press(ui, "key:escape@dashboard")
         wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
         time.sleep(1.3 if look == "screens" else 0.5)  # the cards settle (drawer, 320 ms), the four windows come up 240 ms apart
-        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two; the map's is between two stops
-            press(ui, f"click:id:{'runLine' if look == 'line' else 'runStrip'}@dashboard")
+        if picks:  # the map's middle is between two stops
+            press(ui, "click:id:runLine@dashboard")
             wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"a click on the {to} run picks one of {picks}")
         shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
         assert_png(shot)
+        if picks:
+            press(ui, "key:escape@dashboard")
+            wait_state(ui, lambda s: s["runPicked"] == -1, "Escape puts the picked step away")
     assert ui.action("runDemo", to="off", look="default")["ok"]
     assert ui.action("runDemo", to="ask")["ok"]
     wait_state(ui, lambda s: s["runLook"] == "screens", "the agents' screens again")
@@ -635,7 +635,7 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     landed(ui, True, "Center, at rest")
     assert ui.action("runDemo", to="off", look="default")["ok"]
     wait_state(ui, lambda s: s["chatMsgCount"] == n and not s["coreBusy"], "the chat as it was")
-    print("ok  a run shows as a card stack, then a time strip whose bars open their step, and its reply keeps the strip")
+    print("ok  a run shows as a card stack, and stays one when a step runs long")
     print("ok  dots before a run's first step, a line map for steps at the same time, and an agent's window opens its terminal")
 
 
@@ -1786,7 +1786,15 @@ def verify_update(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     r = ui1.action("update", stage="ready", version="0.2.0", notes=notes)
     assert r["visible"], r
     until("asks", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    assert "update:fixes" not in r["drawn"], r
     shot("ready")
+    fixes = [
+        {"id": "gle-fixoneabcdef", "title": "KeyError in adopt.py:rows", "issue_number": 42, "issue_url": "https://github.com/cbarraford/greenlight/issues/42"},
+        {"id": "issue:cbarraford/greenlight#51", "title": "The sidebar goes blank after renaming a project", "issue_number": 51, "issue_url": "https://github.com/cbarraford/greenlight/issues/51"},
+    ]
+    ui1.action("update", stage="ready", version="0.2.0", notes=notes, fixes=fixes)
+    until("asks with fixed bugs", lambda r: asking | {"update:notes", "update:fixes"} <= set(r["drawn"]))
+    shot("ready-fixes")
     ui1.action("update", stage="ready", version="main-1234-abcdef0", forwards=1,
                notes="A build of main at abcdef0: Terminals reopen faster (#812)\n\nCommit: https://github.com/cbarraford/greenlight/commit/abcdef0\n")
     until("asks for a main build", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
@@ -3320,24 +3328,46 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
 
-        # #688: a scheduled Desk round firing during away hours holds its banner and replays it with roundMeta intact
+        # #688: a scheduled Desk round fires silently: Center's round line opens it, with its slot and settled count
+        for k in keys[:3]:  # their banners would hold that line
+            cli("resolve", k, "uitest done")
+        ui1.wait_for("dashboard", "!['away-one', 'away-two', 'away-three'].some(t => JSON.stringify(dqItems()).includes(t))", timeout=20)
         ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
         rs = ui1.action("deskRound", times=["04:00"], settled=2)
         pending = rs.get("pendingRound")
         assert rs["ok"] and pending and pending["slot"].endswith(" 04:00") and pending["settled"] == 2 and rs["lastBanner"] is None, rs
         st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
+        assert st["flushed"] == 0 and st["lastBanner"] is None, f"a round posts no banner, then or later: {st}"
+
+        def round_open(slot: str) -> str:
+            return (f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {json.dumps(slot)} && ui.dq.round.settled === 2 "
+                    "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')")
+
+        round_line = '.bar button.deskline[data-state="round"]'
+        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
+        ui1.wait_for("dashboard", f"(document.querySelector({json.dumps(round_line)})?.textContent || '').includes('04:00 round')", timeout=10)
+        assert ui1.native_click("dashboard", round_line)["ok"]
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        # #688: a round banner held before the update replays with roundMeta intact, and its click opens that round
+        pending = {**pending, "slot": pending["slot"].replace(" 04:00", " 03:45")}  # its own slot: the one just opened is spent
+        ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
+        assert ui1.action("olderBanner", kind="round", slot=pending["slot"], settled=2, text="Round: 0 decisions, 2 settled without you")["info"] is None
+        st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
         rb = st["lastBanner"]
         assert st["flushed"] == 1 and rb and rb.get("pingKind") == "round", st
         assert rb.get("round") == {"slot": pending["slot"], "settled": 2}, rb
-        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
         time.sleep(0.4)
         assert ui1.action("bannerClick", info=rb)["ok"]
-        slot_js = json.dumps(pending["slot"])
-        ui1.wait_for("dashboard", f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {slot_js} && ui.dq.round.settled === 2 "
-                     "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')",
-                     timeout=10)
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: a scheduled round held overnight replays at 08:05 with roundMeta; clicking it opens #dq on that round with settled=2")
+        # one already sitting in Notification Center opens its own round
+        older = pending["slot"].replace(" 03:45", " 03:30")
+        time.sleep(0.4)
+        assert ui1.action("bannerClick", info={"pingKind": "round", "round": {"slot": older, "settled": 2}})["ok"]
+        ui1.wait_for("dashboard", round_open(older), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: a scheduled round posts no banner; a real click on Center's round line opens #dq on it with settled=2; a round held before the update replays at 08:05 and its click opens it too")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
@@ -3357,8 +3387,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
 
 
 def verify_morning_brief(ui1: uitest.UITestSession) -> None:
-    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat, posts one openChat banner,
-    and clicking that banner opens Center's chat."""
+    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat and posts no banner;
+    a click on an older brief's banner still opens Center's chat."""
     def main_chat() -> dict:
         return ui1.action("l1State")["l1"]["main"]["chat"]
 
@@ -3374,15 +3404,16 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
 
         deadline = time.monotonic() + 15
         chat_st: dict = {}
-        banner = None
         while time.monotonic() < deadline:
             chat_st = main_chat()
-            banner = ui1.action("lastBanner").get("info")
-            if "**Morning brief**" in (chat_st.get("lastMsg") or "") and isinstance(banner, dict) and banner.get("pingKind") == "morning-brief":
+            if "**Morning brief**" in (chat_st.get("lastMsg") or ""):
                 break
             time.sleep(0.25)
 
         assert "**Morning brief**" in (chat_st.get("lastMsg") or ""), f"Morning brief missing from Center chat: {chat_st}"
+        assert ui1.action("lastBanner").get("info") is None, "the morning brief must not post a banner"
+        # a brief's banner from before the update, as the app built it
+        banner = ui1.action("olderBanner", kind="morning-brief", text="Nothing needs you")["info"]
         assert isinstance(banner, dict) and banner.get("pingKind") == "morning-brief", f"Expected morning-brief banner: {banner}"
         assert banner.get("openChat") is True, f"Expected openChat=true on morning-brief banner: {banner}"
         assert chat_st.get("hidden") is True and chat_st.get("missed", 0) >= 1, f"Expected missed count while chat hidden: {chat_st}"
@@ -3393,7 +3424,7 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
             time.sleep(0.15)
         opened = main_chat()
         assert opened["hidden"] is False and "**Morning brief**" in (opened.get("lastMsg") or ""), opened
-        print("ok  morning brief: first day round runs brief.py, posts to Center chat + one morning-brief banner, click opens chat")
+        print("ok  morning brief: first day round runs brief.py, posts to Center chat with no banner; an older banner's click opens chat")
     finally:
         ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)

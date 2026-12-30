@@ -442,7 +442,7 @@ def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, mo
     with mock.patch.object(tryout, "_run_gate_batch", batch):
         b = tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True)
     assert b["ok"] and pools == {"typecheck": ["cpu"], "test-ios": ["ios"]}
-    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
+    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool, **_k: pool):
         def pick(gates):
             return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
         assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
@@ -460,6 +460,36 @@ def test_a_remote_macs_iphone_slot_is_seen(isolated_env, tmp_path, monkeypatch, 
         status = tryout.remote_status("mini", str(tmp_path))
         assert {p: len(s) for p, s in status["pools"].items()} == {"cpu": int(held == "cpu"), "ios": int(held == "ios"), "gui": 0}
         assert tryout.remote_doctor("mini", remote_root=str(tmp_path))["busy"] is True
+
+
+def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeypatch):
+    """`host_slots` raises one Mac's limit: the picker sees its free slot, the run gets the same limit, and the desktop stays one job."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = {"max_slots": 1, "host_slots": {"spare": 2, "typo": "2"}, "remote_root": str(tmp_path)}
+    assert [tryout.host_max_slots(cfg, h) for h in ("mini", "spare", "typo")] == [1, 2, 1]
+    assert tryout.host_max_slots({**cfg, "host_slots": None, "max_slots": 3}, "spare") == 3
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    # both names read this machine's locks, so each has one iPhone suite and one desktop job running
+    with here, tryout.acquire_slot(tmp_path / "locks" / "ios", wait_secs=1), \
+            tryout.acquire_slot(Path(tryout.REMOTE_GUI_DIR).expanduser(), wait_secs=1):
+        assert tryout.select_remote_host(["mini", "spare"], cfg, pool="ios") == "spare"
+        assert tryout._select_windowless_split_host("mini", ["mini", "spare"], cfg, ["test-ios"]) == "spare"
+        assert tryout._select_windowless_split_host("spare", ["mini", "spare"], cfg, ["test-ios"]) is None
+        assert tryout.select_remote_host(["mini", "spare"], cfg, pool="gui") == "mini", "a second desktop job isn't free on either"
+    sent: list[str] = []
+
+    def ssh(_host, cmd, *_a, **_kw):
+        sent.append(cmd)
+        return subprocess.CompletedProcess([], 1, b"", b"")
+
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": True, "remote_path": "/r"}), \
+            mock.patch.object(tryout, "_ssh_run", side_effect=ssh), mock.patch.object(tryout, "_pull_dir_tar", return_value=False):
+        for host in ("mini", "spare"):
+            tryout._run_remote_tryout(host, tmp_path, tmp_path / "out", ["typecheck"], "swift", str(tmp_path), cfg, False, False)
+    runs = [c for c in sent if "_exec-local" in c]
+    assert ["--max-slots 1" in runs[0], "--max-slots 2" in runs[1], len(runs)] == [True, True, 2]
 
 
 def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
@@ -912,8 +942,10 @@ def _gone(pid, wait=5.0):
     return False
 
 
-def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None):
+def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None, stdin=None):
     """`_ssh_run` against this machine: the real remote shell command, run by bash here."""
+    if stdin is not None:
+        return subprocess.run(["bash", "-c", remote_cmd], stdin=stdin, capture_output=True, timeout=timeout)
     return subprocess.run(["bash", "-c", remote_cmd], input=input_bytes, capture_output=True, timeout=timeout)
 
 
@@ -940,7 +972,7 @@ def test_second_sync_of_a_workspace_never_touches_a_running_tree(isolated_env, t
     cfg = {"max_slots": 2}
     seen: list[str] = []
 
-    def fake(host, remote_cmd, timeout=300, input_bytes=None):
+    def fake(host, remote_cmd, timeout=300, input_bytes=None, stdin=None):
         if "_exec-local" in remote_cmd:
             seen.append(remote_cmd)
             # a run whose gates fail (exit 1) must run once: `caffeinate … || py` used to start it again
@@ -1220,6 +1252,30 @@ def test_run_require_rejects_empty_gates_and_preserves_existing_errors(isolated_
     assert saved_fail["ok"] is False and saved_fail["error"] == fail_out["error"]
 
 
+def test_run_stops_once_its_held_stdin_closes(monkeypatch):
+    import signal
+
+    import tryout
+    held, client = os.pipe()
+    saved = os.dup(0)
+    os.dup2(held, 0)
+    os.close(held)
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HELD_STDIN", "1")
+    try:
+        with pytest.raises(SystemExit) as e, tryout._unwind_on_kill():
+            tryout._stop_when_client_goes()
+            assert "GREENLIGHT_TRYOUT_HELD_STDIN" not in os.environ, "a gate's own try-out would watch the wrong stdin"
+            assert os.read(0, 1) == b"", "a gate that reads stdin must not wait on the client"
+            time.sleep(0.3)  # still going while the client holds on
+            os.close(client)
+            time.sleep(20)
+            pytest.fail("the run outlived its client")
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+    assert e.value.code == 128 + signal.SIGTERM
+
+
 def test_unwind_on_kill_raises_once_then_restores():
     """Screenshot capture turns SIGTERM into SystemExit (its `finally` stops the app and tmux server `start` left);
     a second signal mid-unwind is ignored, and the old handler is back afterwards."""
@@ -1372,6 +1428,38 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
         assert given["test-ios"] == 40
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
     assert 1 <= given["test-ios"] <= 40
+
+
+def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    given = []
+
+    def gate(name, **kw):
+        with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **k: given.append(k.get("timeout")) or {"name": g, "ok": True}):
+            tryout._invoke_gate(tmp_path, name, [], None, None, **kw)
+        return given[-1]
+
+    def says(limits):
+        (tmp_path / ".greenlight-tryout.json").write_text(json.dumps({"gate_secs": limits}))
+
+    says({"test-ios": 11100})
+    assert [gate("test-ios"), gate("typecheck"), gate("test-ios", gate_timeout=40)] == [11100, None, 40]
+    with mock.patch.object(tryout, "_run_remote_tryout") as remote:
+        tryout._execute_pending_gates("mini", tmp_path, tmp_path, ["test-ios"], "full", "remote", tryout.load_config(tmp_path), ["test-ios"], False, False, True)
+    assert remote.call_args.kwargs["ssh_timeout"] == 1200 + 11100 + 3 * (11100 + 300)
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)), \
+            mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+        tryout.exec_local(tmp_path, tmp_path / "out", ["test-ios"], "ios", tmp_path / "locks", min_free_gb=0, split_pools=True)
+    assert [c.kwargs["wait_secs"] for c in acquire.call_args_list] == [3 * (11100 + 300)]
+    says({"test-ios": 60, "typecheck": 30})  # never less than what every checkout gets
+    assert [gate("test-ios"), gate("typecheck")] == [3900, None]
+    says({"test-ios": 10**9})
+    assert gate("test-ios") == tryout.MAX_GATE_SECS
+    for bad in ("soon", None, True, 1.5):
+        says({"test-ios": bad})
+        assert gate("test-ios") == 3900
+    says(["test-ios"])
+    assert gate("test-ios") == 3900
 
 
 def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, monkeypatch, capsys):
@@ -1596,6 +1684,18 @@ def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_p
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is True
         tryout.gate_cache_store("tree-fuzz", "base-fuzz", {"name": "bughunt-fuzz", "ok": True})
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is False
+
+
+def test_a_checkouts_longer_gate_outlasts_the_prebake_budget_too(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    import orchestrate
+
+    with mock.patch.object(tryout, "_tree_and_base", return_value=("tree-long", "base-long")):
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is False
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 1800}}')
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is True
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 600}}')  # what it gets anyway
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 360) is False
 
 
 def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):

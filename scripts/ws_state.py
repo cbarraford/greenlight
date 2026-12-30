@@ -57,8 +57,10 @@ from urllib.parse import quote
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
 import diag  # noqa: E402
 import fullsend  # noqa: E402
+import phone_origin  # noqa: E402
 from update import stable_script  # noqa: E402
 
 from _gl import paths as _paths
@@ -773,11 +775,22 @@ def _real_path(p):
         return ""
 
 
+def _row_at(arg, rows):
+    """The scan row whose worktree is the folder `arg` names, or None."""
+    real = _real_path(arg)
+    hits = [r for r in rows if real and _real_path(r.get("path")) == real]
+    if len(hits) > 1:
+        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
+    return hits[0] if hits else None
+
+
 def resolve_card_key(arg, project=None, rows=None):
     """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     m = MR_REF_RE.match((arg or "").strip())
     if m:
+        if not project and (row := _row_at(arg, rows)):  # a relative path can end in #N too: spaces/fix#12
+            return row["card"], row
         forge = "github" if m.group("sigil") == "#" else "gitlab"
         iid, proj = int(m.group("iid")), (project or m.group("proj") or "").strip()
         hits = [r for r in rows if (r.get("mr") or {}).get("iid") == iid and r.get("forge") == forge
@@ -795,12 +808,8 @@ def resolve_card_key(arg, project=None, rows=None):
         raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
     if len(by_name) == 1:
         return by_name[0]["card"], by_name[0]
-    real = _real_path(arg)
-    by_path = [r for r in rows if real and _real_path(r.get("path")) == real]
-    if len(by_path) > 1:
-        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
-    if by_path:
-        return by_path[0]["card"], by_path[0]
+    if row := _row_at(arg, rows):
+        return row["card"], row
     if arg and path(arg).exists():
         return arg, None
     raise LookupError(f"no scanned workspace or card found for {arg!r}")
@@ -1000,6 +1009,34 @@ def _flow_split(flow, old, state, at, since, now):
     return old, edge
 
 
+_MERGE_WAIT_ACTIONS = frozenset({
+    "merge status checking",
+    "merge status unchecked",
+    "merge status preparing",
+})
+
+
+def _flow_ready(before, flow, mr, nxt, now):
+    """Stay ready while a ready merge waits in a forge merge queue or in-progress merge on the same head."""
+    sha_changed = bool(mr.get("sha") and before.get("sha") and mr.get("sha") != before.get("sha"))
+    same_ready = bool(before.get("ready")) and not sha_changed
+    step, owner, action = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
+    if same_ready and (mr.get("state") == "locked" or (step == "no_conflicts" and owner == "ci")):
+        ready = True
+    elif step != "merge":
+        ready = False
+    elif owner == "greenlight" or action == "in GitHub's merge queue":
+        ready = True
+    else:
+        ready = same_ready and owner == "ci" and action in _MERGE_WAIT_ACTIONS
+    if ready:
+        if not before.get("ready") or sha_changed:
+            flow["ready_at"] = now
+    else:
+        flow.pop("ready_at", None)
+    return ready
+
+
 def record_flow(card, row, state, now):
     """Under the card lock, charge each second to one observed Full send state. Rescans never replay the prior interval."""
     generation = row.get("_fs_generation")
@@ -1038,11 +1075,13 @@ def record_flow(card, row, state, now):
         flow.pop("launch_pending", None)
     elif row.get("_flow_launch"):
         flow["launch_pending"] = True
-    flow.update(at=now, state=state)
+    nxt = row.get("next") or {}
+    flow.update(at=now, state=state, ready=_flow_ready(before, flow, mr, nxt, now))
     if before == flow and not reason:
         return False
     card["flow"] = flow
     diag.event("flow", ts=now, ws_h=diag.h(card["ws"]), state=old, to=state, secs=now - at, tail_secs=now - edge,
+               generation_h=diag.h(generation), observed=flow["start"], ready=flow["ready"], ready_at=flow.get("ready_at"),
                recovery_h=diag.h((flow.get("recovery") or {}).get("key")), local="unpublished_since" in flow,
                live=state != "done" and (state != "working" or (row.get("agent") or {}).get("state") == "working"),
                unpublished_secs=local_secs, publication_age=now - flow["published"] if "published" in flow else None,
@@ -1134,8 +1173,8 @@ def git(p, *args):
 
 
 def base_ref(p, mr):
-    """The ref a branch is measured against: origin/<its MR's target>, else the remote's default branch."""
-    refs = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else ["origin/HEAD", "origin/main", "origin/master"]
+    """The ref a branch is measured against: <base_remote>/<its MR's target>, else the remote's default branch."""
+    refs = ade_common.target_refs(p, mr["target_branch"]) if mr.get("target_branch") else ade_common.default_branch_refs(p)
     return next((ref for ref in refs if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip()), None)
 
 
@@ -1971,24 +2010,53 @@ def died_on_quota(d, row, dispatches=None):
     return dispatches is None or next((x for x in dispatches if harness.canonical(x.get("agent")) == agent), None) is d
 
 
+def is_verified_push(d):
+    """True when dispatch record `d` was a push-only turn during step `verified`."""
+    sig_s = str(d.get("sig") or "")
+    return sig_s.startswith("verified-push@") or (sig_s.startswith("verified@") and d.get("role") == "push")
+
+
+def is_verified_publish(d):
+    """True when dispatch record `d` was a Full send `publish@` turn during step `verified`."""
+    return d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@")
+
+
+def _push_moved_on(d, kind, at, head, v, dispatches, same):
+    """A `verified` push-only turn moved on once the PR head left it, a verifier ran on it, or a verdict landed there."""
+    pr = at.split(":", 1)[1] if kind == "verified-push" and ":" in at else at
+    if bool(pr and head) and not same(pr, head):
+        return True
+    if not pr:
+        return False
+    t = int(d.get("ts") or 0)
+    seen = [int(ts or 0) for s, ts in [(v.get("sha"), v.get("ts")), *(v.get("checked") or [])] if same(pr, s)]
+    verifies = [int(x.get("ts") or 0) for x in dispatches
+                if x.get("role") != "push" and str(x.get("sig") or "").startswith("verified@")
+                and same(pr, str(x.get("sig") or "").partition("@")[2])]
+    return any(e > t for e in (*seen, *verifies))
+
+
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
     recorded after it was sent, with no other verifier sent to its commit between (the receipt, or its `checked` history, has a
     verdict there; with none left, after a `reset` or on a receipt older than `checked`, a fix for that commit stands in for it),
-    or a fixer whose commit landed (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps
-    counting each dispatch."""
+    a push-only turn whose commit landed or was followed by verification, or a fixer whose commit landed (the head moved off it).
+    VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
     mr = row.get("mr") or {}
     head, v = mr.get("sha") or "", mr.get("verify") or {}
     same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
+    if is_verified_push(d):
+        return _push_moved_on(d, kind, at, head, v, dispatches, same)
     if kind == "publish":  # publish@<local head>:<PR sha>:<target>: it landed once the PR is off the sha it saw
         pr = at.split(":")[1] if at.count(":") >= 1 else ""
         return bool(pr and head) and not same(pr, head)
     if kind == "verified" and at:
         t = int(d.get("ts") or 0)  # a verdict or fix stamped before this dispatch, or in its second, says nothing about it (a re-send that recorded nothing)
-        stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches if x.get("sig") == sig]  # noqa: E731
+        stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches  # noqa: E731
+                              if x.get("sig") == sig and not (sig.startswith("verified@") and x.get("role") == "push")]
         seen = [int(ts or 0) for s, ts in [(v.get("sha"), v.get("ts")), *(v.get("checked") or [])] if same(at, s)]  # the receipt + the ones it replaced
         # a verdict at the commit answers (a fix sent off an older one excuses nothing); with none left, a fixer there stands in for it.
         # Each credits one verifier, the newest sent there before it: it can't tell which one recorded
@@ -1996,11 +2064,11 @@ def moved_on(d, row, dispatches=()):
     return False
 
 
-def _local_work_v2(path: str, mr_sha: str) -> dict:
-    """Single-fork fast path using `git status --porcelain=v2 --branch`."""
+def _local_work_checked(path: str, mr_sha: str) -> tuple[dict, bool]:
+    """Single-fork fast path using `git status --porcelain=v2 --branch`. Returns `(local, confirmed)`."""
     out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if out is None:
-        return {}
+        return {}, False
     dirty, head, ab_ahead = 0, "", None
     for ln in out.splitlines():
         if ln.startswith("# branch.oid "):
@@ -2012,7 +2080,7 @@ def _local_work_v2(path: str, mr_sha: str) -> dict:
                 ab_ahead = int(parts[0][1:])
         elif ln and not ln.startswith("#"):
             dirty += 1
-    ahead = 0
+    ahead, confirmed = 0, bool(mr_sha and head)
     if mr_sha:
         if head and head != mr_sha:
             cnt = (git(path, "rev-list", "--count", f"{mr_sha}..HEAD") or "").strip()
@@ -2020,16 +2088,17 @@ def _local_work_v2(path: str, mr_sha: str) -> dict:
                 ahead = int(cnt)
             else:
                 ahead = ab_ahead if ab_ahead is not None else 1
+                confirmed = False
     elif ab_ahead is not None:
         ahead = ab_ahead
-    return {"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}
+    return ({"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}), confirmed
 
 
 def local_work(path, mr_sha=""):
     """Check whether a worktree has uncommitted files or unpushed local commits."""
     if not path:
         return {}
-    return _local_work_v2(path, mr_sha or "")
+    return _local_work_checked(path, mr_sha or "")[0]
 
 
 def local_summary(local):
@@ -2086,7 +2155,8 @@ def reset_attempts(card_key, *, step=None):
         c["dispatches"] = [d for d in c.get("dispatches") or []
                            if d.get("pending") or (step and d.get("step") != step)]
         if step:
-            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items() if not k.startswith((f"{step}@", f"{step}-fix@")) and k != step}
+            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items()
+                          if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step}
         else:
             c["forks"] = {}
         append_activity(c, f"Reset stage attempts{f' for {step}' if step else ''}", kind="attempt", step=step or "")
@@ -2159,6 +2229,15 @@ def _worktree_pane_activity(row, live_agents=None):
     return any_working, any_active
 
 
+def _is_resolved_push_attempt(d, local):
+    """True when a failed push attempt at step `verified` is confirmed cleared by local git inspection."""
+    if is_verified_push(d):
+        return not local.get("ahead")
+    if is_verified_publish(d):
+        return not local.get("ahead") and not local.get("dirty")
+    return False
+
+
 def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agents=None):
     """Completed attempts for row's current stage, and whether it is stuck (1 on same commit or 2 on same step)."""
     nxt = row.get("next") or {}
@@ -2178,6 +2257,24 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
     failed = [d for d in (non_aborted[1:] if any_active else non_aborted) if not moved_on(d, row, dispatches)]
     if not failed:
         return None
+    if check_local and row.get("path"):
+        lkey = (row["path"], sha)
+        has_push = any(is_verified_push(d) or is_verified_publish(d) for d in failed)
+        cached = local_cache.get(lkey) if local_cache is not None else None
+        if isinstance(cached, tuple) and len(cached) == 2:
+            local, confirmed = cached
+        elif isinstance(cached, dict) and not (has_push and not cached.get("ahead")):
+            local, confirmed = cached, False
+        else:
+            local, confirmed = _local_work_checked(row["path"], sha or "")
+            if local_cache is not None:
+                local_cache[lkey] = (local, confirmed)
+        if confirmed and has_push:
+            failed = [d for d in failed if not _is_resolved_push_attempt(d, local)]
+            if not failed:
+                return None
+    else:
+        local = {}
     count = len(failed)
     here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
     same_sha = sum(here)
@@ -2186,16 +2283,6 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False
-    if check_local and row.get("path"):
-        lkey = (row["path"], sha)
-        if local_cache is not None and lkey in local_cache:
-            local = local_cache[lkey]
-        else:
-            local = local_work(row.get("path"), sha)
-            if local_cache is not None:
-                local_cache[lkey] = local
-    else:
-        local = {}
     last = failed[0]
     summary_text = ((card.get("failed_approaches") or [""])[0] or card.get("current_hypothesis") or (row.get("agent") or {}).get("last") or "")
     summary_text = " ".join(str(summary_text).split())[:160]
@@ -2295,6 +2382,8 @@ def _cli_steward(args, opt):
         sys.exit("usage: ws_state.py steward <ws|#N|!N> on|off|confirm|status|log [--project P] [--json]")
     key, row = resolve_card_key(args[1], project=opt("--project"))
     op, as_json = args[2], "--json" in args
+    if op in ("on", "confirm"):  # it merges by itself from here on
+        phone_origin.refuse()
     c, ping_key = (set_steward(key, op == "on", row=row) if op in ("on", "off")
                    else confirm_drift(key) if op == "confirm" else (load(key), None))
     if ping_key or op == "off":

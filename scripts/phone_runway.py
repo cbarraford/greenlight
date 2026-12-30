@@ -184,6 +184,7 @@ def _merged(snap: dict[str, Any]) -> list[dict[str, Any]]:
         ps = proof(p)
         out.append({
             "id": k,
+            "project": phone_loft.project_of(p),
             "pr": phone_loft.mr_iid(mr),
             "ref": phone_loft.mr_ref(mr),
             "title": phone_loft.title(p),
@@ -192,6 +193,7 @@ def _merged(snap: dict[str, Any]) -> list[dict[str, Any]]:
             "part": sum(1 for x in ps if x["state"] == "part"),
             "of": len(ps),
             "summary": proof_summary(ps),
+            "proof": ps,
         })
     return out
 
@@ -216,6 +218,7 @@ def _track_row(p: dict[str, Any], opens: dict[str, Any], part: phone_loft.Part, 
     key = (now_pos, -(pr_num or 0), -at, -since, twin)
     row = {
         "id": phone_loft.part_key(p),
+        "project": phone_loft.project_of(p),
         "workspace": phone_loft.ws_id(opens),
         "pr": pr_num,
         "ref": phone_loft.mr_ref(mr),

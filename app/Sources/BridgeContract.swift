@@ -228,7 +228,7 @@ enum DashboardCommand {
     case logextras(name: String, text: String, req: Int)
     case logshare(name: String, text: String, req: Int)
     case stats(window: String)
-    case bug(op: String, id: String, upto: Double, never: Bool, auto: Bool)
+    case bug(op: String, id: String, upto: Double, never: Bool, auto: Bool, form: Bool, ids: [String], shown: String)
     case copyText(text: String)
     case saveText(text: String, filename: String)
     case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?)
@@ -367,10 +367,15 @@ enum DashboardCommand {
         case "stats":
             return .stats(window: d.string("window") == "30d" ? "30d" : "7d")
         case "bug":
-            guard let op = d.string("op"), ["status", "file", "skip", "report", "settings"].contains(op) else { return nil }
+            guard let op = d.string("op"),
+                  ["status", "file", "skip", "report", "settings", "notices", "ack_fixes", "reopen", "reopen_skip"].contains(op)
+            else { return nil }
             let id = d.string("id", maxLength: 40) ?? ""
-            guard !["file", "skip"].contains(op) || !id.isEmpty else { return nil }
-            return .bug(op: op, id: id, upto: d.numberDouble("upto"), never: d.bool("never"), auto: d.bool("auto"))
+            guard !["file", "skip", "reopen", "reopen_skip"].contains(op) || !id.isEmpty else { return nil }
+            let rawIDs = Array((d.stringArray("ids") ?? []).prefix(300).filter { !$0.isEmpty && $0.count <= 128 })
+            let shown = d.string("shown", maxLength: 8192) ?? ""
+            return .bug(op: op, id: id, upto: d.numberDouble("upto"), never: d.bool("never"), auto: d.bool("auto"),
+                        form: d.bool("form"), ids: rawIDs, shown: shown)
         case "copyText":
             guard let text = d.string("text", maxLength: maxTextBytes) else { return nil }
             return .copyText(text: text)
@@ -503,7 +508,6 @@ enum TerminalCommand {
     case copy(text: String)
     case save(state: Any)
     case name(tab: Int, auto: Bool, text: String)
-    case badge(count: Int)
     case file(tid: Int, ws: String, name: String, data: String)
     case port(port: Int, ws: String)
     case untunnel(port: Int, ws: String)
@@ -517,7 +521,7 @@ enum TerminalCommand {
     static let maxProjectFilterCount = 100
 
     static let silentCommands: Set<String> = [
-        "in", "size", "badge", "band", "title", "notify", "ready", "painted",
+        "in", "size", "band", "title", "notify", "ready", "painted",
         "error", "canvasReset", "localName", "trees", "turn", "focusWs",
     ]
 
@@ -643,8 +647,6 @@ enum TerminalCommand {
             return .save(state: state)
         case "name":
             return .name(tab: d.int("tab", default: 0), auto: d.bool("auto"), text: d.string("text") ?? "")
-        case "badge":
-            return .badge(count: max(0, d.int("n", default: 0)))
         case "file":
             guard let data = d.strictString("data", maxLength: maxFileBase64Chars) else { return nil }
             return .file(tid: tid, ws: d.string("ws") ?? "", name: d.string("name") ?? "", data: data)

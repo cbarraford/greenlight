@@ -281,7 +281,29 @@ def gl_mr_subfetches(project: str, base: str, mr: dict[str, Any], *, gl: Any) ->
     return res, need_failed, need_checks
 
 
-def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str) -> None:
+def _blocker_project(b_mr: dict[str, Any], mr: dict[str, Any], project: str) -> str:
+    """Project path of a GitLab blocking MR: same project when project_ids match, else references/web_url."""
+    b_pid, m_pid = b_mr.get("project_id"), mr.get("project_id")
+    if b_pid is not None and m_pid is not None and b_pid == m_pid:
+        return project
+    refs = b_mr.get("references")
+    if isinstance(refs, dict) and isinstance(refs.get("full"), str) and "!" in refs["full"]:
+        return refs["full"].rsplit("!", 1)[0]
+    url = b_mr.get("web_url")
+    if isinstance(url, str) and "/-/merge_requests/" in url:
+        head = url.split("/-/merge_requests/", 1)[0]
+        if "://" in head:
+            _, _, rest = head.partition("://")
+            if "/" in rest:
+                return rest.split("/", 1)[1]
+    if b_pid is not None and m_pid is not None and b_pid != m_pid:
+        return ""
+    return project
+
+
+def _apply_gl_subfetches(
+    mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str, project: str = "",
+) -> None:
     mr["_discussions"] = res["discussions"]
     ap = res["approvals"]
     mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
@@ -306,10 +328,13 @@ def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: b
             for j in res["failed_jobs"] if not j.get("allow_failure")
         ]
     if "blocks" in res:
-        mr["_blocked_by"] = [
-            b["blocking_merge_request"]["iid"] for b in res["blocks"]
-            if b["blocking_merge_request"]["state"] == "opened"
+        open_blocks = [
+            bmr for b in res["blocks"]
+            if isinstance(b, dict) and isinstance(bmr := b.get("blocking_merge_request"), dict)
+            and bmr.get("state") == "opened" and bmr.get("iid") is not None
         ]
+        mr["_blocked_by"] = [bmr["iid"] for bmr in open_blocks]
+        mr["_blocked_by_refs"] = [[_blocker_project(bmr, mr, project), bmr["iid"]] for bmr in open_blocks]  # "": another project, not said which
 
 
 def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dict[str, Any]:
@@ -318,8 +343,12 @@ def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dic
     base = f"projects/{gl.pid(project)}/merge_requests/{iid}"
     mr = gl.gl(base)
     if mr["state"] == "opened":
-        res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
-        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me())
+        try:
+            res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
+        except Exception as e:
+            e._gl_subfetch = True  # type: ignore[attr-defined]
+            raise
+        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me(), project=project)
     return mr
 
 
@@ -493,14 +522,24 @@ class MrCache:
                 os.replace(tmp, self.file)
 
 
-def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: Any, *, mr_details_fn: Any) -> dict[str, Any]:
+def cached_mr_details(
+    project: str,
+    iid: Any,
+    forge: str,
+    listed: Any,
+    cache: Any,
+    *,
+    mr_details_fn: Any,
+    full: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     fp = mr_fingerprint(listed) if cache is not None else None
     if cache is not None and listed is None and forge == "github":
         fp = MERGED_FP
-    full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
+    listed_full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
+    pre = listed_full or full
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
-    mr = full or mr_details_fn(project, iid, forge)
+    mr = pre or mr_details_fn(project, iid, forge)
     if cache is not None and fp and (fp != MERGED_FP or mr.get("state") == "merged"):
         cache.put(forge, project, iid, fp, mr)
     return mr

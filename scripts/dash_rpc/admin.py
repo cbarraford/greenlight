@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import phone_origin
 from dash_rpc.source import DashDataSource, resolve
 
 MEMORY = Path(__file__).resolve().parents[2] / "memory"
@@ -498,6 +499,8 @@ def steward_op(op: str, arg: str) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
+    if op in ("on", "confirm") and phone_origin.here():
+        return {"error": phone_origin.WHY}
     key, row = ws_state.resolve_card_key(arg)
     ping_key = None
     if op in ("on", "off"):
@@ -566,12 +569,48 @@ def _full_send_fields(r: dict[str, Any], members: Any = None, card: dict[str, An
     return fields
 
 
+def _leave_gone(arg: str) -> dict[str, Any] | None:
+    """Take the workspace whose worktree was at the path `arg` out of full send, once no scan row has it. None: no member was there."""
+    import fullsend  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    if ws_state._row_at(arg, ws_state._scan_rows()):
+        return None
+    with fullsend._lock("fullsend-toggle.lock"):
+        entry = fullsend.remove_at(arg)
+        if entry is None:
+            return None
+        key = entry.get("card") or ""
+        card = ws_state.load(key) if key else {}
+        mine = bool(entry.get("id")) and card.get("id") == entry["id"]  # its name may be another workspace's by now
+        if mine:
+            card = ws_state.record_activity(key, "Returned to the board", kind="full_send")
+        return {
+            "ok": True,
+            "name": entry.get("name") or arg,
+            "card": key,
+            "full_send": False,
+            "full_send_since": None,
+            "steward": mine and bool(card.get("steward")),
+            "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"]) if mine else [],
+        }
+
+
 def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """Hand a workspace to Chief (on) or give it back (off)."""
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
-    key, row = ws_state.resolve_card_key(arg)
+    if op == "on" and phone_origin.here():
+        return {"ok": False, "error": phone_origin.WHY}
+    if op == "off" and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
+        return out  # a path first here too: another workspace may have the MR of that number
+    try:
+        key, row = ws_state.resolve_card_key(arg)
+    except LookupError:
+        if op != "off" or (out := _leave_gone(arg)) is None:
+            raise
+        return out
     with fullsend._lock("fullsend-toggle.lock"):
         return _toggle_fullsend(op, arg, key, row or {}, source=source)
 

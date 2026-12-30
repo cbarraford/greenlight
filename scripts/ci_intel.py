@@ -736,7 +736,8 @@ def phase(rows, cards=None, run=None, now=None):
                 recovered.update(_recover_targets(rows, run, now, budget))
                 groups = outage_groups(rows, o, now)
             if not budget.stopped:
-                _mark_target_red(rows, run, now)
+                _mark_target_red(rows, run, now, budget)
+                groups = outage_groups(rows, o, now)
     for r in rows:
         _sync_card(r, cards)
     return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped,
@@ -864,7 +865,7 @@ def _target_key(r, job):
     return forge, r.get("project") or "", target, (job.get("stage") or "") if forge == "github" else ""
 
 
-def target_red(forge, project, target, workflow, run):
+def target_red(forge, project, target, workflow, run, failed=None):
     """Job keys that failed in `target`'s latest finished run (GitHub: a push run of `workflow`, never a fork PR's run
     from a branch of the same name): [] when it passed, None when there's none. Raises on a forge error."""
     if forge == "github":
@@ -874,7 +875,10 @@ def target_red(forge, project, target, workflow, run):
         if not last or last["conclusion"] == "success":
             return [] if last else None
         jobs = json.loads(run(["gh", "run", "view", str(last["databaseId"]), "-R", project, "--json", "jobs"], timeout=30) or "{}")
-        return sorted({job_key(j.get("name")) for j in jobs.get("jobs") or [] if j.get("conclusion") == "failure"})
+        bad = [j for j in jobs.get("jobs") or [] if j.get("conclusion") == "failure"]
+        if failed is not None:
+            failed.update({j["name"]: j["databaseId"] for j in bad if j.get("name") and j.get("databaseId")})
+        return sorted({job_key(j.get("name")) for j in bad})
     enc = urllib.parse.quote(project, safe="")
     pls = json.loads(run(["glab", "api", f"projects/{enc}/pipelines?ref={urllib.parse.quote(target, safe='')}&scope=finished&per_page=5"],
                          timeout=30) or "[]")
@@ -882,17 +886,19 @@ def target_red(forge, project, target, workflow, run):
     if not last or last["status"] == "success":
         return [] if last else None
     jobs = json.loads(run(["glab", "api", f"projects/{enc}/pipelines/{last['id']}/jobs?scope[]=failed&per_page=100"], timeout=30) or "[]")
+    if failed is not None:
+        failed.update({j["name"]: j["id"] for j in jobs if j.get("name") and j.get("id") and not j.get("allow_failure")})
     return sorted({job_key(j.get("name")) for j in jobs if not j.get("allow_failure")})
 
 
-def _read_target(key, run):
+def _read_target(key, run, failed):
     """target_red() in a span: (job keys or None when unreadable, stop: the forge rate-limited or refused us)."""
     if run is None:
         import greenlight  # noqa: PLC0415 - as fetch_log
         run = greenlight.run
     with diag.span("ci_target", forge=key[0]) as d:
         try:
-            red = target_red(key[0], key[1], key[2], key[3], run)
+            red = target_red(key[0], key[1], key[2], key[3], run, failed)
         except Exception as e:  # noqa: BLE001 - an unreadable target retries nothing: an agent takes the row, as before
             cls = getattr(e, "_gl_class", None) or diag.classify(e)
             d.update(msg_class=cls, outcome="failed")
@@ -911,8 +917,9 @@ def _targets(keys, run, now):
             continue
         if len(fresh) >= MAX_TARGETS:
             break
-        red, stop = _read_target(key, run)
-        fresh["|".join(key)] = {"ts": now, "red": red}
+        failed: dict = {}
+        red, stop = _read_target(key, run, failed)
+        fresh["|".join(key)] = {"ts": now, "red": red, "failed": failed}
         if stop:
             break
     if fresh:
@@ -921,12 +928,33 @@ def _targets(keys, run, now):
     return {**known, **fresh}
 
 
-def _target_passes(key, run):
+def _base_failure(key, job, failed, budget, run, now):
+    """A red job name alone is not evidence that the PR inherited the target's failure."""
+    forge, project, target, _ = key
+    jid = failed.get(job["name"])
+    if not jid or budget is None or job.get("kind") != "test":
+        return
+    log = fetch_log(forge, project, {"id": jid}, budget, run)
+    if not log:
+        return
+    info = classify(job["name"], log)
+    if info["sig"] != job["sig"]:
+        job.pop("red_on", None)
+        return
+    with locked() as led:
+        record_failure(led, project, target, "", info, base=True, now=now, job_id=str(jid))
+        job["outage"] = outage(led, project, job["sig"], now=now)
+
+
+def _target_passes(key, run, failed):
     """Require a successful push pipeline and a matching job that actually ran."""
     forge, project, target, workflow = key
     if forge == "github":
         runs = json.loads(run(["gh", "run", "list", "-R", project, "--branch", target, "--workflow", workflow,
                                "--event", "push", "--limit", "1", "--json", "databaseId,headSha,conclusion"], timeout=30))
+        if runs and runs[0].get("conclusion") == "failure":
+            jobs = json.loads(run(["gh", "run", "view", str(runs[0]["databaseId"]), "-R", project, "--json", "jobs"], timeout=30))["jobs"]
+            failed.update({j["name"]: j["databaseId"] for j in jobs if j.get("name") and j.get("databaseId") and j.get("conclusion") == "failure"})
         if not runs or runs[0].get("conclusion") != "success":
             return {}
         head = runs[0]["headSha"]
@@ -934,6 +962,9 @@ def _target_passes(key, run):
     else:
         root = "projects/" + urllib.parse.quote(project, safe="") + "/pipelines"
         runs = json.loads(run(["glab", "api", f"{root}?ref={urllib.parse.quote(target, safe='')}&source=push&per_page=1"], timeout=30))
+        if runs and runs[0].get("status") == "failed":
+            jobs = json.loads(run(["glab", "api", f"{root}/{runs[0]['id']}/jobs?scope[]=failed&per_page=100"], timeout=30) or "[]")
+            failed.update({j["name"]: j["id"] for j in jobs if j.get("name") and j.get("id") and not j.get("allow_failure")})
         if not runs or runs[0].get("status") != "success":
             return {}
         head = runs[0]["sha"]
@@ -957,6 +988,8 @@ def _apply_target_pass(led, project, job, item, now, o=None):
         last_base = max(s.get("failed_at", s["ts"]) for s in base_seen)
         if passed["ts"] <= last_base:
             return None
+        if job.get("target") and any(s["b"] == branch_h(job["target"]) for s in base_seen):
+            job["recovered_base"] = passed["sha"]
     else:
         o = o or opts()
         last = max((s.get("failed_at", s["ts"]) for s in seen), default=now)
@@ -995,16 +1028,19 @@ def _recover_targets(rows, run, now, budget=None):
                     continue
                 reads += 1
                 try:
-                    passes = _target_passes(key, run)
+                    failed: dict = {}
+                    passes = _target_passes(key, run, failed)
                 except Exception as exc:  # noqa: BLE001 - a failed read never lifts a hold
                     if (getattr(exc, "_gl_class", None) or diag.classify(exc)) in ("rate_limit", "auth"):
                         if budget:
                             budget.stop()
                         return recovered
                     passes = {}
-                item = led["targets"][cache] = {"ts": now, "passes": passes}
+                item = led["targets"][cache] = {"ts": now, "passes": passes, "failed": failed}
                 with locked() as latest:
                     latest["targets"][cache] = item
+            job["target"] = key[2]
+            _base_failure(key, job, item.get("failed", {}), budget, run, now)
             if passed := _apply_target_pass(led, project, job, item, now, o):
                 with locked() as latest:
                     sig = latest["sigs"].get(job["sig"], {})
@@ -1016,7 +1052,7 @@ def _recover_targets(rows, run, now, budget=None):
     return recovered
 
 
-def _mark_target_red(rows, run, now):
+def _mark_target_red(rows, run, now, budget=None):
     """Tag each red row's failed job that its target's latest finished run failed too (`red_on`). Only rows not held and not
     already retried as infra; each (forge, project, target, workflow) is read once per TARGET_TTL, at most MAX_TARGETS reads a tick."""
     want: dict[tuple, list] = {}
@@ -1035,6 +1071,7 @@ def _mark_target_red(rows, run, now):
         for j in jobs:
             if job_key(j.get("name")) in red:
                 j["red_on"] = key[2]
+                _base_failure(key, j, known["|".join(key)].get("failed", {}), budget, run, now)
 
 
 def retry_key(sha, job):
@@ -1073,9 +1110,13 @@ def gate(r, card, o=None, now=None):
         return None
     if held := _held(r, ci, o, now):
         return held
-    if any(j.get("target_pass") for j in jobs):
-        return None  # update the branch before considering another run
-    reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
+    recovered = jobs[0].get("recovered_base") if jobs and r.get("_fs_generation") else None
+    if recovered and all(j.get("recovered_base") == recovered for j in jobs):
+        reasons = ["target recovered"] * len(jobs)
+    elif any(j.get("target_pass") for j in jobs):
+        return None
+    else:
+        reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
     if not jobs or not all(reasons):
         return None
     forge, project = r.get("forge") or "gitlab", r.get("project") or ""
@@ -1118,7 +1159,7 @@ def gate(r, card, o=None, now=None):
         return None  # let an agent investigate indistinguishable replacements
     observed = {jid: rec.get("batch") for jid, rec in receipts.items()
                 if rec.get("key") in keys.values() and rec.get("status") in ("queued", "unsent")}
-    return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)), "observed": observed,
+    return {"do": "ci_retry", **({"recovered_base": recovered} if recovered else {}), "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)), "observed": observed,
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
 
 
@@ -1152,7 +1193,7 @@ def _outage_choice(key, now):
     cut = (now or time.time()) - 86400
     for d in reversed(_load_decisions_cached()):
         if d.get("key") == key and (d.get("answered") or 0) >= cut:
-            return d.get("choice")
+            return None if d.get("answer_via") in ("auto", "deadline") else d.get("choice")
     return None
 
 

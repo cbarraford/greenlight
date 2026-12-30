@@ -87,10 +87,10 @@ def window_number(ui, wid):
 
 
 def banner(ui, target):
-    """An agent's ping in that window's focused pane while you're in another app (the page has no focus), through the page's own
-    ping(): the banner the app would post, as Core.notify builds its userInfo."""
+    """An agent's question in that window's focused pane while you're in another app (the page has no focus), through the page's
+    own ping() (its news posts nothing): the banner the app would post, as Core.notify builds its userInfo."""
     js = """(() => { const had = document.hasFocus; document.hasFocus = () => false;
-      try { pinged.clear(); ping(cur.focus, "says", "uitest ping", "Says") } finally { document.hasFocus = had } return true })()"""
+      try { pinged.clear(); ping(cur.focus, "is asking", "uitest ping", "Asking") } finally { document.hasFocus = had } return true })()"""
     before = ui.action("lastBanner")["info"]
     assert ui.eval(target, js)["result"] is True
     return wait(lambda: (b := ui.action("lastBanner")["info"]) != before and b, "the ping's banner")

@@ -28,7 +28,7 @@ asks you what only you can answer.
   `R` replies, `S` skips, `Z` snoozes, `B` opens the Basement; a merge or a risky approval needs a second press.
 - **A glance in the menu bar**: click the icon for what needs you, the top question (answer it in one tap), plan usage
   and quick actions (Center, Basement, Voice, Quiet). Settings › General › Menu bar click swaps it to right-click; ⌃⌥M still toggles the window.
-- **Replyable notifications**: when Greenlight needs you, answer from the banner (Quiet in the glance turns them off).
+- **Replyable notifications**: when Greenlight needs you, answer from the banner (Quiet in the glance turns them off). Finished agents, successful merges, rounds and briefs show in the app, with no notification.
 - **Independent workspaces**: Worktrunk manages worktrees, Greenlight runs agents in its own tmux server, and Orca, cmux, herdr and T3 Code remain import sources.
 
 ## How it works
@@ -277,6 +277,16 @@ Run `greenlight.py workbench inspect store` to preview the folder, host, command
 
 `greenlight.py workbench check store` and `tryout.py profile store` use the same verification checks and cache. Both include uncommitted changes and accept `--base branch` (default `main`). Results distinguish unmatched paths (`out_of_scope`), push-only checks (`not_on_verify`) and checks left after a failure (`unrun`). For an SSH host, install Greenlight at `~/.claude/skills/greenlight` there and provide the same checkout path, profile and trusted checks. The runner compares the plan, Git tree, HEAD and changed files before executing. It does not copy dependencies or files.
 
+### Add another test Mac over SSH
+
+List it in `tryout.hosts` in `config.json`, beside the main one in `tryout.host`; each job goes to a free one. If the account you log in to has no desktop session (a separate account just for tests, say), list it in `tryout.windowless_hosts` too, so it gets only jobs that open no windows (`typecheck`, `test-ios`, `test-webkit`):
+
+```json
+"tryout": {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"]}
+```
+
+When no host with a desktop can take the other jobs, they don't run and are reported as unproven. The rule covers the machine you run it on too: list it by name or as `local`. Naming a host with `--host` skips this rule.
+
 ### Use your Mac as a second test host
 
 When Greenlight runs on a remote host (with a primary test Mac in `tryout.host`), your own Mac can join `tryout.py` as a second test host with no inbound SSH (Remote Login stays off):
@@ -293,6 +303,8 @@ sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
 ```
 
 Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
+
+Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time.
 
 ## Agent harnesses
 
@@ -505,8 +517,8 @@ Chief's calls use the model with System One's own call settings. The Full send v
 confidence-based pauses on forks, rig-only verify triage, and Full send written questions whenever the model answers, while hard safety
 boundaries still stop it (sign-offs, held merges, keep-draft goals, required forge approvals, audit blocks, destructive command guards,
 retry/loop caps, unprovable rewritten branches below 90% certainty, dirty worktrees, and unreachable models). YOLO also never asks you
-anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up (never a serious verifier fault, a weakened test or a skipped review), files side work as one follow-up
-issue per PR (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
+anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up (never a serious verifier fault, a weakened test or a skipped review), adds bugs it left out to the repo's one open
+"Follow-ups" issue and drops nits (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
 
 ## Diagnostics & privacy
 
@@ -532,12 +544,17 @@ install hasn't seen before, and stays so until you file or skip it. The report h
 code, and you can read all of it first. Settings › General chooses between never asking, asking (the default) and filing new errors by
 itself, at most three a day. Failures from the network, a sign-in or a timeout don't count. `scripts/error_reports.py` does the work.
 
+Greenlight keeps a private list (`~/.greenlight/diag/bug-records.json`) of the bugs you hit or reported and asks GitHub how their issues
+are doing. When an update holds a merged fix for one, the update prompt says so; a fix that arrived another way is announced once in the
+footer. If a fixed error happens again on a version with the fix, the footer offers to reopen its issue, with the exact comment shown first.
+
 ## Layout
 
 | path | what |
 |---|---|
 | `SKILL.md` | the skill: how Claude Code runs Greenlight |
 | `AGENTS.md` | notes for coding agents (Codex, agy; `CLAUDE.md` and `GEMINI.md` point at it): the diagnostic trail and its privacy rules |
+| `PHILOSOPHY.md` | what Greenlight believes: which option wins when two both work; read it before changing how something behaves |
 | `scripts/greenlight.py` | scan, next step per workspace, report, pings |
 | `scripts/adopt.py` | a workspace for each open MR/PR of yours or awaiting your review |
 | `scripts/intake.py` | opt-in: a workspace for each allowlisted, tagged tracker issue (GitHub, GitLab, Linear, Jira), and the ticket hears when its MR opens and merges |
@@ -551,12 +568,16 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_api.py` | opt-in server for the iPhone app: pair and revoke phones, open questions out, answers in, on loopback behind `tailscale serve` (`check`, `pair`, `revoke`, `install`; see [docs/iphone.md](docs/iphone.md)) |
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
+| `scripts/attention.py` | the one rule for when a question interrupts you: work is stuck behind it, or all full-send work has stopped |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
 | `scripts/phone_runway.py` | the phone's Runway: Chief's tracks over five stages, recent step moves, and merged changes with recorded proof |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
+| `scripts/phone_chief.py` | the phone's own conversation with Chief: messages, streamed replies, what you allow, and the answers Chief acts on |
+| `scripts/phone_live.py` | the phone's Live Chat: a tunnel to OpenAI's or Gemini's voice service that keeps the key on the host |
+| `scripts/phone_origin.py` | what Chief may not do when a phone asked: merges, sign-offs, promotions, verdicts, trust, and commands off its list |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
-| `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
+| `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (after 90 min by default, one retry for a confirmed stalled Full send agent, otherwise escalation and optional session termination) |
 | `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure, a verified flake or a job its target branch fails too once per (sha, job), leaving an aggregate GitHub `ci-gate` job out; `summary` / `flakes` / `classify` |
 | `scripts/ws_state.py` | per-workspace state cards (`~/.greenlight/state/<ws>.json`) carried into every dispatch and failover, and the top-K retrieval the chat uses instead of the whole board |
 | `scripts/conflict_radar.py` | the overlap radar: active sibling workspaces of one repo that change the same files (`file_overlap`) or the same lines (`hunk_conflict`), read-only from `git diff`; on scan rows and cards, warned in every brief, and the orchestrator merges the further-along sibling first (`show` lists them) |
@@ -565,6 +586,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/usage.py` | each agent's plan usage (Claude, Codex, pi through its Claude or ChatGPT sign-in, Antigravity and Gemini CLI through their Google sign-ins; OpenCode n/a) for the footer meters, read with the CLIs' own sign-ins and cached a minute |
 | `scripts/diag.py` | the diagnostic trail: structured, hashed events and the `summary`/`errors`/`tail`/`bench` queries (see `AGENTS.md`) |
 | `scripts/error_reports.py` | new crashes offered as public GitHub issues, behind `diag.py bug` and the footer's Report a new error |
+| `scripts/bug_notices.py` | the bugs you hit, followed from issue to merged fix to the build that holds it: the update prompt's and footer's “fixed” notices, and the offer to reopen |
 | `scripts/bench.py` | harness outcome scorecard, spend/token burn, step dwell, retry hotspots and +24 h decision outcome rates behind `diag.py bench` and the Center's Stats sheet |
 | `scripts/update.py` | versioned backend installs for over-the-air updates: `install`, a locked `swap` with a smoke test, `rollback`, `adopt` (see `docs/UPDATES.md`) |
 | `scripts/release.py` | builds and signs releases for the `stable` and `main` channels: version, backend tarball, notes, the signed feed (see `docs/RELEASING.md`) |
@@ -629,6 +651,7 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 
 ### Prioritize native Mac checks

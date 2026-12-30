@@ -903,6 +903,17 @@ def test_mixed_audit_keeps_evidence_on_requested_questions_only():
         decide._claude_answers({"result": '{"q0":{"p_yes":1,"evidence":""},"q1":{"p_yes":1,"evidence":""}}'}, schema)
 
 
+def test_custom_evidence_instruction_is_preserved_in_prompt_and_parsed():
+    hint = "quote the exact text you think is personal data or a credential and say why"
+    qs = {"safe": decide.norm_q({"type": "bool", "question": "Is this safe?", "evidence": hint})}
+    assert qs["safe"]["evidence"] == hint
+    prompt, schema, keys = decide.haiku_prompt("change", qs)
+    assert f"if rejecting, {hint}, else an empty string." in prompt
+    assert schema["properties"][keys["safe"]]["required"] == ["p_yes", "evidence"]
+    got = decide.haiku_parse(qs, keys, schema, {keys["safe"]: {"p_yes": 0.1, "evidence": "'Jane Doe' — private name"}})
+    assert got["safe"]["evidence"] == "'Jane Doe' — private name"
+
+
 def test_evidence_on_a_choice_or_scale_question_is_ignored():
     # only bool questions get an evidence field: evidence=True elsewhere is ignored, as on main, never a KeyError
     qs = {"c": {**decide.norm_q({"question": "which?", "options": ["a", "b"]}), "evidence": True},  # norm_q drops it: put it back

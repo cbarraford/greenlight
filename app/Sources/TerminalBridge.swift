@@ -293,10 +293,6 @@ extension App {
             if auto && !greenlight.termAutoName { return reply("") }  // still answer: the page counts auto runs in flight
             aiTabName(text, done: reply)
 
-        case .badge(let count):  // agents waiting on you, per window: the Dock icon shows the sum
-            termBadges[wid] = count
-            let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
-
         case .file(let tid, let ws, let name, let data):  // a dropped or pasted file: written where the pane's shell runs (uid-private 0700 dir, 0600 file), its path goes back to be pasted
             let failed: () -> Void = { [weak web] in web?.terminalJS.filed(tid: tid, path: "") }  // the page says so
             guard let at = paneTarget(ws) else { return failed() }

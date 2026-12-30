@@ -219,14 +219,20 @@ body.hasdock main{padding-right:var(--dock-w)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 /* bug-report (issue 777): the footer button (§10.11) and its popover (§10.13), on the usage popover's recipe */
-.bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
+.bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default;flex-shrink:0}
 .bugb:hover,.bugb[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} @media (prefers-contrast: more){.bugb:focus-visible{outline-width:3px;outline-offset:-3px}}
-.bugb.new{color:var(--ds-fg-default)} .bugb.new .ic,#bugpop .s-crashed{color:var(--ds-status-crashed-fg)}
+.bugb.new,.bugb.reopen{color:var(--ds-fg-default)} .bugb.new .ic,.bugb.reopen .ic,#bugpop .s-crashed{color:var(--ds-status-crashed-fg)}
+.bugb.fixed{color:var(--ds-fg-default)} .bugb.fixed .ic,#bugpop .s-done{color:var(--ds-status-done-fg)}
 .bugb .bs,.tight .bugb .bl,.tightest .bugb .bs{display:none} .tight:not(.tightest) .bugb .bs{display:inline}
 #bugpop{z-index:40} #bugpop h2,#bugpop p,#bugpop dl,#bugpop dd,#bugpop pre{margin:0}
-#bugpop .bugh{display:flex;flex-direction:column;gap:var(--ds-space-4)} #bugpop h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-strong)} #bugpop h2 .s-crashed{display:flex}
-#bugpop p{color:var(--ds-fg-muted);font:var(--ds-type-body-copy)}
+#bugpop .bugh{display:flex;flex-direction:column;gap:var(--ds-space-4)} #bugpop h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-strong)} #bugpop h2 .s-crashed,#bugpop h2 .s-done{display:flex}
+#bugpop p{color:var(--ds-fg-muted);font:var(--ds-type-body-copy)} #bugpop .bugcap{color:var(--ds-fg-muted);font:var(--ds-type-caption)}
 #bugpop dl{display:grid;grid-template-columns:56px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8);font:var(--ds-type-body)} #bugpop dt{color:var(--ds-fg-muted)} #bugpop dd{overflow-wrap:anywhere}
+#bugpop .buglist{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--ds-space-8)}
+#bugpop .buglist li{display:flex;align-items:baseline;justify-content:space-between;gap:var(--ds-space-8);font:var(--ds-type-body);color:var(--ds-fg-default)}
+#bugpop .buglist li span{min-width:0;overflow-wrap:anywhere}
+#bugpop .buglist a,#bugpop dd a{color:var(--ds-accent-fg);text-decoration:none;display:inline-flex;align-items:center;gap:var(--ds-space-2);white-space:nowrap;flex-shrink:0}
+#bugpop .buglist a:hover,#bugpop dd a:hover{text-decoration:underline}
 #bugpop code{font:var(--ds-type-code)} #bugpop .bugtext{max-height:240px;overflow:auto;padding:var(--ds-space-12);border-radius:var(--ds-radius-sm);background:var(--ds-bg-sunken);font:var(--ds-type-code);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text} #bugpop .bugtext:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 #bugpop .bugnever{display:flex;align-items:flex-start;gap:var(--ds-space-8);font:var(--ds-type-body)} #bugpop .bugnever input{accent-color:var(--ds-accent-solid);margin:1px 0 0;flex-shrink:0}
 #bugpop .bugacts{display:flex;justify-content:flex-end;gap:var(--ds-space-8)} #bugpop .bugacts .ubtn{height:28px;padding:0 var(--ds-space-12)} #bugpop a.ubtn{text-decoration:none}
@@ -3774,19 +3780,28 @@ function umToggle(anchor){
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
 UM.reset = req => post({cmd: "usageReset", ...req});
-/* bug-report (issue 777): the footer's Report a bug. A crash the trail hasn't seen before turns it into Report a new error until it is
-   filed or skipped; the popover shows the whole report first. diag.py bug builds, checks and files it; Settings › General sets the mode. */
-const BUG = {st: null, at: 0, pop: null, r: null, res: null, busy: "", auto: false, never: false, open: false, tried: new Set(), seen: localGet("bugSeen")};
+/* bug-report (issues 777, 1159): the footer's Report a bug. A crash turns it into Report a new error; an already-installed fix
+   turns it into Bug you hit is fixed (once); a fixed bug recurring on a fixed build asks to reopen with the exact comment shown first. */
+const BUG = {st: null, at: 0, pop: null, kind: "", r: null, fixes: null, res: null, busy: "", auto: false, never: false, open: false, copied: false, tried: new Set(), seen: localGet("bugSeen")};
 const bugBtn = () => document.getElementById("bug-btn");
 const bugAsk = (op, r, more) => post({cmd: "bug", op, ...(r ? {id: r.id, upto: r.upto} : {}), ...more});
 function bugPoll(){ if (ui.snap && Date.now() - BUG.at >= 5 * 60e3) { BUG.at = Date.now(); bugAsk("status") } }
-function bugState(){  // plain · new: an error to file or skip · filed: one filed itself, until its popover was opened
+function bugState(){  // reopen · new · fixed · filed · plain
+  if (BUG.st?.reopen) return "reopen";
   if (BUG.st?.pending && !BUG.auto) return "new";
+  if (Array.isArray(BUG.st?.fixed_notices) && BUG.st.fixed_notices.length) return "fixed";
   return (BUG.pop && BUG.res?.self) || (BUG.st?.auto && BUG.st.auto.url !== BUG.seen) ? "filed" : "plain";
 }
-const BUG_LOOK = {plain: ["alert", "Report a bug", "Bug"], new: ["crashed-fill", "Report a new error", "New error"], filed: ["done", "Error reported", "Error reported"]};
+function bugLook(st){
+  if (st === "fixed") {
+    const n = BUG.st?.fixed_notices?.length || 1;
+    return n === 1 ? ["done", "Bug you hit is fixed", "Bug fixed"] : ["done", `${n} bugs you hit are fixed`, `${n} fixed`];
+  }
+  return {plain: ["alert", "Report a bug", "Bug"], new: ["crashed-fill", "Report a new error", "New error"],
+    reopen: ["crashed-fill", "Fixed bug came back", "Bug returned"], filed: ["done", "Error reported", "Error reported"]}[st];
+}
 function bugButton(){
-  const st = bugState(), [glyph, full, brief] = BUG_LOOK[st];
+  const st = bugState(), [glyph, full, brief] = bugLook(st);
   return h("button", {class: `bugb ${st}`, id: "bug-btn", title: full, "aria-label": full, "aria-haspopup": "dialog", "aria-expanded": st === "plain" && !BUG.pop ? null : String(!!BUG.pop), onclick: bugToggle},
     icon(glyph, 12), h("span", {class: "bl"}, full), h("span", {class: "bs"}, brief));
 }
@@ -3794,8 +3809,20 @@ function bugToggle(){
   if (BUG.pop) return bugClose(true);
   const st = bugState();
   if (st === "plain") return bugAsk("report");
-  Object.assign(BUG, {r: st === "new" ? BUG.st.pending : null, res: st === "filed" ? {self: true, ...BUG.st.auto} : null, busy: "", never: false, open: false});
-  if (st === "filed") { BUG.seen = BUG.st.auto.url; localSet("bugSeen", BUG.seen) }
+  if (st === "reopen") {
+    Object.assign(BUG, {kind: "reopen", r: BUG.st.reopen, fixes: null, res: null, busy: "", never: false, open: false, copied: false});
+  } else if (st === "new") {
+    Object.assign(BUG, {kind: "new", r: BUG.st.pending, fixes: null, res: null, busy: "", never: false, open: false, copied: false});
+  } else if (st === "fixed") {
+    const list = BUG.st.fixed_notices.slice();
+    const ids = list.flatMap(f => Array.isArray(f.record_ids) && f.record_ids.length ? f.record_ids : [f.id]).filter(Boolean);
+    Object.assign(BUG, {kind: "fixed", r: null, fixes: list, res: null, busy: "", never: false, open: false, copied: false});
+    BUG.st.fixed_notices = [];
+    if (ids.length) bugAsk("ack_fixes", null, {ids});
+  } else {
+    Object.assign(BUG, {kind: "filed", r: null, fixes: null, res: {self: true, ...BUG.st.auto}, busy: "", never: false, open: false, copied: false});
+    BUG.seen = BUG.st.auto.url; localSet("bugSeen", BUG.seen);
+  }
   BUG.pop = h("div", {class: "umpop", id: "bugpop", role: "dialog", "aria-labelledby": "bug-h", tabindex: "-1"});
   document.body.append(BUG.pop);
   bugFill(); BUG.pop.focus({preventScroll: true});
@@ -3817,18 +3844,35 @@ function bugPlace(){
   BUG.pop.style.left = left + "px"; BUG.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;
   BUG.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
-function bugSend(op){ BUG.busy = op; BUG.res = null; bugFill(); bugAsk(op, BUG.r, {never: op === "file" && BUG.never}) }  // skipping never turns automatic filing on
-function bugOutcome(x){  // [title, text, buttons, bad]
+function bugSend(op){
+  BUG.busy = op; BUG.res = null; BUG.copied = false; bugFill();
+  const extra = op === "reopen" ? {shown: BUG.r?.comment || ""} : {never: op === "file" && BUG.never};
+  bugAsk(op, BUG.r, extra);  // skipping never turns automatic filing on; reopen always sends the exact shown comment
+}
+function bugOutcome(x){  // [title, text, buttons, bad, extraNode?]
   const go = (label, on, cls = "") => h("button", {class: `ubtn ${cls}`, onclick: on}, label);
   const issue = safeHttpUrl(x.url) ? h("a", {class: "ubtn", href: x.url}, "Open issue", icon("external", 12)) : null;
   const settings = go("Settings", () => { bugClose(); bugAsk("settings") });
-  const n = /\/(\d+)$/.exec(x.url || "")?.[1], no = n ? `#${n}` : "an issue";
+  const n = x.issue_number || /\/(\d+)$/.exec(x.url || "")?.[1], no = n ? `#${n}` : "an issue";
+  if (x.op === "reopen") {
+    if (x.reopened) return [`Reopened ${no}`, "Your comment was posted and the issue is open again.", [issue]];
+    if (x.commented) return [`Commented on ${no}`, `Your comment was posted, but GitHub didn't reopen ${no}. Someone who can write to the repo has to.`, [issue]];
+    if (x.form && safeHttpUrl(x.url)) {
+      const copy = go(BUG.copied ? "Copied" : "Copy comment", () => { post({cmd: "copyText", text: x.comment || BUG.r?.comment || ""}); BUG.copied = true; bugFill() });
+      const openLink = h("a", {class: "ubtn pri", href: x.url, onclick: () => { bugAsk("reopen_skip", BUG.r); if (BUG.st) BUG.st.reopen = null; setTimeout(() => bugClose(), 0) }}, `Open ${no}`, icon("external", 12));
+      return ["Finish on GitHub", `gh isn't installed or signed in on ${x.host || "Greenlight's host"}. Copy this comment and reopen ${no} on GitHub.`, [copy, openLink], false,
+        h("pre", {class: "bugtext", tabindex: "0", "aria-label": "Exact reopen comment"}, x.comment || BUG.r?.comment || "")];
+    }
+    if (x.blocked) return ["Not sent", "The privacy check didn't clear this comment, so Greenlight sent nothing.",
+      [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try again", () => bugSend("reopen"))], true];
+    return ["Couldn't reopen it", "Try again, or see the details.", [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try again", () => bugSend("reopen"))], true];
+  }
   if (x.self) return [`Filed a new error as ${no}`, `${x.name || "Greenlight"} hit an error Greenlight hadn't seen before. It was reported from your GitHub account.`, [settings, issue]];
   const now = BUG.never ? "New errors now file themselves. You can change this in Settings." : "";
   if (x.known) return ["Already reported", `This error is issue ${no}, and it's open. Nothing new was filed. ${now}`, [now ? settings : null, issue]];
   if (x.filed) return [`Filed as ${no}`, now || "You won't be asked about this error again in this version.", [now ? settings : null, issue]];
   if (safeHttpUrl(x.form)) return ["Finish on GitHub", `gh isn't installed or signed in on ${x.host || "Greenlight's host"}, so GitHub's form opens with the report filled in.${BUG.never ? " Automatic filing is still off. Turn it on in Settings once gh is set up." : ""}`,
-    [h("a", {class: "ubtn pri", href: x.form, onclick: () => { bugAsk("skip", BUG.r); BUG.st.pending = null; setTimeout(() => bugClose(), 0) }}, "Open the form", icon("external", 12))]];  // opened: it's yours now
+    [h("a", {class: "ubtn pri", href: x.form, onclick: () => { bugAsk("skip", BUG.r, {form: true}); BUG.st.pending = null; setTimeout(() => bugClose(), 0) }}, "Open the form", icon("external", 12))]];  // opened: it's yours now
   if (x.blocked) return ["Not sent", "The privacy check didn't clear this report, so Greenlight sent nothing.",
     [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try filing again", () => bugSend("file"))], true];
   return ["Couldn't file it", "Try again, or see the details.", [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try again", () => bugSend("file"))], true];
@@ -3837,11 +3881,42 @@ function bugFill(){
   const pop = BUG.pop, r = BUG.r;
   if (!pop) return;
   const had = pop.contains(document.activeElement);
-  const head = (title, text, bad) => h("div", {class: "bugh"}, h("h2", {id: "bug-h"}, bad ? h("span", {class: "s-crashed"}, icon("crashed-fill", 14)) : null, title), h("p", {}, text));
+  const head = (title, text, tone) => h("div", {class: "bugh"},
+    h("h2", {id: "bug-h"}, tone === "bad" ? h("span", {class: "s-crashed"}, icon("crashed-fill", 14)) : tone === "done" ? h("span", {class: "s-done"}, icon("done", 14)) : null, title),
+    h("p", {}, text));
   if (BUG.res) {
-    const [title, text, acts, bad] = bugOutcome(BUG.res);
-    pop.replaceChildren(...[head(title, text, bad), bad && BUG.open ? h("pre", {class: "bugtext"}, BUG.res.reason || "No answer.") : null, h("div", {class: "bugacts"}, acts)].filter(Boolean));
-  } else {
+    const [title, text, acts, bad, extra] = bugOutcome(BUG.res);
+    pop.replaceChildren(...[head(title, text, bad ? "bad" : null), extra || null, bad && BUG.open ? h("pre", {class: "bugtext"}, BUG.res.reason || "No answer.") : null, h("div", {class: "bugacts"}, acts)].filter(Boolean));
+  } else if (BUG.kind === "fixed") {
+    const list = BUG.fixes || [];
+    const sub = list.length === 1 ? "A problem you ran into is fixed in the version you're running." : `${list.length} problems you ran into are fixed in the version you're running.`;
+    const rows = list.map(f => {
+      const no = f.issue_number ? `#${f.issue_number}` : f.pr_number ? `#${f.pr_number}` : "Issue";
+      const link = safeHttpUrl(f.issue_url) ? h("a", {href: f.issue_url}, no, icon("external", 12)) : null;
+      return h("li", {}, h("span", {}, f.title || no), link);
+    });
+    pop.replaceChildren(
+      head("Fixed in this version", sub, "done"),
+      h("ul", {class: "buglist"}, rows),
+      h("div", {class: "bugacts"},
+        h("button", {class: "ubtn", onclick: () => { bugClose(); bugAsk("report") }}, "Report a bug…"),
+        h("button", {class: "ubtn pri", onclick: () => bugClose(true)}, "Got it"))
+    );
+  } else if (BUG.kind === "reopen" && r) {
+    const wait = !!BUG.busy, when = fmtAgoMs(r.upto * 1000), no = r.issue_number ? `#${r.issue_number}` : "the issue";
+    const row = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+    const issueLink = safeHttpUrl(r.issue_url) ? h("a", {href: r.issue_url}, no, icon("external", 12)) : no;
+    pop.replaceChildren(
+      head("Fixed bug came back", `Issue ${no} was fixed, but this error happened again on this version. Reopen it on GitHub?`, "bad"),
+      h("dl", {}, row("Issue", issueLink), row("Error", r.err), row("Where", h("code", {}, r.where)), row("Seen", r.count === 1 ? `Once, ${when}` : `${r.count} times, last ${when}`)),
+      h("p", {class: "bugcap"}, `Exact comment to post publicly on github.com/${r.repo || "cbarraford/greenlight"}:`),
+      h("pre", {class: "bugtext", tabindex: "0", "aria-label": "Exact reopen comment"}, r.comment || ""),
+      h("div", {class: "bugacts"},
+        h("button", {class: "ubtn", disabled: wait, onclick: () => bugSend("reopen_skip")}, "Dismiss"),
+        h("button", {class: `ubtn pri${BUG.busy === "reopen" ? " busy" : ""}`, disabled: wait, "aria-busy": String(BUG.busy === "reopen"), onclick: () => bugSend("reopen")},
+          BUG.busy === "reopen" ? h("span", {class: "spin"}) : icon("arrow-up", 12), `Reopen ${no} on GitHub`))
+    );
+  } else if (r) {
     const wait = !!BUG.busy, when = fmtAgoMs(r.upto * 1000);
     const row = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
     pop.replaceChildren(...[
@@ -3861,15 +3936,29 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
   if (!x || typeof x !== "object") return;
   if (x.op === "mode") { BUG.at = 0; return bugPoll() }  // the setting changed
   if (x.op === "status") {
-    if (x.ok) BUG.st = x;
+    const manual = x.ok && x.mode === "manual";  // no look at new errors there: the notices are asked for on their own, and stay up until that answer
+    if (x.ok) BUG.st = manual ? {...x, fixed_notices: BUG.st?.fixed_notices, reopen: BUG.st?.reopen} : x;
+    if (manual) bugAsk("notices");
     if (x.ok && x.mode === "auto" && x.pending && !x.pending.waiting && !x.capped && !BUG.auto && !BUG.pop && !BUG.tried.has(x.pending.id)) { BUG.auto = true; BUG.tried.add(x.pending.id); bugAsk("file", x.pending, {auto: true}) }  // the setting is the yes; past the day's cap, or when it can't file, it asks
+  } else if (x.op === "notices") {
+    if (x.ok) BUG.st = {...(BUG.st || {}), fixed_notices: x.fixed_notices || [], reopen: x.reopen || null};
+  } else if (x.op === "ack_fixes") {
+    // already cleared locally on open
   } else if (x.auto) {
     BUG.auto = false;
     if (x.ok && (x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }
   } else if (BUG.busy) {
     const op = BUG.busy; BUG.busy = "";
-    if (x.ok && (op === "skip" || x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }  // the next one, if there is one
-    if (op === "skip" && x.ok) bugClose(true); else { BUG.res = x; BUG.open = false; bugFill() }
+    if (op === "reopen_skip") {
+      if (x.ok && BUG.st) BUG.st.reopen = null;
+      if (x.ok) bugClose(true); else { BUG.res = x; BUG.open = false; bugFill() }
+    } else if (op === "reopen") {
+      if (x.ok && (x.reopened || x.commented) && BUG.st) BUG.st.reopen = null;
+      BUG.res = x; BUG.open = false; bugFill();
+    } else {
+      if (x.ok && (op === "skip" || x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }  // the next one, if there is one
+      if (op === "skip" && x.ok) bugClose(true); else { BUG.res = x; BUG.open = false; bugFill() }
+    }
   }
   footer();
 }
@@ -3914,7 +4003,7 @@ function footer(){
   const fSig = JSON.stringify([
     !!ui.snap, live, stale, liveText, failAt, todo, nb, buildsTitle, buildsPar,
     scanText, scanTone, each, !!ui.rescan, se ? [se.msg || "", se.fix || "", se.why || "", seWhen, !!ui.snap?.scanned] : null,
-    showParked, np, !!ui.showParked, !ui.page, !!ui.stats, bugSt, !!BUG.pop, fnSig, umSig,
+    showParked, np, !!ui.showParked, !ui.page, !!ui.stats, bugSt, BUG.st?.fixed_notices?.length || 0, !!BUG.pop, fnSig, umSig,
   ]);
   if (f._footSig === fSig) {
     UM.list = usageList;

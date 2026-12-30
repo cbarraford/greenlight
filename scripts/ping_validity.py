@@ -242,7 +242,7 @@ def evaluate_prefix_row(
     scan_started: float | None = None,
     scanned_ids: Collection[str] | None = None,
 ) -> tuple[str, str]:
-    """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
+    """Fallback staleness check for `@drift:`, `@rereview:`, `@watchdog:` and `@ci-update:<card>:<head>` pings."""
     if not row or row_uncertain(row):
         return "", ""
     if isinstance(rec, dict) and rec.get("user_reopened"):
@@ -261,6 +261,8 @@ def evaluate_prefix_row(
     if key.startswith(("@drift:", "@rereview:")) and isinstance(rec, dict) and rec.get("sha") and mr.get("sha"):
         if str(mr["sha"]) != str(rec["sha"]):
             return f"head moved to {str(mr['sha'])[:12]}", "head_moved"
+    if key.startswith("@ci-update:") and mr.get("sha") and str(mr["sha"]) != key.rpartition(":")[2]:
+        return f"head moved to {str(mr['sha'])[:12]}", "head_moved"
     return "", ""
 
 

@@ -29,9 +29,11 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 
@@ -247,7 +249,10 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
         _save(data)
         if previous:
             _restore_steward(previous, automatic=False)
-    diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
+    if previous:
+        _membership_event(previous, "replaced" if on else "withdrawn")
+    if on:
+        _membership_event(cur, "on")
     return cur, True
 
 
@@ -289,7 +294,26 @@ def _restore_steward(entry, *, automatic=True):
             ws_state.save(card)
 
 
-def remove_if_same(path, expected):
+def merge_time(value):
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError, OverflowError, OSError):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo:
+                return stamp.timestamp() * 1000
+    return None
+
+
+def _valid_ms(value):
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _membership_event(entry, outcome, merged_ms=None):
+    diag.event("full_send", did="on" if outcome == "on" else "off", ws_h=diag.h(entry.get("name")),
+               generation_h=diag.h(entry.get("generation") or str(entry.get("since") or "legacy")), enrolled=entry.get("since"), result=outcome,
+               merged=merged_ms / 1000 if _valid_ms(merged_ms) else None)
+
+
+def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=False, merged=False):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
         return False
@@ -301,8 +325,28 @@ def remove_if_same(path, expected):
         del data["members"][key]
         _save(data)
         _restore_steward(expected)
-    diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
+    outcome = "merged" if (merged or _valid_ms(merged_ms)) else "closed" if closed else "withdrawn" if withdrawn else "removed"
+    _membership_event(expected, outcome, merged_ms)
     return True
+
+
+def remove_at(folder):
+    """Remove the member whose worktree is, or was, the folder at this path. Returns its entry, or None when there is none."""
+    import ws_state  # noqa: PLC0415
+    real = ws_state._real_path(folder)
+    entry = None
+    for _ in range(5):  # an entry rewritten since it was read (a rebase's record) is read again
+        try:
+            now = members(strict=entry is not None)  # after a failed removal, a file that can't be read isn't one it has left
+        except OSError as e:
+            raise ValueError(f"{folder}: can't read fullsend.json, so it may still be on. Try again") from e
+        hit = next(((p, m) for p, m in now.items() if real and ws_state._real_path(p) == real), None)
+        if hit is None:
+            return entry  # not None once seen: a prune took it out meanwhile, so it was this one that was meant
+        entry = hit[1]
+        if remove_if_same(*hit, withdrawn=True):  # puts Steward back too, only on that workspace's own card
+            return entry
+    raise ValueError(f"{folder}: its full send entry keeps changing, so it's still on. Try again")
 
 
 def _rebase_done(record, row):
@@ -333,7 +377,7 @@ def is_over(key, entry, row):
     return bool(entry.get("local", True)) and not os.path.exists(key)
 
 
-def prune(rows):
+def prune(rows, *, targeted=None):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
@@ -341,11 +385,20 @@ def prune(rows):
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
+        gone = []
+        for k, v in data["members"].items():
+            row = by_path.get(k)
+            if row and (row.get("_stale_forge") or row.get("_mr_inconclusive") or row.get("rebase")):
+                continue
+            if targeted is not None and (not row or targeted.get(k) != v or not _same(v, row.get("id"), _branch(row))
+                                         or (row.get("mr") or {}).get("state") not in ("closed", "merged")):
+                continue
+            if is_over(k, v, row):
+                gone.append(k)
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():
-            if "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
+            if targeted is None and "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
                 v.pop("rebase", None)
                 cleaned = True
         if gone or cleaned:
@@ -353,8 +406,19 @@ def prune(rows):
         if gone:
             for entry in removed:
                 _restore_steward(entry)
+    import greenlight  # noqa: PLC0415
     for k, entry in zip(gone, removed):
-        diag.event("full_send", did="off", ws_h=diag.h(entry.get("name") or k))
+        row = by_path.get(k) or {}
+        same = bool(row) and _same(entry, row.get("id"), _branch(row))
+        mr = (row.get("mr") or {}) if same else {}
+        merged_ms = merge_time(mr.get("merged_at")) if mr.get("state") == "merged" else None
+        if mr.get("state") in ("merged", "closed"):
+            outcome = mr["state"]
+        elif same and greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""):
+            outcome = "withdrawn"
+        else:
+            outcome = "removed"
+        _membership_event(entry, outcome, merged_ms)
     return gone
 
 
@@ -504,7 +568,7 @@ def _git_rebase_matches(row, sha, target_oid):
     git = local_gates._git
     return ((git(path, "branch", "--show-current") or "").strip() == branch
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
-            and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
+            and (git(path, "rev-parse", "--verify", ade_common.target_ref(path, target)) or "").strip() == target_oid
             and _trace_branch(path, branch, sha, remote, target_oid, _merged_parent(row)))
 
 
@@ -749,7 +813,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
-    ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", f"refs/remotes/origin/{mr.get('target_branch')}"
+    ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", ade_common.target_ref(row["path"], mr.get("target_branch"))
     if status == "diverged":
         mine = git("log", "--format=%s", f"{target}..{head}")
         gone = git("log", "--format=%s", "--no-merges", "--cherry-pick", "--right-only", f"{head}...{sha}", f"^{target}")
@@ -813,7 +877,7 @@ def conflict_target(row):
     mr = row["mr"]
     if mr.get("target_oid"):
         return mr["target_oid"]
-    return (local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr['target_branch']}") or "").strip()
+    return (local_gates._git(row["path"], "rev-parse", "--verify", ade_common.target_ref(row["path"], mr["target_branch"])) or "").strip()
 
 
 def _github_integration_policy(project, target):
@@ -835,17 +899,31 @@ def _github_integration_policy(project, target):
     return ref["name"], allowed
 
 
+def _own_fork_repo(row):
+    """'owner/repo' of this checkout's own fork (`origin`) when `row["mr"]` is a GitHub fork PR from it, else ''."""
+    mr, path = row.get("mr") or {}, row.get("path") or ""
+    if row.get("forge") != "github" or not mr.get("fork") or not path or not os.path.isdir(path):
+        return ""
+    fo = ade_common.fork_origin(path)
+    if not fo or fo[3].lower() != (row.get("project") or "").lower():
+        return ""
+    head_repo = mr.get("head_repo") or ""
+    return fo[1] if head_repo and head_repo.lower() == fo[1].lower() else ""
+
+
 def _integration_method(row):
-    """Only a same-repo, unprotected PR branch targeting the default branch may take a merge commit."""
+    """Only a same-repo (or own-fork), unprotected PR branch targeting the default branch may take a merge commit."""
     import urllib.parse  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     mr, project = row["mr"], row["project"]
     target, source = mr["target_branch"], mr["source_branch"]
-    if mr.get("fork") or source == target or (row.get("next") or {}).get("cascade"):
+    origin_repo = _own_fork_repo(row)
+    if (mr.get("fork") and not origin_repo) or source == target or (row.get("next") or {}).get("cascade"):
         raise ValueError("Cannot integrate a fork, protected target or stack cascade")
     branch = urllib.parse.quote(source, safe="")
     if row["forge"] == "github":
-        src = greenlight.gh("api", f"repos/{project}/branches/{branch}")
+        src_repo = origin_repo or project
+        src = greenlight.gh("api", *greenlight._gh_host_flags(project), f"repos/{src_repo}/branches/{branch}")
         if src.get("protected") is not False or (src.get("commit") or {}).get("sha") != mr["sha"]:
             raise ValueError("Source branch protected or changed")
         default, allowed = _github_integration_policy(project, target)
@@ -866,7 +944,7 @@ def _integration_method(row):
     return "merge"
 
 
-def integrate(expected, head):
+def integrate(expected, head, *, recovered_base=None):
     """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
@@ -878,15 +956,20 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+            or mr.get("sha") != head or not (mr.get("conflicts") or recovered_base) or not orchestrate.may_push(row)):
         raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
+    origin_repo = _own_fork_repo(row)
     method = _integration_method(row)
+    if recovered_base and (oid != recovered_base or method != "merge" or mr.get("conflicts") or peer_hold(row, refresh=True)
+                           or not local_gates._git(path, "merge-tree", "--write-tree", head, oid)):
+        raise ValueError("Recovered target changed or a safe merge is unavailable")
     refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
-    if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
+    own = {"origin_repo": origin_repo} if origin_repo else {}
+    if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"], **own)
             or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)
-            or (local_gates._git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() != oid):
+            or (local_gates._git(path, "rev-parse", "--verify", ade_common.target_ref(path, target)) or "").strip() != oid):
         raise ValueError("Source or target changed, fetch and rescan before integrating")
     if (dash._live_goal_guard(path, row, push=True) or orchestrate.held(row) or orchestrate.open_question(row)
             or orchestrate.parked(row, {}, ws_state.decision_records()) or generation(row) != expected
@@ -916,8 +999,10 @@ def managed_rebase(resume=False, *, expected=None, head=None, onto=None):
     if (not all(identity.values()) or audit.unread_row(row) or mr.get("role") != "author"
             or mr.get("source_branch") != identity["branch"] or orchestrate.held(row)):
         raise ValueError("Need a current, unheld Full send MR assignment")
+    if not resume and mr.get("fork") and ade_common.base_remote_name(path) != "origin" and not _own_fork_repo(row):
+        raise ValueError("Cannot rebase a PR from a fork that isn't this checkout's origin")
     git = local_gates._git
-    target = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{identity['target']}^{{commit}}") or "").strip()
+    target = (git(path, "rev-parse", "--verify", f"{ade_common.target_ref(path, identity['target'])}^{{commit}}") or "").strip()
     if not target:
         raise ValueError("Fetch the target branch first")
     if expected and (identity["generation"], identity["remote"], target) != (expected, head, onto):

@@ -139,6 +139,11 @@ def ws_id(p: dict[str, Any]) -> str:
     return hashlib.sha256(str(p.get("path") or p["name"]).encode()).hexdigest()[:16]
 
 
+def project_of(p: dict[str, Any]) -> str:
+    """The project name this workspace or merged row belongs to, matching phone_center._row."""
+    return str(p.get("project") or p.get("repo") or "").strip()
+
+
 def part_key(p: dict[str, Any]) -> str:
     """The same for one PR in two workspaces, and for one workspace on two hosts."""
     mr = raw if isinstance(raw := p.get("mr"), dict) else {}
@@ -250,7 +255,8 @@ def _decided(p: dict[str, Any], since: float) -> list[dict[str, Any]]:
         said, why = str(e.get("summary") or ""), str(e.get("detail") or "")
         if e.get("kind") != "decided" or e.get("ok") is False or (e.get("ts") or 0) < since or NOT_CHIEF.match(said):
             continue
-        out.append({"what": _cap(re.sub(r"^Chief\s+", "", said))[:MAX_TEXT], "why": "" if why.startswith("undo: ") else why[:600], "goal": title(p), "workspace": p["name"], "at": int(e["ts"])})
+        out.append({"what": _cap(re.sub(r"^Chief\s+", "", said))[:MAX_TEXT], "why": "" if why.startswith("undo: ") else why[:600],
+                    "goal": title(p), "workspace": p["name"], "project": project_of(p), "at": int(e["ts"])})
         if out[-1]["what"].startswith("Chose: ") and not e.get("model"):  # with a model, it judged something new
             carried.append(out[-1])
     for chose in sorted(carried, key=lambda d: d["at"]):
@@ -289,10 +295,12 @@ def _goal(group: GoalGroup) -> dict[str, Any]:
     roots = [p for p in ps if TRUNK.fullmatch(onto[id(p)])] or [p for p in ps if onto[id(p)] not in heads]  # with the lower end of the stack on another host
     lead = min(roots or ps, key=part_key)  # not the first: the board's order follows what's urgent
     live = [p for p in ps if not gone(p)]
-    return {"id": part_key(lead), "title": title(lead), "kind": top.kind, "say": top.say, "progress": _progress(ps),
+    proj = project_of(lead) or next((pr for p in ps if (pr := project_of(p))), "")
+    return {"id": part_key(lead), "title": title(lead), "project": proj, "kind": top.kind, "say": top.say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, group.every))),
             "asks": list(dict.fromkeys(q["id"] for p in group.every for q in group.asks[id(p)])),
-            "parts": [{"id": part_key(s.puck), "title": title(s.puck), "kind": s.part.kind, "say": s.part.say, "workspace": ws_id(s.opens), "driven": bool(s.puck.get("full_send"))}
+            "parts": [{"id": part_key(s.puck), "title": title(s.puck), "project": project_of(s.puck), "kind": s.part.kind, "say": s.part.say,
+                       "workspace": ws_id(s.opens), "driven": bool(s.puck.get("full_send"))}
                       for s in parts]}
 
 
@@ -301,25 +309,30 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     now = time.time() if now is None else now
     mine = _mine(snap)
     goals = [_goal(g) for g in groups_of(snap, questions)]
-    shipped: dict[str, dict[str, Any]] = {part_key(p): {"id": part_key(p), "title": title(p), "at": int(at)}
+    shipped: dict[str, dict[str, Any]] = {part_key(p): {"id": part_key(p), "title": title(p), "project": project_of(p), "at": int(at)}
                for p in mine if gone(p) and (at := merged_ts(p)) >= now - 7 * 86400}
     decided = [d for p in mine for d in _decided(p, now - 86400)]
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),
             "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"]}
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # held while a snapshot is built
 _last: tuple[float, dict[str, Any]] = (0, {})
 
 
 def board() -> dict[str, Any]:
-    """The board's snapshot, at most FRESH_SECS old. It reads the worktrees and their terminals, so requests take turns."""
+    """The board's snapshot, FRESH_SECS old, or older while the next one is built: it reads the worktrees and their terminals, which can
+    take many seconds, and only one request does that. The very first ones wait for it."""
     global _last  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=not _last[1]):
+        return _last[1]
+    try:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
             with usage.nonblocking():  # an agent's usage is fetched beside it, never waited for
                 _last = (time.monotonic(), snapshot())
         return _last[1]
+    finally:
+        _lock.release()
 
 
 def current() -> dict[str, Any]:

@@ -70,6 +70,32 @@ def redact_secrets(text: str, *, joined: bool = False) -> str:
     return text
 
 
+# What a model quotes is often cut short, unquoted or JSON: a credential's name with any value after it, a token's prefix with
+# any tail, a login in a URL, or any long run of letters and digits.
+_QUOTED_ASSIGN = r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*"
+_QUOTED_NAME_RE = re.compile(
+    r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*" + _QUOTED_ASSIGN
+    + r"|\bauthorization" + _QUOTED_ASSIGN + r"[\"'`\\]*(?:bearer|basic)\s+"
+    # without the header's name, only what looks random: not "basic authentication", "Basic JavaScript" or an email address.
+    # Capitals that don't each start a word (`dXNlcjpw`) look random from 8 letters, any mix of cases from 12
+    r"|\b(?:bearer|basic)\s+(?![^\s,;]*@)(?=\S*[\d=]|(?-i:(?=[A-Za-z+/._-]*[a-z][A-Z])(?:[A-Za-z+/._-]{12}|(?![A-Z]?[a-z]+(?:[A-Z][a-z]+)*(?![A-Za-z+/]))[A-Za-z+/]{8})))")
+_QUOTED_VALUE_RE = re.compile(r"""\\(["'])(?:\\\\(?:\\.|[^\\])|(?!\\\1).)*|"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
+_QUOTED_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AIza|AKIA|ASIA|eyJ|(?<![A-Za-z0-9])sk-)[\w.-]{4,}"
+    r"|(?<![\w+=-])(?=[A-Za-z_+=-]*\d)(?=[\d_+=-]*[A-Za-z])[\w+=-]{32,}")
+_QUOTED_LOGIN_RE = re.compile(r"(://[^\s/@:]*:)(?!\d{1,5}(?:[/?#\s\"'`,;)]|\.(?:\s|$)|$))[^\s/@]+")
+
+
+def redact_quoted_secrets(text: str) -> str:
+    """Mask all that could be a credential in a short quote shown to a person. Far looser than the gate's own patterns."""
+    text = redact_secrets(text, joined=True)
+    for m in reversed(list(_QUOTED_NAME_RE.finditer(text))):  # last first: a value can hold another name
+        if value := _QUOTED_VALUE_RE.match(text, m.end()):
+            text = text[:m.end()] + "…" + text[value.end():]
+    text = _QUOTED_LOGIN_RE.sub(r"\1…", text)
+    return _QUOTED_TOKEN_RE.sub(lambda m: m[0][:4] + "…", text)
+
+
 def redact_diff_pii(text: str) -> str:
     """Preserve diff structure for semantic checks without sending personal data in full-diff context."""
     text = EMAIL_RE.sub(lambda m: m[0] if public_email(m[0]) else "[email redacted]", text)

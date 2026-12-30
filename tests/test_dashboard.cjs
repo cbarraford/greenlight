@@ -5188,7 +5188,8 @@ test("full send tips: each lane is one Tab stop, the arrows move along and acros
   await swimTips(page);
   const at = () => page.evaluate(() => [document.activeElement.closest(".fsl")?.dataset.lane, document.activeElement.id]);
   for (const lane of ["stage", "chief", "agents", "ci"]) assert.equal(await page.locator(`.fsl[data-lane=${lane}] [data-tip][tabindex="0"], .fsl[data-lane=${lane}] button:not([tabindex])`).count(), 1, lane + " isn't one Tab stop");
-  await page.focus("#fsw-all"); await page.keyboard.press("Tab"); assert.equal((await at())[1], "fs-legend"); await page.keyboard.press("Tab");
+  const tab = ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";  // Safari's default there: Tab alone skips buttons
+  await page.focus("#fsw-all"); await page.keyboard.press(tab); assert.equal((await at())[1], "fs-legend"); await page.keyboard.press(tab);
   const first = await at(); assert.equal(first[0], "stage", "Tab from the zoom didn't reach the first lane");
   let t = await tipOf(page); assert.ok(t && t.inside, "focus didn't open it");
   await page.keyboard.press("ArrowLeft");
@@ -5226,7 +5227,7 @@ test("full send lanes: colour says whose turn, which try, what was checked, how 
   assert.deepEqual(await page.$$eval(".fstotk", es => es.map(e => e.textContent)), ["Agents 1h 10m", "Tests 30m", "You 1h", "Waiting 40m"]);
   assert.deepEqual(await page.locator(".fsl[data-lane=you] .fsbar").allTextContents(), ["Your turn · 1h"], "Stage and the totals say it was your turn, so the You lane does too");
   assert.equal(await page.locator(".fsleg").count(), 0, "the legend is hidden until asked for");
-  await page.click("#fs-legend");
+  await page.focus("#fs-legend"); await page.keyboard.press("Enter");  // not a click: WebKit on a Mac doesn't focus a clicked button
   assert.deepEqual([await page.locator(".fsleg").count(), await page.getAttribute("#fs-legend", "aria-expanded"), await page.evaluate(() => document.activeElement.id)], [1, "true", "fs-legend"]);
   assert.notEqual(await page.$eval(".fsleg i.t-wait", e => getComputedStyle(e).backgroundColor), "rgba(0, 0, 0, 0)", "legend wait swatch must keep its fill");
   await page.evaluate(() => renderMain()); assert.equal(await page.locator(".fsleg").count(), 1, "a refresh hides it again");
@@ -5850,7 +5851,10 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   const afterOutOff = await state();
   assert.ok(afterOutOff.pressed.length === 1 && afterOutOff.w1 >= now - 10, "jumping to an out-of-range fleet off card should clear the custom range");
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("fsoff")), "jumping to fleet off card should focus the off card");
-  // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it
+  // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it.
+  // Jumping to the off card scrolled #fslog-b down; when the axis crosses midnight (.fsl.ax.days adds 16px), #fs-strip
+  // can clip above #fslog-b's top edge so raw page.mouse coordinates miss the handle.
+  await page.locator("#fs-brush-l").scrollIntoViewIfNeeded();
   const lOff = await state();
   await page.mouse.move(lOff.bl.x + lOff.bl.width / 2, lOff.bl.y + lOff.bl.height / 2);
   await page.mouse.down();
@@ -5879,6 +5883,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
 
   // 7. Mid-drag view switch cancels active drag cleanly (no leaked body class or range mutation)
   await page.evaluate(s => mc.update({...s, ts: 26}), s);
+  await page.locator("#fs-brush").scrollIntoViewIfNeeded();
   const preCancel = await state();
   await page.mouse.move(preCancel.br.x + preCancel.br.width / 2, preCancel.br.y + preCancel.br.height / 2);
   await page.mouse.down();

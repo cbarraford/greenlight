@@ -434,14 +434,21 @@ def _initial_agent_state(session: str, state_home: Path) -> str | None:
 
 
 def trigger_microtick(cwd: str, reason: str) -> bool:
-    """Queue a micro-tick for the pane's workspace when config.json has microticks.local: true. Never raises and
+    """Queue a micro-tick for the pane's workspace on opted-in edges or a Full send completion. Never raises and
     never waits on a contended queue lock: the recorder's stream comes first."""
     if microtick is None or not cwd:
         return False
     try:
+        done = reason in ("pane_done", "pane_exit")
+        generation = ""
         if not microtick.local_enabled():
-            return False
-        return microtick.enqueue(cwd, reason, blocking=False) is not None
+            if not done or not microtick.orchestrator_enabled():
+                return False
+            import fullsend  # noqa: PLC0415
+            generation = fullsend.generation({"path": microtick.workspace_root(cwd)})
+            if not generation:
+                return False
+        return microtick.enqueue(cwd, reason, blocking=False, immediate=done, generation=generation) is not None
     except Exception:  # noqa: BLE001 - a trigger is a nicety; recording must go on
         return False
 

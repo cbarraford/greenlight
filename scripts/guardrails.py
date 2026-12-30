@@ -17,9 +17,9 @@ config.json:
                                              dispatch (the next candidate does, else it waits): a number applies to every
                                              window; {"claude": {...}, "default": {...}} sets it per harness
       "watchdog_minutes": 90,                a working tmux agent with no new commit, no diff change and an unchanged
-                                             screen for this long (and dispatched at least this long ago) is escalated;
-                                             on by default at 90, 0 or null turns it off
-      "watchdog_action": "escalate"}         "kill" also ends its tmux session (opt-in; escalate is the default)
+                                             screen for this long is escalated after one safe Full send retry;
+                                             on by default at 90, 0 or null turns it off and closes its open questions
+      "watchdog_action": "escalate"}         "kill" also ends legacy, untracked sessions (opt-in)
 
 Nothing here is free text in the diagnostic trail: `guard` events carry tokens (guard, did, reason, harness, model,
 step) and counts only.
@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -326,17 +327,17 @@ def _started(card, now):
     return ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts <= now else now
 
 
-def _observe(rec, r, card, fp, now):
+def _observe(rec, r, card, fp, now, *, progressed=False):
     """The watch record after this observation (a new pane or new progress restarts the stall clock)."""
     pane = (r.get("agent") or {}).get("pane_key")
     if not rec or rec.get("pane") != pane:
         return {"since": _started(card, now), "changed": now, "fp": fp, "pane": pane}
-    if rec.get("fp") != fp:
+    if progressed or rec.get("fp") != fp:
         if rec.get("pinged"):
             greenlight.resolve(rec["pinged"], "the agent made progress again")
             diag.event("guard", guard="watchdog", did="recovered", **step_fields((r.get("next") or {}).get("step")))
         return {"since": rec.get("since", now), "changed": now, "fp": fp, "pane": pane}
-    return rec
+    return {**rec}
 
 
 def _asleep():
@@ -362,14 +363,216 @@ def _kill(term):
     return True
 
 
+def _jobs():
+    """One process snapshot for all watched panes. Never persist argv."""
+    import external  # noqa: PLC0415
+    kids: dict = {}
+    for line in external._ps("pid=,ppid=,time=,args="):
+        fields = line.split(None, 3)
+        if len(fields) == 4:
+            pid, parent, cpu, args = fields
+            kids.setdefault(int(parent), []).append((int(pid), cpu, args))
+    return kids
+
+
+def _infra_tool(argv):
+    exe = os.path.basename(argv[0])
+    if exe in ("xcodebuild", "simctl") or (exe == "xcrun" and len(argv) > 1 and argv[1] in ("simctl", "xcodebuild")):
+        return True
+    if not exe.lower().startswith("python"):
+        return False
+    for arg in argv[1:]:
+        if arg in ("-c", "-m"):
+            break
+        if arg.endswith(".py"):
+            return os.path.basename(arg) in ("tryout.py", "ios.py")
+    return False
+
+
+def _launch_wrappers(root, agent, kids):
+    """Single-child bare-shell wrappers between `root` (the pane's /bin/sh) and the harness process."""
+    import external  # noqa: PLC0415
+    import osc  # noqa: PLC0415
+    wrappers: set[int] = set()
+    seen, cur = {root}, root
+    while True:
+        children = kids.get(cur, [])
+        if len(children) != 1:
+            return set()
+        pid, _, args = children[0]
+        if pid in seen:
+            return set()
+        seen.add(pid)
+        argv = args.split()
+        if not argv:
+            return set()
+        if external.agent_of(argv) == agent:
+            return wrappers
+        if not osc.is_bare_shell(argv[0]):
+            return set()
+        wrappers.add(pid)
+        cur = pid
+
+
+def _claude_helpers(pid, kids):
+    """Only direct Claude services. Still walk their children so extra tools veto a restart."""
+    watcher = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & '
+               'stopper=$!; wait $watcher; kill $stopper sh ')
+    idle = set()
+    for child, _, args in kids.get(pid, []):
+        if args in ("caffeinate -i -t 300", "/usr/bin/caffeinate -i -t 300"):
+            idle.add(child)
+        elif args.startswith(watcher) and args.endswith(" fsmonitor--daemon run"):
+            git = args.removeprefix(watcher)
+            if os.path.basename(git.split()[0]) == "git":
+                idle.add(child)
+                for k, _, command in kids.get(child, []):
+                    executable, _, rest = command.partition(" ")
+                    if command == args or (os.path.basename(executable) == "git" and rest == git.partition(" ")[2]):
+                        idle.add(k)
+    return idle
+
+
+def _job_progress(root, agent, kids):
+    """Time spent by tools, excluding the launch shell wrapper and the harness itself (redrawing a spinner is work for it)."""
+    import external  # noqa: PLC0415
+    import session_reaper  # noqa: PLC0415
+    wrappers = _launch_wrappers(root, agent, kids)
+    idle = wrappers.copy()
+    active, waits, seen, todo = {}, [], set(), [(root, False)]
+    while todo:
+        parent, nested = todo.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        for pid, cpu, args in kids.get(parent, []):
+            argv = args.split()
+            if not argv:
+                continue
+            infra = _infra_tool(argv)
+            todo.append((pid, nested or infra))
+            if infra and not nested:
+                waits.append(pid)  # only the outer job's exit signals completion
+            is_agent = external.agent_of(argv) == agent
+            if is_agent and agent == "claude" and (parent == root or parent in wrappers):
+                idle.update(_claude_helpers(pid, kids))
+            if (pid in idle or is_agent
+                    or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
+                    or session_reaper._is_mcp_server({"argv": argv})):
+                continue
+            active[str(pid)] = external.etime_secs(cpu.partition(".")[0]) or 0
+    return {"cpu": active, "waits": sorted(waits)}
+
+
+def _job_sample(r, card, term, kids):
+    """Only monitor the detached native session returned by this exact dispatch."""
+    import ade_basement  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
+    d: dict = next(iter(card.get("dispatches") or []), {})
+    if not d.get("generation") or d.get("generation") != fullsend.generation(r) or d.get("pending"):
+        return None
+    if not greenlight.is_local(r) or not term or not ade_basement.LAUNCHED_RE.fullmatch(term.get("session") or ""):
+        return None
+    if (d.get("session"), d.get("handle")) != (term["session"], term["handle"]) or term.get("worktreeId") != r["id"]:
+        return None
+    agent = harness.canonical(d.get("agent"))
+    if d.get("source") != "orchestrate" or agent != harness.canonical(r["agent"].get("type")):
+        return None
+    fmt = "#{session_name} #{session_attached} #{session_windows} #{window_panes} #{pane_pid}"
+    stamp = ade_basement.tmux("display-message", "-p", "-t", term["handle"], fmt).split()
+    if len(stamp) != 5 or stamp[:4] != [term["session"], "0", "1", "1"]:
+        return None
+    root = int(stamp[-1])
+    if root <= 1 or os.getpgid(root) != root:
+        return None
+    if not kids:
+        kids.update(_jobs())
+    if not kids:
+        return None
+    return {"root": root, "path": r["path"], "generation": d["generation"], **_job_progress(root, agent, kids)}
+
+
+def _read_job(r, card, term, kids):
+    try:
+        return _job_sample(r, card, term, kids)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _job_observation(r, card, term, kids, prior, now):
+    """Return (job, progressed): whether a tracked pane's root changed or a child tool made real CPU progress."""
+    job = _read_job(r, card, term, kids)
+    if not job or not prior:
+        return job, False
+    if prior.get("root") is not None and job["root"] != prior["root"]:
+        return job, True
+    baseline = prior.get("cpu_base") or {}
+    # A tool must actually advance. A loop spawning the same failed command isn't progress.
+    elapsed = max(0, now - prior.get("changed", now))
+    advanced = any(seconds - baseline.get(pid, seconds) >= max(2, elapsed / 100) for pid, seconds in job["cpu"].items())
+    return job, advanced
+
+
+def _restart(r, rec, term, card):
+    """Reserve one recovery before ending the pane. Only a new scan can authorize the replacement."""
+    import ade_basement  # noqa: PLC0415
+    import auto  # noqa: PLC0415
+    import conflict_radar  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
+    job, mr = rec.get("job"), r.get("mr") or {}
+    if (not job or job["waits"] or job["cpu"] or rec.get("root") != job["root"]
+            or rec.get("pinged") or r.get("rebase") or r["agent"].get("asking")):
+        return False
+    d = card["dispatches"][0]
+    if (d.get("step") != r["next"]["step"] or d.get("assignment") != ws_state.situation_token(card)
+            or d.get("sha") != (mr.get("sha") or "") or d.get("mr_iid") != mr.get("iid")
+            or d.get("role") not in ("build", "verify") or d.get("waiting") or d.get("stalled")):
+        return False
+    if (not orchestrate.can_restart_stall(r, card, job["generation"])
+            or fullsend.peer_hold(r, refresh=True) or greenlight.asked().get(r["id"])):
+        return False
+    key = ws_state.digest(json.dumps([conflict_radar.assignment(r, d["generation"]), d["step"], d.get("sha") or rec["fp"]["head"]]))
+    if key in card.get("stall_retries", []) or not ade_basement._session_launched(term["session"]):
+        return False
+    if not ade_basement._runs_harness(job["root"], harness.canonical(d["agent"])):
+        return False
+    current = fingerprint(r, term)
+    if not current or rec["fp"] != current:
+        return False
+    if _read_job(r, card, term, {}) != job:
+        return False
+    with ws_state.lock():
+        fresh = ws_state.load(r["card"])
+        if (fresh["dispatches"][:1] != [d] or key in fresh.get("stall_retries", [])
+                or ws_state.situation_token(fresh) != d["assignment"] or fullsend.generation(r) != job["generation"]
+                or any(fresh.get(k) != card.get(k) for k in orchestrate.STALL_RESTART_CARD_FIELDS)):
+            return False
+        fresh["stall_retries"] = [*fresh.get("stall_retries", []), key]
+        fresh["dispatches"][0].update(stalled=True, judged=True)
+        ws_state.save(fresh)
+    auto.kill_process_tree(job["root"])
+    fullsend.wake({**r, "_fs_generation": d["generation"]})
+    diag.event("guard", guard="watchdog", did="restart", **step_fields(d["step"]))
+    greenlight.note(r["name"], "watchdog: ended stalled session, rechecking before retry (orchestrator)")
+    return True
+
+
 def _yolo_on(r):
     import yolo  # noqa: PLC0415
     return yolo.on(r)
 
 
-def _escalate(r, rec, term, opts, mins):
-    """Hand a stalled workspace to the user: owner me for this tick, one keyed ping per stall; kill only on opt-in."""
-    killed = opts.get("watchdog_action") == "kill" and not rec.get("pinged") and _kill(term)
+def _escalate(r, rec, term, opts, mins, card=None):
+    """Retry a proven Full send stall once. Otherwise ask, retaining opt-in kills for legacy panes."""
+    import fullsend  # noqa: PLC0415
+    card = card or {}
+    member = fullsend.is_member(r)
+    if member and _restart(r, rec, term, card):
+        rec["changed"] = rec["sampled"]  # teardown may still be visible on the immediate rescan
+        return [f"ended stalled agent on {r['name']} for one retry"]
+    tracked = any(d.get("generation") and d.get("session") for d in card.get("dispatches", [])[:1])
+    killed = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and _kill(term)
     action = (f"agent stalled in {term.get('handle')}: no commit, diff or screen change for {mins}+ min"
               + (": greenlight ended its session, look at it before re-dispatching" if killed else ": look at it, then stop or redirect it"))
     r["next"] = {**r["next"], "owner": "me", "action": action}
@@ -377,8 +580,8 @@ def _escalate(r, rec, term, opts, mins):
     if rec.get("pinged"):
         return []
     key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
-    sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True)
-    if sent is not None or key in greenlight.pinged() or _yolo_on(r):  # YOLO doesn't ask: the daily digest lists it
+    sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member and tracked, verbatim=member and tracked)
+    if sent is not None or key in greenlight.pinged() or (not tracked and _yolo_on(r)):
         rec["pinged"] = key
     rec["killed"] = killed
     diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",
@@ -398,18 +601,46 @@ def _watched(r):
     return ag.get("state") == "working" and not ag.get("external") and ag.get("pane_key") and r.get("path")
 
 
+def _clear_takeovers(rows, state, observed):
+    """A new pane took over: close the old agent's stall question and drop its watch record before any pane read can skip."""
+    changed = False
+    for r in rows:
+        if r["id"] in observed and _watched(r):
+            rec = state.get(r["id"])
+            if rec and rec.get("pane") != (r.get("agent") or {}).get("pane_key"):
+                if rec.get("pinged"):  # its question was about the agent that was there before
+                    greenlight.resolve(rec["pinged"], "another agent took over")
+                del state[r["id"]]
+                changed = True
+    return changed
+
+
+def _switched_off():
+    """The watchdog is off: nothing will see its agents recover, so close its open questions (attention and the board count
+    those workspaces as yours) and forget its clocks. One you reopened yourself stays, as in every other cleanup."""
+    import decisions  # noqa: PLC0415
+    asked = [r for r in decisions.load() if decisions.is_open(r) and str(r.get("key") or "").startswith(WATCH_PREFIX)
+             and not r.get("user_reopened")]
+    for rec in asked:
+        greenlight.resolve(rec["key"], "the stall watchdog was turned off", only=rec)
+    (greenlight.STATE / WATCH).unlink(missing_ok=True)
+    return [f"closed {len(asked)} stalled-agent question{'s' if len(asked) != 1 else ''}: the watchdog is off"] if asked else []
+
+
 def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     """A partial scan can report an exit only for an agent it actually observed."""
     mins = _minutes(opts)
     if mins is None:
-        return []
+        return _switched_off()
     t, asleep = time.time() if now is None else now, _asleep()
     state, terms = _load_watch(), None
+    kids: dict = {}
     seen: set[str] = set()
     skip_ids = set(skip)
     out: list[str] = []
     observed = {r["id"] for r in rows if not (r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error"))}
     complete = full and len(observed) == len(rows)
+    taken_over = _clear_takeovers(rows, state, observed)
     for r in rows:
         if r["id"] not in observed or not _watched(r):
             continue
@@ -418,6 +649,8 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
                 terms = greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
             except Exception:  # noqa: BLE001 - no terminals, no evidence: keep killed holds, drop no watch records
                 _hold_killed(rows, state, seen)
+                if taken_over:
+                    _save_watch(state)
                 return out
         seen.add(r["id"])
         term = _terminal_for(r, terms)
@@ -426,10 +659,26 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             continue
         key = r.get("card")
         card = cards.get(key) or (ws_state.load(key) if key else {})
-        rec = _observe(_skip_sleep(state.get(r["id"]), asleep), r, card, fp, t)
+        prior = _skip_sleep(state.get(r["id"]), asleep)
+        same_pane = bool(prior and prior.get("pane") == (r.get("agent") or {}).get("pane_key"))
+        job, progressed = _job_observation(r, card, term, kids, prior if same_pane else None, t)
+        was_waiting = bool(same_pane and ((prior or {}).get("job") or {}).get("waits"))
+        rec = _observe(prior, r, card, fp, t, progressed=progressed)
+        if job and was_waiting and not job["waits"] and rec["changed"] != t:
+            rec["changed"] = t  # waiting for infrastructure wasn't idle agent time
+            rec.pop("cpu_base", None)
+        rec["job"] = prior["job"] if (was_waiting and not job) else job
+        rec["sampled"] = t
+        if job:
+            baseline = rec.get("cpu_base") or {}
+            rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         rec["asleep"] = asleep
+        waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
-            out += _escalate(r, rec, term, opts, mins)
+            if not waiting_job or t - rec["changed"] >= mins * 120:
+                out += _escalate(r, rec, term, opts, mins, card)
+        if job:
+            rec["root"] = job["root"]
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
     for wid in [w for w in state if w not in seen and w not in skip_ids and (complete or w in observed)]:

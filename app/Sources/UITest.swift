@@ -625,7 +625,7 @@ final class UITestServer {
                     "dashPuckCount": app.greenlight.pucks.count,
                     "coreBusy": app.greenlight.run != nil,
                     "runLook": app.greenlight.run.map { RunLook.of($0.steps, now: Date(), mono: app.greenlight.voice.look.id == "phosphor").rawValue } ?? "",
-                    "runPicked": app.greenlight.run?.picked ?? app.greenlight.msgs.last?.picked ?? -1,
+                    "runPicked": app.greenlight.run?.picked ?? -1,
                     "clearing": app.greenlight.clearing,
                     "chatMsgCount": app.greenlight.msgs.count,
                     "lastChatText": app.greenlight.msgs.last?.text ?? "",
@@ -884,7 +884,8 @@ final class UITestServer {
                     ui.forwards = { n }
                     ui.held = { _, away in away ? .inUse : nil }  // not this Mac's real idle time
                     ui.stub(Updater.Hold(rawValue: s).map { .waiting($0) } ?? ["ready": .ready, "applying": .applying, "failed": .failed(text("note"))][s] ?? .idle,
-                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"))
+                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"),
+                            fixes: FixedBug.parse(req["fixes"]))
                     s == "idle" ? ui.close() : app.showUpdate(key: false)
                 }
                 var drawn = [String]()
@@ -993,7 +994,7 @@ final class UITestServer {
                 if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
-            case "runDemo":  // --to think|stack|record|strip|parallel|screens|ask|reply|asked|count|off: the chat as such a run shows it (RunLooks.swift), its steps
+            case "runDemo":  // --to think|stack|long|parallel|screens|ask|reply|asked|count|off: the chat as such a run shows it (RunLooks.swift), its steps
                 // backdated, nothing sent; "reply", "asked" and "count" leave a reply in its place. --look default|phosphor: the chat's look
                 if let l = req["look"] as? String { app.greenlight.voice.look = lookNamed(l) }
                 Self.runDemo(app.greenlight, req["to"] as? String ?? "stack")
@@ -1060,6 +1061,15 @@ final class UITestServer {
                       "start": app.greenlight.awayStartMinutes, "end": app.greenlight.awayEndMinutes,
                       "interrupt": app.greenlight.awayInterruptKinds, "flushed": flushed,
                       "lastBanner": app.greenlight.lastBanner ?? NSNull()])
+            case "olderBanner":  // --kind round --slot S --settled N | --kind morning-brief, each [--text T]: the banner an app from before silent news posted, through Core.notify (held while away)
+                let kind = req["kind"] as? String ?? "", slot = req["slot"] as? String ?? ""
+                guard kind == "morning-brief" || (kind == "round" && !slot.isEmpty) else { return done(["ok": false, "error": "kind: round (with slot) or morning-brief"]) }
+                let round: [String: Any]? = kind == "round" ? ["slot": slot, "settled": req["settled"] as? Int ?? 0] : nil
+                app.greenlight.lastBanner = nil
+                app.greenlight.notify(title: round == nil ? "\(app.greenlight.name): Morning brief" : app.greenlight.name, body: req["text"] as? String ?? "",
+                                      subtitle: nil, reply: false, id: "\(round == nil ? "brief" : "round"):\(slot)",
+                                      pingKind: kind, roundMeta: round, openChat: round == nil)
+                done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)
@@ -1632,9 +1642,8 @@ extension UITestServer {
         let long = quick.prefix(3) + [("Run the UI tests on the test Mac", "tryout.py run --gates test-ui", "", nil, 2.5)]
         let reads = [("List the spaces", "greenlight.py scan", "4 spaces", 2.0, 1.0), ("Read their agents' screens", "tmux capture-pane -p -t mc-1a2b3c4d", "", 2.0, 2.5)] as [(String, String, String, Double?, Double)]
         let (steps, secs): ([(String, String, String, Double?, Double)], Double) = switch to {
-        case "strip": (Array(long), 85)
+        case "long": (Array(long), 85)
         case "parallel": (Array(long) + [("Watch CI", "gh run watch", "", nil, 5), ("Read the log", "tail -n 50 test.log", "no such file", 9, 4)], 60)
-        case "record": (quick.map { ($0.0, $0.1, $0.2, $0.3.map { $0 * 4 }, $0.4 * 4) }, 42)
         case "think": ([], 2)
         case "screens", "ask": (reads, 6)
         default: (quick, 11)

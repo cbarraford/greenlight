@@ -838,6 +838,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
     let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
     let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
+    let rVer3Approve = Run("in-flight-approve", on: host)  // and one that also waits for an approval
+    rVer3Approve.approvals = [Approval(id: "0123456789b0", tool: "Bash", what: "orca host list")]
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
     // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
@@ -847,6 +849,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer3, ok: true,
                  text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-3",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true
+    // The same repeat on a turn that needs an approval still banners, and that banner mustn't offer a reply to the answered question
+    mainC.finish(rVer3Approve, ok: true,
+                 text: exactVerText,
+                 questionStatus: "saved", questionID: "ver-copy-3a",
                  supersededQuestionIDs: ["ver-copy-2"])
     let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
@@ -861,9 +869,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
+    let backendSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false
+    let rVer4Approve = Run("in-flight-backend-approve", on: host)
+    rVer4Approve.approvals = [Approval(id: "0123456789b1", tool: "Bash", what: "orca host list")]
+    mainC.finish(rVer4Approve, ok: true,
+                 text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
+                 questionStatus: "already_answered", questionID: nil)
     let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
+    check("quiet: a repeat of a question you already answered posts no banner", midTurnSilent && backendSilent)
     // Different options on the same prompt stay independently open (exact repeats only)
     mainC.questions = []
     mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
@@ -1103,6 +1118,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                     onLine(#"{"e":"done","ok":true,"text":"Merge #42 too?\nOptions: merge | hold"}"#)
                 case "reset":
                     onLine(#"{"e":"done","ok":true,"text":"Resetting remote.\n[chat: reset]"}"#)
+                case "plain question":
+                    onLine(#"{"e":"done","ok":true,"text":"Want me to look at the gate?\n[screen]\nIt squeaks.","question_status":"saved","question_id":"1a-2b"}"#)
+                case "failed":
+                    onLine(#"{"e":"done","ok":false,"text":"usage limit"}"#)
+                case "expired":
+                    onLine(#"{"e":"done","ok":true,"text":"Paint the gate?\nOptions: Today | Never","question_status":"expired"}"#)
                 default:
                     onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
                 }
@@ -1154,6 +1175,89 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if let m = remoteDenyMsg { xh.deny(m) }
         let deniedClean = remoteDenyMsg?.decided == "denied" && xh.doneSince == ["LocalBtn: ok"]
         localPending.decided = "denied"  // clear local pending so queue tests below run freely
+
+        // Typing answers this chat's question only when it is one of the options; other words go to Chief and leave it open
+        replyMode = "plain"
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        xhSends.removeAll()
+        xh.input = "draw me a map"; xh.submit()
+        let otherLeftOpen = xhSends.count == 1 && xhSends[0].stdin.hasSuffix("draw me a map") && !xhSends[0].stdin.contains("Replying to")
+            && xh.questions[0].answer == nil
+        xh.input = "next week."; xh.submit()
+        check("core: typing an option answers the open chat question with it; anything else goes to Chief and leaves it open",
+              otherLeftOpen && xhSends.count == 2 && xh.questions[0].answer == "Next week")
+
+        // An option typed right after a newer question without options answers that one: it goes as typed, whatever ends the reply
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        replyMode = "plain question"
+        xh.input = "how is the gate?"; xh.submit()
+        let asked = xh.msgs.last
+        let savedAsk = asked.flatMap { try? JSONEncoder().encode($0.saved) }.flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        xhSends.removeAll(); replyMode = "plain"
+        xh.send(buttonNote + "Why is twin stuck?", shown: "Why is twin stuck?")  // it answers nothing, nor does a turn that failed
+        replyMode = "failed"
+        xh.input = "today"; xh.submit()
+        let othersLeft = xhSends.count == 2 && xh.questions[0].answer == nil
+        xh.input = ""
+        replyMode = "plain"; xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: an option typed after a newer question without a card leaves the older card open",
+              othersLeft && asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
+              && xhSends[0].stdin.hasSuffix("today") && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
+
+        // Another card came and went since: the one without a card may still wait, and only chat.py knows
+        replyMode = "options"
+        xh.input = "what else?"; xh.submit()
+        replyMode = "plain"
+        xh.input = "merge"; xh.submit()
+        let newerClosed = xh.questions.count == 2 && xh.questions[1].answer == "merge"
+        xh.input = "ok"; xh.submit()
+        xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: a newer card, once closed, doesn't hide the question without a card before it",
+              newerClosed && xhSends.count == 1 && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
+
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        replyMode = "expired"
+        xh.input = "how is the gate?"; xh.submit()
+        replyMode = "plain"; xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: an option typed after a question that expired as it was asked leaves the older card open",
+              xhSends.count == 1 && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
+
+        // A board command runs at once while an older question waits, but goes to Chief right after one: it may be the answer
+        var dwims = 0
+        let sshBefore = sshOverride
+        sshOverride = { remote, h, stdin, onLine, onExit in
+            guard remote.contains("dwim.py") else { return sshBefore!(remote, h, stdin, onLine, onExit) }
+            dwims += 1; onExit(1); return Process()
+        }
+        xh.input = "park the two auth ones"; xh.submit()
+        let ranAtOnce = dwims == 1 && xh.questions[0].answer == nil
+        replyMode = "options"
+        xh.input = "what now?"; xh.submit()
+        xhSends.removeAll()
+        replyMode = "plain"
+        xh.input = "park the two auth ones"; xh.submit()
+        check("core: an open question holds back a board command only right after it was asked",
+              ranAtOnce && dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("park the two auth ones"))
+        for q in xh.questions.indices { xh.questions[q].answer = "(dismissed)" }  // with no card open at all
+        replyMode = "plain question"
+        xh.input = "and the gate?"; xh.submit()
+        xhSends.removeAll()
+        replyMode = "plain"
+        xh.input = "hold it"; xh.submit()
+        check("core: what looks like a board command right after a question without a card goes to Chief",
+              dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("hold it"))
+        replyMode = "options"
+        xh.input = "what next?"; xh.submit()
+        replyMode = "plain"
+        xh.input = "is it green?"; xh.submit()
+        xh.input = "hold"; xh.submit()
+        check("core: a card's option that is also a board command answers the card",
+              dwims == 1 && xh.questions.last?.answer == "hold")
+        sshOverride = sshBefore
+        xh.questions = []
 
         // Cross-host follow-up Options: propagates host, does not hijack chatHost submit(), and routes choose() to "srv" without closing chatHost questions
         replyMode = "options"
@@ -1694,6 +1798,42 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               Core.bannersBlocked(.denied, .banner) && Core.bannersBlocked(.authorized, .none)
               && !Core.bannersBlocked(.authorized, .banner) && !Core.bannersBlocked(.notDetermined, .none)
               && shownOnAppear && clearedOnActive)
+        let copyValueSel = NSSelectorFromString("accessibilityValue")
+        func allText(_ node: AnyObject) -> [String] {
+            var out: [String] = []
+            if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+                out.append(v)
+            } else if let obj = node as? NSObject, obj.responds(to: copyValueSel),
+                      let v = obj.perform(copyValueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+                out.append(v)
+            }
+            if let l = node.accessibilityLabel?(), !l.isEmpty { out.append(l) }
+            if let t = node.accessibilityTitle?(), !t.isEmpty { out.append(t) }
+            for ch in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { out += allText(ch) }
+            return out
+        }
+        let autCopyOK = spin(until: {
+            autHost.layoutSubtreeIfNeeded()
+            let t = allText(autHost).joined(separator: "\n")
+            return t.contains("counted in the round summary") && !t.contains("round banner")
+                && t.contains("in Center's chat.") && !t.contains("as one notification")
+        })
+        struct AutoRunHost: View {
+            @ObservedObject var c: Core
+            var body: some View { VStack(alignment: .leading) { SettingsView(c: c).autoRun }.frame(width: 640) }
+        }
+        let arHost = NSHostingView(rootView: AutoRunHost(c: everyC))
+        let arWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+        arWin.contentView = arHost
+        arWin.orderBack(nil)
+        defer { arWin.orderOut(nil) }
+        let arCopyOK = spin(until: {
+            arHost.layoutSubtreeIfNeeded()
+            let t = allText(arHost).joined(separator: "\n")
+            return t.contains("only if it needs you") && !t.contains("finishes or needs you")
+        })
+        check("notifications: Settings copy matches silent-news behavior (no round banner, brief notification, or auto-run finished claims)",
+              autCopyOK && arCopyOK)
     }
     try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
 

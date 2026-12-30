@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -77,10 +78,10 @@ def test_one_request_in_two_workspaces_is_one_part():
 def test_a_goal_lists_its_parts_the_most_urgent_first():
     one, two, three = stacked("one", "two", "three")
     [g] = loft(puck("a", "done", **one), puck("bb", full_send=True, **two), puck("ccc", "crashed", **three))["goals"]
-    assert g["title"] == "Do a" and g["progress"] == {"done": 1, "of": 3, "unit": "parts"} and g["live"] == 2 and g["parts"] == [
-        {"id": "acme/shop #3", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
-        {"id": "acme/shop #2", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
-        {"id": "acme/shop #1", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
+    assert g["title"] == "Do a" and g["project"] == "acme/shop" and g["progress"] == {"done": 1, "of": 3, "unit": "parts"} and g["live"] == 2 and g["parts"] == [
+        {"id": "acme/shop #3", "title": "Do ccc", "project": "acme/shop", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
+        {"id": "acme/shop #2", "title": "Do bb", "project": "acme/shop", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
+        {"id": "acme/shop #1", "title": "Do a", "project": "acme/shop", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
 
 
 def test_a_part_opens_the_workspace_its_state_came_from():
@@ -244,6 +245,23 @@ def test_the_board_never_waits_for_an_agents_usage(monkeypatch):
     assert waits == [False]
 
 
+def test_a_slow_read_of_the_board_holds_up_only_the_first(monkeypatch):
+    old, go, began = {"pucks": [], "scanned": 1}, threading.Event(), threading.Event()
+    monkeypatch.setattr(phone_loft, "_last", (0, old))
+
+    def slow():
+        began.set()
+        assert go.wait(10)
+        return {"pucks": [], "scanned": 2}
+    monkeypatch.setattr(phone_loft, "snapshot", slow)
+    t = threading.Thread(target=phone_loft.board)
+    t.start()
+    assert began.wait(10) and phone_loft.board() == old
+    go.set()
+    t.join()
+    assert phone_loft.board()["scanned"] == 2
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
 def test_titles_and_groups_match_the_macs():
     """The page's own functions, run on the same workspaces."""
@@ -263,3 +281,20 @@ def test_titles_and_groups_match_the_macs():
     p = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20, check=False)
     assert p.returncode == 0, p.stderr[-600:]
     assert json.loads(p.stdout) == [[phone_loft.title(x) for x in pucks], sorted(sorted(p["name"] for p in g) for g in phone_loft._groups(pucks))]
+
+
+def test_loft_items_carry_project_name_with_repo_fallback():
+    said = [{"kind": "decided", "ts": NOW - 60, "summary": "Chief chose: Keep it", "detail": "Safer."}]
+    out = loft(
+        puck("a", project="acme/billing", repo="billing", activity=said),
+        puck("b", project="", repo="fallback-repo"),
+        puck("c", project="", repo=""),
+        puck("shipped", "done", project="acme/docs", mr={"state": "merged", "ref": "#9"}, activity=[{"kind": "merge", "ts": NOW - 300}]),
+    )
+    by_title = {g["title"]: g for g in out["goals"]}
+    assert by_title["Do a"]["project"] == "acme/billing"
+    assert [p["project"] for p in by_title["Do a"]["parts"]] == ["acme/billing"]
+    assert by_title["Do b"]["project"] == "fallback-repo"
+    assert by_title["Do c"]["project"] == ""
+    assert [s["project"] for s in out["shipped"]] == ["acme/docs"]
+    assert [d["project"] for d in out["decided"]] == ["acme/billing"]
