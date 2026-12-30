@@ -166,7 +166,6 @@ def _tmux_env():
 
 def tmux(*args):
     exe = tmux_bin()
-    override = bins.configured("tmux")
     if args and args[0] == "new-session":
         import tmux_server
 
@@ -180,7 +179,7 @@ def tmux(*args):
         # -u: in a C locale tmux prints SEP as "_", and every session would be missing
         p = subprocess.run([exe, "-u", "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
-        if override:
+        if bins.configured("tmux"):
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
         if args and args[0] in READS:
             return ""
@@ -198,6 +197,172 @@ def tmux(*args):
             raise TargetGone(msg)
         raise RuntimeError(msg)
     return p.stdout
+
+
+_TMUX_FN = tmux
+_TMUX_BATCH_MAX = 64
+_SCOPED_SCREENS: contextvars.ContextVar[dict[str, list[str]] | None] = contextvars.ContextVar("_gl_tmux_screens", default=None)
+_SCOPED_ENVS: contextvars.ContextVar[dict[str, dict[str, str]] | None] = contextvars.ContextVar("_gl_tmux_envs", default=None)
+
+
+@contextlib.contextmanager
+def _tmux_scan_scope(screens=None, envs=None):
+    t_scr = _SCOPED_SCREENS.set(screens) if screens is not None else None
+    t_env = _SCOPED_ENVS.set(envs) if envs is not None else None
+    try:
+        yield
+    finally:
+        if t_env is not None:
+            _SCOPED_ENVS.reset(t_env)
+        if t_scr is not None:
+            _SCOPED_SCREENS.reset(t_scr)
+
+
+def _parse_tmux_batch(stdout, chunk, prefix, suffix):
+    lines = stdout.removesuffix("\n").split("\n") if stdout else []
+    out: dict[str, list[str]] = {}
+    expected = 0
+    cur: int | None = None
+    buf: list[str] = []
+    last_idx = len(lines) - 1
+    for line_idx, line in enumerate(lines):
+        if line.startswith(prefix) and line.endswith(suffix):
+            tag = line[len(prefix):-len(suffix)]
+            if expected < len(chunk) and tag == str(expected):
+                if cur is not None:
+                    out[chunk[cur]] = buf
+                cur, buf = expected, []
+                expected += 1
+            elif expected == len(chunk) and tag == "END" and line_idx == last_idx:
+                if cur is not None:
+                    out[chunk[cur]] = buf
+                return out
+            else:
+                return {}
+        elif cur is not None:
+            buf.append(line)
+        else:
+            return {}
+    return {}
+
+
+def _tmux_batch_chunk(chunk, make_cmd):
+    """Run one tmux command per item in a single `;`-separated invocation -> {item: output_lines}."""
+    nonce = secrets.token_hex(8)
+    prefix, suffix = f"__GL_BATCH_{nonce}:", "__"
+    cmd: list[str] = []
+    for idx, item in enumerate(chunk):
+        if idx:
+            cmd.append(";")
+        cmd.extend(("display-message", "-p", f"{prefix}{idx}{suffix}", ";", *make_cmd(item)))
+    cmd.extend((";", "display-message", "-p", f"{prefix}END{suffix}"))
+    parsed = _parse_tmux_batch(tmux(*cmd), chunk, prefix, suffix)
+    if len(parsed) != len(chunk):
+        raise RuntimeError("tmux batch output incomplete")
+    return parsed
+
+
+def _parse_session_env(lines):
+    env = {line[1:]: "" for line in lines if line.startswith("-")}
+    env.update(line.split("=", 1) for line in lines if "=" in line)
+    return env
+
+
+def _parse_sh_quoted(text, start, name):
+    """Parse `"..." ; export <name>;` starting after `name=` in `tmux show-environment -s` output."""
+    n = len(text)
+    if start >= n or text[start] != '"':
+        raise ValueError("malformed assignment")
+    j = start + 1
+    chars: list[str] = []
+    while j < n and text[j] != '"':
+        if text[j] == "\\" and j + 1 < n:
+            nxt = text[j + 1]
+            chars.append(nxt if nxt in ('"', "\\", "`", "$") else f"\\{nxt}")
+            j += 2
+        else:
+            chars.append(text[j])
+            j += 1
+    trailer = f'"; export {name};'
+    if not text.startswith(trailer, j):
+        raise ValueError("malformed export trailer")
+    end = j + len(trailer)
+    if end < n and text[end] != "\n":
+        raise ValueError("trailing export text")
+    return "".join(chars), end
+
+
+def _parse_sh_session_env(text):
+    """Parse `tmux show-environment -s` output into {var: value} (`unset VAR;` -> ""). Raises ValueError on malformed syntax."""
+    env: dict[str, str] = {}
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i] == "\n":
+            i += 1
+        if i >= n:
+            break
+        if text.startswith("unset ", i):
+            end = text.find(";", i)
+            name = text[i + 6:end] if end >= 0 else ""
+            if not name or "\n" in name or "=" in name or (end + 1 < n and text[end + 1] != "\n"):
+                raise ValueError("malformed unset")
+            env[name] = ""
+            i = end + 1
+            continue
+        eq = text.find("=", i)
+        name = text[i:eq] if eq > i else ""
+        if not name or "\n" in name:
+            raise ValueError("malformed var name")
+        env[name], i = _parse_sh_quoted(text, eq + 1, name)
+    return env
+
+
+def _scoped_env(session):
+    if tmux is _TMUX_FN and (cached := _SCOPED_ENVS.get()) is not None:
+        return cached.get(session)
+    return None
+
+
+def _batch_session_envs(sessions, *, fatal=None):
+    if not sessions or tmux is not _TMUX_FN:
+        return {}
+    unique = list(dict.fromkeys(sessions))
+    out: dict[str, dict[str, str]] = {}
+    for i in range(0, len(unique), _TMUX_BATCH_MAX):
+        chunk = unique[i:i + _TMUX_BATCH_MAX]
+        try:
+            raw = _tmux_batch_chunk(chunk, lambda s: ("show-environment", "-s", "-t", f"={s}"))
+        except subprocess.TimeoutExpired:
+            if fatal is not None:
+                fatal.update(unique[i:])
+            break
+        except RuntimeError as exc:
+            if any(g in str(exc).lower() for g in _NO_SERVER_MSGS):
+                if fatal is not None:
+                    fatal.update(unique[i:])
+                break
+            continue
+        for s, lines in raw.items():
+            with contextlib.suppress(ValueError):
+                out[s] = _parse_sh_session_env("\n".join(lines))
+    return out
+
+
+def _batch_screens(handles):
+    if not handles or tmux is not _TMUX_FN or screen is not _SCREEN_FN:
+        return {}
+    unique = list(dict.fromkeys(handles))
+    out: dict[str, list[str]] = {}
+    for i in range(0, len(unique), _TMUX_BATCH_MAX):
+        chunk = unique[i:i + _TMUX_BATCH_MAX]
+        try:
+            out.update(_tmux_batch_chunk(chunk, lambda h: ("capture-pane", "-p", "-t", h)))
+        except subprocess.TimeoutExpired:
+            break
+        except RuntimeError as exc:
+            if any(g in str(exc).lower() for g in _NO_SERVER_MSGS):
+                break
+    return out
 
 
 # A pane tmux is still starting has no current folder yet, or the tmux server's own (it runs as "tmux" until its exec, after
@@ -428,6 +593,8 @@ def state(title, tail=None, cmd="", _ask_checked=False):
 
 def screen(handle):
     """Keep the blank row separating Codex's input from its footer. None if the pane vanished before capture."""
+    if tmux is _TMUX_FN and (cached := _SCOPED_SCREENS.get()) is not None and handle in cached:
+        return list(cached[handle])
     try:
         out = tmux("capture-pane", "-p", "-t", handle)
     except RuntimeError as e:
@@ -435,6 +602,9 @@ def screen(handle):
             return None
         raise
     return out.splitlines()
+
+
+_SCREEN_FN = screen
 
 
 def prompt_gone(handle, kind):
@@ -1263,7 +1433,7 @@ def _cwd_in_other_worktree(cwd, cache, ceilings):
     return ok
 
 
-def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False):
+def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False, all_owned_out=None):
     owned: dict[str, list] = {}
     owned_panes: list[tuple[dict, str]] = []
     skipped_keys: set[str] = set()
@@ -1277,6 +1447,8 @@ def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False):
                 if key in clock_keys and _cwd_in_other_worktree(p["cwd"], other_cache, ceilings):
                     skipped_keys.add(key)
             continue
+        if all_owned_out is not None:
+            all_owned_out.append((p, owner))
         if owner in scope:
             owned.setdefault(owner, []).append(p)
             owned_panes.append((p, owner))
@@ -1339,20 +1511,34 @@ def _target_keys(worktree: str | None) -> set[str] | None:
     return {worktree, norm_w, os.path.realpath(norm_w)}
 
 
-def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms):
+def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, all_owned, recs, now_ms):
+    scoped_screens: dict[str, list[str]] | None = None
+    scoped_envs: dict[str, dict[str, str]] | None = None
     if len(missing_git) + len(owned_panes) == 0:
-        return external.by_worktree_safe(paths), cwd_infos, {}
+        ext = external.by_worktree_safe(paths)
+        _, env_sessions = _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms)
+        if env_sessions:
+            scoped_envs = _batch_session_envs(env_sessions)
+        return ext, cwd_infos, {}, scoped_screens, scoped_envs
     with ThreadPoolExecutor(max_workers=8) as ex:
         ext_fut = ex.submit(contextvars.copy_context().run, external.by_worktree_safe, paths)
         git_futs = {p: ex.submit(git_info, p) for p in missing_git}
-        pane_futs = {
-            p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, owner, recs, now_ms)
-            for p, owner in owned_panes
-        }
-        ext = ext_fut.result()
-        infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
-        status_by_handle = {h: f.result() for h, f in pane_futs.items()}
-    return ext, infos, status_by_handle
+        screen_handles, env_sessions = _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms)
+        scr_fut = ex.submit(_batch_screens, screen_handles) if screen_handles else None
+        env_fut = ex.submit(_batch_session_envs, env_sessions) if env_sessions else None
+        if scr_fut is not None:
+            scoped_screens = scr_fut.result()
+        if env_fut is not None:
+            scoped_envs = env_fut.result()
+        with _tmux_scan_scope(scoped_screens, scoped_envs):
+            pane_futs = {
+                p["handle"]: ex.submit(contextvars.copy_context().run, _pane_agent_status, p, owner, recs, now_ms)
+                for p, owner in owned_panes
+            }
+            ext = ext_fut.result()
+            infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
+            status_by_handle = {h: f.result() for h, f in pane_futs.items()}
+    return ext, infos, status_by_handle, scoped_screens, scoped_envs
 
 
 def _extend_revive_pm(
@@ -1427,8 +1613,9 @@ def _worktrees(target=None, *, display=False, with_pane_states=False, with_termi
     scoped = scoped_target is not None
     scope = set(scan_paths)
     pm = _path_map(paths)
+    all_owned: list[tuple[dict, str]] = []
     owned, owned_panes, skipped_keys = _partition_panes(
-        ps, pm, scope, set(before) | set(run_before), scoped=scoped,
+        ps, pm, scope, set(before) | set(run_before), scoped=scoped, all_owned_out=all_owned,
     )
     if skipped_keys:
         # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
@@ -1443,36 +1630,39 @@ def _worktrees(target=None, *, display=False, with_pane_states=False, with_termi
     osc_states = osc.load_all_states(_home())
     missing_git = [p for p in scan_paths if p not in cwd_infos]
     with external.snapshot_scope(), _kids_scope():
-        ext, infos, status_by_handle = _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now_ms)
+        ext, infos, status_by_handle, scoped_screens, scoped_envs = _fetch_worktree_inputs(
+            paths, cwd_infos, missing_git, owned_panes, all_owned, recs, now_ms,
+        )
         kept: dict = {}
         working: dict = {}
         seen_runs: dict = {}
         gone_handles: set = set()
         out = []
-        for path in scan_paths:
-            ags, live_mine = _build_worktree_agents(
-                path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
-                before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
+        with _tmux_scan_scope(scoped_screens, scoped_envs):
+            for path in scan_paths:
+                ags, live_mine = _build_worktree_agents(
+                    path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
+                    before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
+                )
+                out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
+                            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+                            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
+            _sync_starts(before, working)
+            _sync_run_starts(run_before, seen_runs, now_ms)
+            remaining = [p for p in ps if p["handle"] not in gone_handles]
+            live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
+            server_changed = start is not None and prev_server is not _REVIVE_UNAVAILABLE and prev_server != start
+            live_scope = _resolve_live_scope(
+                scoped, paths, pm, scope, live_panes, remaining,
+                server_changed=server_changed, pending=pending, revive_before=revive_before,
             )
-            out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
-                        "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-                        "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
-        _sync_starts(before, working)
-        _sync_run_starts(run_before, seen_runs, now_ms)
-        remaining = [p for p in ps if p["handle"] not in gone_handles]
-        live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
-        server_changed = start is not None and prev_server is not _REVIVE_UNAVAILABLE and prev_server != start
-        live_scope = _resolve_live_scope(
-            scoped, paths, pm, scope, live_panes, remaining,
-            server_changed=server_changed, pending=pending, revive_before=revive_before,
-        )
-        _attach_live_sessions(out, start, live_scope, recs, owned_panes, status_by_handle)
-        for row in out:
-            _attach_agy_said(row)
-            _attach_own_said(row)
-        pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle) if with_pane_states else None
-        terms = _terminals_from(remaining, pm, recs, now_ms, target_keys=_target_keys(scoped_target)) if with_terminals else None
-        return _WorktreeScan(out, paths, remaining, pstates, scoped_target, terms)
+            _attach_live_sessions(out, start, live_scope, recs, owned_panes, status_by_handle)
+            for row in out:
+                _attach_agy_said(row)
+                _attach_own_said(row)
+            pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle) if with_pane_states else None
+            terms = _terminals_from(remaining, pm, recs, now_ms, target_keys=_target_keys(scoped_target)) if with_terminals else None
+            return _WorktreeScan(out, paths, remaining, pstates, scoped_target, terms)
 
 
 def _attach_agy_said(row):
@@ -1658,13 +1848,13 @@ def send(handle, text, enter):
         tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
         return
     if text:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
-        buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
+        buf, exe = f"gl-{secrets.token_hex(4)}", tmux_bin()
         try:
             try:
                 subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
                                input=text, capture_output=True, text=True, timeout=20, check=True)
             except FileNotFoundError:
-                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
+                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if bins.configured("tmux")
                        else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
                 raise RuntimeError(msg) from None
             except OSError as e:
@@ -1747,8 +1937,8 @@ def _pane_kind(p, owner=None, recs=None, now_ms=None):
     return _pane_rec_kind(p, rec, now_ms) or _pane_child_agent(p, rec)
 
 
-def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
-    """Identify (kind, state, prompt, shells, gone) for a Basement tmux pane; gone is True when the pane closed mid-read."""
+def _classify_pane(p, owner=None, recs=None, now_ms=None):
+    """Return (kind, rec, fresh_rec, starting_rec, needs_tail) for a Basement tmux pane."""
     title, cmd = p["title"], p.get("cmd", "")
     direct = agent_type(title, cmd)
     rec = _pane_rec(p, owner, recs)
@@ -1756,10 +1946,20 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     child = None if direct else _pane_child_agent(p, rec)
     kind = direct or child or _pane_rec_kind(p, rec, now_ms)
     if not kind:
+        return None, rec, fresh_rec, False, False
+    starting_rec = not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ())
+    needs_tail = not starting_rec and (kind != "claude" or not ("⠀" <= title[:1] <= "⣿"))
+    return kind, rec, fresh_rec, starting_rec, needs_tail
+
+
+def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
+    """Identify (kind, state, prompt, shells, gone) for a Basement tmux pane; gone is True when the pane closed mid-read."""
+    title = p["title"]
+    kind, rec, fresh_rec, starting_rec, needs_tail = _classify_pane(p, owner, recs, now_ms)
+    if not kind:
         return None, None, None, False, False
-    if not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
+    if starting_rec:
         return kind, "working", None, False, False
-    needs_tail = kind != "claude" or not ("⠀" <= title[:1] <= "⣿")
     tail = screen(p["handle"]) if needs_tail else None
     if needs_tail and tail is None:
         return None, None, None, False, True
@@ -1799,6 +1999,43 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
     harnesses; prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None; shells: its turn ended and
     only its own background shells keep it working (quiet, so cleanup's busy-terminal check misses it)."""
     return _pane_agent_status(p, owner, recs, now_ms)[:4]
+
+
+_PANE_AGENT_STATUS_FN = _pane_agent_status
+
+
+def _needs_session_env(session, kind):
+    if kind not in subscriptions.DIRECTORY:
+        return False
+    if LAUNCHED_RE.fullmatch(session):
+        return True
+    with contextlib.suppress(subscriptions.ConfigError):
+        return len(subscriptions.directories(kind)) >= 2
+    return False
+
+
+def _tmux_prefetch_targets(owned_panes, all_owned, recs, now_ms):
+    if tmux is not _TMUX_FN:
+        return [], []
+    can_batch_screens = _pane_agent_status is _PANE_AGENT_STATUS_FN and screen is _SCREEN_FN
+    handles: list[str] = []
+    classified: dict[str, str | None] = {}
+    if can_batch_screens:
+        for p, owner in owned_panes:
+            kind, _, _, _, needs_tail = _classify_pane(p, owner, recs, now_ms)
+            classified[p["handle"]] = kind
+            if needs_tail:
+                handles.append(p["handle"])
+    sessions: list[str] = []
+    for p, owner in all_owned:
+        s = p.get("session") or ""
+        if not last_agent.SESSION_RE.fullmatch(s):
+            continue
+        handle = p["handle"]
+        kind = classified[handle] if handle in classified else _pane_kind(p, owner, recs, now_ms)
+        if kind and _needs_session_env(s, kind):
+            sessions.append(s)
+    return handles, list(dict.fromkeys(sessions))
 
 
 _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as `zsh -c source ~/.claude/shell-snapshots/snapshot-… && eval '…'`
@@ -2213,6 +2450,8 @@ def _claude_records(root):
 def _session_var(session, var, strict):
     """A tmux session's own environment variable: None when unset (or, unless strict, when tmux didn't answer); "" when the
     session removes it ("-VAR", _spawn's unset_env: a login at the CLI's own default directory)."""
+    if (env := _scoped_env(session)) is not None:
+        return env.get(var)
     try:
         line = tmux("show-environment", "-t", session, var).strip()
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -2331,7 +2570,7 @@ def _fetch_session_env_chunk(chunk):
 
 
 def _batch_session_subscriptions(pairs):
-    """Resolve {(session, kind): subscription_or_None} via batched tmux show-environment with per-session fallback."""
+    """Resolve {(session, kind): subscription_or_None} via scoped/batched tmux show-environment with per-session fallback."""
     out: dict[tuple[str, str | None], str | None] = {}
     candidates: list[tuple[str, str]] = []
     for pair in dict.fromkeys(pairs):
@@ -2342,10 +2581,15 @@ def _batch_session_subscriptions(pairs):
             out[pair] = None
     if not candidates:
         return out
-    sessions = list(dict.fromkeys(s for s, _ in candidates))
     envs: dict[str, dict[str, str]] = {}
-    for i in range(0, len(sessions), 64):
-        envs.update(_fetch_session_env_chunk(sessions[i:i + 64]))
+    uncached: list[str] = []
+    for session in dict.fromkeys(s for s, _ in candidates):
+        if (cached := _scoped_env(session)) is not None:
+            envs[session] = cached
+        else:
+            uncached.append(session)
+    for i in range(0, len(uncached), 64):
+        envs.update(_fetch_session_env_chunk(uncached[i:i + 64]))
     for session, kind in candidates:
         out[session, kind] = _sub_from_env(envs[session], kind) if session in envs else session_subscription(session, kind)
     return out
@@ -2358,9 +2602,8 @@ def session_home(session, name):
     if not session or name not in subscriptions.DIRECTORY or len(logins := subscriptions.directories(name)) < 2:
         return None
     # "-VAR": removed for the session (_spawn's unset_env), a login at the CLI's own default directory: the same as empty
-    lines = tmux("show-environment", "-t", session).splitlines()
-    env = {line[1:]: "" for line in lines if line.startswith("-")}
-    env.update(line.split("=", 1) for line in lines if "=" in line)
+    if (env := _scoped_env(session)) is None:
+        env = _parse_session_env(tmux("show-environment", "-t", session).splitlines())
     if LAUNCHED_RE.fullmatch(session) and subscriptions.DIRECTORY[name][1] in env:  # launched as this harness: the marker names no harness
         with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
             if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
@@ -2517,23 +2760,35 @@ def _retain_sids(agents, previous):
 @_scoped_kids
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
-    out, roots = {}, {}
+    out, roots, candidates = {}, {}, []
     for p in ps:
         s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
-        try:
-            subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
-            sub = session_subscription(s, kind, strict=True)
-            if not sub and (home := session_home(s, kind)):
-                sub = subscriptions.legacy_subscription(kind, home)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            out[s] = {"path": owner, "harness": kind, "unreadable": True}
-            continue
-        if kind in ("codex", "agy") and str(p.get("pid")).isdigit():
-            roots[s] = int(p["pid"])
-        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}  # cwd: where its session is kept
+        subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
+        candidates.append((p, s, owner, kind))
+    batch_envs = None
+    fatal_sessions: set[str] = set()
+    if _SCOPED_ENVS.get() is None and candidates:
+        need = [s for _, s, _, kind in candidates if _needs_session_env(s, kind)]
+        if need:
+            batch_envs = _batch_session_envs(need, fatal=fatal_sessions)
+    with _tmux_scan_scope(envs=batch_envs):
+        for p, s, owner, kind in candidates:
+            if s in fatal_sessions:
+                out[s] = {"path": owner, "harness": kind, "unreadable": True}
+                continue
+            try:
+                sub = session_subscription(s, kind, strict=True)
+                if not sub and (home := session_home(s, kind)):
+                    sub = subscriptions.legacy_subscription(kind, home)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                out[s] = {"path": owner, "harness": kind, "unreadable": True}
+                continue
+            if kind in ("codex", "agy") and str(p.get("pid")).isdigit():
+                roots[s] = int(p["pid"])
+            out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}  # cwd: where its session is kept
     claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude" and not a.get("unreadable")}
     if claude:
         sids = _claude_sids(claude)

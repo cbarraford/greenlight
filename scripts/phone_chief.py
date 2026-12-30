@@ -571,7 +571,7 @@ def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool 
         if r["took"]:
             _tries.pop(mid, None)
             return True
-        if m.get("stopped") == "revoked" or (m.get("stopped") is True and _author_revoked(by, known)):
+        if m.get("stopped") == "revoked" or _author_revoked(by, known):
             _tries.pop(mid, None)
             _forget(doc, mid)
             return False
