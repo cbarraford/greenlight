@@ -14,6 +14,11 @@ from collections.abc import Sequence
 from functools import cached_property
 from typing import Any
 
+import asks as _asks
+import conflict_radar
+import placement
+import ws_state
+import yolo
 from _gl import state_io
 from _gl.state_io import write_json_atomic as _write_json
 from agent_sessions import add_sessions
@@ -112,7 +117,6 @@ def board(
     source: DashDataSource | None = None,
 ) -> str | tuple[str, BoardAllow]:
     """The chat's view of every workspace: one line each with its lifecycle step, owner, and next move."""
-    import conflict_radar  # noqa: PLC0415
     import peers  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
@@ -1058,12 +1062,8 @@ def _dashboard_puck(
     include_thumbs: bool = False,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
-    import conflict_radar  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import lifestage  # noqa: PLC0415
-    import placement  # noqa: PLC0415
-    import ws_state  # noqa: PLC0415
-    import yolo  # noqa: PLC0415
 
     blk = frame.blocks
     state, why = state_of(r, blk)
@@ -1083,8 +1083,7 @@ def _dashboard_puck(
     page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
     page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
-    import asks as _asks  # noqa: PLC0415
-    pr_state = _asks.pr_state(r)
+    pr_state = _asks.pr_state(r) if r.get("mr") else ""
     waiting_on = _puck_waiting_on(r, str(membership.get("full_send_status") or ""))
     puck: dict[str, Any] = {
         "name": r["name"],
@@ -1108,7 +1107,7 @@ def _dashboard_puck(
         **({"waiting_on": waiting_on} if waiting_on else {}),
         "action": r["next"].get("action", ""),
         "changed": r.get("changed"),
-        "agent": {k: v for k, v in r["agent"].items() if k != "said"},  # `last` has it when it matters; twice is twice the stream
+        "agent": {k: v for k, v in r["agent"].items() if k != "said"} if "said" in r["agent"] else r["agent"],  # `last` has it when it matters; twice is twice the stream
         "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
         **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
