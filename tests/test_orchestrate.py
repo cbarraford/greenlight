@@ -1965,6 +1965,7 @@ with mock.patch.object(orchestrate, "script", side_effect=_mc_script), \
         mock.patch.object(orchestrate, "plan_tick", lambda rows, cards, peers=None: [{"do": "cmd", "id": str(_mc_wt), "ws": "merge-mt", "cmd": ["gh", "pr", "merge", "99"], "action": "merge #99"}]), \
         mock.patch.object(orchestrate, "guard_merge", lambda r, cmd, snap, peers: (cmd, None)), \
         mock.patch.object(orchestrate, "run_cmd", lambda cmd: (True, "merged")), \
+        mock.patch.object(orchestrate, "task_forge_state", lambda *a: ("merged", "2026-12-16T20:00:00Z")), \
         mock.patch.object(orchestrate, "cleanup_ran_lately", lambda: True), \
         mock.patch.object(orchestrate, "phase_me", lambda rows, cards: []), \
         mock.patch.object(orchestrate, "phase_ci", lambda rows, cards, **kw: {"ok": True}), \
