@@ -152,6 +152,13 @@ def test_fast_check_fails_fast_on_safety_violation_and_runs_js_when_html_changes
     assert "FAIL safety" in captured.err and "shell=True" in captured.err
     assert "test-py-affected" not in captured.out
 
+    # Leading-dash filenames are prefixed with `./` so downstream argparse never treats `--list` as a flag
+    _write(fast_repo, "--list", "decoy\n")
+    _write(fast_repo, "scripts/mod.py", "def add(x: int, y: int) -> int:\n    return x + y + 0\n")
+    cmd = fast_check._test_cmd(fast_repo, "run_py_tests.py", fast_check._parse_args([]), ["scripts/mod.py", "--list"], is_py=True)
+    assert "./--list" in cmd and "--list" not in cmd
+    (fast_repo / "--list").unlink()
+
     # Restore mod.py, edit app/stage.html -> JS affected tests run!
     _write(fast_repo, "scripts/mod.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
     _write(fast_repo, "app/stage.html", '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'self\'"><script>const ok = 2;</script>\n')
@@ -209,11 +216,13 @@ def test_makefile_fast_inner_loop_targets_and_base_forwarding(tmp_path: Path) ->
 
     assert "PY scripts/fast_check.py --lint-only" in run_make("lint-fast")
     assert "PY scripts/fast_check.py --lint-only --base HEAD~1" in run_make("lint-fast", "BASE=HEAD~1")
-    # Valid git refs with shell metacharacters stay safely single-quoted and never execute commands
+    # Valid git refs with shell metacharacters, $, or single quotes stay safely quoted and never expand or execute commands
     meta_out = run_make("test-py-affected", "BASE=topic;echo INJECTED")
     assert "PY scripts/run_py_tests.py --affected --base topic;echo INJECTED" in meta_out
     assert "\nINJECTED" not in meta_out
     assert "PY scripts/fast_check.py --lint-only --base feat(1)" in run_make("lint-fast", "BASE=feat(1)")
+    assert "PY scripts/fast_check.py --lint-only --base topic$x" in run_make("lint-fast", "BASE=topic$x")
+    assert "PY scripts/fast_check.py --lint-only --base topic'quote" in run_make("lint-fast", "BASE=topic'quote")
     assert "PY scripts/run_py_tests.py --affected" in run_make("test-py-affected")
     assert "PY scripts/run_js_tests.py --affected" in run_make("test-js-affected")
     ta = run_make("test-affected", "BASE=HEAD~2")

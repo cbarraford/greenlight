@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -408,9 +409,6 @@ def test_tests_dir_outside_root_falls_back_cleanly(sample_repo: Path, tmp_path: 
 
 
 def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> None:
-    import os
-    import time
-
     cpath = affected_tests._cache_path(sample_repo)
     assert f"py{sys.version_info[0]}{sys.version_info[1]}" in cpath.name
     with contextlib.suppress(OSError):
@@ -447,11 +445,19 @@ def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> N
         assert affected_tests._load_cache(cpath) == {}
         cpath.unlink()
 
-        # Planted FIFO at cache path does not hang (O_NONBLOCK + S_ISREG check)
+        # Planted FIFO at cache path does not hang (verified in a bounded subprocess so regressions fail instead of hanging)
         os.mkfifo(cpath)
-        t0 = time.monotonic()
-        assert affected_tests._load_cache(cpath) == {}
-        assert time.monotonic() - t0 < 2.0
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import pathlib, sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+                f"import affected_tests; assert affected_tests._load_cache(pathlib.Path({str(cpath)!r})) == {{}}",
+            ],
+            timeout=5,
+            check=False,
+        )
+        assert probe.returncode == 0
     finally:
         with contextlib.suppress(OSError):
             cpath.unlink()
@@ -550,6 +556,14 @@ def test_run_py_tests_affected_fallback_and_unqueued_lock(sample_repo: Path, tmp
 
     monkeypatch.setattr(run_py_tests, "_try_acquire_any_slot", spy_try)
     assert run_py_tests.main(["--affected", "--include-ui", "--files", "scripts/harnesses/codex.py", "--jobs", "1", "--tests-dir", tests_dir]) == 0
+    assert lock_attempts == [1]
+
+    # AFFECTED_UNQUEUED_MAX boundary: at the limit (1 <= 1) stays unqueued; above the limit (2 > 1) acquires host_test_lock
+    monkeypatch.setattr(run_py_tests, "AFFECTED_UNQUEUED_MAX", 1)
+    lock_attempts.clear()
+    assert run_py_tests.main(["--affected", "--files", "scripts/harnesses/codex.py", "--jobs", "1", "--tests-dir", tests_dir]) == 0
+    assert lock_attempts == []
+    assert run_py_tests.main(["--affected", "--files", "scripts/a.py", "--jobs", "1", "--tests-dir", tests_dir]) == 0
     assert lock_attempts == [1]
 
     monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")

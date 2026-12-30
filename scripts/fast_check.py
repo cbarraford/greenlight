@@ -70,6 +70,11 @@ def _existing(root: Path, files: list[str]) -> list[str]:
     return [f for f in files if (root / f).is_file()]
 
 
+def _safe_file_args(files: list[str]) -> list[str]:
+    """Prefix leading-dash paths with `./` so downstream `argparse` never treats a filename as an option."""
+    return [f"./{f}" if f.startswith("-") else f for f in files]
+
+
 def _is_py_lint_target(rel: str) -> bool:
     return rel.endswith(".py") and (rel.startswith(("scripts/", "tests/")) or rel == "app/kokoro.py")
 
@@ -121,7 +126,7 @@ def _plan_python_steps(
     if run_mypy_fast:
         cmd = [sys.executable, str(root / "scripts/mypy_ratchet.py"), "--changed"]
         if explicit_files:
-            cmd.extend(["--files", *files])
+            cmd.extend(["--files", *_safe_file_args(files)])
         elif base:
             cmd.extend(["--base", base])
         steps.append(CheckStep("mypy-fast", tuple(cmd)))
@@ -237,11 +242,7 @@ def _test_cmd(
     *,
     is_py: bool,
 ) -> list[str]:
-    cmd = [sys.executable, str(root / "scripts" / script_name), "--affected"]
-    if files:
-        cmd.extend(["--files", *files])
-    elif args.base:
-        cmd.extend(["--base", args.base])
+    cmd = [sys.executable, str(root / "scripts" / script_name), "--affected", "--files", *_safe_file_args(files)]
     if args.jobs is not None:
         cmd.extend(["--jobs", str(args.jobs)])
     if is_py:

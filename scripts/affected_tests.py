@@ -36,7 +36,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -117,7 +117,6 @@ PY_FILE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "test_js_lint.py",
             "test_phone_loft.py",
             "test_phone_runway.py",
-            "test_revive.py",
             "test_security.py",
             "test_tryout.py",
             "test_usage.py",
@@ -130,12 +129,13 @@ PY_FILE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "test_check_safety.py",
             "test_contracts.py",
             "test_js_lint.py",
+            "test_revive.py",
             "test_security.py",
             "test_tmux_scroll.py",
             "test_usage.py",
         ),
     ),
-    ("app/stage.html", ("test_check_safety.py", "test_js_lint.py", "test_security.py")),
+    ("app/stage.html", ("test_check_safety.py", "test_contracts.py", "test_js_lint.py", "test_security.py")),
     ("app/*.html", ("test_check_safety.py", "test_js_lint.py")),
     ("app/Sources/*.swift", ("test_check_safety.py",)),
     ("ios/*/*.swift", ("test_check_safety.py",)),
@@ -486,7 +486,7 @@ def _save_cache(path: Path, entries: dict[str, list[object]]) -> None:
                 tmp_path.unlink()
 
 
-def _is_str_list(obj: object) -> bool:
+def _is_str_list(obj: object) -> TypeGuard[list[str]]:
     return isinstance(obj, list) and all(isinstance(x, str) for x in obj)
 
 
@@ -537,7 +537,7 @@ def _parse_files_cached(
             and _is_str_list(entry[3])
             and _is_str_list(entry[4])
         ):
-            parsed[rel] = (entry[2], entry[3], entry[4])  # type: ignore[assignment]
+            parsed[rel] = (entry[2], entry[3], entry[4])
             continue
         refs = extract_file_refs(fpath, rel)
         if refs is None:

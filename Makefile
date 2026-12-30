@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 BASE ?=
-BASE_FLAG = $(if $(BASE),--base '$(subst ','\'',$(BASE))',)
+BASE_FLAG = $(if $(value BASE),--base '$(subst ','\'',$(value BASE))',)
 
 .PHONY: help perf perf-gate fuzz-smoke profile test lint lint-fast check-diff check-fast coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-py-affected test-js-affected test-affected test-fast test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py typecheck-fast build restart deploy report sync dev-status
 

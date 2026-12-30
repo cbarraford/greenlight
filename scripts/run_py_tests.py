@@ -639,12 +639,8 @@ def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
     return 0
 
 
-def _print_suite_list(tests_dir: str, include_ui: bool, selected: set[str] | None) -> int:
-    suites = [
-        p
-        for p in sorted(Path(tests_dir).glob("test_*.py"))
-        if (selected is None or p.name in selected) and (include_ui or not is_ui_suite(p.name))
-    ]
+def _print_suite_list(tests_dir: str, include_ui: bool) -> int:
+    suites = [p for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
     for p in suites:
         print(_rel(p))
     print(f"total: {len(suites)} suite(s)")
@@ -696,7 +692,7 @@ def _resolve_run_mode(args, ap):
         unqueued = None if (args.include_ui or len(sel.tests) > AFFECTED_UNQUEUED_MAX) else "affected"
         return [], {Path(rel).name for rel in sel.tests}, unqueued, None
     if args.list:
-        return [], None, None, _print_suite_list(args.tests_dir, args.include_ui, None)
+        return [], None, None, _print_suite_list(args.tests_dir, args.include_ui)
     return [], None, None, None
 
 
