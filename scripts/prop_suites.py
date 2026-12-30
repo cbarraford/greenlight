@@ -185,8 +185,8 @@ class _StubEvaluatorGL:
     def ref(self, forge: str | None, n: int) -> str:
         return f"#{n}" if forge == "github" else f"!{n}"
 
-    def when(self, text: str) -> str | None:
-        return evaluator.when(text)
+    def when(self, text: str, today: dt.date | None = None) -> str | None:
+        return evaluator.when(text, today)
 
     def mr_state(self, _forge: Any, _proj: str, _n: int) -> dict[str, Any] | None:
         st = self.cfg.get("dep_state")
@@ -214,6 +214,9 @@ class _StubEvaluatorGL:
             opts["human_approval"] = self.cfg["human_approval"]
         return opts | {"auto_rebase": "false"}
 
+    def signoffs(self) -> dict[str, list[str]]:
+        return {}
+
     def repo_main(self, _proj: str) -> str:
         return "/fake/repo"
 
@@ -232,7 +235,7 @@ class _StubEvaluatorGL:
     def repo_human_approval(self, opts: dict[str, Any]) -> bool:
         return lifecycle.repo_human_approval(opts, require_human_approval=True)
 
-    def repo_merge_method(self, _proj: str, _opts: dict[str, Any]) -> str:
+    def repo_merge_method(self, _proj: str, _opts: Any = None) -> str:
         return "squash"
 
     def _repo_default_branch(self, _path: Any) -> str:
