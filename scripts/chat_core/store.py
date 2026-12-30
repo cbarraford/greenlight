@@ -58,7 +58,7 @@ def session_owner(chat_dir: str, engine: str, suffix: str, *, valid_ids: set[str
     try:
         with open(os.path.join(chat_dir, f"session_owner_{engine}{suffix}"), encoding="utf-8") as fh:
             sub = fh.read().strip()
-    except FileNotFoundError:
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
     return sub if sub in valid_ids else None
 

@@ -157,7 +157,7 @@ def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
     records, raw_lines = [], []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
                 rec = json.loads(line)
@@ -2382,6 +2382,9 @@ def reopen_record(record_id=None, *, key=None, text=None):
 
 
 def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     if cmd == "hook":
         try:  # a hook must never get in the session's way: silent, exit 0, whatever arrives
@@ -2439,5 +2442,6 @@ def main():
 
 
 if __name__ == "__main__":
-    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
+    if not any(a in ("-h", "--help") for a in sys.argv[1:]):
+        diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()
