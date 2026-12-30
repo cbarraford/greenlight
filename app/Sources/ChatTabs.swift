@@ -865,6 +865,11 @@ final class ChatTabDrag: ObservableObject {
         return false
     }
 
+    /// Clear a stale cancel latch on window focus only when the primary mouse button is no longer held.
+    func clearCancelledIfReleased(pressedMouseButtons: Int = NSEvent.pressedMouseButtons) {
+        if pressedMouseButtons & 1 == 0 { cancelledStart = nil }
+    }
+
     /// Compute the landing index for `draggingID` shifted by `translationX` across `tabs` using measured strip frames.
     /// Compares the dragged tab's leading/trailing edge against sibling midpoints so wide tabs can reach narrow end tabs.
     static func targetIndex(for draggingID: String, translationX: CGFloat, tabs: [ChatTabInfo], frames: [String: CGRect]) -> Int? {
@@ -957,7 +962,7 @@ struct ChatTabStrip: View, Looked {
             if drag.draggingID != nil { drag.cancel() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            drag.cancelledStart = nil
+            drag.clearCancelledIfReleased()
         }
         .onExitCommand {
             if drag.draggingID != nil { drag.cancel() }

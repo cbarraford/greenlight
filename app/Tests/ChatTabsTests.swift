@@ -887,6 +887,19 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
           && dragState.isCancelledGesture(startA)
           && !dragState.isCancelledGesture(startB)
           && dragState.cancelledStart == nil)
+    dragState.dragStart = startA
+    dragState.draggingID = "main"
+    dragState.cancel()
+    dragState.clearCancelledIfReleased(pressedMouseButtons: 1)
+    let keptWhileHeld = dragState.cancelledStart == startA && dragState.isCancelledGesture(startA)
+    dragState.clearCancelledIfReleased(pressedMouseButtons: 0)
+    let clearedWhenReleased = dragState.cancelledStart == nil && !dragState.isCancelledGesture(startA)
+    dragState.dragStart = startA
+    dragState.draggingID = "main"
+    dragState.cancel()
+    dragState.clearCancelledIfReleased(pressedMouseButtons: 2)
+    check("clearCancelledIfReleased preserves cancel latch while primary button is held and clears it once released",
+          keptWhileHeld && clearedWhenReleased && dragState.cancelledStart == nil)
 
     // Overlapping Mac reorders serialize per host, roll back to last acknowledged order on double failure, and keep committed order on success+failure
     let serExec = ChatTabsExec()
