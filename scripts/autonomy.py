@@ -1973,8 +1973,30 @@ def _format_audit_what(e):
     return f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
 
 
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    if argv[0] in ("-h", "--help"):
+        return True
+    if argv[0] in ("propose", "gate", "undo"):
+        return argv[1:] in (["-h"], ["--help"])
+    it = iter(argv)
+    for x in it:
+        if x in ("--loop-limit", "--kind", "--gate", "--key", "--written-bar", "--repo", "--kinds", "--answers", "--round-times", "--tz"):
+            next(it, None)
+        elif x in ("--auto", "--deadline", "--delivery"):
+            next(it, None)
+            next(it, None)
+        elif x in ("-h", "--help"):
+            return True
+    return False
+
+
 def main():
     a = sys.argv[1:]
+    if _wants_help(a):
+        print((__doc__ or "").strip())
+        return
     flags: dict[str, Any] = {}
     pos: list[str] = []
     it = iter(a)
@@ -2045,5 +2067,8 @@ decisions.register_hooks(
 )
 
 if __name__ == "__main__":
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     diag.check_state()
     main()

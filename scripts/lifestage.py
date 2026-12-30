@@ -718,7 +718,28 @@ def _scenarios_cli(argv):
     return 0
 
 
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    if argv[0] in ("-h", "--help"):
+        return True
+    if argv[0] in ("selftest", "reviewed"):
+        return argv[1:] in (["-h"], ["--help"])
+    if argv[0] == "scenarios":
+        it = iter(argv[1:])
+        for a in it:
+            if a in ("--set", "--min"):
+                next(it, None)
+            elif a in ("-h", "--help"):
+                return True
+        return False
+    return any(a in ("-h", "--help") for a in argv)
+
+
 def main():
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     if sys.argv[1:2] == ["selftest"]:
         cmd = sys.argv[2:][sys.argv[2:3] == ["--"]:]
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
@@ -769,5 +790,8 @@ def evidence(ck):
 
 
 if __name__ == "__main__":
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     diag.check_state()
     main()

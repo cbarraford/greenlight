@@ -30,6 +30,19 @@ TURN_GRACE = 10
 GENERATION = "conversation.gen"
 END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
+HELP_FLAGS = frozenset({"-h", "--help"})
+_SUBCOMMANDS = frozenset({"send", "compact", "new", "stop", "bg", "bgstop", "allow", "follow"})
+
+
+def wants_help(argv: list[str]) -> bool:
+    """True when top-level or subcommand invocation asks for CLI usage."""
+    return bool(
+        argv
+        and (
+            argv[0] in HELP_FLAGS
+            or (len(argv) == 2 and argv[0] in _SUBCOMMANDS and argv[1] in HELP_FLAGS)
+        )
+    )
 DISK_FULL_RC = 74  # runner exit code when ENOSPC/EDQUOT escaped and stderr could not be written to disk
 DISK_FULL_TEXT = "The disk is full where Greenlight runs. Free some space and send again."
 ENDED_TEXT = "This reply stopped before it finished."
@@ -254,6 +267,8 @@ def _emit_ended(chat_dir: str, tid: str, child: Any = None) -> int:
 
 def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     """Handle `_warm`, `send`, `compact`, and `follow` without importing full `chat.py`."""
+    if wants_help(argv):
+        return None
     cmd = argv[0] if argv else "send"
     # No stamp means the first layout, which every version reads, so diag's import is only paid once there is one.
     if os.path.exists(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "schema.json")):

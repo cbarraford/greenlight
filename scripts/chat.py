@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from chat_core import fast_entry as _cc_fast  # noqa: E402
 
 if __name__ == "__main__":
+    if _cc_fast.wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     _fast_rc = _cc_fast.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])
     if _fast_rc is not None:
         sys.exit(_fast_rc)
@@ -3448,8 +3451,11 @@ def run_turn(tid, args):
 
 
 def main():
-    _ensure_chat_dir()
     args = sys.argv[1:]
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
+    _ensure_chat_dir()
     cmd = args[0] if args else "send"
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
@@ -3562,6 +3568,9 @@ def allow_cmd(args):
 
 
 def dispatch(args):
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
     _ensure_chat_dir()
     cmd = args[0] if args else "send"
     opt = lambda k: args[i + 1] if k in args and (i := args.index(k)) + 1 < len(args) else None

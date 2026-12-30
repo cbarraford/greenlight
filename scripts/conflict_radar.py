@@ -472,6 +472,9 @@ def order_acts(acts, rows):
 
 def main():
     args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print((__doc__ or "").strip())
+        return
     if args[:1] != ["show"]:
         sys.exit(__doc__)
     import greenlight  # noqa: PLC0415 - its config only; the radar itself stays free of the forge
@@ -494,5 +497,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     diag.install("conflict_radar")
     main()
