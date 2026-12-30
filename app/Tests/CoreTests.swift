@@ -1756,6 +1756,49 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     try? FileManager.default.removeItem(at: linkHome)
     check("hosts: Edit ~/.ssh/config creates a missing file atomically (0600/0700), leaves existing files, and never follows dangling symlinks",
           createdBeforeWrite && preserved && danglingUntouched)
+    // sshHosts keeps git-prefixed dev hosts while filtering code-hosting forge entries case-insensitively
+    do {
+        invalidateSshHostsCache()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-forge-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir); invalidateSshHostsCache() }
+        let cfg = dir.appendingPathComponent("config")
+        let sample = """
+        Host devbox
+          HostName 10.0.0.2
+        Host git gitbox git-dev git-runner gitea
+          HostName 10.0.0.10
+          User dev
+        Host github.com
+          IdentityFile ~/.ssh/id_gh
+        Host GitHub.com
+          IdentityFile ~/.ssh/id_gh_cap
+        Host ssh.github.com
+          Port 443
+        Host gitlab.com
+        Host GitLab.com
+        Host bitbucket.org
+        Host Bitbucket.org
+        Host codeberg.org
+        Host work-gh
+          HostName github.com
+          User git
+        Host work-gl
+          HostName altssh.gitlab.com
+        Host corp-forge
+          HostName gitlab.corp.example
+          User git
+        Host selfhosted-gitlab
+          HostName gitlab.corp.example
+          User admin
+        Host *
+          User git
+        """
+        try? sample.write(to: cfg, atomically: true, encoding: .utf8)
+        let got = sshHosts(configPath: cfg.path)
+        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "selfhosted-gitlab"]
+        check("hosts: sshHosts keeps git-prefixed dev hosts while filtering forge domains, HostName forges, and User git blocks: got=\(got)", got == want)
+    }
     // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
     do {
         struct AutonomyHost: View {

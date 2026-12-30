@@ -8,6 +8,7 @@ struct SetupFacts: Equatable {
     var os = "", arch = "", at = [String: String]()  // a tool → its path there
     var bare = false  // `python3` on its own is the one in `at`
     var oldPython = "", apt = false
+    var versions = [String: String]()  // gh, glab, wt → parsed version string
     var code = ""  // what's at the skill's path: "versions" (Setup's own), a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
     var slowAuth = [String]()  // gh or glab whose auth status timed out
@@ -15,6 +16,8 @@ struct SetupFacts: Equatable {
 
     static let tag = "GLSETUP "
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
+    /// Minimum CLI versions matching scripts/diag.py's `_OLDEST` (tests/test_setup_app.py keeps them in sync).
+    static let minVersions: [String: (Int, Int)] = ["gh": (2, 48), "glab": (1, 37), "wt": (0, 35)]
     /// bins.py's DIRS, in its order (tests/test_setup_app.py keeps them the same).
     static let dirs = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "/opt/local/bin", "~/.nix-profile/bin",
                        "/nix/var/nix/profiles/default/bin", "~/bin"]
@@ -47,7 +50,7 @@ struct SetupFacts: Equatable {
         locate() { q=$(command -v "$1") && real "$q" && { printf '%s\\n' "$q"; return; }; for d in \(folders); do real "$d/$1" && { printf '%s\\n' "$d/$1"; return; }; done; return 1; }
         run_lim() {
           _lim=$1; shift
-          "$@" >/dev/null &
+          "$@" &
           _cpid=$!
           (
             _spid=
@@ -62,7 +65,7 @@ struct SetupFacts: Equatable {
             wait "$_spid"
             pkill -9 -P "$_cpid"; kill -9 "$_cpid"
             exit 124
-          ) >/dev/null &
+          ) >/dev/null 2>/dev/null &
           _wpid=$!
           wait "$_cpid"; _rc=$?
           kill "$_wpid"; wait "$_wpid"; _wrc=$?
@@ -84,10 +87,18 @@ struct SetupFacts: Equatable {
           q=$(locate "$n") || continue
           p "$n" "$q"
         done
+        _slow=" "
         for n in gh glab; do
           q=$(locate "$n") || continue
-          run_lim \(lim) "$q" auth status; _rc=$?
-          if [ "$_rc" -eq 0 ]; then p auth "$n"; elif [ "$_rc" -eq 124 ]; then p slowauth "$n"; fi
+          run_lim \(lim) "$q" auth status >/dev/null; _rc=$?
+          if [ "$_rc" -eq 0 ]; then p auth "$n"; elif [ "$_rc" -eq 124 ]; then p slowauth "$n"; _slow="$_slow$n "; fi
+        done
+        for n in wt gh glab; do
+          case "$_slow" in *" $n "*) continue;; esac
+          q=$(locate "$n") || continue
+          v=$(run_lim \(lim) "$q" --version 2>&1)
+          v=$(printf '%s\\n' "$v" | awk 'match($0, /[0-9]+\\.[0-9]+(\\.[0-9]+)?/) { print substr($0, RSTART, RLENGTH); exit }')
+          [ -n "$v" ] && p ver "$n $v"
         done
         p end yes
         """
@@ -111,6 +122,9 @@ struct SetupFacts: Equatable {
             case "apt": apt = p[1] == "yes"
             case "auth": auth.append(p[1])
             case "slowauth": slowAuth.append(p[1])
+            case "ver":
+                let kv = p[1].split(separator: " ", maxSplits: 1).map(String.init)
+                if kv.count == 2 { versions[kv[0]] = kv[1] }
             case "speaks":
                 let j = (try? JSONSerialization.jsonObject(with: Data(p[1].utf8))) as? [String: Any] ?? [:]
                 if let s = j["serves"] as? [Int] ?? (j["protocol"] as? Int).map({ [$0] }), !s.isEmpty { serves = s }
@@ -130,10 +144,24 @@ struct SetupFacts: Equatable {
         !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_./+-".contains($0)) } ? s : shellQuote(s)
     }
 
+    static func parseVersion(_ s: String) -> (Int, Int)? {
+        let parts = s.split(separator: ".")
+        guard parts.count >= 2, let major = Int(parts[0]), let minor = Int(parts[1]) else { return nil }
+        return (major, minor)
+    }
+    func isOld(_ tool: String) -> Bool {
+        guard at[tool] != nil, let min = Self.minVersions[tool], let raw = versions[tool], let v = Self.parseVersion(raw) else { return false }
+        return v < min
+    }
+    private func minVersionText(_ tool: String) -> String {
+        guard let min = Self.minVersions[tool] else { return "" }
+        return "\(min.0).\(min.1)"
+    }
+
     var installed: Bool { !code.isEmpty && code != "other" }
     var checkout: Bool { code == "git" }
     var allAuthTimedOut: Bool {
-        let foundForges = ["gh", "glab"].filter { at[$0] != nil }
+        let foundForges = ["gh", "glab"].filter { at[$0] != nil && !isOld($0) }
         return !foundForges.isEmpty && foundForges.allSatisfy { slowAuth.contains($0) }
     }
     var unknownManager: Bool {
@@ -152,17 +180,23 @@ struct SetupFacts: Equatable {
     struct Row: Equatable { let id: String, title: String, detail: String, ok: Bool; var lack = "Missing" }
     var rows: [Row] {
         let found = Self.agents.filter { at[$0.key] != nil }.values.sorted()
-        let cli = at["gh"] ?? at["glab"]
-        let authDetail = !auth.isEmpty ? auth.joined(separator: " and ") + (auth.count > 1 ? " are signed in" : " is signed in")
-            : !slowAuth.isEmpty ? slowAuth.joined(separator: " and ") + " didn’t answer in time"
-            : cli ?? "Needs gh or glab, signed in"
-        let authLack = !slowAuth.isEmpty ? "Timed out" : cli == nil ? "Missing" : "Not signed in"
+        let wtOld = isOld("wt")
+        let wtDetail = wtOld ? "\(at["wt"]!) (\(versions["wt"]!)) is older than \(minVersionText("wt"))" : (at["wt"] ?? "Gives each branch its own folder")
+        let usableAuth = auth.filter { !isOld($0) }
+        let usableSlow = slowAuth.filter { !isOld($0) }
+        let usableCli = ["gh", "glab"].first { at[$0] != nil && !isOld($0) }.flatMap { at[$0] }
+        let oldForges = ["gh", "glab"].filter { isOld($0) }
+        let oldForgeDetail = oldForges.map { "\(at[$0]!) (\(versions[$0]!)) is older than \(minVersionText($0))" }.joined(separator: "; ")
+        let authDetail = !usableAuth.isEmpty ? usableAuth.joined(separator: " and ") + (usableAuth.count > 1 ? " are signed in" : " is signed in")
+            : !usableSlow.isEmpty ? usableSlow.joined(separator: " and ") + " didn’t answer in time"
+            : usableCli ?? (!oldForges.isEmpty ? oldForgeDetail : "Needs gh or glab, signed in")
+        let authLack = !usableSlow.isEmpty ? "Timed out" : usableCli != nil ? "Not signed in" : !oldForges.isEmpty ? "Too old" : "Missing"
         return [
             Row(id: "python", title: "Python 3.12 or later", detail: at["python3"] ?? (oldPython.isEmpty ? "Runs Greenlight’s scripts" : "\(oldPython) is an older version"), ok: at["python3"] != nil),
             Row(id: "tmux", title: "tmux", detail: at["tmux"] ?? "Keeps agents running when Greenlight closes", ok: at["tmux"] != nil),
             Row(id: "git", title: "git", detail: at["git"] ?? "Reads and writes your repositories", ok: at["git"] != nil),
-            Row(id: "wt", title: "Worktrunk", detail: at["wt"] ?? "Gives each branch its own folder", ok: at["wt"] != nil),
-            Row(id: "auth", title: "GitHub or GitLab", detail: authDetail, ok: !auth.isEmpty, lack: authLack),
+            Row(id: "wt", title: "Worktrunk", detail: wtDetail, ok: at["wt"] != nil && !wtOld, lack: wtOld ? "Too old" : "Missing"),
+            Row(id: "auth", title: "GitHub or GitLab", detail: authDetail, ok: !usableAuth.isEmpty, lack: authLack),
             Row(id: "agent", title: "A coding agent", detail: found.isEmpty ? "Claude Code, Codex, Gemini or another" : found.joined(separator: ", "), ok: !found.isEmpty),
         ]
     }
@@ -171,27 +205,51 @@ struct SetupFacts: Equatable {
     /// to install, or no package manager here whose commands we know. Each line was run on a clean machine (docs/UPDATES.md).
     var command: String {
         var steps = [String]()
-        let missing = { (n: String) in self.at[n] == nil }, forge = missing("gh") && missing("glab")
+        let missing = { (n: String) in self.at[n] == nil }
+        let hasUsableForge = ["gh", "glab"].contains { at[$0] != nil && !isOld($0) }
+        let usableAuth = auth.filter { !isOld($0) }
+        let needGh = !hasUsableForge && (missing("glab") || isOld("gh"))
+        let needWt = missing("wt") || isOld("wt")
         let agent = !at.keys.contains { Self.agents[$0] != nil }
         let defaultBrew = arch == "x86_64" ? "/usr/local/bin/brew" : "/opt/homebrew/bin/brew"
         if os == "Darwin" {
-            let want = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1) + (forge ? ["gh"] : [])
-            if !want.isEmpty {
+            let installWant = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1)
+                + (missing("gh") && missing("glab") ? ["gh"] : [])
+            let upgradeWant = (isOld("wt") ? ["worktrunk"] : [])
+                + (!hasUsableForge && isOld("gh") ? ["gh"] : [])
+                + (!hasUsableForge && isOld("glab") ? ["glab"] : [])
+            if !installWant.isEmpty || !upgradeWant.isEmpty {
                 if missing("brew") { steps.append("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"") }
-                steps.append("\(Self.safeToken(at["brew"] ?? defaultBrew)) install " + want.joined(separator: " "))
+                let brew = Self.safeToken(at["brew"] ?? defaultBrew)
+                if !installWant.isEmpty { steps.append("\(brew) install " + installWant.joined(separator: " ")) }
+                if !upgradeWant.isEmpty { steps.append("\(brew) upgrade " + upgradeWant.joined(separator: " ")) }
             }
         } else if apt {
-            let want = [("tmux", "tmux"), ("git", "git")].filter { missing($0.0) }.map(\.1) + (forge ? ["gh"] : [])
+            let want = [("tmux", "tmux"), ("git", "git")].filter { missing($0.0) }.map(\.1)
             let uv = missing("python3")
-            if !want.isEmpty || uv || missing("wt") || agent {
+            if !want.isEmpty || uv || needWt || needGh || agent {
                 steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils" + (want.isEmpty ? "" : " " + want.joined(separator: " "))]
             }
+            if needGh {
+                steps += [
+                    "sudo mkdir -p -m 755 /etc/apt/keyrings /etc/apt/sources.list.d",
+                    "out=$(mktemp) && curl -fsSL -o \"$out\" https://cli.github.com/packages/githubcli-archive-keyring.gpg && sudo install -m 644 \"$out\" /etc/apt/keyrings/githubcli-archive-keyring.gpg && rm -f \"$out\"",
+                    "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null",
+                    "sudo apt-get update",
+                    "sudo apt-get install -y gh",
+                ]
+            }
             if uv { steps += ["curl -LsSf https://astral.sh/uv/install.sh | sh", "~/.local/bin/uv python install 3.13 --default"] }
-            if missing("wt") { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
+            if needWt { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
         } else { return "" }
         if agent { steps.append("curl -fsSL https://claude.ai/install.sh | bash") }
-        if auth.isEmpty && !allAuthTimedOut {  // last: it asks questions; skip if every installed forge CLI only timed out
-            let cli = ["gh", "glab"].first { at[$0] != nil && !slowAuth.contains($0) }.flatMap { at[$0] } ?? at["gh"] ?? at["glab"]
+        let upgradingSignedIn = (needGh && auth.contains("gh")) || (os == "Darwin" && !hasUsableForge && isOld("glab") && auth.contains("glab"))
+        let needLogin = usableAuth.isEmpty && !allAuthTimedOut && !upgradingSignedIn && (hasUsableForge || needGh || (os == "Darwin" && isOld("glab")))
+        if needLogin {  // last: it asks questions; skip if every usable forge CLI only timed out or is already signed in
+            let cli = ["gh", "glab"].first { at[$0] != nil && !isOld($0) && !slowAuth.contains($0) }.flatMap { at[$0] }
+                ?? (needGh ? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : (apt && isOld("gh") ? "/usr/bin/gh" : (at["gh"] ?? "gh"))) : nil)
+                ?? ["gh", "glab"].first { at[$0] != nil && !slowAuth.contains($0) }.flatMap { at[$0] }
+                ?? at["gh"] ?? at["glab"]
                 ?? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : "gh")
             steps.append("\(Self.safeToken(cli)) auth login")
         }

@@ -151,6 +151,60 @@ func checkSetup(check: (String, Bool) -> Void) {
     let strippedApt = facts("os Linux\napt yes\ngit /usr/bin/git\ntmux /usr/bin/tmux\ngh /usr/bin/gh\nauth gh\nclaude /x/claude\nwt /x/wt")
     check("setup: a stripped apt host with no initial Python still installs 3.13 via uv: \(strippedApt.command)",
           strippedApt.command.contains("~/.local/bin/uv python install 3.13 --default") && !strippedApt.command.contains("apt-get install -y curl xz-utils python3"))
+    // Clean apt Linux host installs gh from GitHub's official apt repo, never bare `apt-get install -y ... gh`
+    let cleanApt = facts("os Linux\napt yes")
+    let cleanSteps = cleanApt.command.components(separatedBy: " &&\n")
+    check("setup: clean apt Linux host adds GitHub's official apt repo before installing gh instead of bare apt-get install gh: \(cleanApt.command)",
+          cleanSteps.contains("sudo apt-get install -y curl xz-utils tmux git")
+          && !cleanSteps.contains(where: { $0.contains("curl xz-utils") && $0.contains(" gh") })
+          && cleanApt.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && cleanApt.command.contains("https://cli.github.com/packages stable main")
+          && cleanSteps.contains("sudo apt-get install -y gh")
+          && cleanSteps.last == "gh auth login")
+    // Version checks via real probe(): old gh (< 2.48), old wt (< 0.35 on stderr), old glab (< 1.37) are flagged as Too old
+    tool("\(home)/.local/bin/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.45.0 (2024-03-04)'; exit 0; fi; exit 0")
+    tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.34.1' >&2; exit 0; fi; exit 0")
+    tool("\(dir)/first/glab", "if [ \"$1\" = --version ]; then echo 'glab version 1.36.0 (2024-01-01)'; exit 0; fi; exit 1")
+    let oldProbed = probe()
+    let oldAuthRow = oldProbed?.rows.first(where: { $0.id == "auth" })
+    let oldWtRow = oldProbed?.rows.first(where: { $0.id == "wt" })
+    check("setup: probe catches old gh (< 2.48) and old wt (< 0.35 on stderr) as Too old instead of green Ready: \(String(describing: oldProbed))",
+          oldAuthRow?.ok == false && oldAuthRow?.lack == "Too old" && (oldAuthRow?.detail.contains("2.45.0") == true)
+          && oldWtRow?.ok == false && oldWtRow?.lack == "Too old" && (oldWtRow?.detail.contains("0.34.1") == true))
+    // Current versions (>= 2.48, >= 0.35, >= 1.37) pass probe cleanly
+    tool("\(home)/.local/bin/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.48.0 (2024-04-17)'; exit 0; fi; exit 0")
+    tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.35.0'; exit 0; fi; exit 0")
+    tool("\(dir)/first/glab", "if [ \"$1\" = --version ]; then echo 'glab version 1.37.0'; exit 0; fi; exit 1")
+    let okProbed = probe()
+    check("setup: probe accepts current gh (2.48.0) and wt (0.35.0) as Ready: \(String(describing: okProbed))",
+          okProbed?.rows.first(where: { $0.id == "auth" })?.ok == true
+          && okProbed?.rows.first(where: { $0.id == "wt" })?.ok == true)
+    // Outdated gh on Ubuntu 24.04 (signed in or not) upgrades via GitHub's official apt repo; skips auth login if already signed in
+    let oldAptGhSigned = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0\nauth gh")
+    let oldAptGhUnsigned = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0")
+    check("setup: apt host with old gh 2.45.0 flags Too old and emits GitHub apt repo upgrade (omitting auth login when signed in): \(oldAptGhSigned.command) | \(oldAptGhUnsigned.command)",
+          oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.ok == false
+          && oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldAptGhSigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && oldAptGhSigned.command.contains("sudo apt-get install -y gh")
+          && !oldAptGhSigned.command.contains("auth login")
+          && oldAptGhUnsigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && oldAptGhUnsigned.command.hasSuffix("auth login"))
+    // Outdated gh/wt/glab on macOS emit brew upgrade; current glab keeps auth Ready even if gh is old
+    let oldMacTools = facts("os Darwin\nbrew /opt/homebrew/bin/brew\n\(ready)\nver gh 2.45.0\nver wt 0.34.0\nauth gh")
+    let oldMacGlab = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /opt/homebrew/bin/wt\nglab /opt/homebrew/bin/glab\nver glab 1.36.0\nauth glab\nclaude /x/claude")
+    let oldGhGoodGlab = facts("os Linux\napt yes\n\(ready)\nver gh 2.45.0\nglab /usr/bin/glab\nver glab 1.37.0\nauth glab")
+    let numericVer = facts("os Linux\napt yes\n\(ready)\nver gh 2.100.0\nver wt 0.100.0\nauth gh")
+    check("setup: macOS upgrades old tools via brew upgrade, current glab keeps auth Ready, and numeric version comparison handles 2.100 >= 2.48: \(oldMacTools.command) | \(oldMacGlab.command)",
+          oldMacTools.command == "/opt/homebrew/bin/brew upgrade worktrunk gh"
+          && oldMacGlab.rows.first(where: { $0.id == "auth" })?.ok == false
+          && oldMacGlab.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldMacGlab.command == "/opt/homebrew/bin/brew upgrade glab"
+          && oldGhGoodGlab.rows.first(where: { $0.id == "auth" })?.ok == true
+          && oldGhGoodGlab.command.isEmpty
+          && numericVer.rows.allSatisfy(\.ok) && numericVer.command.isEmpty)
+    // Restore simple stubs for subsequent tests
+    tool("\(home)/.local/bin/gh", "exit 0"); tool("\(home)/.local/bin/wt", "exit 0"); tool("\(dir)/first/glab", "exit 1")
     check("setup: no commands for a package manager we don't know", facts("os Linux").command.isEmpty && facts("os Linux").unknownManager)
     let linuxSlow = facts("os Linux\n\(ready)\nslowauth gh")
     let linuxNoTmux = facts("os Linux\npython3 /usr/bin/python3\ngit /usr/bin/git\nwt /usr/bin/wt\ngh /usr/bin/gh\nclaude /x/claude\nslowauth gh")
