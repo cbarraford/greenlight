@@ -2,7 +2,7 @@ import Foundation
 
 /// A pseudo-terminal child process, for the Basement's terminal.
 final class Pty {
-    private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
+    private(set) var pid: pid_t = 0, exe = "", paused = false  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
     private var fd: Int32 = -1, src: DispatchSourceRead?
     private let writeQ = DispatchQueue(label: "greenlight.pty.write")
     private let readQ = DispatchQueue(label: "greenlight.pty.read", qos: .userInteractive)
@@ -53,7 +53,7 @@ final class Pty {
         let encodeBase64 = (onOutputBase64 != nil)
         let s = DispatchSource.makeReadSource(fileDescriptor: master, queue: readQ)
         s.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self else { s.cancel(); return }
             var combined = Data()
             var buf = [UInt8](repeating: 0, count: 16384)
             var eof = false
@@ -83,6 +83,7 @@ final class Pty {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.fd == master else { return }
                 let child = self.pid
+                self.pause(false)
                 self.pid = 0; self.src = nil; self.fd = -1
                 guard child > 0 else { return }
                 DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -132,6 +133,15 @@ final class Pty {
         }
     }
 
+    /// Stops or goes on reading what the program writes (it blocks once the terminal's own buffer is full).
+    /// A suspended source must be resumed before it's let go: libdispatch crashes on it otherwise.
+    func pause(_ on: Bool) {
+        guard let src, on != paused else { return }
+        paused = on
+        if on { src.suspend() } else { src.resume() }
+    }
+    deinit { src?.cancel(); pause(false) }
+
     func resize(cols: Int, rows: Int) {
         guard fd >= 0 else { return }
         var ws = winsize(ws_row: UInt16(min(max(rows, 2), Int(UInt16.max))), ws_col: UInt16(min(max(cols, 10), Int(UInt16.max))), ws_xpixel: 0, ws_ypixel: 0)
@@ -144,7 +154,8 @@ final class Pty {
         onExit = { _ in }
         let child = pid
         guard child > 0 else { return }
-        pid = 0; src?.cancel(); src = nil; fd = -1
+        src?.cancel(); pause(false)
+        pid = 0; src = nil; fd = -1
         kill(child, SIGHUP)
         DispatchQueue.global(qos: .utility).async {
             var st: Int32 = 0
