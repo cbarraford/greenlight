@@ -1424,6 +1424,86 @@ GEMINI_END_26X12 = """\
 ╰────────────────────────╯
 
 """.splitlines()
+# Live 0.74.1 at 26x12 (alt buffer, TERM=tmux-256color, COLORTERM unset): color warning pushes sign-in text offscreen.
+GEMINI_WARN_26X12 = """\
+
+⚠  Warning: True color
+   (24-bit) support not
+   detected. Using a
+   terminal with true
+   color enabled will
+   result in a better
+   visual experience.
+
+
+╭────────────────────────╮
+│                        │
+""".splitlines()
+# Live 0.74.1 folder trust screens in short panes (noalt 80x12 / 26x12 after `seq 1 50`, and alt 26x12 / warned).
+GEMINI_TRUST_NOALT_80X12 = """\
+ │ These configurations could execute code on your behalf or change the       │
+ │ ... last 2 lines hidden (Ctrl+O to show) ...                               │
+ │                                                                            │
+ │ ● 1. Trust folder (untrusted-folder)                                       │
+ │   2. Trust parent folder (repro-trust)                                     │
+ │   3. Don't trust                                                           │
+ │                                                                            │
+ ╰────────────────────────────────────────────────────────────────────────────╯
+   Press Ctrl+O to show more lines
+""".splitlines()
+GEMINI_TRUST_NOALT_26X12 = """\
+ │ load its local       │
+ │ ... last 11 lines h… │
+ │                      │
+ │ ● 1. Trust folder (… │
+ │   2. Trust parent f… │
+ │   3. Don't trust     │
+ │                      │
+ ╰──────────────────────╯
+   Press Ctrl+O to sho…
+""".splitlines()
+GEMINI_TRUST_ALT_26X12 = """\
+
+ ╭──────────────────────╮
+ │ Do you trust the     │
+ │ files in this        │
+ │ folder?              │
+ │                      │
+ │ Trusting a folder   █│
+ │ allows Gemini CLI    │
+ │ to load its local    │
+ │ configurations,      │
+ │                      │
+ │ ● 1. Trust folder (… │
+""".splitlines()
+GEMINI_TRUST_WARN_26X12 = """\
+
+⚠  Warning: True color
+   (24-bit) support not
+   detected. Using a
+   terminal with true
+   color enabled will
+   result in a better
+   visual experience.
+
+
+ ╭──────────────────────╮
+ │ Do you trust the     │
+""".splitlines()
+GEMINI_TRUST_WARN_80X12 = """\
+
+⚠  Warning: True color (24-bit) support not detected. Using a terminal with true
+   color enabled will result in a better visual experience.
+
+
+ ╭────────────────────────────────────────────────────────────────────────────╮
+ │ Do you trust the files in this folder?                                     │
+ │                                                                            │
+ │ including custom commands, hooks, MCP servers, agent skills, and           │
+ │ settings. These configurations could execute code on your behalf or       █│
+ │ change the behavior of the CLI.                                           █│
+ │                                                                           █│
+""".splitlines()
 
 
 def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
@@ -1432,11 +1512,74 @@ def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
               "", *GEMINI_CUT_80X12[:9]]
     history = ["49", "50", "", " Gemini CLI v0.74.1", "4. Be specific for the", "best results"]  # the scan reads 60 lines back
     for screen in (GEMINI_CUT_80X12, GEMINI_CUT_80X12[:6], warned, warned[:8], GEMINI_CUT_26X12, GEMINI_CUT_26X12[:8],
-                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12]):
+                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12], GEMINI_WARN_26X12, GEMINI_WARN_26X12[:-1]):
         assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
         assert ade_common.draft(screen) == ""
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("◇  Ready (repo)", screen, "node") == "waiting"
         assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+
+
+def test_gemini_trust_menu_clipped_in_short_panes_waits_on_the_user():
+    """Real 0.74.1 short-pane trust captures (80x12/26x12 noalt, 26x12 alt wrapped, and color-warned) stay waiting."""
+    opt2 = [x.replace("● 1.", "  1.").replace("  2.", "● 2.") for x in GEMINI_TRUST_NOALT_26X12]
+    opt3 = [x.replace("● 1.", "  1.").replace("  3.", "● 3.") for x in GEMINI_TRUST_NOALT_80X12]
+    two_opt = [x for x in GEMINI_TRUST_NOALT_80X12 if "Trust parent" not in x]
+    two_opt = [x.replace("3. Don't trust", "2. Don't trust") for x in two_opt]
+    for screen in (
+        GEMINI_TRUST_NOALT_80X12,
+        GEMINI_TRUST_NOALT_26X12,
+        GEMINI_TRUST_ALT_26X12,
+        GEMINI_TRUST_WARN_26X12,
+        GEMINI_TRUST_WARN_26X12[:-1],
+        GEMINI_TRUST_WARN_80X12,
+        opt2,
+        opt3,
+        two_opt,
+    ):
+        assert ade_common.prompt_ask(screen) == {
+            "agent": "gemini",
+            "kind": "trust",
+            "text": "Do you trust the files in this folder?",
+            "cmd": "",
+        }
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("◇  Ready (untrusted-folder)", screen, "node") == "waiting"
+    # All three tmux color-compatibility startup warnings keep clipped sign-in/trust boxes waiting and idle panes done.
+    for warn_lines in (
+        ["⚠  Warning: 256-color", "   support not detected.", "   Using a terminal..."],
+        ["⚠  Warning: Limited", "   color support detected", "   (TERM=screen)."],
+    ):
+        signin_box = [*warn_lines, "", "╭────────────────────────╮", "│                        │"]
+        trust_box = [*warn_lines, "", " ╭──────────────────────╮", " │ Do you trust the     │"]
+        assert ade_common.prompt_ask(signin_box) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+        assert ade_common.prompt_ask(trust_box) == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+        assert ade_common.prompt_ask(warn_lines) is None
+        assert ade_basement.state("◇  Ready (trusted-folder)", warn_lines, "node") == "done"
+
+
+def test_gemini_short_pane_negatives_stay_done():
+    """Idle color-warned panes, init-error boxes, and quoted trust/sign-in boxes never falsely read as waiting."""
+    idle_warned = GEMINI_WARN_26X12[:-2]  # live 26x12 idle pane under color warning has no rounded box
+    init_err = [*idle_warned, "╭────────────────────────╮", "│ Initialization Error:  │", "│ Invalid API key        │"]
+    composer = ["─" * 80, " Shift+Tab to accept edits", "▄" * 80, " > fix the bug", "▀" * 80, " ~/proj     no sandbox     Auto"]
+    for screen in (
+        idle_warned,
+        init_err,
+        [*GEMINI_TRUST_NOALT_80X12, *composer],
+        [*GEMINI_TRUST_ALT_26X12, *composer],
+        ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_NOALT_80X12 if x)],
+        ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_ALT_26X12 if x)],
+        ["╭" + "─" * 40 + "╮", "│ Do you trust the files in this folder? │", "│ No radio menu here                     │", "╰" + "─" * 40 + "╯"],
+        [r.replace("Do you trust the files in this folder?", "Which example should I show you next? ") for r in GEMINI_REAL_WT_TRUST],
+        ["", "Press Ctrl+O to show more lines"],
+        [" ╭──────────────────────╮", " │ Do you trust the     │", "   Press Ctrl+O to show more lines"],
+    ):
+        assert ade_common.gemini_trust(screen) == "", screen
+        assert not ade_common.gemini_setup(screen), screen
+        assert ade_common.prompt_ask(screen) is None, screen
+        assert ade_basement.state("◇  Ready (trusted-folder)", screen, "node") == "done", screen
 
 
 def test_half_of_gemini_sign_in_menu_in_a_session_is_not_the_menu():

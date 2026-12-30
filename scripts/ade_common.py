@@ -56,7 +56,11 @@ from harnesses.codex import (
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
-from harnesses.generic import GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT, gemini_setup as gemini_setup
+from harnesses.generic import (
+    GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT,
+    gemini_setup as gemini_setup,
+    gemini_trust as gemini_trust,
+)
 from harnesses.screen_parse import (
     ANSI_RE as ANSI_RE,
     ANSWERED_RE as ANSWERED_RE,
@@ -644,6 +648,8 @@ def prompt_ask(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
     if setup := first_run(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
         return {"agent": setup[0], "kind": "trust", "text": setup[1], "cmd": ""}
+    if trust_text := gemini_trust(lines):
+        return {"agent": "gemini", "kind": "trust", "text": trust_text, "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
