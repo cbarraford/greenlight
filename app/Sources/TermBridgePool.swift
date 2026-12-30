@@ -90,11 +90,19 @@ final class TermBridgePool {
     }
 
     /// Warm hint to replenish immediately after `open()` consumes a standby shell on a host.
-    static func warmHintAfterOpen(cwd: String, from: String, existing: [String: String]?) -> [String: String] {
+    static func warmHintAfterOpen(cwd: String, from: String, nextSession: String = "", existing: [String: String]?) -> [String: String] {
+        var hint: [String: String]
         if !cwd.isEmpty || !from.isEmpty || existing == nil {
-            return ["op": "warm", "cwd": cwd, "from": from]
+            hint = ["op": "warm", "cwd": cwd, "from": from]
+        } else {
+            hint = existing ?? ["op": "warm", "cwd": cwd, "from": from]
         }
-        return existing ?? ["op": "warm", "cwd": cwd, "from": from]
+        if !nextSession.isEmpty {
+            hint["next_session"] = nextSession
+        } else {
+            hint.removeValue(forKey: "next_session")
+        }
+        return hint
     }
 
     /// A `pane_open` `why` token: why a pane can't open on its host's bridge right now.
@@ -278,10 +286,11 @@ final class TermBridgePool {
         bridges[Self.hostKey(targetHost)]?.panes.count ?? 0
     }
 
-    func warm(host targetHost: String, cwd: String, from: String) {
+    func warm(host targetHost: String, cwd: String, from: String, nextSession: String = "") {
         guard !stopping, !uitest, !unittest else { return }
         let key = Self.hostKey(targetHost)
-        let hint = ["op": "warm", "cwd": cwd, "from": from]
+        var hint = ["op": "warm", "cwd": cwd, "from": from]
+        if !nextSession.isEmpty { hint["next_session"] = nextSession }
         lastWarm[key] = hint
         if let b = bridges[key], b.ready {
             b.send(hint)
@@ -291,7 +300,7 @@ final class TermBridgePool {
     }
 
     func open(id: String, host targetHost: String, session: String, cwd: String, cols: Int, rows: Int, run: String,
-              from: String = "", hooks: PaneHooks) -> Bool {
+              from: String = "", nextSession: String = "", hooks: PaneHooks) -> Bool {
         let key = Self.hostKey(targetHost)
         guard let b = bridges[key], b.ready else {
             ensure(targetHost)
@@ -299,8 +308,12 @@ final class TermBridgePool {
         }
         b.panes[id] = hooks
         paneBridge[id] = b
-        b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from])
-        let replenish = Self.warmHintAfterOpen(cwd: cwd, from: from, existing: lastWarm[key])
+        var msg: [String: Any] = ["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from]
+        if !nextSession.isEmpty { msg["next_session"] = nextSession }
+        b.send(msg)
+        let existingNext = lastWarm[key]?["next_session"] ?? ""
+        let replenishNext = !nextSession.isEmpty ? nextSession : (existingNext == session ? "" : existingNext)
+        let replenish = Self.warmHintAfterOpen(cwd: cwd, from: from, nextSession: replenishNext, existing: lastWarm[key])
         lastWarm[key] = replenish
         b.send(replenish)
         return true

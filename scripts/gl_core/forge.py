@@ -7,8 +7,10 @@ injected via `gl` so `scripts/greenlight.py` monkeypatches intercept all calls.
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -16,6 +18,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -117,6 +120,23 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
+
+
+class _InFlight[T]:
+    """Single-flight coordination cell shared by concurrent callers for the same key."""
+
+    __slots__ = ("done", "value", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: T
+        self.error: BaseException | None = None
+
+
+_APPROVAL_RULES_INFLIGHT_LOCK = threading.Lock()
+_APPROVAL_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[int | None]] = {}
+_BRANCH_RULES_INFLIGHT_LOCK = threading.Lock()
+_BRANCH_RULES_INFLIGHT: dict[tuple[int, str, str], _InFlight[list[Any] | None]] = {}
 GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
@@ -166,6 +186,164 @@ def forge_repo(project: str, *, gl: Any) -> str:
 
 # Variables that send `gh` or `glab` to another server than its own
 _SERVER_VARS = {"gh": ("github.com", ("GH_HOST",)), "glab": ("gitlab.com", ("GITLAB_HOST", "GITLAB_URI", "GL_HOST"))}
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_TEXT_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-b", "--body", "-t", "--title", "-d", "--description", "-m", "--message",
+    "-n", "--notes", "--note", "--comment", "-c", "-f", "-F", "--field",
+    "--raw-field", "-H", "--header", "-q", "--jq", "--template", "--search",
+    "--input", "--assignee", "--label", "--milestone", "--reviewer",
+    "--head", "--base", "-s", "--source-branch", "--target-branch",
+})
+
+
+def _valid_port(port_s: str) -> bool:
+    return 1 <= len(port_s) <= 5 and port_s.isascii() and port_s.isdigit() and 1 <= int(port_s) <= 65535
+
+
+def clean_host(raw: Any) -> str:
+    """Normalize a forge hostname (`strip`, lowercase, drop scheme/slash); '' if empty or invalid."""
+    if not isinstance(raw, str):
+        return ""
+    h = re.sub(r"^https?://", "", raw.strip().lower()).rstrip("/")
+    if not h or "/" in h or "@" in h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        if end <= 1:
+            return ""
+        addr, rest = h[1:end], h[end + 1 :]
+        if "%" in addr:
+            return ""
+        try:
+            ipaddress.IPv6Address(addr)
+        except ValueError:
+            return ""
+        if not rest:
+            return h
+        return h if rest.startswith(":") and _valid_port(rest[1:]) else ""
+    name = h
+    if ":" in h:
+        name, _, port_s = h.partition(":")
+        if not name or not _valid_port(port_s):
+            return ""
+    return h if all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in name.split(".")) else ""
+
+
+def _flag_value(args: Sequence[str], *names: str) -> str:
+    i = 0
+    while i < len(args):
+        a = str(args[i])
+        if a == "--":
+            break
+        if a in names and i + 1 < len(args):
+            return str(args[i + 1])
+        for n in names:
+            if a.startswith(f"{n}="):
+                return a.split("=", 1)[1]
+        if a in _TEXT_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return ""
+
+
+def _configured_hosts(config: dict[str, Any] | None, kind: str) -> set[str]:
+    custom = config.get("forges") if isinstance(config, dict) else None
+    if not isinstance(custom, dict):
+        return set()
+    return {h for k, v in custom.items() if v == kind and (h := clean_host(k))}
+
+
+def _repo_host(repo: str, tool: str, config: dict[str, Any] | None) -> str | None:
+    s = repo.strip()
+    has_scheme = bool(re.match(r"^https?://", s, re.I))
+    rest = (re.sub(r"^https?://", "", s, flags=re.I) if has_scheme else s).rstrip("/")
+    if rest.count("/") < 2:
+        return None
+    first = clean_host(rest.split("/", 1)[0])
+    if not first:
+        return None
+    if tool == "gh" or has_scheme:
+        return first
+    if first in ("gitlab.com", "localhost") or ":" in first or first.startswith("["):
+        return first
+    return first if first in _configured_hosts(config, "gitlab") else None
+
+
+def cmd_host(
+    cmd: Sequence[str],
+    tool: str,
+    *,
+    config: dict[str, Any] | None = None,
+    use_env: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Target forge hostname for a `gh`/`glab` command, or None when using the CLI's default server."""
+    if tool not in _SERVER_VARS:
+        return None
+    args = cmd[1:]
+    sub = str(args[0]) if args else ""
+    if sub in ("api", "auth"):
+        if h := clean_host(_flag_value(args[1:], "--hostname")):
+            return h
+    elif repo := _flag_value(args, "-R", "--repo"):
+        if rh := _repo_host(repo, tool, config):
+            return rh
+    if use_env:
+        src = os.environ if env is None else env
+        for var in _SERVER_VARS[tool][1]:
+            if h := clean_host(src.get(var, "")):
+                return h
+    return None
+
+
+def whoami_cmds(config: dict[str, Any]) -> list[tuple[list[str], str]]:
+    """Ordered `(argv, json_key)` probes for `whoami()`: configured self-hosted forges first, then public defaults."""
+    cmds: list[tuple[list[str], str]] = []
+    seen: set[tuple[str, str]] = set()
+    custom = config.get("forges") if isinstance(config, dict) else None
+    if isinstance(custom, dict):
+        for raw_host, kind in custom.items():
+            if kind not in ("gitlab", "github"):
+                continue
+            h = clean_host(raw_host)
+            if not h or h in ("gitlab.com", "github.com") or (kind, h) in seen:
+                continue
+            seen.add((kind, h))
+            if kind == "gitlab":
+                cmds.append((["glab", "api", "--hostname", h, "user"], "username"))
+            else:
+                cmds.append((["gh", "api", "--hostname", h, "user"], "login"))
+    cmds.append((["glab", "api", "user"], "username"))
+    cmds.append((["gh", "api", "user"], "login"))
+    return cmds
+
+
+def auth_login_cmd(tool: str, host: Any = None) -> str:
+    """CLI sign-in command for `tool`, adding `--hostname` when needed."""
+    h = clean_host(host)
+    if tool == "glab":
+        return f"glab auth login --hostname {h or 'gitlab.com'}"
+    if tool == "gh":
+        return f"gh auth login --hostname {h}" if h and h != "github.com" else "gh auth login"
+    return ""
+
+
+def auth_fix(tool: str, host: Any = None, *, hosts: Sequence[Any] = ()) -> str:
+    """Human-facing sign-in fix for a forge CLI, naming the failing server(s) when self-hosted."""
+    if tool not in _SERVER_VARS:
+        return ""
+    uniq = sorted({h for raw in hosts if (h := clean_host(raw))})
+    if len(uniq) > 1:
+        return f"run {tool} auth login --hostname <host> ({', '.join(uniq)}), then ↻"
+    target = uniq[0] if len(uniq) == 1 else host
+    return f"run {auth_login_cmd(tool, target)}, then ↻"
+
+
+def sso_fix(host: Any = None) -> str:
+    """Human-facing SSO fix for GitHub, naming `host` when self-hosted."""
+    h = clean_host(host) or "github.com"
+    return f"open {h}/orgs/<your organization>/sso, run {auth_login_cmd('gh', h)}, then ↻"
 
 
 def _public_host(tool: str, project: str, *, gl: Any) -> str:
@@ -783,33 +961,86 @@ def save_approval_rules(f: Path, key: str, entry: dict[str, Any], *, state_dir_f
             os.replace(tmp, f)
 
 
+def _single_flight[T](
+    table: dict[Any, _InFlight[T]],
+    guard: threading.Lock,
+    key: Any,
+    fn: Callable[[], T],
+) -> T:
+    """Run `fn` once per concurrent `key`, sharing the outcome with waiters and cleaning up on any exit."""
+    with guard:
+        existing = table.get(key)
+        if existing is None:
+            flight: _InFlight[T] = _InFlight()
+            table[key] = flight
+        else:
+            flight = existing
+    if existing is not None:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+    try:
+        res = fn()
+        flight.value = res
+        return res
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        try:
+            with guard:
+                if table.get(key) is flight:
+                    table.pop(key, None)
+        finally:
+            flight.done.set()
+
+
+def _cached_approval_rules(f: Path, key: str) -> tuple[bool, int | None]:
+    hit = load_approval_rules(f).get(key) or {}
+    age = time.time() - (hit.get("at") or 0)
+    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
+        return True, hit["n"]
+    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
+        return True, None
+    return False, None
+
+
 def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
-    with contextlib.suppress(Exception):
-        pages = gl.gh(
-            "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
-            f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
-        )
-        if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
-            return [r for pg in pages for r in pg]
-    return None
+    def _fetch() -> list[Any] | None:
+        with contextlib.suppress(Exception):
+            pages = gl.gh(
+                "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
+                f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
+            )
+            if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
+                return [r for pg in pages for r in pg]
+        return None
+
+    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (id(gl), project, branch), _fetch)
+    return copy.deepcopy(res) if isinstance(res, list) else None
 
 
 def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
     """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
-    hit = load_approval_rules(f).get(key) or {}
-    age = time.time() - (hit.get("at") or 0)
-    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
-        return hit["n"]
-    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
-        return None
-    rules = gl.gh_branch_rules(project, branch)
-    n = None if not isinstance(rules, list) else max(
-        [(r.get("parameters") or {}).get("required_approving_review_count") or 0
-         for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
-    )
-    save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
-    return n
+    found, cached = _cached_approval_rules(f, key)
+    if found:
+        return cached
+
+    def _fetch() -> int | None:
+        hit_now, val = _cached_approval_rules(f, key)
+        if hit_now:
+            return val
+        rules = gl.gh_branch_rules(project, branch)
+        n = None if not isinstance(rules, list) else max(
+            [(r.get("parameters") or {}).get("required_approving_review_count") or 0
+             for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
+        )
+        save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
+        return n
+
+    return _single_flight(_APPROVAL_RULES_INFLIGHT, _APPROVAL_RULES_INFLIGHT_LOCK, (str(f), key), _fetch)
 
 
 def approvals_needed(mr: dict[str, Any]) -> bool:

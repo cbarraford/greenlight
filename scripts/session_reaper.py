@@ -786,7 +786,7 @@ def screen_safe_to_close(
     screen_lines = [ade_common.screen_line(x) for x in raw_lines]
     plain_lines = [ade_common.plain(x) for x in raw_lines]
     no_ghost_lines = [ade_common.plain(x, ghost=False) for x in raw_lines]
-    if ade_common.draft(no_ghost_lines) or (kind == "opencode" and _has_opencode_draft(no_ghost_lines)):
+    if ade_common.draft(no_ghost_lines, capture=raw_lines) or (kind == "opencode" and _has_opencode_draft(no_ghost_lines)):
         return False, "unsent draft"
     if _screen_has_background_task(plain_lines):
         return False, "background task or spinner on screen"
