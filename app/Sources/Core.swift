@@ -721,6 +721,7 @@ final class Core: ObservableObject {
             let whereNow = q.inQueue ? "in the Decision Queue" : "on its workspace card"
             msgs.append(Msg(.note, "\(why). The question is back \(whereNow).\nQuestion: \(q.text)\nYour answer: \(text)"))
             onAnswer(q, text, "failed", why)
+            if let r = q.interrupt?.reason, q.awayHeldAt == nil, q.bannerReason != r.banner { notify(for: q) }  // it came while the answer was on its way
         }
     }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
@@ -1449,6 +1450,7 @@ final class Core: ObservableObject {
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == text {
             questions[i].answer = nil
             if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
+            if questions[i].interrupt != nil && questions[i].interrupt != q.interrupt { notify(for: questions[i]) }  // it came while the answer was on its way
         }
         if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) {
             heldBanners.append(b)  // its own banner, not a rebuild
@@ -1530,6 +1532,7 @@ final class Core: ObservableObject {
             var reopened = core.questions[idx]
             reopened.answer = nil
             reopened.deferredToRound = true
+            reopened.interrupt = nil
             reopened.bannerReason = nil
             reopened.bannerShortReason = nil
             core.questions[idx] = reopened
@@ -2464,14 +2467,15 @@ final class Core: ObservableObject {
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
             let approve = m.approvals.contains(where: \.runnable)
-            let title = approve ? "Needs your approval: \(r.question.prefix(60))" : r.watch ? "\(name) asks" : ok ? "\(name) asks: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
+            let title = approve ? "Needs your approval: \(r.question.prefix(60))" : ok ? "\(name) asks: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
             let allowReply = !st.questionExpired && !suppressedRepeat
-            // A finished reply or an idle suggestion is news: Center has it. Only what can't go on without you interrupts.
-            if approve || (!r.checkIn && (((r.watch || m.asksPlainly) && allowReply) || chatQ != nil || !ok)) {
-                notify(title: title, body: String(said.prefix(240)), subtitle: r.watch ? nil : fmt(m.duration),
+            // A finished reply, an idle suggestion or a background check is silent: Center has it. An approval, or a turn you started that
+            // can't go on without you, still notifies: attention.py weighs greenlight's own questions, not a chat's.
+            if approve || (!r.checkIn && !r.watch && (chatQ != nil || !ok || (m.asksPlainly && allowReply))) {
+                notify(title: title, body: String(said.prefix(240)), subtitle: fmt(m.duration),
                        reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
-                       pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: r.watch && chatQ?.inQueue == true,
-                       workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
+                       pingKind: turnKind, ts: chatQ?.ts ?? Date(),
+                       workspaces: notifyWs, pingHost: r.runHost)
             }
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
@@ -2591,6 +2595,14 @@ final class Core: ObservableObject {
             onResolveRecord(rid, h, answered, why, dismissed, superseded, ts)
             return
         }
+        if let rid = j["interrupt"] as? String {  // its host says this open question can't wait: the one thing that notifies
+            guard let why = Interrupt(why: j["why"] as? String, stuck: (j["stuck"] as? NSNumber)?.intValue ?? 0) else { return }
+            guard let i = questions.lastIndex(where: { mine($0) && $0.record == rid && ($0.answer == nil || $0.sending != nil) }) else { return }
+            questions[i].interrupt = why  // one whose answer is on its way keeps it, in case that answer fails and it reopens
+            questions[i].deferredToRound = nil
+            if questions[i].answer == nil { notify(for: questions[i]) }
+            return
+        }
         if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner), or a revoked phone's answer was undone
             let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
             let recId = j["record"] as? String
@@ -2615,6 +2627,7 @@ final class Core: ObservableObject {
                 if let pk = j["ping_kind"] as? String { q.kind = Self.normalizePingKind(pk, key: newKey) }
                 q.deadline = Self.parseDeadline(j["deadline"])
                 q.deferredToRound = true  // quiet reopen posts no banner: waits in Decision Queue / next round (#650)
+                q.interrupt = nil  // its host starts over too, and says so again if work is still stuck
                 q.bannerReason = nil
                 q.bannerShortReason = nil
                 if q.ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
@@ -2647,14 +2660,15 @@ final class Core: ObservableObject {
         let deadline = Self.parseDeadline(j["deadline"])
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
-        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery }) {
             if let r = recId, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
             if questions[i].deadline != deadline { questions[i].deadline = deadline }
             if questions[i].kind != pk || (questions[i].budgetExempt == true) != exempt {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
-            logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? "replaced", reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
+            let told = questions[i].interrupt != nil  // its host interrupted you for it: the repeat's banner is already up, or held
+            logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, away: told, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? (told ? "replaced" : "silent"), reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
             return
         }
         let sameOpen: (Question) -> Bool = { q in
@@ -2662,9 +2676,11 @@ final class Core: ObservableObject {
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
         var supersededBanners = [String]()
+        var interrupted: Question?  // the one it replaces had interrupted you
         closeSending(where: sameOpen, as: "(superseded)")
         unmarkEarlierSends(where: sameOpen)
         for i in questions.indices where questions[i].answer == nil && sameOpen(questions[i]) {
+            if questions[i].interrupt != nil && questions[i].kind == pk && deadline == nil { interrupted = questions[i] }  // another kind of question: its host weighs it afresh
             questions[i].answer = "(superseded)"
             questions[i].awayHeldAt = nil
             heldBanners.removeAll { $0.questionID == questions[i].id }
@@ -2673,7 +2689,7 @@ final class Core: ObservableObject {
             fresh = false
         }
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
-        let staleSuperseded = supersededBanners.filter { $0 != nid }
+        let staleSuperseded = interrupted != nil && aid == nil ? supersededBanners.filter { $0 != nid } : supersededBanners  // nid: retaken below
         if !staleSuperseded.isEmpty { retractBanners(staleSuperseded) }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
@@ -2681,27 +2697,36 @@ final class Core: ObservableObject {
         q.deadline = deadline
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         let qWs = q.targetWorkspaces, qHost = askedOn(q)
+        let silent = { self.logNotify(pingKind: pk, shown: false, why: self.bannerSuppression(pk, delivery: delivery, away: false, workspaces: qWs, pingHost: qHost) ?? "silent",
+                                      reply: self.session == 0) }
         if let aid, let chose {  // answered for you (auto tier 1, or a deadline default at the round): in Answered
             let isDeadline = (auto?["via"] as? String) == "deadline"
             q.answer = isDeadline ? "Deadline: \(chose)" : "Auto: \(chose)"; q.auto = aid
             questions.append(q)
-            let body = isDeadline ? "Deadline default carried out: \(chose). Undo within 24 h under Answered.\n\(text)"
-                : "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)"
-            return notify(title: name, body: body, subtitle: isDeadline ? "Deadline default" : "Answered for you", reply: false, id: nid,
-                          delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, workspaces: qWs, pingHost: qHost)
+            return silent()  // news: it sits in Answered, with its Undo
         }
         if let s = j["suggest"] as? [String: Any], let ch = s["choice"] as? String, options.contains(ch) {
             q.suggest = Suggest(choice: ch, prob: (s["prob"] as? NSNumber)?.doubleValue ?? 0, count: (s["count"] as? NSNumber)?.intValue ?? 0,
                                 agree: (s["agree"] as? NSNumber)?.intValue ?? 0)
         }
         if exempt { q.budgetExempt = true }  // kept for a banner rebuilt after a restart (flushAwayHeld), which only has `kind` (pk)
+        if let interrupted {  // its host won't say it twice
+            q.interrupt = interrupted.interrupt; q.bannerReason = q.interrupt?.reason.banner; q.bannerShortReason = q.interrupt?.reason.short
+        } else if delivery == "banner" { q.bannerShortReason = pingKindPhrase(pk) }
         questions.append(q)
         if !popoverShown() && fresh && q.inQueue {
             if allowsBanner(workspaces: qWs, pingHost: qHost) { unread += 1 }
             if inOwnScope(workspaces: qWs, pingHost: qHost) { missed += 1 }
         }
-        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, budget: !exempt,
-               workspaces: qWs, pingHost: qHost)
+        // No reason to interrupt came with it: it waits in silence, marked in the menu bar and the queue. One that already had a reason
+        // quietly takes its old notification's place, or its place among those away hours hold.
+        if let interrupted { notify(for: q, passive: interrupted.awayHeldAt == nil) } else { silent() }
+    }
+
+    /// The notification of a question its host interrupted you for: `notify` words it from `q.interrupt`.
+    private func notify(for q: Question, passive: Bool = false) {
+        notify(title: name, body: q.text, subtitle: nil, id: bannerKey(for: q), questionID: q.id, pingKind: q.kind ?? "other", ts: q.ts,
+               passive: passive, workspaces: q.targetWorkspaces, pingHost: askedOn(q))
     }
 
     static func parseDeadline(_ raw: Any?) -> Deadline? {
@@ -3443,6 +3468,7 @@ final class Core: ObservableObject {
                 due.append(q)
             }
             qs[i].awayHeldAt = nil; changed = true
+            if let r = q.interrupt?.reason { qs[i].bannerReason = r.banner; qs[i].bannerShortReason = r.short }  // a round-up's questions say why too
         }
         if changed { questions = qs }  // one write, not one per question
         let byQuestion = Dictionary(heldBanners.compactMap { b in b.questionID.map { ($0, b) } }, uniquingKeysWith: { _, b in b })
@@ -3459,7 +3485,7 @@ final class Core: ObservableObject {
         let budgetSpent = bannerBudget >= 0 && bannerBudgetUsed(on: Date(), calendar: .autoupdatingCurrent) >= bannerBudget
         let isBudgeted: (Question) -> Bool = { q in
             let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
-            return q.inQueue && q.budgetExempt != true && !self.alwaysInterruptSet.contains(pk)
+            return q.interrupt == nil && q.inQueue && q.budgetExempt != true && !self.alwaysInterruptSet.contains(pk)
                 && (q.ping || pk == "check-in" || pk == "watch")
         }
         for q in due {
@@ -3535,7 +3561,7 @@ final class Core: ObservableObject {
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
                 budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date? = nil, calendar: Calendar? = nil,
-                openQueue: Bool = false, openChat: Bool = false, bypassAway: Bool = false, workspaces: [String]? = nil, pingHost: String? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                openQueue: Bool = false, openChat: Bool = false, bypassAway: Bool = false, passive: Bool = false, workspaces: [String]? = nil, pingHost: String? = nil) {  // passive: Notification Center only, no pop-up or sound; pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let budgetNow = now ?? Date()
         let budgetCal = calendar ?? .autoupdatingCurrent
@@ -3548,9 +3574,10 @@ final class Core: ObservableObject {
         let asked = suppressWhy.flatMap { $0.isEmpty ? nil : $0 }
         let ws = workspaces?.filter { !$0.isEmpty }
         let qIdx = questionID.flatMap { qid in questions.firstIndex(where: { $0.id == qid }) }
-        let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
+        let interrupt = qIdx.flatMap { questions[$0].interrupt }  // its host weighed it already: no budget, and this is what it says
+        let isAlways = interrupt != nil || alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
-        if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
+        if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway && !passive, workspaces: ws, pingHost: pingHost) {  // passive: nothing to hold, and held it would sound in the morning
             let reholding = asked == nil && why == "away"
             if let id {
                 let isHeld = heldBanners.contains(where: { $0.id == id })
@@ -3570,10 +3597,10 @@ final class Core: ObservableObject {
                 // defer when away hours or an exhausted budget would also hold it; otherwise keep its break reason
                 // so turning Quiet off or switching into that project still surfaces urgent items (#650).
                 let inAway = !bypassAway && awayHoursConfig.shouldHold(pingKind: pk, at: scheduleNow, calendar: scheduleCal)
-                if inAway || overBudget {
+                if (inAway || overBudget) && interrupt == nil {
                     updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
                 } else {
-                    let whyBreak = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: nil,
+                    let whyBreak = interrupt?.reason ?? bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: nil,
                                                      budgetTotal: bannerBudget, isPane: pane != nil,
                                                      nextRound: nextRoundSlot(after: scheduleNow, calendar: scheduleCal),
                                                      hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty)
@@ -3599,7 +3626,7 @@ final class Core: ObservableObject {
             setBannerBudgetUsed(used + 1, day: day)
         }
         let nextR = nextRoundSlot(after: scheduleNow, calendar: scheduleCal)
-        let breakWhy = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: spentBudgetCount,
+        let breakWhy = interrupt?.reason ?? bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: spentBudgetCount,
                                          budgetTotal: bannerBudget, isPane: pane != nil, nextRound: nextR,
                                          hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty)
         updateQuestionBanner(at: qIdx, deferred: nil, breakWhy: breakWhy)
@@ -3616,6 +3643,7 @@ final class Core: ObservableObject {
         if let roundMeta { info["round"] = roundMeta }
         if openQueue { info["openQueue"] = true }
         if openChat { info["openChat"] = true }
+        if passive { info["passive"] = true }
         if let ws, !ws.isEmpty { info["ws"] = ws }
         if let pingHost, !pingHost.isEmpty { info["pingHost"] = pingHost }
         if session > 0 { info["session"] = session }
@@ -3626,7 +3654,7 @@ final class Core: ObservableObject {
         c.title = title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }
         c.body = body
-        c.sound = .default
+        if passive { c.interruptionLevel = .passive } else { c.sound = .default }
         if canReply { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
         c.userInfo = info
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil))

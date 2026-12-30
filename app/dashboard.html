@@ -3419,7 +3419,7 @@ function deskStatusModel(workingCount){
   const detail = deskBudgetDetail(d);
   if (banners.length > 0) {
     const top = banners[0], shortR = top.bannerShortReason || "";
-    const head = banners.length === 1 ? "Needs you" : `${banners.length} banners waiting`;
+    const head = banners.length === 1 ? "Needs you" : `${banners.length} need you`;
     const main = shortR ? `${head} · ${shortR}` : head;
     const sub = !shortR && working > 0 ? ` · ${working} working` : "";
     return {state: "banner", main, sub, line: main + sub, detail: top.bannerReason || detail, topKey: top.key};
