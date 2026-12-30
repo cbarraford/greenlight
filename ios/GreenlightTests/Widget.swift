@@ -109,6 +109,7 @@ private extension Glance.Box {
 
     @Test func appLinksParseSafelyAndNeverAnswer() throws {
         #expect(AppLink(AppLink.loft.url) == .loft)
+        #expect(AppLink(try #require(URL(string: "greenlight://pair?url=https://a.example.ts.net&code=abc"))) == nil)  // one of those only ever pairs
         let qLink = AppLink.question(device: "dev-1", id: "abc-2")
         #expect(AppLink(qLink.url) == qLink)
         // Extra parameters are ignored; unknown hosts, schemes, or blank identifiers are refused.
@@ -757,13 +758,16 @@ private extension Glance.Box {
 
         let known = Glance.look([(a, [q1])], was: [:], at: t0).known
 
-        // 1. Nothing saved yet is an empty cache; what is saved comes back.
+        // 1. Nothing saved yet is an empty cache; what is saved comes back, and the next save takes its place.
         let prefix = "widget-read-test-\(UUID().uuidString)-"
         defer { Glance.Box.clearKeychain(prefix: prefix) }
         let box = Glance.Box.keychain(prefix: prefix)
         #expect(box.loadKnown() == [:])
         box.saveKnown(known)
         #expect(box.loadKnown() == known)
+        let newer = Glance.look([(a, [q2])], was: [:], at: t0 + 60).known
+        box.saveKnown(newer)  // over the first
+        #expect(box.loadKnown() == newer)
 
         // 2. Transient Keychain .failed read skips partial saves in both timeline & answer, but saves when all hosts answer.
         let writeLock = NSLock()
