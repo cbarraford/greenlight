@@ -613,10 +613,11 @@ def suggest_key(r: dict[str, Any], att: dict[str, Any] | None = None, adv: Any =
     """Hash of the state inputs that determine a workspace's next-step suggestion."""
     import lifestage  # noqa: PLC0415
 
-    nx, mr, life, att = r.get("next") or {}, r.get("mr") or {}, r.get("life") or {}, att or {}
-    v, life = mr.get("verify") or {}, {**life, **(life.get("_was") or {})}
+    nx, mr = (r["next"] if isinstance(r.get("next"), dict) else {}), (r["mr"] if isinstance(r.get("mr"), dict) else {})
+    raw_life, att = (r["life"] if isinstance(r.get("life"), dict) else {}), (att if isinstance(att, dict) else {})
+    v, life = (mr["verify"] if isinstance(mr.get("verify"), dict) else {}), ({**raw_life, **was} if isinstance(was := raw_life.get("_was"), dict) else raw_life)
     failed = mr.get("pipeline") == "failed"
-    jobs = sorted(str(j.get("name")) for j in mr.get("failed_jobs") or [] if isinstance(j, dict)) if failed else None
+    jobs = sorted(str(j.get("name")) for j in fj if isinstance(j, dict)) if failed and isinstance(fj := mr.get("failed_jobs"), list) else ([] if failed else None)
     return hashlib.sha1(
         json.dumps(
             [
@@ -743,14 +744,15 @@ def validate(layout: dict[str, Any]) -> dict[str, Any]:
 
 
 def sig_parts(p: dict[str, Any]) -> list[Any]:
-    v = (p.get("mr") or {}).get("verify") or {}
-    att = p.get("attempts") or {}
+    mr = p["mr"] if isinstance(p.get("mr"), dict) else {}
+    v = mr["verify"] if isinstance(mr.get("verify"), dict) else {}
+    att = p["attempts"] if isinstance(p.get("attempts"), dict) else {}
     return [
         p["state"],
         p["step"],
         p["owner"],
         p["agent"]["state"],
-        (p["mr"] or {}).get("state"),
+        mr.get("state"),
         v.get("verdict"),
         v.get("stale"),
         v.get("round"),
