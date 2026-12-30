@@ -2558,6 +2558,50 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert "@cleanup" not in cleanup.greenlight.pinged()
     assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
 
+    # Pass 6: alternating partial recovery when left is empty (both path-backed and name-only)
+    for use_paths in (False, True):
+        a_row = {"name": "alt-a", **({"path": str(wt1), "tip": "abc123"} if use_paths else {})}
+        b_row = {"name": "alt-b", **({"path": str(wt2), "tip": "def456"} if use_paths else {})}
+        with mock.patch.object(cleanup, "git", return_value=""):
+            cleanup.ask_chief([
+                {**a_row, "verdict": "skip", "reason": skip_reason},
+                {**b_row, "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+            ])
+        assert "@cleanup" in cleanup.greenlight.pinged()
+        resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
+        # Pass 6b: alt-a clears while alt-b fails lookup (left is empty) -> alt-a retired, @cleanup stays open for alt-b
+        cleanup.ask_chief([
+            {**a_row, "verdict": "keep", "reason": "MR !99 is open"},
+            {**b_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        ])
+        assert "@cleanup" in cleanup.greenlight.pinged()
+        assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before
+        # Pass 6c: alt-b clears while alt-a hits an unrelated lookup error -> @cleanup MUST resolve
+        cleanup.ask_chief([
+            {**a_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
+            {**b_row, "verdict": "candidate", "reason": "MR !2 merged"},
+        ])
+        assert "@cleanup" not in cleanup.greenlight.pinged()
+        assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
+
+    # Pass 7: 3-workspace partial lookup failure keeps preserved skip visible in question text across supersede & recovery
+    cleanup.ask_chief([
+        {"name": "tri-1", "verdict": "skip", "reason": skip_reason},
+        {"name": "tri-2", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_reason},
+    ])
+    # tri-1 clears, tri-3 stays actionable, tri-2 fails lookup -> superseded question lists BOTH tri-3 and tri-2 (no error text)
+    cleanup.ask_chief([
+        {"name": "tri-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_reason},
+    ])
+    latest_tri = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert set(latest_tri["ws"]) == {"tri-2", "tri-3"}
+    assert "tri-2" in latest_tri["text"] and "tri-3" in latest_tri["text"]
+    assert "tri-1" not in latest_tri["text"]
+    assert "MR lookup failed:" not in latest_tri["text"]
+
 
 def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home, monkeypatch):
     """Post-merge lifecycle steps apply only to your own MRs, never to someone else's merged MR or
@@ -2576,6 +2620,7 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
         _gh_pr(127, "MERGED", "my-older-deploy", head_oid="h127") | {"author": {"login": "gh-me"}},
         _gh_pr(128, "MERGED", "teammate/newer", head_oid="h128") | {"author": {"login": "teammate"}},
         _gh_pr(129, "MERGED", "my-newer-deploy", head_oid="h129") | {"author": {"login": "gh-me"}},
+        _gh_pr(131, "CLOSED", "my-closed-newer", head_oid="h131") | {"author": {"login": "gh-me"}},
     ]
     gh_world = _gh_world(gh_prs)
     gh_world.tree("/w/review-123", tip="h123")
@@ -2608,7 +2653,7 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
         {"path": "/w/review-own-126", "branch": "", "comment": "Review #123: old review", "linkedPR": 126},
         gh_rp,
     ) == ("keep", "MR #126 merged, still to do: deploy")
-    # Reverse numbering order: linkedPR=127 (own older PR, HEAD=h127) + stale "Review #129" (own) or "Review #128" (teammate)
+    # Reverse numbering order: linkedPR=127 (own older PR, HEAD=h127) + stale "Review #129"/"#128"/"#131" (merged or closed)
     for linked_val in (127, {"number": 127}):
         assert _evaluate(
             gh_world,
@@ -2618,6 +2663,11 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
         assert _evaluate(
             gh_world,
             {"path": "/w/linked-127", "branch": "", "comment": "Review #128: stale teammate", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #131: stale closed", "linkedPR": linked_val},
             gh_rp,
         ) == ("keep", "MR #127 merged, still to do: deploy")
     # Wrong forge prefix ("!" on GitHub) MUST NOT bypass post-merge
@@ -2638,9 +2688,78 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
         gh_rp,
     ) == ("keep", "MR #126 merged, still to do: deploy")
 
-    # Fail closed on GitHub when `gh api user` fails for a non-detached PR, while detached matching Review still clears
+    # GitLab: per-host `glab api user` identity (even when ME/greenlight._me() differs, e.g. GitHub fallback)
+    monkeypatch.setattr(cleanup, "ME", "gh-only-user")
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "gh-only-user")
+    gl_world = World(
+        [
+            _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
+            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
+            _mr(129, "merged", "teammate/newer", sha="h129", author="teammate"),
+            _mr(131, "closed", "my-closed-newer", sha="h131", author="gl-self"),
+        ],
+        me="gl-self",
+    )
+    gl_world.tree("/w/review-gl-124", tip="h124")
+    gl_world.tree("/w/mr-124", tip="h124")
+    gl_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+    gl_world.tree("/w/review-gl-125", tip="h125")
+    gl_world.tree("/w/linked-gl-125", tip="h125")
+    gl_rp = _repo("acme/gizmos")
+    gl_rp.host = "gitlab.internal"
+    gl_rp._forge = "gitlab"
+
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": "", "comment": "Review !124: teammate fix"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-125", "branch": "", "comment": "Review !125: self review"},
+        gl_rp,
+    ) == ("candidate", "MR !125 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": None, "linkedGitLabMR": 124},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    # Your own merged non-detached MR on self-hosted GitLab IS kept even though ME differs from gl-self
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"},
+        gl_rp,
+    ) == ("keep", "MR !125 merged, still to do: deploy")
+    assert ["glab", "api", "--hostname", "gitlab.internal", "user"] in gl_world.calls
+    # GitLab reverse numbering order: linkedGitLabMR=125 (own) + stale "Review !129" (merged) or "!131" (closed)
+    for stale_comment in ("Review !129: stale", "Review !131: stale closed"):
+        assert _evaluate(
+            gl_world,
+            {"path": "/w/linked-gl-125", "branch": "", "comment": stale_comment, "linkedGitLabMR": 125},
+            gl_rp,
+        ) == ("keep", "MR !125 merged, still to do: deploy")
+
+
+def test_forge_identity_caching_and_malformed_responses(gl_home):
+    """Identity lookup failures fail closed, are cached per Repo/scan to avoid serial timeouts,
+    retry on the next scan, and reject empty/malformed successful API payloads."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    cleanup.clear_caches()
+
+    # GitHub: fail closed when `gh api user` fails (bounded to 1 call per Repo), while detached matching Review still clears
+    gh_prs = [_gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}}]
     gh_err_world = _gh_world(gh_prs)
     gh_err_world.tree("/w/mr-123", tip="h123")
+    gh_err_world.tree("/w/mr-123-b", tip="h123")
     gh_err_world.tree("/w/review-123", tip="h123")
     orig_run = gh_err_world.run
     gh_user_calls = 0
@@ -2654,13 +2773,11 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
 
     gh_err_world.run = fail_user
     gh_err_rp = _gh_repo("acme/gizmos")
-    gh_err_world.tree("/w/mr-123-b", tip="h123")
     assert _evaluate(
         gh_err_world,
         {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
         gh_err_rp,
     ) == ("keep", "MR #123 merged, still to do: deploy")
-    # Second workspace on same Repo caches the failed lookup instead of retrying `gh api user` serially
     assert _evaluate(
         gh_err_world,
         {"path": "/w/mr-123-b", "branch": "refs/heads/mr-123"},
@@ -2701,53 +2818,7 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
             _gh_repo("acme/gizmos"),
         ) == ("skip", "MR lookup failed: missing GitHub login")
 
-    # GitLab: per-host `glab api user` identity (even when ME/greenlight._me() differs, e.g. GitHub fallback)
-    monkeypatch.setattr(cleanup, "ME", "gh-only-user")
-    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "gh-only-user")
-    gl_world = World(
-        [
-            _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
-            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
-        ],
-        me="gl-self",
-    )
-    gl_world.tree("/w/review-gl-124", tip="h124")
-    gl_world.tree("/w/mr-124", tip="h124")
-    gl_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
-    gl_world.tree("/w/review-gl-125", tip="h125")
-    gl_rp = _repo("acme/gizmos")
-    gl_rp.host = "gitlab.internal"
-    gl_rp._forge = "gitlab"
-
-    assert _evaluate(
-        gl_world,
-        {"path": "/w/review-gl-124", "branch": "", "comment": "Review !124: teammate fix"},
-        gl_rp,
-    ) == ("candidate", "MR !124 merged")
-    assert _evaluate(
-        gl_world,
-        {"path": "/w/review-gl-125", "branch": "", "comment": "Review !125: self review"},
-        gl_rp,
-    ) == ("candidate", "MR !125 merged")
-    assert _evaluate(
-        gl_world,
-        {"path": "/w/review-gl-124", "branch": None, "linkedGitLabMR": 124},
-        gl_rp,
-    ) == ("candidate", "MR !124 merged")
-    assert _evaluate(
-        gl_world,
-        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
-        gl_rp,
-    ) == ("candidate", "MR !124 merged")
-    # Your own merged non-detached MR on self-hosted GitLab IS kept even though ME differs from gl-self
-    assert _evaluate(
-        gl_world,
-        {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"},
-        gl_rp,
-    ) == ("keep", "MR !125 merged, still to do: deploy")
-    assert ["glab", "api", "--hostname", "gitlab.internal", "user"] in gl_world.calls
-
-    # Fail closed on GitLab when `glab api user` fails (bounded to one attempt per Repo/scan, retried on next Repo)
+    # GitLab: fail closed when `glab api user` fails (bounded to 1 call per Repo, retried on fresh Repo)
     gl_err_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me="gl-self")
     gl_err_world.tree("/w/mr-124", tip="h124")
     gl_err_world.tree("/w/mr-124-b", tip="h124")
@@ -2770,7 +2841,6 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
             "MR !124 merged, still to do: deploy",
         )
     assert gl_user_calls == 1
-    # Next scan creates a fresh Repo and succeeds once GitLab recovers
     gl_err_world.run = orig_gl_run
     assert _evaluate(gl_err_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
         "candidate",
@@ -2785,18 +2855,3 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
             "keep",
             "MR !124 merged, still to do: deploy",
         )
-
-    # GitLab reverse numbering order: linkedGitLabMR=125 (own) + stale "Review !129" MUST NOT bypass !125's post-merge
-    gl_conflict_world = World(
-        [
-            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
-            _mr(129, "merged", "teammate/newer", sha="h129", author="teammate"),
-        ],
-        me="gl-self",
-    )
-    gl_conflict_world.tree("/w/linked-gl-125", tip="h125")
-    assert _evaluate(
-        gl_conflict_world,
-        {"path": "/w/linked-gl-125", "branch": "", "comment": "Review !129: stale", "linkedGitLabMR": 125},
-        _repo("acme/gizmos"),
-    ) == ("keep", "MR !125 merged, still to do: deploy")

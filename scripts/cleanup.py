@@ -1207,10 +1207,17 @@ def post_merge_left(path, project, forge=None, mr=None):
     return nxt["step"] if nxt.get("step") in post else ", ".join(post)
 
 
+def _linked_mr_number(wt, repo):
+    if not isinstance(wt, dict):
+        return None
+    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
+    num = link.get("number") if isinstance(link, dict) else link
+    return num if isinstance(num, int) and not isinstance(num, bool) and num > 0 else None
+
+
 def mr_numbers(wt, branch, repo):
     """MR/PR numbers the workspace itself names: Orca's link, then its comment or an mr-N branch."""
-    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
-    ns = [link.get("number") if isinstance(link, dict) else link,  # newer Orca links a PR as {"number": 39, ...}
+    ns = [_linked_mr_number(wt, repo),
           *(int(m[1]) for m in [MR_REF.match(wt.get("comment") or ""), MR_BRANCH.match(branch)] if m)]
     return list(dict.fromkeys(n for n in ns if n))
 
@@ -1267,14 +1274,6 @@ def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_sq
     return _pushed_head_safe(repo, tip, finished, contains)
 
 
-def _linked_mr_number(wt, repo):
-    if not isinstance(wt, dict):
-        return None
-    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
-    num = link.get("number") if isinstance(link, dict) else link
-    return num if isinstance(num, int) and not isinstance(num, bool) and num > 0 else None
-
-
 def _is_detached_review(wt, branch, repo, mr, *, linked=None):
     """True for a detached-HEAD review checkout whose comment names `mr` without a conflicting explicit link."""
     if branch or not isinstance(mr, dict):
@@ -1293,11 +1292,9 @@ def _is_detached_review(wt, branch, repo, mr, *, linked=None):
 def _post_merge_block(mrs, repo, path, branch, wt):
     """Return `(mr, left)` when a merged MR still has unfinished post-merge steps for this workspace."""
     newest = mrs[0]
-    if newest["state"] != "merged":
-        return None
     linked = _linked_mr_number(wt, repo)
     targets = [m for m in mrs if linked is not None and m["iid"] == linked and m["state"] == "merged"]
-    if newest not in targets:
+    if newest["state"] == "merged" and newest not in targets:
         targets.append(newest)
     for mr in targets:
         if _is_detached_review(wt, branch, repo, mr, linked=linked):
@@ -1657,8 +1654,7 @@ def _skip_entry(r):
     return entry
 
 
-def _write_skipped_file(data):
-    path = _skipped_path()
+def _write_state_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1670,6 +1666,31 @@ def _write_skipped_file(data):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def _write_skipped_file(data):
+    _write_state_json(_skipped_path(), data)
+
+
+def _chief_state_path():
+    return greenlight.STATE / "cleanup_chief.json"
+
+
+def _read_chief_state(chief_open):
+    """Read unresolved @cleanup workspace lines. Returns `(lines, unreadable)`."""
+    if not chief_open:
+        return {}, False
+    try:
+        raw = json.loads(_chief_state_path().read_text())
+    except FileNotFoundError:
+        return {w: f"- {w}: previously skipped (could not re-check)" for w in _open_chief_workspaces()}, False
+    except OSError:
+        return {}, True
+    except ValueError:
+        return {}, False
+    if not isinstance(raw, dict):
+        return {}, False
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and k and isinstance(v, str) and v}, False
 
 
 def _lookup_failed(r):
@@ -1755,23 +1776,21 @@ def _open_chief_workspaces():
     return set()
 
 
-def _has_unresolved_lookup_failure(rows, has_preserved, *, prev_unreadable=False):
-    """True when a previously skipped workspace couldn't be re-checked on this pass due to a lookup error."""
-    if has_preserved:
-        return True
-    failed = [r for r in rows if _lookup_failed(r)]
-    if not failed:
-        return False
-    if prev_unreadable:
-        return True
-    failed_names = {r["name"] for r in failed if r.get("name")}
-    return bool(failed_names & _open_chief_workspaces())
+def _merge_chief_lines(rows, left, prev_chief):
+    """Build `{ws_name: bullet_line}` for active skips plus previously-open skips hitting lookup errors."""
+    lines = {r["name"]: f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left if r.get("name")}
+    for r in rows:
+        name = r.get("name")
+        if _lookup_failed(r) and isinstance(name, str) and name in prev_chief and name not in lines:
+            lines[name] = prev_chief[name]
+    return lines
 
 
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
     left = _actionable_skips(rows)
+    chief_open = CHIEF_KEY in greenlight.pinged()
     prev_unreadable = False
     try:
         prev = _read_skipped_file()
@@ -1783,17 +1802,22 @@ def ask_chief(rows):
         data, has_preserved = _merge_skipped(rows, prev)
         with contextlib.suppress(OSError):
             _write_skipped_file(data)
+    prev_chief, chief_unreadable = _read_chief_state(chief_open)
+    next_chief = _merge_chief_lines(rows, left, prev_chief)
+    if not chief_unreadable:
+        with contextlib.suppress(OSError):
+            _write_state_json(_chief_state_path(), next_chief)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
-            open_ws = _open_chief_workspaces() if CHIEF_KEY in greenlight.pinged() else set()
-            carried = [r["name"] for r in rows if _lookup_failed(r) and r.get("name") in open_ws]
-            ping_ws = list(dict.fromkeys([r["name"] for r in left] + carried))
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
-                            + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
+                            + "\n".join(next_chief.values())
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
-                            key=CHIEF_KEY, ws=ping_ws, kind="cleanup")
-        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, has_preserved, prev_unreadable=prev_unreadable):
-            greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
+                            key=CHIEF_KEY, ws=list(next_chief), kind="cleanup")
+        elif chief_open:
+            has_failed = any(_lookup_failed(r) for r in rows)
+            blocked = has_preserved or bool(next_chief) or ((prev_unreadable or chief_unreadable) and has_failed)
+            if not blocked:
+                greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 
 def reap_candidates_count():
