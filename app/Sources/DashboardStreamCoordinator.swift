@@ -112,14 +112,14 @@ final class DashboardStreamCoordinator {
         return windowVisible && !occluded && screenOn
     }
 
-    func isWebVisible(_ w: WKWebView) -> Bool {
+    func isWebVisible(_ w: WKWebView, testMode: Bool = uitest) -> Bool {
         guard let win = w.window else { return false }
         return Self.webVisible(
             hasWindow: true,
             windowVisible: win.isVisible && !win.isMiniaturized && !w.isHiddenOrHasHiddenAncestor,
             occluded: !win.occlusionState.contains(.visible),
             screenOn: isScreenOn,
-            testMode: uitest
+            testMode: testMode
         )
     }
 

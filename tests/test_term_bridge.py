@@ -1240,6 +1240,39 @@ def test_large_paste_paused_reader_and_overflow(monkeypatch):
     assert written == paste + b"x" + paste
 
 
+def test_pause_stops_one_pane_and_loses_nothing():
+    r_in, w_in = os.pipe()
+    r_out, w_out = os.pipe()
+    a_r, a_w = os.pipe()
+    b_r, b_w = os.pipe()
+    try:
+        bridge = term_bridge.TermBridge(socket=f"gl-pause-{os.getpid()}", in_fd=r_in, out_fd=w_out)
+        for name, fd in (("0:1", a_r), ("0:2", b_r)):
+            os.set_blocking(fd, False)
+            bridge.panes[name] = term_bridge.PaneProc(name, "mc-1", fd, SimpleNamespace(pid=999999))  # type: ignore[arg-type]
+            bridge._update_pane_events(bridge.panes[name])
+
+        def readable() -> set[str]:
+            return {k.data.pane_id for k, _ in bridge.sel.select(timeout=0) if isinstance(k.data, term_bridge.PaneProc)}
+
+        os.write(a_w, b"one")
+        os.write(b_w, b"two")
+        bridge._handle_message({"op": "pause", "id": "0:1", "on": True})
+        assert readable() == {"0:2"}
+        # The shared output buffer filling and draining must not start a paused pane again
+        bridge._set_read_pause(True)
+        bridge._set_read_pause(False)
+        assert readable() == {"0:2"}
+        bridge._handle_message({"op": "pause", "id": "0:1", "on": False})
+        assert readable() == {"0:1", "0:2"}
+        bridge._handle_message({"op": "pause", "id": "gone", "on": True})
+        bridge._read_pane(bridge.panes["0:1"])
+        assert json.loads(os.read(r_out, 65536))["d"] == base64.b64encode(b"one").decode()
+    finally:
+        for fd in (r_in, w_in, r_out, w_out, a_r, a_w, b_r, b_w):
+            os.close(fd)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 def test_term_bridge_configures_tmux_opts_once_per_server_pid(tmp_path):
     """#201: StandbyPool.ensure_opts_prefix leaves cold sockets untouched (returns inline prefix),
