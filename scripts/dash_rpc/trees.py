@@ -682,6 +682,7 @@ def _apply_sidebar_scan(
     source: DashDataSource | None = None,
     pending_pushed: list[tuple[dict[str, Any], str]] | None = None,
 ) -> None:
+    import guardrails  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     from dash_rpc.page_design import suggestion_fields  # noqa: PLC0415
     from dashboard_rows import _normalize_row, advice, held_row, live_asking, live_stage, live_state, progress, scanned_reply, state_of  # noqa: PLC0415
@@ -692,6 +693,7 @@ def _apply_sidebar_scan(
     r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": item["agent"]}, w)}
     item["agent"] = r["agent"]["state"]
     live_asking(r["agent"], ag)
+    guardrails.mark_stalled(r, frame.stalls, ag)
     rk = held_row(r, reply, ag)
     card = frame.card(r, r.get("name") or item["name"])
     att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
