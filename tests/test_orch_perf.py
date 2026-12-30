@@ -355,17 +355,17 @@ def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, t
     monkeypatch.delenv("GIT_CONFIG")
     broken = repo.parent / "broken.gitconfig"
     broken.write_text("[\n")
-    list_repo = ab._display_listing
+    list_repo = ab._worktree_listing
     hook_calls = 0
 
-    def break_config_after_discovery(path):
+    def break_config_after_discovery(path, *a, **kw):
         nonlocal hook_calls
         hook_calls += 1
-        result = list_repo(path)
+        result = list_repo(path, *a, **kw)
         _git(repo, "config", "includeIf.onbranch:main.path", str(broken))
         return result
 
-    monkeypatch.setattr(ab, "_display_listing", break_config_after_discovery)
+    monkeypatch.setattr(ab, "_worktree_listing", break_config_after_discovery)
     assert greenlight._scan_inputs(str(target))[1] == full
     assert hook_calls == 1
     assert ab.git(str(repo), "config", "--includes", "--name-only", "--list") == ""
@@ -485,32 +485,39 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     ab._write_json_0600(ab._revive_file(), revive_seed)
 
     git_info_calls: list[str] = []
-    sub_calls: list[str] = []
+    batch_sub_calls: list[list[tuple[str, str | None]]] = []
+    linked_checkout_calls: list[tuple[str, str]] = []
     live_pane_sessions: list[list[str]] = []
     panes_calls = 0
 
     real_git_info = ab.git_info
+    real_linked_checkout = ab._linked_checkout
 
     def track_git_info(p):
         git_info_calls.append(p)
         return real_git_info(p)
+
+    def track_linked_checkout(p, r):
+        linked_checkout_calls.append((p, r))
+        return real_linked_checkout(p, r)
 
     def track_panes():
         nonlocal panes_calls
         panes_calls += 1
         return [dict(p) for p in pane_list]
 
-    def track_sub(sess, name=None, *, strict=False):
-        sub_calls.append(sess)
-        return "work"
+    def track_batch_subs(pairs):
+        batch_sub_calls.append(list(pairs))
+        return {pair: "work" for pair in pairs}
 
     def track_live(ps, pm, recs):
         live_pane_sessions.append([p["session"] for p in ps])
         return fake_live(ps, pm, recs)
 
     monkeypatch.setattr(ab, "git_info", track_git_info)
+    monkeypatch.setattr(ab, "_linked_checkout", track_linked_checkout)
     monkeypatch.setattr(ab, "panes", track_panes)
-    monkeypatch.setattr(ab, "session_subscription", track_sub)
+    monkeypatch.setattr(ab, "_batch_session_subscriptions", track_batch_subs)
     monkeypatch.setattr(ab, "_live", track_live)
 
     got_wts, got_terms = ab.scan_worktrees(str(target))
@@ -523,10 +530,11 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     assert target_row["agents"][0]["sessionId"] == "sid-mc-10000001"
     assert target_row["agents"][0]["sessionCwd"] == str(target)
 
-    # 2. Strictly O(1) work independent of 15+ fleet worktrees
+    # 2. Strictly O(1) work independent of 15+ fleet worktrees (no sibling git_info, pointer checks, or subscription lookups)
     assert len(git_info_calls) <= 2, f"expected <= 2 git_info calls, got {len(git_info_calls)}: {git_info_calls}"
+    assert linked_checkout_calls == [], f"expected 0 _linked_checkout calls on scoped scan, got {linked_checkout_calls}"
     assert panes_calls == 1, f"expected 1 panes() call, got {panes_calls}"
-    assert set(sub_calls) == {"mc-10000001"}, f"expected only target subscription query, got {sub_calls}"
+    assert batch_sub_calls == [[("mc-10000001", "claude")]], f"expected only target subscription batch, got {batch_sub_calls}"
     assert len(live_pane_sessions) == 1
     assert set(live_pane_sessions[0]) <= {"mc-10000000", "mc-10000001"}, live_pane_sessions
 

@@ -888,13 +888,15 @@ def _shared_remote_config(repo):
                 and git(repo, "config", "--local", "--no-includes", "--bool", "extensions.worktreeConfig") != "false")
 
 
-def _display_listing(repo):
+def _worktree_listing(repo, *, only_main=False):
     """Git already gives branch and checkout identity in one call per repository.
 
     Only standard local checkouts use this shortcut. Anything ambiguous (bare repos,
     prunable/moved checkouts, crossed pointers, or GIT_DIR overrides) falls back to
     git_info below. Remote/projectId resolution is deferred to _attach_project_ids so
     display listings, terminals(), and scoped scans never touch unrelated repos' remotes.
+    When `only_main` is True, only the main checkout's info is populated so scoped scans
+    keep O(1) filesystem I/O without validating every sibling's Git pointers.
     """
     raw = git(repo, "worktree", "list", "--porcelain", "-z")
     if not raw.endswith("\0"):  # older Git or a failed read
@@ -910,7 +912,8 @@ def _display_listing(repo):
         return visible, {}
     infos = {}
     rname = _repo_config.repo_name(main)
-    for path, fields in zip(paths, entries, strict=True):
+    candidates = ((paths[0], entries[0]),) if only_main else zip(paths, entries, strict=True)
+    for path, fields in candidates:
         if agent_worktree(path) or any(f.startswith(("prunable", "bare")) for f in fields):
             continue
         branch = next((f[7:] for f in fields if f.startswith("branch refs/heads/")), "")
@@ -920,6 +923,10 @@ def _display_listing(repo):
             continue
         infos[path] = {"path": path, "branch": branch, "repoId": main, "repo": rname, "isMainWorktree": path == main}
     return visible, infos
+
+
+def _display_listing(repo):
+    return _worktree_listing(repo)
 
 
 def _git_pointer(path: Path) -> str:
@@ -1196,7 +1203,7 @@ def _scoped_repo_paths(target, ps, *, shared_cache=None):
     root = info.get("repoId")
     if not root:
         return None
-    repo_paths, repo_infos = _display_listing(root)
+    repo_paths, repo_infos = _worktree_listing(root, only_main=True)
     matches = [p for p in repo_paths if os.path.realpath(p) == real_target]
     if len(matches) != 1:
         return None
