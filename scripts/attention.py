@@ -12,7 +12,7 @@ still reaches you once work piles up behind it, and one held by away hours goes 
 
 What was sent is kept on the question's own record in decisions.jsonl:
 `attention` {"why", "ts", "stuck": [workspace ids], "origin": first record id, "reminded"} (cleared to `None` with `attention_gen`
-bumped on in-place reopens so reopened questions re-evaluate fresh).
+bumped when its record is reopened, or asked again under another kind or with a deadline, so it is weighed afresh).
 The outbox gets {"interrupt": record id, "why", "stuck": how many}; the phone's push (phone_push.py) reads the record."""
 from __future__ import annotations
 

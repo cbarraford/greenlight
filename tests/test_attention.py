@@ -336,6 +336,32 @@ def test_in_place_reopen_clears_stale_attention_and_versions_origin(host):
         assert next(r for r in decisions.load() if r["id"] == q3)["attention_gen"] == 1
 
 
+@pytest.mark.parametrize("change", ["kind", "deadline"])
+def test_the_same_open_question_under_a_new_kind_or_deadline_is_weighed_afresh(host, tmp_path, monkeypatch, change):
+    """The host keeps the record, and the app drops its interrupt with the old kind (or for a deadline): it has to be sent again."""
+    q = "Agent stuck?\nOptions: Retry | Park"
+    host.scan(row(1), row(2, "me", on=1))
+
+    def ask(kind):
+        return greenlight.ping(q, key="w1", kind=kind, ask=True, dedupe=False)["asked"]
+    rid = ask("agent-stalled")
+    assert attention.check(NOW) == ["blocking"]
+    assert ask("agent-stalled") == rid and attention.check(NOW + 30) == []  # only asked again: told once
+    if change == "kind":
+        assert ask("agent-stuck") == rid
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(greenlight, "_deadline_for_ping", lambda *_a, **_k: {"at": NOW + 600, "label": "16:30", "choice": "Retry"})
+            assert ask("agent-stalled") == rid and attention.check(NOW + 45) == []  # a deadline answers itself
+        assert ask("agent-stalled") == rid
+    assert len(decisions.load()) == 1
+    assert attention.check(NOW + 60) == ["blocking"]
+    assert decisions.load()[0]["attention"]["origin"] == f"{rid}#1"  # a new one for the phone too
+    assert attention.check(NOW + 90) == []
+    sent = [json.loads(x) for x in (tmp_path / "outbox.jsonl").read_text().splitlines()]
+    assert [e.get("record") or "interrupt" for e in sent][-2:] == [rid, "interrupt"], "the app hears the new kind first"
+
+
 def _setup_gitlab_scan(tmp_path, monkeypatch, mrs_by_iid, *, blocks_by_iid=None, fail_class=None):
     """Wire a real greenlight.scan(save=True) over a single-forge GitLab workspace pair without network."""
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))

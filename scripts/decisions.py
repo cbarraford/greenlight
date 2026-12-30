@@ -782,6 +782,8 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
             if via == "ping" and _same_ping(r, rec, held=held):
                 if rec.get("loop_snapshot"):
                     return _reuse_loop(recs, r, key, rec)  # keep the actions and labels the user actually saw
+                if r.get("attention") and (r.get("kind") != rec["kind"] or (extra or {}).get("deadline")):
+                    r["attention"], r["attention_gen"] = None, _next_attention_gen(r)  # the app drops its interrupt too: weigh it afresh
                 r["kind"] = rec["kind"]
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
