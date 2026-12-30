@@ -523,4 +523,52 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
         check("interrupt: same-key repeat on a new record or workspace supersedes the old UUID and blocks stale banner answers",
               oldSuperseded && newUUID && replacementUntouched && settledReplacement && sameWsFresh && noRecFresh)
     }
+
+    // Trailing LF, CRLF, and whitespace-only lines must normalize identically to decisions.split_options so tagged answers match
+    do {
+        let lf = splitOptions("Deploy?\nOptions: Yes | No\n")
+        let wsLines = splitOptions("Deploy?\n   \nOptions: Yes | No\n   \n\t\n")
+        let crlf = splitOptions("Deploy?\r\nOptions: Yes | No\r\n")
+        let backtick = splitOptions("Deploy?\n`Options: Yes | No | `\n")
+        let plainLF = splitOptions("Deploy?\n  \n")
+        let onlyWS = splitOptions("  \n\t\n ")
+        let splitOK = lf.0 == "Deploy?" && lf.1 == ["Yes", "No"]
+            && wsLines.0 == "Deploy?" && wsLines.1 == ["Yes", "No"]
+            && crlf.0 == "Deploy?" && crlf.1 == ["Yes", "No"]
+            && backtick.0 == "Deploy?" && backtick.1 == ["Yes", "No"]
+            && plainLF.0 == "Deploy?" && plainLF.1.isEmpty
+            && onlyWS.0.isEmpty && onlyWS.1.isEmpty
+
+        reset()
+        c.deliverInTests = true
+        defer { c.deliverInTests = false }
+        var deliveredStdins: [String] = []
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                deliveredStdins.append(stdin)
+                let id = stdin.contains("@r-lf-2:") ? "r-lf-2" : "r-lf-1"
+                onLine("{\"did\":\"chief\",\"id\":\"\(id)\"}")
+            } else if remote.contains("chat.py send") {
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        c.ping(#"{"text": "Deploy?\nOptions: Yes | No\n", "key": "@test-lf", "record": "r-lf-1", "ping_kind": "goal", "delivery": "banner"}"#)
+        c.ping(#"{"text": "Deploy?\nOptions: Yes | No\n   \n", "key": "@test-ws", "record": "r-lf-2", "ping_kind": "goal", "delivery": "banner"}"#)
+        let q1 = open("@test-lf").first
+        let q2 = open("@test-ws").first
+        let parsedOK = q1?.text == "Deploy?" && q1?.options == ["Yes", "No"]
+            && q2?.text == "Deploy?" && q2?.options == ["Yes", "No"]
+        if let q1 { c.answer(q1, "Yes") }
+        _ = spin { c.run == nil && deliveredStdins.count == 1 }
+        if let q2 { c.answer(q2, "No") }
+        _ = spin { c.run == nil && deliveredStdins.count == 2 }
+        let expectedStdins = [
+            "(Replying to your question@r-lf-1: \"Deploy?\")\nYes",
+            "(Replying to your question@r-lf-2: \"Deploy?\")\nNo",
+        ]
+        check("interrupt: splitOptions trims trailing LF and whitespace-only lines so Core.answer quotes match decisions.py",
+              splitOK && parsedOK && deliveredStdins == expectedStdins && open("@test-lf").isEmpty && open("@test-ws").isEmpty)
+    }
 }
