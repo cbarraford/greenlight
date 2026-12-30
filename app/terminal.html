@@ -1416,6 +1416,8 @@ const wsTabs = ws => tabs.filter(t => t.ws === ws);
 const setTabs = t => tabs.filter(x => x.set === t?.set);  // the tab strip: a set of tabs; a workspace can have several (the sidebar's + starts one)
 let setSeq = Date.now();  // ponytail: ms-seeded counter, unique enough across restarts
 const sid = () => "mc-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+let nextSid = sid();
+const takeSid = () => { const s = nextSid; nextSid = sid(); return s };
 // font size: ⌘= / ⌘- / ⌘0, remembered; starts at your Ghostty font-size, else 15 (WKWebView px read smaller than Orca's xterm at 13)
 const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v) } catch { } };
 let px = +(store("termSize") || size || 15);
@@ -1486,7 +1488,7 @@ function releaseCanvas(p, force = false){
 }
 
 // a pane: one terminal on one pty, with a header that shows once its tab is split
-function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live folder a new shell starts in (inheritFrom)
+function newPane(tab, cmd, session = cmd ? sid() : takeSid(), from){  // from: the pane whose live folder a new shell starts in (inheritFrom)
   const id = ++seq, box = el("div", "pane"), head = el("div", "ph"), host = el("div", "t");
   box.append(head, host);
   const t = new GhosttyWeb.Terminal({fontSize: px,
@@ -1907,7 +1909,7 @@ function reconnect(p, manual){
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
-function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}, ...(p.attaching || p.restoredResume) ? {checkFresh: true} : {}} }
+function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, nextSession: nextSid, ...p.run ? {run: p.run} : {}, ...(p.attaching || p.restoredResume) ? {checkFresh: true} : {}} }
 // a new shell (⌘T, ⌘D, the + and split buttons, the menus, the palette) in the workspace you're in starts in the folder its pane
 // is in now (the host asks tmux for that session's pane_current_path; none, or another host: the workspace's own folder, as before).
 // Another workspace's tab, an agent's command or an attach to a running session starts where it always has.
@@ -2046,7 +2048,7 @@ function warmFocused(refresh = false){
     const session = inheritFrom(curWs);
     if (session && session !== lastWarmSession) {
       lastWarmSession = session;
-      post({cmd: "focusWs", ws: curWs, session});
+      post({cmd: "focusWs", ws: curWs, session, nextSession: nextSid});
     }
   }, 60);
 }

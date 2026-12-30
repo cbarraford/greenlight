@@ -1208,6 +1208,9 @@ def test_worktree_list_bounds_failed_ps_across_workers_and_live_and_retries_next
     sock = f"gl-psbound-{os.getpid()}-{secrets.token_hex(4)}"
     monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
     monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+    monkeypatch.setattr(ade_basement.external, "_read_mac_native", lambda: None)
+    saved_cache = dict(ade_basement.external._CACHE)
+    ade_basement.external._CACHE.update(at=0.0, val=None, failed=0.0)
     ade_basement.external.clear_ps_cache()
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
     # On macOS, one ps snapshot runs two parallel ps commands (args + stat); on Linux it runs one.
@@ -1292,6 +1295,7 @@ def test_worktree_list_bounds_failed_ps_across_workers_and_live_and_retries_next
         assert revive3["agents"]["mc-codex"].get("pids")
     finally:
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+        ade_basement.external._CACHE.update(saved_cache)
         ade_basement.external.clear_ps_cache()
 
 
