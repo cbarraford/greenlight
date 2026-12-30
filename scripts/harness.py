@@ -30,7 +30,6 @@ import functools
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -349,11 +348,11 @@ def _claude_rm_guard_hook(hook: str | None = None) -> dict[str, Any]:
     """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths.
 
     Fails open only if the script file was removed (a missing checkout must not wedge every Bash call with exit 2);
-    a live script's exit 2 denial is preserved via `exec`.
+    a live script's exit 2 denial is preserved via `exec`. Prefers Greenlight's resolved Python (3.12+) when present
+    and falls back to `python3` on PATH.
     """
     path = hook or str(update.stable_script("agent_hook.py", __file__))
-    cmd = shlex.join(["sh", "-c", 'if [ -f "$1" ]; then exec python3 "$1" --claude-guard-rm; fi', "_", path])
-    return {"type": "command", "command": cmd}
+    return {"type": "command", "command": bins.python_script_cmd(path, "--claude-guard-rm")}
 
 
 def _with_claude_rm_guard(settings: Mapping[str, Any] | None, *, hook: str | None = None) -> dict[str, Any]:
@@ -377,10 +376,9 @@ def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
     hook = str(update.stable_script("agent_hook.py", __file__))  # through `current`: this version's folder goes a day after a swap
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
-    cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
+    cmd = bins.python_script_cmd(hook, "--claude-stop-ask") + " || true"
     def relay(event: str) -> dict[str, Any]:
-        command = shlex.join(["python3", hook, "--relay", event])
-        return {"type": "command", "command": command + " || true", "timeout": 2}
+        return {"type": "command", "command": bins.python_script_cmd(hook, "--relay", event) + " || true", "timeout": 2}
 
     settings: dict[str, Any] = _with_claude_rm_guard({"hooks": {
         "SessionStart": [{"hooks": [relay("start")]}],
