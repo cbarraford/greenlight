@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -217,18 +218,23 @@ def _entry_dict(stem: str, n: int, role: str, text: str, kind: str, ts: int | No
     return d
 
 
-def transcript_files(path: str) -> list[tuple[Path, str]]:
-    """Every agent session that ran in ``path``, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
+def _claude_transcript_files(path: str) -> list[tuple[float, Path, str]]:
     import ade_common  # noqa: PLC0415
-    import subscriptions  # noqa: PLC0415
 
     fs: list[tuple[float, Path, str]] = []
     for f in ade_common.claude_transcripts(path):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
-    cutoff = time.time() - 30 * 86400
+    return fs
+
+
+def _codex_transcript_files(path: str, cutoff: float, *, sid: str | None = None) -> list[tuple[float, Path, str]]:
+    import subscriptions  # noqa: PLC0415
+
+    fs: list[tuple[float, Path, str]] = []
     codex_days = [d for root in subscriptions.transcripts("codex") for d in _codex_day_dirs(root, cutoff, prune=False)]
     want_path = path.rstrip("/") or "/"
+    suffix = f"-{sid}.jsonl" if sid else None
     for day_dir in codex_days:  # by file mtime, below: a resumed rollout's day dir is old
         try:
             ents = list(os.scandir(day_dir))
@@ -237,6 +243,8 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
         for ent in ents:
             if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
                 continue
+            if suffix is not None and not ent.name.endswith(suffix):
+                continue
             try:
                 st = ent.stat()
             except OSError:
@@ -244,11 +252,55 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
             if st.st_mtime <= cutoff or st.st_size <= 0:
                 continue
             ep = Path(ent.path)
-            cwd, _, _ = _codex_rollout_head(ep, st.st_ino, st.st_size, subagents=True)
-            if cwd == want_path:
+            cwd, _, head_sid = _codex_rollout_head(ep, st.st_ino, st.st_size, subagents=True)
+            if cwd == want_path and (sid is None or head_sid == sid):
                 fs.append((st.st_mtime, ep, "codex"))
-    fs.extend(_agy_transcript_files(path, cutoff))
-    return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
+    return fs
+
+
+def _direct_session_files(path: str, kind: str, sid: str) -> list[tuple[Path, str]]:
+    """Look up a known session transcript directly without scanning other harnesses or unrelated sessions."""
+    sid_s = _valid_session_id(sid)
+    if not sid_s:
+        return []
+    if kind == "claude":
+        import ade_common  # noqa: PLC0415
+
+        folder = ade_common.project_folder(path)
+        found: list[tuple[float, Path]] = []
+        for root in ade_common.claude_projects():
+            cand = root / folder / f"{sid_s}.jsonl"
+            with contextlib.suppress(OSError):
+                st = cand.stat()
+                if stat.S_ISREG(st.st_mode):
+                    found.append((st.st_mtime, cand))
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [(f, "claude") for _, f in found]
+    if kind == "agy":
+        tr = _agy_transcript_path(sid_s)
+        with contextlib.suppress(OSError):
+            if tr.is_file():
+                return [(tr, "agy")]
+        return []
+    if kind == "codex":
+        cutoff = time.time() - 30 * 86400
+        found_codex = _codex_transcript_files(path, cutoff, sid=sid_s)
+        found_codex.sort(key=lambda x: x[0], reverse=True)
+        return [(f, k) for _, f, k in found_codex]
+    return []
+
+
+def transcript_files(path: str, kind: str | None = None) -> list[tuple[Path, str]]:
+    """Every agent session that ran in ``path``, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
+    fs: list[tuple[float, Path, str]] = []
+    if kind in (None, "claude"):
+        fs.extend(_claude_transcript_files(path))
+    cutoff = time.time() - 30 * 86400
+    if kind in (None, "codex"):
+        fs.extend(_codex_transcript_files(path, cutoff))
+    if kind in (None, "agy"):
+        fs.extend(_agy_transcript_files(path, cutoff))
+    return [(f, k) for _, f, k in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
 
 _STAMP = re.compile(rb'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[\d.]*(?:Z|\+00:00)"')
