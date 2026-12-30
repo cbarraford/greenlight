@@ -1806,20 +1806,38 @@ function logicalLine(t, absRow){
   for (let y = y0; y <= y1; y++) { starts.push(text.length); text += row(y)?.translateToString(y === y1) || "" }
   return {y0, y1, text, starts};
 }
+const FILE_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?$/;
 function parseFileTarget(raw){
-  if (!raw) return null;
+  if (!raw || typeof raw !== "string") return null;
   let path = raw, line = null, col = null;
   if (/^file:\/\//i.test(path)) {
+    if (path.includes("\\")) return null;
+    const fm = path.match(/^file:\/\/([^/?#]*)(\/[^?#]*)(?:[?#].*)?$/i);
+    if (!fm) return null;
+    const host = fm[1], rawPath = fm[2];
+    if (rawPath.startsWith("//")) return null;
+    if (host) {
+      const h = host.endsWith(".") ? host.slice(0, -1) : host;
+      if (!FILE_HOST_RE.test(h) || h.includes("..")) return null;
+    }
     try {
       const u = new URL(path);
-      if (u.hostname && u.hostname.toLowerCase() !== "localhost") return null;
-      path = decodeURIComponent(u.pathname);
+      if (u.protocol !== "file:" || u.username || u.password || u.port) return null;
+      const parts = [];
+      for (const seg of rawPath.slice(1).split("/")) {
+        const dec = decodeURIComponent(seg);
+        if (dec === ".." || dec.includes("/") || dec.includes("\\") || /[\x00-\x1f\x7f]/.test(dec)) return null;
+        parts.push(dec);
+      }
+      path = "/" + parts.join("/");
     } catch { return null }
+  } else if (/^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?::\d+)?$)/.test(path)) {
+    return null;
   }
   const m = path.match(/^(.*?):(\d+)(?::(\d+))?$/);
   if (m) { path = m[1]; line = +m[2]; col = m[3] ? +m[3] : null }
   path = path.replace(/[.,;!?)\]]+$/, "");
-  if (!path || path.split("/").includes("..")) return null;
+  if (!path || /[\x00-\x1f\x7f]/.test(path) || path.split("/").includes("..")) return null;
   return {path, line, col};
 }
 function cellLinkAt(p, e){
@@ -1835,7 +1853,9 @@ function cellLinkAt(p, e){
     for (const {label, uri, x0, x1} of rowLinks) {
       if (col < x0 || col > x1 || !line ||
           line.translateToString(false, x0, x1 + 1) !== label) continue;
-      const file = /^file:\/\//i.test(uri) ? parseFileTarget(uri) : null;
+      const isFile = /^file:\/\//i.test(uri);
+      const file = isFile ? parseFileTarget(uri) : null;
+      if (isFile && !file) continue;
       return {kind: file ? "file" : "url", url: uri, label, file, x0, x1, vy};
     }
   }

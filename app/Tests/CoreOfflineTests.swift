@@ -1514,6 +1514,38 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && editorOpenFile(bid: cursor, host: "devbox", path: "/srv/a.swift", line: 7) == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/a.swift:7").map(EditorOpen.url)
           && editorOpenFile(bid: zed, host: "local", path: "rel/foo.py") == nil
           && editorOpenFile(bid: zed, host: "local", path: "/w/../etc/passwd") == nil)
+    let fakeLocalHosts: Set<String> = ["workbox.local"]
+    check("Open file URI (.openFile): accepts empty, localhost, local hostname, and remote pane hostname (full or short); rejects foreign hosts and malformed/unsafe URIs",
+          parseOpenFileURI("file:///srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://localhost/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://127.0.0.1/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://workbox/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://WORKBOX.LOCAL./srv/gl/my%20file.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/my file.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/fix-%231.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/fix-#1.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/README.md#L10", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://other-box.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.local/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.corp.internal/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "devbox.corp.internal", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "ops@devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://10.0.0.1/srv/gl/README.md", paneHost: "10.0.0.1", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://10.0.0.2/srv/gl/README.md", paneHost: "10.0.0.1", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://evil.example/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/../etc/passwd", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/%2e%2e/etc/passwd", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/foo%00bar", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/foo%0abar", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/a%2fb", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/a%5cb", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file:////server/share/file.txt", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local\\srv\\gl\\README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://acct@devbox/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local:8080/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("smb://workbox.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && !currentLocalHostNames().isEmpty)
     do {
         var peSrv: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-s1"]]]
         var peMac: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-m1"]]]

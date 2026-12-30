@@ -242,11 +242,10 @@ extension App {
             guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
             var rawPath = initialPath
             if rawPath.lowercased().hasPrefix("file://") {
-                guard let u = URL(string: rawPath) ?? rawPath.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
-                      u.scheme?.lowercased() == "file", (u.host ?? "").isEmpty || u.host?.lowercased() == "localhost" else {
+                guard let parsed = parseOpenFileURI(rawPath, paneHost: at.host) else {
                     return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
                 }
-                rawPath = u.path
+                rawPath = parsed
             }
             let liveCwd = cwd.flatMap { normalizePosixPath($0) } ?? ""
             let baseCwd = !liveCwd.isEmpty ? liveCwd : at.cwd
