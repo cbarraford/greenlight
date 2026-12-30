@@ -312,6 +312,23 @@ def run(argv):
     return apply(p) if op == "apply" else p
 
 
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    op = argv[0] if not argv[0].startswith("-") else "preview"
+    value_flags = ("--from", "--path") if op in ("preview", "apply") else ()
+    it = iter(argv)
+    for a in it:
+        if a in value_flags:
+            next(it, None)
+        elif a in ("-h", "--help"):
+            return True
+    return False
+
+
 if __name__ == "__main__":
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     diag.install("importers")
     print(json.dumps(run(sys.argv[1:]), indent=1))

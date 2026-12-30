@@ -244,3 +244,54 @@ def test_full_disk_state_write_returns_error_instead_of_crashing(env, monkeypatc
     with mock.patch.object(er.state_io, "file_lock", side_effect=enospc):
         out = env.bug("status")
         assert out["ok"] is False and "No space left on device" in out["reason"], out
+
+
+def test_status_reads_diag_trail_at_most_once(env, monkeypatch):
+    """speed-11: `diag.py bug` status shares one diag.read() pass across tracking, reopen checks, and status."""
+    import bug_notices as bn
+
+    monkeypatch.setattr(bn, "make_fetcher", lambda budget=None: (lambda _ep: None))
+    # 1. `notices` with no tracked fixed records should not read the trail at all
+    calls = []
+    real_read = diag.read
+
+    def counting_read(*a, **kw):
+        calls.append((a, kw))
+        return real_read(*a, **kw)
+
+    monkeypatch.setattr(diag, "read", counting_read)
+    assert env.bug("notices")["ok"] is True
+    assert len(calls) == 0
+
+    # 2. `status` with a crash and no fixed records reads the trail once
+    env.crash()
+    calls.clear()
+    st_no_fixed = env.bug("status", current_version="aaa1111")
+    assert st_no_fixed["ok"] is True and st_no_fixed["pending"]["err"] == "KeyError"
+    assert len(calls) == 1
+
+    # 3. `status` with a tracked fixed record (triggering _reopen_groups) still reads the trail once
+    store = bn.load_store(env.now)
+    rec = bn.record_bug(
+        store,
+        title="ValueError in adopt.py:rows",
+        url=f"https://github.com/{diag.REPO}/issues/999",
+        sig="gle-fixedbugabcd",
+        hit_v="aaa1111",
+        now=env.now - 3600,
+        checked_at=env.now,
+    )
+    rec.update(
+        status="fixed",
+        fix_commit="1111111111111111111111111111111111111111",
+        fixed_at=env.now - 1800,
+        in_versions={"aaa1111": True},
+        announced_commits=["1111111111111111111111111111111111111111"],
+    )
+    bn.save_store(store)
+
+    calls.clear()
+    st_with_fixed = env.bug("status", current_version="aaa1111")
+    assert st_with_fixed == st_no_fixed
+    assert len(calls) == 1
+
