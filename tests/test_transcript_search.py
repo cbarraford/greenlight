@@ -850,19 +850,21 @@ def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolate
         env=env, capture_output=True, text=True, check=True,
     )
 
+    # Controlled files-based .git fixture so the zero-subprocess check does not depend on checkout ref format
+    fake_repo = tmp / "fake_repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (fake_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (fake_repo / ".git" / "refs" / "heads" / "main").write_text("a" * 40 + "\n", encoding="utf-8")
+
     probe = (
-        "import io, json, subprocess, sys\n"
-        "subprocs = []\n"
-        "_orig_popen = subprocess.Popen\n"
-        "class _WrapPopen(_orig_popen):\n"
-        "    def __init__(self, *a, **kw):\n"
-        "        subprocs.append(list(a[0]) if a and isinstance(a[0], (list, tuple)) else [str(a[0] if a else '')])\n"
-        "        super().__init__(*a, **kw)\n"
-        "subprocess.Popen = _WrapPopen\n"
+        "import io, json, pathlib, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "if sys.argv[2]:\n"
         "    sys.stdin = io.StringIO(sys.argv[2])\n"
         "import diag, transcript_search\n"
+        "diag.HERE = pathlib.Path(sys.argv[4])\n"
+        "diag._ver = None\n"
         "diag.install('transcript_search')\n"
         "buf = io.StringIO()\n"
         "orig = sys.stdout\n"
@@ -871,21 +873,20 @@ def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolate
         "    transcript_search.main(json.loads(sys.argv[3]))\n"
         "finally:\n"
         "    sys.stdout = orig\n"
-        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight']\n"
+        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight', 'argparse', 'dataclasses', 'shutil', 'secrets', 'hashlib', 'subprocess']\n"
         "loaded = [m for m in forbidden if m in sys.modules]\n"
-        "print(json.dumps({'loaded': loaded, 'subprocs': subprocs, 'out': json.loads(buf.getvalue())}))\n"
+        "print(json.dumps({'loaded': loaded, 'out': json.loads(buf.getvalue())}))\n"
     )
     for cmd_args, stdin_text in (
         (["search", "--stdin", "--limit", "25", "--budget", "0.4", "--sync-ttl", "60"], "warm-fast-path-token\n"),
         (["recent", "--sync-ttl", "60"], ""),
     ):
         proc = subprocess.run(
-            [sys.executable, "-c", probe, str(ROOT / "scripts"), stdin_text, json.dumps(cmd_args)],
+            [sys.executable, "-c", probe, str(ROOT / "scripts"), stdin_text, json.dumps(cmd_args), str(fake_repo / "scripts")],
             env=env, capture_output=True, text=True, check=True,
         )
         res = json.loads(proc.stdout)
-        assert res["loaded"] == [], f"{cmd_args[0]} imported heavy modules: {res['loaded']}"
-        assert res["subprocs"] == [], f"{cmd_args[0]} spawned subprocesses: {res['subprocs']}"
+        assert res["loaded"] == [], f"{cmd_args[0]} imported heavy/deferred modules: {res['loaded']}"
         assert len(res["out"]["hits"]) == 1
         assert res["out"]["hits"][0]["session_id"] == _sid(1)
         assert res["out"]["hits"][0]["bin"] == "/usr/local/bin/claude"
@@ -900,24 +901,87 @@ def test_local_regexes_match_canonical_definitions() -> None:
     assert transcript_search._BIN_RE.pattern == agent_sessions.BIN_RE.pattern
 
 
+def test_harness_bins_respects_shared_config_tilde_and_rejects_bad_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import _gl.config_store as config_store
+    import transcript_search as ts
+
+    # Shared config override when greenlight/harness aren't overriding CONFIG
+    monkeypatch.delitem(sys.modules, "greenlight", raising=False)
+    monkeypatch.delitem(sys.modules, "harness", raising=False)
+    monkeypatch.setattr(
+        config_store,
+        "_SHARED_CONFIG",
+        {
+            "harnesses": {
+                "claude": {"bin": "/opt/bin/claude"},
+                "codex": {"bin": "/opt/../evil/codex"},
+                "agy": {"bin": "relative/agy"},
+                "gemini": {"bin": "/bin/sh;id"},
+            }
+        },
+    )
+    assert ts._harness_bins({"claude", "codex", "agy", "gemini"}) == {"claude": "/opt/bin/claude"}
+
+    # Fallback to config.json expands ~ in GREENLIGHT_HOME
+    monkeypatch.setattr(config_store, "_SHARED_CONFIG", None)
+    fake_home = tmp_path / "home"
+    gl_dir = fake_home / ".gl-custom"
+    gl_dir.mkdir(parents=True)
+    (gl_dir / "config.json").write_text(json.dumps({"harnesses": {"codex": {"bin": "/usr/bin/codex"}}}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("GREENLIGHT_HOME", "~/.gl-custom")
+    assert ts._harness_bins({"codex"}) == {"codex": "/usr/bin/codex"}
+
+
 def test_fast_parse_args_matches_argparse_and_falls_back() -> None:
     import transcript_search as ts
 
-    a = ts._parse_args(["search", "--stdin", "--limit=12", "--days", "7", "--budget=0.4", "--sync-ttl=5", "--no-sync", "--", "-dash"])
-    assert (a.cmd, a.stdin, a.limit, a.days, a.budget, a.sync_ttl, a.no_sync, a.query) == (
-        "search", True, 12, 7, 0.4, 5.0, True, ["-dash"]
-    )
-    b = ts._parse_args(["recent", "--limit=5", "--harness=claude"])
-    assert (b.cmd, b.limit, b.harness) == ("recent", 5, "claude")
-    with pytest.raises(SystemExit):
-        ts._parse_args(["--help"])
-    with pytest.raises(SystemExit):
-        ts._parse_args(["search", "--limit=notanint"])
-    with pytest.raises(SystemExit):
-        ts._parse_args(["search", "--stdin=1"])
-    with pytest.raises(SystemExit):
-        ts._parse_args(["search", "--limit"])
-    with pytest.raises(SystemExit):
-        ts._parse_args(["status", "extra"])
+    valid_cases = [
+        ["search", "--stdin", "--limit=12", "--days", "7", "--budget=0.4", "--sync-ttl=5", "--no-sync", "--", "-dash"],
+        ["search", "foo", "--", "-dash"],
+        ["search", "--limit", "5", "foo", "--no-sync"],
+        ["search", "--harness=-h", "--budget=-1e3"],
+        ["recent", "--limit=5", "--harness=claude", "--sync-ttl", "5"],
+        ["index", "--days", "14", "--budget", "12.5", "--harness", "codex"],
+        ["status"],
+    ]
+    for argv in valid_cases:
+        fast = ts._parse_args(argv)
+        ref = ts._parse_args_argparse(argv)
+        for attr, expected in vars(ref).items():
+            assert getattr(fast, attr) == expected, (argv, attr)
+
+    error_cases = [
+        ["--help"],
+        ["search", "--limit=notanint"],
+        ["search", "--stdin=1"],
+        ["search", "--limit"],
+        ["search", "--harness", "--no-sync"],
+        ["index", "--harness", "-h"],
+        ["search", "foo", "--limit", "5", "bar"],
+        ["search", "foo", "--limit", "5", "--", "-dash"],
+        ["search", "--budget", "-inf"],
+        ["recent", "--"],
+        ["status", "extra"],
+    ]
+    for argv in error_cases:
+        with pytest.raises(SystemExit) as fast_exc:
+            ts._parse_args(argv)
+        with pytest.raises(SystemExit) as ref_exc:
+            ts._parse_args_argparse(argv)
+        assert fast_exc.value.code == ref_exc.value.code, argv
+
+    # Python 3.12 rejects `-1e3` in argparse while 3.13+ accepts it; fast parser must match argparse either way
+    for argv in (["search", "--budget", "-1e3"], ["search", "--limit", "-5"]):
+        try:
+            ref = ts._parse_args_argparse(argv)
+        except SystemExit as ref_exc:
+            with pytest.raises(SystemExit) as fast_exc:
+                ts._parse_args(argv)
+            assert fast_exc.value.code == ref_exc.code, argv
+        else:
+            fast = ts._parse_args(argv)
+            for attr, expected in vars(ref).items():
+                assert getattr(fast, attr) == expected, (argv, attr)
 
 

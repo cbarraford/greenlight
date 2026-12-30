@@ -1662,3 +1662,58 @@ def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):
     monkeypatch.setattr(diag, "_ver", None)
     assert diag.version() == "v1.2.3"
 
+    # 6. Non-UTF-8 unrelated ref in packed-refs still resolves ASCII HEAD without crashing or spawning git
+    repo_bin = tmp_path / "repo_bin"
+    (repo_bin / "scripts").mkdir(parents=True)
+    (repo_bin / ".git").mkdir(parents=True)
+    (repo_bin / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_bin / ".git" / "packed-refs").write_bytes(
+        b"# pack-refs with: peeled\n"
+        b"0000000000000000000000000000000000000000 refs/heads/feat-\xff\n"
+        + f"{sha_packed} refs/heads/main\n".encode("ascii")
+    )
+    monkeypatch.setattr(diag, "HERE", repo_bin / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+
+def test_version_git_edge_cases_fall_back_safely(tmp_path, monkeypatch):
+    sha_stale = "1111111111111111111111111111111111111111"
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"stdout": "deadbeef1\n"})()
+
+    monkeypatch.setattr(diag.subprocess, "run", fake_run)
+
+    # Empty loose ref must not fall through to stale packed-refs; falls back to git
+    repo_empty = tmp_path / "repo_empty"
+    (repo_empty / "scripts").mkdir(parents=True)
+    (repo_empty / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo_empty / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_empty / ".git" / "refs" / "heads" / "main").write_text("")
+    (repo_empty / ".git" / "packed-refs").write_text(f"{sha_stale} refs/heads/main\n")
+    monkeypatch.setattr(diag, "HERE", repo_empty / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "deadbeef1"
+    assert len(calls) == 1
+
+    # Non-UTF-8 / NUL bytes in HEAD fall back to git instead of raising UnicodeDecodeError/ValueError
+    for raw in (b"ref: refs/heads/\xff\n", b"ref: refs/heads/a\x00b\n", b"ref: ../escape\n", b"ref: /etc/passwd\n"):
+        repo_bad = tmp_path / f"repo_bad_{len(calls)}"
+        (repo_bad / "scripts").mkdir(parents=True)
+        (repo_bad / ".git").mkdir(parents=True)
+        (repo_bad / ".git" / "HEAD").write_bytes(raw)
+        monkeypatch.setattr(diag, "HERE", repo_bad / "scripts")
+        monkeypatch.setattr(diag, "_ver", None)
+        assert diag.version() == "deadbeef1"
+    assert len(calls) == 5
+
+
+def test_failure_tolerates_partially_initialized_subprocess(monkeypatch):
+    monkeypatch.setitem(sys.modules, "subprocess", type(sys)("subprocess"))
+    info = diag.failure(RuntimeError("boom"))
+    assert info["ok"] is False
+    assert info["err"] == "RuntimeError"
+

@@ -23,6 +23,8 @@ A bundle or report re-checks every string against audit.py's secret and personal
 that hits is left out, and if that check can't run, nothing is exported.
 Stdlib only, and no greenlight import, so every script can use it. Writing never raises.
 """
+from __future__ import annotations
+
 import contextlib
 import errno
 import fcntl
@@ -172,13 +174,13 @@ _GIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 
 def _git_dirs(root: Path) -> tuple[Path, Path] | None:
     dot_git = root / ".git"
-    if dot_git.is_dir():
-        return dot_git, dot_git
-    if not dot_git.is_file():
-        return None
     try:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if not dot_git.is_file():
+            return None
         line = dot_git.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not line.startswith("gitdir:"):
         return None
@@ -188,8 +190,8 @@ def _git_dirs(root: Path) -> tuple[Path, Path] | None:
     gitdir = Path(raw) if Path(raw).is_absolute() else (root / raw)
     commondir = gitdir
     common_file = gitdir / "commondir"
-    if common_file.is_file():
-        with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):
+        if common_file.is_file():
             cd_raw = common_file.read_text(encoding="utf-8").strip()
             if cd_raw:
                 commondir = Path(cd_raw) if Path(cd_raw).is_absolute() else (gitdir / cd_raw)
@@ -199,14 +201,15 @@ def _git_dirs(root: Path) -> tuple[Path, Path] | None:
 def _read_packed_ref(commondir: Path, ref: str) -> str:
     packed = commondir / "packed-refs"
     try:
-        with packed.open(encoding="utf-8") as fh:
+        ref_b = ref.encode("utf-8")
+        with packed.open("rb") as fh:
             for line in fh:
-                if not line or line[0] in "#^":
+                if not line or line[0] in (35, 94):  # '#' or '^'
                     continue
                 parts = line.split()
-                if len(parts) >= 2 and parts[1] == ref:
-                    return parts[0]
-    except OSError:
+                if len(parts) >= 2 and parts[1] == ref_b:
+                    return parts[0].decode("ascii")
+    except (OSError, ValueError):
         return ""
     return ""
 
@@ -218,7 +221,7 @@ def _git_head_short(root: Path) -> str:
     gitdir, commondir = dirs
     try:
         target = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
     for _ in range(5):
         if _GIT_SHA_RE.fullmatch(target):
@@ -229,13 +232,17 @@ def _git_head_short(root: Path) -> str:
         if not ref or ref.startswith("/") or ".." in ref.split("/"):
             return ""
         resolved = ""
+        found_loose = False
         for base in (gitdir, commondir) if commondir != gitdir else (gitdir,):
             try:
                 resolved = (base / ref).read_text(encoding="utf-8").strip()
+                found_loose = True
                 break
-            except OSError:
+            except FileNotFoundError:
                 continue
-        if not resolved:
+            except (OSError, ValueError):
+                return ""
+        if not found_loose:
             resolved = _read_packed_ref(commondir, ref)
         if not resolved:
             return ""
@@ -468,7 +475,8 @@ def event(kind, **fields):
 def failure(e, tb=None):
     """An exception's recordable fields: type, class and frames, never its message."""
     sub = sys.modules.get("subprocess")
-    is_timeout = sub is not None and isinstance(e, sub.TimeoutExpired)
+    timeout_exc = getattr(sub, "TimeoutExpired", None) if sub is not None else None
+    is_timeout = isinstance(timeout_exc, type) and isinstance(e, timeout_exc)
     return {"ok": False, "err": type(e).__name__, "msg_class": "timeout" if is_timeout
             else classify(e), "where": where(tb or e.__traceback__)}
 

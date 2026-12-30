@@ -99,26 +99,29 @@ class DiscoveredSource:
         )
 
 
-_AGENT_SESSIONS: Any = None
-_SUBSCRIPTIONS: Any = None
+_LAZY_MODS = frozenset({"agent_sessions", "subscriptions"})
+
+
+def _mod(name: str) -> Any:
+    m = globals().get(name)
+    if m is None:
+        m = __import__(name)
+        globals()[name] = m
+    return m
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODS:
+        return _mod(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _agent_sessions() -> Any:
-    global _AGENT_SESSIONS
-    if _AGENT_SESSIONS is None:
-        import agent_sessions as mod
-
-        _AGENT_SESSIONS = mod
-    return _AGENT_SESSIONS
+    return _mod("agent_sessions")
 
 
 def _subscriptions() -> Any:
-    global _SUBSCRIPTIONS
-    if _SUBSCRIPTIONS is None:
-        import subscriptions as mod
-
-        _SUBSCRIPTIONS = mod
-    return _SUBSCRIPTIONS
+    return _mod("subscriptions")
 
 
 def index_path() -> Path:
@@ -1285,14 +1288,14 @@ def _format_hit(
 
 def _active_harnesses_cfg() -> dict[str, Any]:
     """Read `harnesses` from an already-loaded runtime CONFIG override, or directly from config.json."""
-    for mod_name in ("greenlight", "harness"):
+    for mod_name, attr in (("greenlight", "CONFIG"), ("harness", "CONFIG"), ("_gl.config_store", "_SHARED_CONFIG")):
         mod = sys.modules.get(mod_name)
-        cfg = getattr(mod, "CONFIG", None) if mod is not None else None
+        cfg = getattr(mod, attr, None) if mod is not None else None
         if isinstance(cfg, dict):
             hs = cfg.get("harnesses")
             return hs if isinstance(hs, dict) else {}
     try:
-        raw = json.loads((diag.home() / "config.json").read_text(encoding="utf-8"))
+        raw = json.loads((diag.home().expanduser() / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     hs = raw.get("harnesses") if isinstance(raw, dict) else None
@@ -1473,6 +1476,33 @@ def build_index(*, days: int = DEFAULT_DAYS, harness_filter: str | None = None, 
 # ---------- CLI ----------
 
 
+_FLAG_SPECS: dict[str, dict[str, tuple[str, Callable[[str], Any] | None, Any]]] = {
+    "search": {
+        "--stdin": ("stdin", None, False),
+        "--limit": ("limit", int, DEFAULT_LIMIT),
+        "--days": ("days", int, DEFAULT_DAYS),
+        "--harness": ("harness", str, None),
+        "--budget": ("budget", float, DEFAULT_SEARCH_BUDGET),
+        "--sync-ttl": ("sync_ttl", float, 0.0),
+        "--no-sync": ("no_sync", None, False),
+    },
+    "recent": {
+        "--limit": ("limit", int, DEFAULT_LIMIT),
+        "--days": ("days", int, DEFAULT_DAYS),
+        "--harness": ("harness", str, None),
+        "--budget": ("budget", float, DEFAULT_SEARCH_BUDGET),
+        "--sync-ttl": ("sync_ttl", float, 0.0),
+        "--no-sync": ("no_sync", None, False),
+    },
+    "index": {
+        "--days": ("days", int, DEFAULT_DAYS),
+        "--harness": ("harness", str, None),
+        "--budget": ("budget", float, 30.0),
+    },
+    "status": {},
+}
+
+
 class _Args:
     __slots__ = ("cmd", "query", "stdin", "limit", "days", "harness", "budget", "sync_ttl", "no_sync")
 
@@ -1483,9 +1513,11 @@ class _Args:
         self.limit = DEFAULT_LIMIT
         self.days = DEFAULT_DAYS
         self.harness: str | None = None
-        self.budget = 30.0 if cmd == "index" else DEFAULT_SEARCH_BUDGET
+        self.budget = DEFAULT_SEARCH_BUDGET
         self.sync_ttl = 0.0
         self.no_sync = False
+        for attr, _conv, default in _FLAG_SPECS[cmd].values():
+            setattr(self, attr, default)
 
 
 def _parse_args_argparse(argv: list[str]) -> Any:
@@ -1493,79 +1525,38 @@ def _parse_args_argparse(argv: list[str]) -> Any:
 
     p = argparse.ArgumentParser(prog="transcript_search.py")
     sub = p.add_subparsers(dest="cmd", required=True)
-
-    p_search = sub.add_parser("search")
-    p_search.add_argument("query", nargs="*")
-    p_search.add_argument("--stdin", action="store_true")
-    p_search.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
-    p_search.add_argument("--days", type=int, default=DEFAULT_DAYS)
-    p_search.add_argument("--harness", default=None)
-    p_search.add_argument("--budget", type=float, default=DEFAULT_SEARCH_BUDGET)
-    p_search.add_argument("--sync-ttl", type=float, default=0.0)
-    p_search.add_argument("--no-sync", action="store_true")
-
-    p_recent = sub.add_parser("recent")
-    p_recent.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
-    p_recent.add_argument("--days", type=int, default=DEFAULT_DAYS)
-    p_recent.add_argument("--harness", default=None)
-    p_recent.add_argument("--budget", type=float, default=DEFAULT_SEARCH_BUDGET)
-    p_recent.add_argument("--sync-ttl", type=float, default=0.0)
-    p_recent.add_argument("--no-sync", action="store_true")
-
-    p_idx = sub.add_parser("index")
-    p_idx.add_argument("--days", type=int, default=DEFAULT_DAYS)
-    p_idx.add_argument("--harness", default=None)
-    p_idx.add_argument("--budget", type=float, default=30.0)
-
-    sub.add_parser("status")
+    for cmd_name, specs in _FLAG_SPECS.items():
+        p_cmd = sub.add_parser(cmd_name)
+        if cmd_name == "search":
+            p_cmd.add_argument("query", nargs="*")
+        for flag, (_attr, conv, default) in specs.items():
+            if conv is None:
+                p_cmd.add_argument(flag, action="store_true")
+            elif conv is str:
+                p_cmd.add_argument(flag, default=default)
+            else:
+                p_cmd.add_argument(flag, type=conv, default=default)
     return p.parse_args(argv)
-
-
-_FLAG_SPECS: dict[str, dict[str, tuple[str, Callable[[str], Any] | None]]] = {
-    "search": {
-        "--stdin": ("stdin", None),
-        "--no-sync": ("no_sync", None),
-        "--limit": ("limit", int),
-        "--days": ("days", int),
-        "--harness": ("harness", str),
-        "--budget": ("budget", float),
-        "--sync-ttl": ("sync_ttl", float),
-    },
-    "recent": {
-        "--no-sync": ("no_sync", None),
-        "--limit": ("limit", int),
-        "--days": ("days", int),
-        "--harness": ("harness", str),
-        "--budget": ("budget", float),
-        "--sync-ttl": ("sync_ttl", float),
-    },
-    "index": {
-        "--days": ("days", int),
-        "--harness": ("harness", str),
-        "--budget": ("budget", float),
-    },
-    "status": {},
-}
 
 
 def _consume_flag(
     argv: list[str],
     i: int,
-    specs: dict[str, tuple[str, Callable[[str], Any] | None]],
+    specs: dict[str, tuple[str, Callable[[str], Any] | None, Any]],
     out: _Args,
 ) -> int | None:
     flag, eq, val = argv[i].partition("=")
     spec = specs.get(flag)
     if spec is None:
         return None
-    attr, conv = spec
+    attr, conv, _default = spec
     if conv is None:
         if eq:
             return None
         setattr(out, attr, True)
         return i + 1
     if not eq:
-        if i + 1 >= len(argv):
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
             return None
         val = argv[i + 1]
         nxt = i + 2
@@ -1585,18 +1576,23 @@ def _parse_args(argv: list[str]) -> Any:
     cmd = argv[0]
     specs = _FLAG_SPECS[cmd]
     out = _Args(cmd)
+    flag_after_pos = False
     i = 1
     while i < len(argv):
         tok = argv[i]
-        if tok == "--" and cmd == "search":
+        if tok == "--":
+            if cmd != "search" or flag_after_pos:
+                return _parse_args_argparse(argv)
             out.query.extend(argv[i + 1:])
             break
         if tok.startswith("-"):
             nxt = _consume_flag(argv, i, specs, out)
             if nxt is None:
                 return _parse_args_argparse(argv)
+            if out.query:
+                flag_after_pos = True
             i = nxt
-        elif cmd == "search":
+        elif cmd == "search" and not flag_after_pos:
             out.query.append(tok)
             i += 1
         else:
