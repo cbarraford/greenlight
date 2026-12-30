@@ -909,3 +909,681 @@ def test_the_board_says_how_long_ago_this_host_ticked(gl_home, monkeypatch):
     assert dash.board_json()["tick_age"] == 40  # it slept, or just started: no tick was missed
     (gl_home / "automations.json").write_text(json.dumps({"a": {"schedule": "* * * * *", "enabled": False}}))
     assert dash.board_json()["tick_age"] is None
+
+
+def test_unreachable_refresh_preserves_learned_host(net, gl_home, tmp_path):
+    """A transient peer outage must not wipe the peer's learned hostname from peers-cache.json."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "alpha-host", "peers": ["devbox"], "peer_hosts": [], "full_send_incomplete": False,
+        "rows": [{**ROWS[0], "full_send": ""}],
+    }))
+    peers.boards(refresh=True)
+    assert peers.peer_hosts() == ["alpha-host"]
+    for outcome, expected_err, driver_state in (
+        (subprocess.CompletedProcess(["ssh"], 255, "", "Connection refused"), "unreachable", "unreachable"),
+        (subprocess.TimeoutExpired("ssh", 1), "timeout", "unreachable"),
+        (subprocess.CompletedProcess(["ssh"], 1, "", "Traceback (most recent call last):\nOSError: disk full\n"), "error", "error"),
+    ):
+        side_effect = outcome if isinstance(outcome, BaseException) else None
+        ret = None if side_effect else outcome
+        with mock.patch.object(peers.subprocess, "run", side_effect=side_effect, return_value=ret):
+            got = peers.boards(refresh=True)["buildbox"]
+        assert got["err"] == expected_err
+        assert got.get("host") == "alpha-host"
+        assert "rows" not in got
+        assert peers.peer_hosts() == ["alpha-host"]
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", driver_state)
+    # Once the peer answers with a new hostname, the learned hostname updates.
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "alpha-v2", "peers": ["devbox"], "peer_hosts": [], "full_send_incomplete": False,
+        "rows": [{**ROWS[0], "full_send": ""}],
+    }))
+    peers.boards(refresh=True)
+    assert peers.peer_hosts() == ["alpha-v2"]
+
+
+def test_ssh_options_include_server_alive_keepalives(monkeypatch):
+    """peers.SSH must configure ServerAliveInterval/ServerAliveCountMax so frozen peers don't hang or leak."""
+    opts = {}
+    i = 0
+    while i < len(peers.SSH) - 1:
+        if peers.SSH[i] == "-o" and "=" in peers.SSH[i + 1]:
+            k, v = peers.SSH[i + 1].split("=", 1)
+            opts[k] = v
+            i += 2
+        else:
+            i += 1
+    assert "ServerAliveInterval" in opts and "ServerAliveCountMax" in opts
+    interval = int(opts["ServerAliveInterval"])
+    count_max = int(opts["ServerAliveCountMax"])
+    assert 0 < interval <= 15 and 0 < count_max <= 3 and interval * count_max <= 30
+    monkeypatch.setattr(peers, "peers", lambda: ["buildbox"])
+    launched = []
+    monkeypatch.setattr(peers.subprocess, "Popen", lambda cmd, **kw: launched.append(cmd) or mock.Mock())
+    peers.poke_cleanup()
+    assert f"ServerAliveInterval={interval}" in launched[0] and f"ServerAliveCountMax={count_max}" in launched[0]
+
+
+def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, gl_home, monkeypatch):
+    """Concurrent boards() calls lock cache updates, never let older fetches overwrite newer ones, and emit one timer ping."""
+    import threading
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    # 1. Older fetch must never overwrite a newer cached board or emit stale timer pings.
+    newer_at = time.time()
+    older_at = newer_at - 5.0
+    peers._write_cache({"peers": {"buildbox": {
+        "at": newer_at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "newer-step", "full_send": ""}], "tick_age": 10,
+    }}, "told": []})
+    stale_fetch = {
+        "at": older_at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "older-step", "full_send": ""}], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=stale_fetch):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "newer-step"
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "newer-step"
+    assert len(greenlight.outbox_events()) == before_events
+
+    # 2. Reverse-order concurrent refreshes: a newer failed fetch without host still learns host from an older success.
+    failed_at = time.time()
+    peers._write_cache({"peers": {"buildbox": {"at": failed_at, "err": "timeout"}}, "told": []})
+    older_ok = {
+        "at": failed_at - 5.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=older_ok):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["err"] == "timeout"
+    assert res["buildbox"]["host"] == "alpha-box"
+    assert peers.peer_hosts() == ["alpha-box"]
+    assert len(greenlight.outbox_events()) == before_events
+
+    # 3. Concurrent overlapping refreshes of a late peer emit exactly one @timer ping.
+    peers._write_cache({"peers": {}, "told": []})
+    barrier = threading.Barrier(3, timeout=10)
+
+    def slow_fetch(peer):
+        at = time.time()
+        barrier.wait()
+        return {"at": at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+                "incomplete": False, "rows": [], "tick_age": 10800}
+
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", side_effect=slow_fetch):
+        threads = [threading.Thread(target=peers.boards, kwargs={"refresh": True}) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+            assert not t.is_alive()
+    new_pings = [e for e in greenlight.outbox_events()[before_events:] if e.get("key") == "@timer:buildbox"]
+    assert len(new_pings) == 1
+
+
+def test_clock_rollback_recovers_cache_and_refresh_mark(net, gl_home, monkeypatch):
+    """Future-dated cache entries and refresh marks recover on clock rollback, while concurrent pre-rollback ordering holds."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+
+    future_ts = time.time() + 3600.0
+    future_entry = {
+        "at": future_ts, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [],
+    }
+    peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
+    mark = gl_home / "peers-refresh.mark"
+    mark.touch()
+    os.utime(mark, (future_ts, future_ts))
+    spawned = []
+    with mock.patch.object(peers.subprocess, "Popen", side_effect=lambda cmd, **kw: spawned.append(cmd) or mock.Mock()):
+        peers.refresh_later()
+    assert len(spawned) == 1
+
+    # Concurrent fetches both stamped before rollback still preserve relative ordering (newer pre-rollback wins).
+    older_pre_rollback = {
+        "at": future_ts - 5.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "older-step", "full_send": ""}], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=older_pre_rollback):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["at"] == future_ts and res["buildbox"]["rows"] == []
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Post-rollback fetches (at <= now) replace the future-dated entry on both boards(refresh=False) and refresh=True.
+    live_err = {"at": time.time(), "err": "error"}
+    with mock.patch.object(peers, "fetch", return_value=live_err):
+        res = peers.boards(refresh=False)
+    assert res["buildbox"]["err"] == "error" and res["buildbox"]["host"] == "alpha-box"
+    assert peers.driver(URL, 100, refresh=False) == ("buildbox", "error")
+    peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
+    with mock.patch.object(peers, "fetch", return_value={"at": time.time(), "err": "error"}):
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "error")
+
+
+def test_lock_failure_skips_unlocked_writes_and_pings(net, gl_home, monkeypatch):
+    """Lock acquisition failure still returns fetched boards with learned host, without unlocked writes or timer pings."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    disk_before = {"peers": {"buildbox": {
+        "at": time.time() - 500.0, "host": "alpha-box", "peers": [], "peer_hosts": [], "rows": [],
+    }}, "told": []}
+    peers._write_cache(disk_before)
+    before_events = len(greenlight.outbox_events())
+    late_ok = {
+        "at": time.time(), "host": "", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [], "tick_age": 10800,
+    }
+    with (mock.patch.object(peers.state_io, "file_lock", side_effect=OSError("lock denied")),
+          mock.patch.object(peers, "fetch", return_value=late_ok)):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["tick_age"] == 10800 and res["buildbox"]["host"] == "alpha-box"
+    assert peers.read_cache() == disk_before
+    assert len(greenlight.outbox_events()) == before_events
+
+
+def test_malformed_local_cache_does_not_crash_rendering_or_refresh(net, gl_home, monkeypatch):
+    """Malformed local cache values (unhashable err, oversized/nonfinite/bool timestamps) never crash."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(peers, "refresh_later", lambda: None)
+    for bad_at in (10**400, float("nan"), float("inf"), True, "bad", None):
+        assert peers._at({"at": bad_at}) == 0.0
+    (gl_home / "peers-cache.json").write_text(json.dumps({
+        "peers": {"buildbox": {"at": 10**400, "err": ["bad"]}},
+    }))
+    assert peers.board_lines() == ["(buildbox unreachable: its workspaces aren't listed)"]
+    recovered = {"at": time.time(), "host": "alpha-box", "peers": [], "peer_hosts": [], "incomplete": False, "rows": []}
+    with mock.patch.object(peers, "fetch", return_value=recovered):
+        assert peers.boards(refresh=True)["buildbox"]["host"] == "alpha-box"
+
+
+def test_fetch_distinguishes_remote_error_from_old_greenlight(net, gl_home, monkeypatch):
+    """Non-zero remote dash.py crashes / missing script / missing python3 report err='error', not err='old'."""
+    import fullsend
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(peers, "refresh_later", lambda: None)
+    for rc, out, err in (
+        (1, "", "Traceback (most recent call last):\n  File 'dash.py', line 1\nOSError: [Errno 28] No space left on device\n"),
+        (2, "", "python3: can't open file '/srv/gl/.claude/skills/greenlight/scripts/dash.py': [Errno 2] No such file or directory\n"),
+        (127, "", "env: python3: No such file or directory\n"),
+        (1, "", "disk full\n"),
+    ):
+        cp = subprocess.CompletedProcess(["ssh"], rc, out, err)
+        with mock.patch.object(peers.subprocess, "run", return_value=cp):
+            got = peers.boards(refresh=True)["buildbox"]
+        assert got["err"] == "error", (rc, err, got)
+        lines = peers.board_lines()
+        assert lines == ["(buildbox returned an error: its workspaces aren't listed)"]
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "error")
+        assert "returned an error" in fullsend.peer_hold_reason("buildbox", "error")
+        assert "older greenlight" not in fullsend.peer_hold_reason("buildbox", "error")
+
+    # Genuine older greenlight CLI usage output still reports err='old'.
+    for rc, out, err in (
+        (2, "usage: dash.py ...\n", ""),
+        (1, "", "dash: live data for the Greenlight left pane.\n    dash.py snapshot\n"),
+    ):
+        cp = subprocess.CompletedProcess(["ssh"], rc, out, err)
+        with mock.patch.object(peers.subprocess, "run", return_value=cp):
+            assert peers.fetch("buildbox")["err"] == "old"
+
+
+def test_clock_rollback_both_sides_in_one_race(net, gl_home, monkeypatch):
+    """Cover both sides of clock rollback: post-rollback replaces future disk, and delayed future fetch loses to healthy disk."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+
+    now = time.time()
+    future_ts = now + 3600.0
+    # Side 1: future-dated entry on disk is replaced by a post-rollback healthy refresh.
+    peers._write_cache({"peers": {"buildbox": {
+        "at": future_ts, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "future-disk", "full_send": ""}], "tick_age": 10800,
+    }}, "told": []})
+    healthy = {
+        "at": now, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "healthy", "full_send": ""}], "tick_age": 10,
+    }
+    with mock.patch.object(peers, "fetch", return_value=healthy):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "healthy" and res["buildbox"]["tick_age"] == 10
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "healthy"
+
+    # Side 2: delayed pre-rollback future-dated fetch arrives after the healthy post-rollback refresh and must lose.
+    delayed_future = {
+        "at": future_ts, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "future-stale", "full_send": ""}], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=delayed_future):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "healthy" and res["buildbox"]["tick_age"] == 10
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "healthy"
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Even when the post-rollback winner is an error without host, it still learns host from the delayed future fetch.
+    peers._write_cache({"peers": {"buildbox": {"at": time.time(), "err": "timeout"}}, "told": []})
+    with mock.patch.object(peers, "fetch", return_value=delayed_future):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["err"] == "timeout" and res["buildbox"]["host"] == "alpha-box"
+    assert peers.peer_hosts() == ["alpha-box"]
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Corrupt prev_at == 0.0 is still replaced even if got is future-dated.
+    best, is_fresh = peers._merge_peer({"at": 10**400, "err": "timeout"}, delayed_future, now=time.time())
+    assert is_fresh and best["at"] == future_ts
+
+
+def test_cache_write_enospc_does_not_repeat_timer_pings(net, gl_home, tmp_path, monkeypatch, capsys):
+    """ENOSPC on .peers-cache.json.*.tmp suppresses unpersisted timer pings instead of repeating them; partial ping failures roll back."""
+    import errno
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "buildbox", "rows": [], "full_send_incomplete": False, "tick_age": 10,
+    }))
+    assert peers.main(["boards", "--refresh", "--json"]) == 0
+    capsys.readouterr()
+
+    # Peer becomes late; inject ENOSPC only when opening .peers-cache.json.*.tmp while outbox remains writable.
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "buildbox", "rows": [], "full_send_incomplete": False, "tick_age": 10800,
+    }))
+    real_open = os.open
+    fail_cache_tmp = True
+
+    def flaky_open(path, flags, *a, **kw):
+        name = os.path.basename(os.fspath(path))
+        if fail_cache_tmp and name.startswith(".peers-cache.json.") and name.endswith(".tmp"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, flags, *a, **kw)
+
+    before_events = len(greenlight.outbox_events())
+    with mock.patch("os.open", side_effect=flaky_open):
+        for _ in range(2):
+            assert peers.main(["boards", "--refresh", "--json"]) == 0
+            out = json.loads(capsys.readouterr().out)
+            assert out["buildbox"]["tick_age"] == 10800
+        assert [e for e in greenlight.outbox_events()[before_events:] if e.get("key") == "@timer:buildbox"] == []
+
+        # Restore space: the outage alerts once and stays recorded in told.
+        fail_cache_tmp = False
+        for _ in range(2):
+            assert peers.main(["boards", "--refresh", "--json"]) == 0
+            capsys.readouterr()
+
+    timer_pings = [e for e in greenlight.outbox_events()[before_events:] if e.get("key") == "@timer:buildbox"]
+    assert len(timer_pings) == 1
+    assert peers.read_cache()["told"] == ["buildbox"]
+
+    # Partial ping delivery failure rolls back told for the failed peer without duplicating the succeeded peer.
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["alpha-p", "beta-p"]}))
+    peers._write_cache({"peers": {}, "told": []})
+    real_ping = greenlight.ping
+    fail_beta = True
+
+    def partial_ping(*a, **kw):
+        if fail_beta and kw.get("key") == "@timer:beta-p":
+            raise RuntimeError("outbox unavailable")
+        return real_ping(*a, **kw)
+
+    def late_fetch(peer):
+        return {"at": time.time(), "host": peer, "peers": ["devbox"], "peer_hosts": [],
+                "incomplete": False, "rows": [], "tick_age": 10800}
+
+    before_partial = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", side_effect=late_fetch), mock.patch.object(greenlight, "ping", side_effect=partial_ping):
+        peers.boards(refresh=True)
+        assert peers.read_cache()["told"] == ["alpha-p"]
+        fail_beta = False
+        peers.boards(refresh=True)
+        assert peers.read_cache()["told"] == ["alpha-p", "beta-p"]
+    new_keys = [e.get("key") for e in greenlight.outbox_events()[before_partial:] if str(e.get("key", "")).startswith("@timer:")]
+    assert new_keys == ["@timer:alpha-p", "@timer:beta-p"]
+
+
+def test_fetch_isolates_invalid_utf8_stderr_and_stdout(net, gl_home, tmp_path, capsys):
+    """Non-UTF-8 bytes from a peer's stderr/stdout never raise UnicodeDecodeError or drop healthy peers."""
+    bin_ssh = tmp_path / "bin" / "ssh"
+    bin_ssh.write_text(
+        "#!/usr/bin/env bash\n"
+        'host=""\n'
+        'while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; *) host="$1"; shift; break;; esac; done\n'
+        'case "$host" in\n'
+        '  baderr) printf "\\377" >&2; exit 1;;\n'
+        '  badunreach) printf "\\377" >&2; exit 255;;\n'
+        '  badold) printf "\\377usage: dash.py ...\\n" >&2; exit 2;;\n'
+        '  badbanner) printf "\\377" >&2; printf "\\377banner\\n"; cat "$BOARD_JSON"; exit 0;;\n'
+        '  badjson) printf \'{"host":"bad","rows":[{"name":"\\377"}]}\\n\'; exit 0;;\n'
+        '  *) cat "$BOARD_JSON"; exit 0;;\n'
+        "esac\n"
+    )
+    bin_ssh.chmod(0o755)
+    (gl_home / "config.json").write_text(json.dumps({
+        "peers": ["baderr", "badunreach", "badold", "badbanner", "badjson", "buildbox"],
+    }))
+    assert peers.main(["boards", "--refresh", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["baderr"]["err"] == "error"
+    assert got["badunreach"]["err"] == "unreachable"
+    assert got["badold"]["err"] == "old"
+    assert got["badjson"]["err"] == "old"
+    assert [r["name"] for r in got["badbanner"]["rows"]] == ["far-fix", "far-other"]
+    assert [r["name"] for r in got["buildbox"]["rows"]] == ["far-fix", "far-other"]
+
+
+def test_timer_planning_isolates_malformed_cache_and_recovers_pending_state(net, gl_home, monkeypatch):
+    """Malformed cached sibling tick_age/peers never crashes listings, and pending timer delivery recovers across crashes/ENOSPC."""
+    import errno
+    import greenlight
+
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["alpha-p", "beta-p"]}))
+    now = time.time()
+    # 1. Malformed cached sibling (string tick_age, non-list peers/peer_hosts) must not crash when another peer is late.
+    peers._write_cache({"peers": {
+        "alpha-p": {"at": now, "host": "alpha-p", "tick_age": "10", "peers": 123, "peer_hosts": 456, "rows": []},
+    }, "told": []})
+    late_beta = {"at": now + 1, "host": "beta-p", "peers": ["devbox"], "peer_hosts": [], "incomplete": False, "rows": [], "tick_age": 10800}
+    before = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=late_beta):
+        res = peers.boards(refresh=False)
+    assert res["beta-p"]["tick_age"] == 10800
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+
+    # Unexpected exception inside _plan_ticks is also isolated from boards().
+    with (mock.patch.object(peers, "_plan_ticks", side_effect=RuntimeError("boom")),
+          mock.patch.object(peers, "fetch", return_value=late_beta)):
+        assert peers.boards(refresh=True)["beta-p"]["tick_age"] == 10800
+
+    # 2. Interrupted delivery (process exits after persisting pending, before ping) recovers and emits the alert next refresh.
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["beta-p"]}))
+    peers._write_cache({"peers": {}, "told": [], "pending": {"beta-p": "deadbeef01"}})
+    before = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=late_beta):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+    # 3. Failed ping + failed post-delivery cache write leaves recoverable pending state (not permanent told) and alerts on recovery.
+    peers._write_cache({"peers": {}, "told": []})
+    writes = 0
+    real_write = peers._write_cache
+
+    def fail_second_write(c):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(c)
+
+    before = len(greenlight.outbox_events())
+    with (mock.patch.object(peers, "_write_cache", side_effect=fail_second_write),
+          mock.patch.object(greenlight, "ping", side_effect=RuntimeError("outbox full")),
+          mock.patch.object(peers, "fetch", return_value=late_beta)):
+        peers.boards(refresh=True)
+    disk_after_fail = peers.read_cache()
+    assert disk_after_fail.get("told") == [] and "beta-p" in disk_after_fail.get("pending", {})
+    assert [e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"] == []
+
+    # Recovery refresh reconciles the undelivered pending token and delivers once.
+    with mock.patch.object(peers, "fetch", return_value=late_beta):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+    # 4. Successful ping + failed post-delivery cache write (ENOSPC on Phase 3) reconciles as delivered without duplicating.
+    peers._write_cache({"peers": {}, "told": []})
+    writes = 0
+    before = len(greenlight.outbox_events())
+    with (mock.patch.object(peers, "_write_cache", side_effect=fail_second_write),
+          mock.patch.object(peers, "fetch", return_value=late_beta)):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache().get("told") == [] and "beta-p" in peers.read_cache().get("pending", {})
+
+    with mock.patch.object(peers, "fetch", return_value=late_beta):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+    # 5. Interrupted resolve (crash before greenlight.resolve) preserves told so the next refresh still resolves @timer:beta-p.
+    healthy_beta = {**late_beta, "at": time.time(), "tick_age": 10}
+    before = len(greenlight.outbox_events())
+    with (mock.patch.object(greenlight, "resolve", side_effect=RuntimeError("interrupted")),
+          mock.patch.object(peers, "fetch", return_value=healthy_beta)):
+        peers.boards(refresh=True)
+    assert peers.read_cache()["told"] == ["beta-p"]
+    with mock.patch.object(peers, "fetch", return_value=healthy_beta):
+        peers.boards(refresh=True)
+    assert [e for e in greenlight.outbox_events()[before:] if e.get("resolve") == "@timer:beta-p"]
+    assert peers.read_cache()["told"] == []
+
+    # 6. Successful resolve + failed Phase 3 cache write (late -> healthy -> Phase 3 ENOSPC -> late again) still alerts on new outage.
+    with mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    assert peers.read_cache()["told"] == ["beta-p"]
+    writes = 0
+    with (mock.patch.object(peers, "_write_cache", side_effect=fail_second_write),
+          mock.patch.object(peers, "fetch", return_value={**healthy_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    assert peers.read_cache()["told"] == ["beta-p"] and peers.read_cache()["pending"] == {"beta-p": "resolve"}
+    before = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+    # 7. Outbox failure after decisions.asked() leaves an undelivered open decision; healthy recovery retires it cleanly.
+    import decisions
+    greenlight.resolve("@timer:beta-p", "reset")
+    peers._write_cache({"peers": {}, "told": []})
+    before = len(greenlight.outbox_events())
+    with (mock.patch.object(greenlight, "outbox", side_effect=OSError(errno.ENOSPC, "outbox full")),
+          mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    open_timer = [r for r in decisions.load() if r.get("key") == "@timer:beta-p" and decisions.is_open(r)]
+    assert len(open_timer) == 1
+    assert [e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"] == []
+    assert peers.read_cache().get("told") == [] and "beta-p" in peers.read_cache().get("pending", {})
+
+    # Healthy refresh retires the undelivered open decision (even if Phase 3 cache write fails, a subsequent outage still alerts).
+    writes = 0
+    with (mock.patch.object(peers, "_write_cache", side_effect=fail_second_write),
+          mock.patch.object(peers, "fetch", return_value={**healthy_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    assert [r for r in decisions.load() if r.get("key") == "@timer:beta-p" and decisions.is_open(r)] == []
+    before = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    assert len([e for e in greenlight.outbox_events()[before:] if e.get("key") == "@timer:beta-p"]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+    # 8. Retry crash before decisions.asked() and _told_by_another() suppression never orphan an undelivered open decision.
+    greenlight.resolve("@timer:beta-p", "reset")
+    peers._write_cache({"peers": {}, "told": []})
+    with (mock.patch.object(greenlight, "outbox", side_effect=OSError(errno.ENOSPC, "outbox full")),
+          mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    tok1 = peers.read_cache()["pending"]["beta-p"]
+    # Retry crashes before decisions.asked(), replacing pending token with tok2.
+    with (mock.patch.object(greenlight, "ping", side_effect=RuntimeError("interrupted")),
+          mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    assert peers.read_cache()["pending"]["beta-p"] != tok1
+    # Subsequent healthy refresh still finds and retires the original undelivered open decision (tok1).
+    with mock.patch.object(peers, "fetch", return_value={**healthy_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    assert [r for r in decisions.load() if r.get("key") == "@timer:beta-p" and decisions.is_open(r)] == []
+    assert peers.read_cache()["told"] == [] and "pending" not in peers.read_cache()
+
+    # Same undelivered open decision retired when another earlier-sorting healthy host takes over (_told_by_another).
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["alpha-p", "beta-p"]}))
+    peers._write_cache({"peers": {}, "told": []})
+    with (mock.patch.object(greenlight, "outbox", side_effect=OSError(errno.ENOSPC, "outbox full")),
+          mock.patch.object(peers, "fetch", side_effect=lambda p: (
+              {**late_beta, "at": time.time()} if p == "beta-p"
+              else {"at": time.time(), "host": "alpha-p", "peers": [], "peer_hosts": [], "rows": [], "tick_age": 10}
+          ))):
+        peers.boards(refresh=True)
+    assert len([r for r in decisions.load() if r.get("key") == "@timer:beta-p" and decisions.is_open(r)]) == 1
+    with mock.patch.object(peers, "fetch", side_effect=lambda p: (
+        {**late_beta, "at": time.time()} if p == "beta-p"
+        else {"at": time.time(), "host": "alpha-p", "peers": ["beta-p"], "peer_hosts": [], "rows": [], "tick_age": 10}
+    )):
+        peers.boards(refresh=True)
+    assert [r for r in decisions.load() if r.get("key") == "@timer:beta-p" and decisions.is_open(r)] == []
+    assert "pending" not in peers.read_cache()
+
+    # 9. Interrupted resolve followed immediately by a new late outage finishes the overdue resolve and emits a new alert.
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["beta-p"]}))
+    peers._write_cache({"peers": {}, "told": []})
+    with mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    with (mock.patch.object(greenlight, "resolve", side_effect=RuntimeError("interrupted")),
+          mock.patch.object(peers, "fetch", return_value={**healthy_beta, "at": time.time()})):
+        peers.boards(refresh=True)
+    assert peers.read_cache()["told"] == ["beta-p"] and peers.read_cache()["pending"] == {"beta-p": "resolve"}
+    before = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value={**late_beta, "at": time.time()}):
+        peers.boards(refresh=True)
+    new_ev = greenlight.outbox_events()[before:]
+    assert any(e.get("resolve") == "@timer:beta-p" for e in new_ev)
+    assert len([e for e in new_ev if e.get("key") == "@timer:beta-p" and "text" in e]) == 1
+    assert peers.read_cache()["told"] == ["beta-p"] and "pending" not in peers.read_cache()
+
+
+def test_monotonic_merge_survives_short_rollback_catchup(net, gl_home, monkeypatch):
+    """Short clock rollback followed by wall-clock catch-up keeps the newer healthy refresh and emits zero timer alerts."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    monkeypatch.setattr(peers, "_boot_id", lambda: "boot-1")
+
+    healthy = {
+        "at": 1000.2, "boot": "boot-1", "mono_ns": 200, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "healthy", "full_send": ""}], "tick_age": 10,
+    }
+    delayed_pre_rollback = {
+        "at": 1003.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "future-inflight", "full_send": ""}], "tick_age": 10800,
+    }
+    peers._write_cache({"peers": {"buildbox": healthy}, "told": []})
+    before_events = len(greenlight.outbox_events())
+    with (mock.patch.object(peers.time, "time", return_value=1003.5),
+          mock.patch.object(peers.time, "monotonic_ns", return_value=300),
+          mock.patch.object(peers, "fetch", return_value=delayed_pre_rollback)):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "healthy" and res["buildbox"]["tick_age"] == 10
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "healthy"
+    assert peers.read_cache().get("told", []) == []
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Post-rollback refresh (mono_ns=200) beats a pre-rollback disk entry (mono_ns=100) even after catch-up.
+    best, is_fresh = peers._merge_peer(delayed_pre_rollback, healthy, now=1003.5, mono_now=300, boot="boot-1")
+    assert is_fresh and best["rows"][0]["step"] == "healthy"
+
+    # Delayed pre-rollback success still lends its learned host to a newer hostless error after catch-up.
+    newer_err = {"at": 1000.2, "boot": "boot-1", "mono_ns": 200, "err": "timeout"}
+    best, is_fresh = peers._merge_peer(newer_err, delayed_pre_rollback, now=1003.5, mono_now=300, boot="boot-1")
+    assert not is_fresh and best["err"] == "timeout" and best["host"] == "buildbox"
+
+
+def test_monotonic_merge_handles_reboots_corrupt_and_asymmetric_stamps():
+    """Reboots and corrupt stamps yield to valid current-boot entries, while unstamped legacy/mixed entries merge symmetrically."""
+    healthy = {"at": 1000.2, "boot": "boot-1", "mono_ns": 200, "host": "buildbox", "rows": [{"step": "healthy"}]}
+    older = {"at": 1003.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "rows": [{"step": "older"}]}
+
+    # Reboot (different boot id) and corrupt/future monotonic stamps yield to a valid current-boot fetch.
+    for stale_prev in (
+        {**older, "boot": "boot-0", "mono_ns": 999_999_999},
+        {**older, "boot": "boot-1", "mono_ns": 500},
+        {**older, "boot": "boot-1", "mono_ns": -1},
+        {**older, "boot": "boot-1", "mono_ns": True},
+        {**older, "boot": "boot-1", "mono_ns": 10**25},
+        {**older, "boot": "", "mono_ns": 100},
+    ):
+        best, is_fresh = peers._merge_peer(stale_prev, healthy, now=1003.5, mono_now=300, boot="boot-1")
+        assert is_fresh and best["rows"][0]["step"] == "healthy", stale_prev
+
+    # Corrupt/wrong-boot got entry never overwrites a valid current-boot prev entry.
+    for bad_got in (
+        {**older, "boot": "boot-0", "mono_ns": 250},
+        {**older, "boot": "boot-1", "mono_ns": 500},
+        {**older, "boot": "boot-1", "mono_ns": "bad"},
+    ):
+        best, is_fresh = peers._merge_peer(healthy, bad_got, now=1003.5, mono_now=300, boot="boot-1")
+        assert not is_fresh and best["rows"][0]["step"] == "healthy", bad_got
+
+    # Asymmetric stamped vs unstamped entries (e.g., mixed upgrade or transient boot-id miss) preserve wall-clock order symmetrically.
+    newer_unstamped = {"at": 1001.0, "host": "buildbox", "rows": [{"step": "newer-unstamped"}]}
+    older_stamped = {"at": 1000.0, "boot": "boot-1", "mono_ns": 100, "host": "buildbox", "rows": [{"step": "older-stamped"}]}
+    best_a, fresh_a = peers._merge_peer(newer_unstamped, older_stamped, now=1002.0, mono_now=300, boot="boot-1")
+    best_b, fresh_b = peers._merge_peer(older_stamped, newer_unstamped, now=1002.0, mono_now=300, boot="boot-1")
+    assert not fresh_a and best_a["rows"][0]["step"] == "newer-unstamped"
+    assert fresh_b and best_b["rows"][0]["step"] == "newer-unstamped"
+
+    # Future-dated unstamped legacy cache still yields to a non-future stamped fetch.
+    future_unstamped = {"at": 1005.0, "host": "buildbox", "rows": [{"step": "future-legacy"}]}
+    best, is_fresh = peers._merge_peer(future_unstamped, healthy, now=1003.5, mono_now=300, boot="boot-1")
+    assert is_fresh and best["rows"][0]["step"] == "healthy"
+
+    # Unavailable boot id ("") falls back cleanly to wall-clock comparison without treating "" == "" as same boot.
+    best, is_fresh = peers._merge_peer(healthy, older, now=1003.5, mono_now=300, boot="")
+    assert is_fresh and best["rows"][0]["step"] == "older"
+
+
+def test_fetch_stamps_boot_and_mono_ns(net, gl_home, tmp_path, monkeypatch):
+    """Real fetch() stamps boot and mono_ns on success and failure and ignores spoofed remote fields."""
+    monkeypatch.setattr(peers, "_boot_id", lambda: "boot-1")
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "buildbox", "rows": ROWS, "boot": "spoof", "mono_ns": 10**20,
+    }))
+    fetched_ok = peers.fetch("buildbox")
+    assert fetched_ok["boot"] == "boot-1" and isinstance(fetched_ok["mono_ns"], int) and fetched_ok["mono_ns"] < 10**20
+    for failing_peer in ("down", "old"):
+        fetched_err = peers.fetch(failing_peer)
+        assert fetched_err["boot"] == "boot-1" and isinstance(fetched_err["mono_ns"], int)
+
+
+def test_boot_id_darwin_bootsessionuuid_and_no_empty_cache(monkeypatch):
+    """_boot_id() reads macOS kern.bootsessionuuid when /proc boot_id is absent and never caches transient empty results."""
+    import ctypes
+
+    def fake_sysctl(name, buf, size_ptr, newp, newlen):
+        assert name == b"kern.bootsessionuuid"
+        raw = b"11111111-2222-3333-4444-555555555555\x00"
+        ctypes.memmove(buf, raw, len(raw))
+        return 0
+
+    fake_lib = mock.Mock()
+    fake_lib.sysctlbyname = mock.Mock(side_effect=fake_sysctl)
+    monkeypatch.setattr(peers, "_BOOT_ID", None)
+    with (mock.patch.object(peers.Path, "read_text", side_effect=FileNotFoundError),
+          mock.patch.object(peers.sys, "platform", "darwin"),
+          mock.patch.object(ctypes, "CDLL", side_effect=OSError("transient"))):
+        assert peers._boot_id() == ""
+    # Transient failure must not be cached: subsequent call succeeds and caches the UUID.
+    with (mock.patch.object(peers.Path, "read_text", side_effect=FileNotFoundError),
+          mock.patch.object(peers.sys, "platform", "darwin"),
+          mock.patch.object(ctypes, "CDLL", return_value=fake_lib)):
+        assert peers._boot_id() == "11111111-2222-3333-4444-555555555555"
+        assert peers._boot_id() == "11111111-2222-3333-4444-555555555555"
+    assert fake_lib.sysctlbyname.call_count == 1
