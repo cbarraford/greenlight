@@ -120,7 +120,7 @@ jobs:
             page=false perf=false
             # The 05:17 UTC sweep includes every simulator shard.
             if [ "$CRON" = "17 5 * * *" ] && [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then iphone=true; fi
-          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "${SCHEDULE_MAC:-}" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "${SCHEDULE_MAC:-}" = true ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
             app=false native=false
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"

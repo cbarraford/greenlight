@@ -22,14 +22,20 @@ def test_score():
             job("iphone (board)", 5, "cancelled"), job("iphone (live)", 6, attempt=2),
             job("iphone (chief)", 7, None) | {"runner_name": ""}]
     run = dict(number=1, id=1, jobs=jobs, paths=["app/Sources/SettingsHostPanes.swift"], event="pull_request", created_at=at(0))
+    jobs[1]["steps"] = [{"name": "native tests", "conclusion": "failure"}]
     again = run | dict(id=2, jobs=[job(b.SWIFT, 8), job("ci-gate", 9)])
+    run["conclusion"] = "cancelled"
     report = b.score([run, again], b.stamp(at(0)), b.stamp(at(30)))
+    assert report["superseded_candidates"] == 1
+    assert report["failures"]["macos-swift (native-ui-multi) / native tests"] == 1
     assert report["distinct_green"] == 1 and report["green_per_hour"] == 2
     assert report["first_gate"] == {"failure": 1, "success": 1}
     assert report["minutes"] == {"total": 15, "cancelled": 3, "retry": 3}
     assert report["jobs"][b.SWIFT]["wait_min"] == {"n": 2, "p50": 1, "p95": 1}
     assert report["replay"]["avoidable_mac_minutes"] == 3
     assert report["replay"]["missed_failures"] == {1: ["macos-swift (native-ui-multi)"]}
+    for start, end in [(0, 4), (5, 30)]:
+        assert not b.score([run], b.stamp(at(start)), b.stamp(at(end)))["replay"]["missed_failures"]
     assert b.profile([jobs[0]], b.stamp(at(2)), b.stamp(at(3)))["minutes"]["total"] == 1
 
 
@@ -41,6 +47,9 @@ def test_shadow():
     report = b.score([run], b.stamp(at(0)), b.stamp(at(30)))
     assert report["replay"]["complete_shadow"] == {"desktop": 1, "ios": 1}
     assert report["replay"]["omitted_first_attempt_demand_min"] == 15
+    assert b.score([run], b.stamp(at(4)), b.stamp(at(30)))["replay"]["complete_shadow"] == {"desktop": 1, "ios": 1}
+    assert not b.score([run], b.stamp(at(0)), b.stamp(at(4)))["replay"]["complete_shadow"]
+    assert b.stamp(at(4)[:-1]) == b.stamp(at(4))
     assert report["unresolved_green_runs"] == [4] and report["distinct_green"] == 0
 
 
@@ -52,7 +61,7 @@ def test_history(monkeypatch, capsys):
                     {"total_count": 1, "jobs": [job(b.SWIFT, 1)]},
                     {"total_count": 2, "jobs": [job("ci-gate", 2, attempt=2), job(b.SWIFT, 3, attempt=2) | {"created_at": at(5)}]},
                     [pr], {"files": [{"filename": "app/terminal.html", "previous_filename": "app/old.html"}]},
-                    [{"merged_at": at(10), "created_at": at(1)}]])
+                    [{"merged_at": at(10), "created_at": at(1)}] + [{"merged_at": None, "updated_at": at(2)}] * 99])
 
     def gh(cmd, timeout):
         assert cmd[:2] == ["gh", "api"] and timeout > 0
@@ -62,6 +71,7 @@ def test_history(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["ci_bench", "--hours", "1", "--end", at(30)])
     b.main()
     result = json.loads(capsys.readouterr().out)
+    assert result["merges_truncated"]
     assert result["minutes"] == {"total": 3}
     assert result["merge_latency_min"]["p50"] == 9
     assert result["distinct_green"] == 1 and result["replay"]["runs_with_diff"] == 1
@@ -70,3 +80,16 @@ def test_history(monkeypatch, capsys):
         b.runs(0, 100)
     with pytest.raises(ValueError):
         b.load(run)
+
+
+def test_missing_commit_and_malformed_shadow(monkeypatch):
+    def api(path):
+        if path.endswith("/jobs?per_page=100"):
+            changes = job("changes", 2) | {"steps": [{"name": "Shadow obsolete", "conclusion": "success"}]}
+            return {"total_count": 2, "jobs": [job(b.SWIFT, 1), changes]}
+        raise subprocess.CalledProcessError(1, "gh")
+
+    monkeypatch.setattr(b, "api", api)
+    run = b.load(dict(id=1, pull_requests=[], event="pull_request", head_sha="a", run_attempt=1))
+    assert not run["shadow"] and not run["number"] and "paths" not in run
+    assert not b.replay(run, {}, 0, 1)["omitted"]

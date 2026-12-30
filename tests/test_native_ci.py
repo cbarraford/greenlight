@@ -1,6 +1,8 @@
 """Exercise the actual Actions filter and required gate without a GitHub runner."""
+import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -55,9 +57,9 @@ def test_native_ci(tmp_path):
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # On main every job runs, whatever the commit touched. Only the iPhone matrix is for PRs alone.
+        # With scheduling disabled, main still runs every desktop job.
         out.write_text("")
-        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
+        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push", "SCHEDULE_MAC": "false"}, cwd=tmp_path, check=True)
         assert out.read_text().endswith("iphone=false\n"), name
         out.write_text(out.read_text().removesuffix("iphone=false\n"))
         assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\n", name
@@ -73,6 +75,19 @@ def test_native_ci(tmp_path):
             for result in ("success", "failure", "skipped", "cancelled"):
                 passed = subprocess.run(["bash", "-ec", GATE], env={**env, job: result}, cwd=tmp_path).returncode == 0
                 assert passed == (result == ran), (name, job, result)
+
+    # Drive the real selector on the final dashboard deletion, then the workflow's filter and gate.
+    out.write_text("")
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/ci_matrix.py")],
+                   cwd=tmp_path, env=dict(env, CI_AFFECTED="ios, desktop", GREENLIGHT_HOME=str(tmp_path / "gl"),
+                                          GREENLIGHT_ME="ci"), check=True)
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    assert outputs["skip_swift"] == "true"
+    assert [r["name"] for r in json.loads(outputs["desktop"])["include"]] == ["floors", "multi"]
+    out.write_text("")
+    subprocess.run(["bash", "-ec", FILTER], cwd=tmp_path, env=dict(env, SKIP_SWIFT=outputs["skip_swift"]), check=True)
+    assert out.read_text().startswith("app=false\nnative=true\npage=true\n")
+    subprocess.run(["bash", "-ec", GATE], cwd=tmp_path, env=dict(env, APP="false", SWIFT="skipped"), check=True)
 
     # Each job, and the gate, reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}

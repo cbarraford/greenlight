@@ -27,7 +27,8 @@ def api(path: str) -> Any:
 
 
 def stamp(s: str) -> float:
-    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    parsed = dt.datetime.fromisoformat(s)
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)).timestamp()
 
 
 def runs(since: float, end: float) -> list[Row]:
@@ -50,6 +51,14 @@ def mac(job: Row) -> bool:
     return job["name"].startswith(("macos-swift (", "iphone (")) and job["conclusion"] != "skipped"
 
 
+def optional_api(path: str) -> Any:
+    # A force-pushed commit can disappear while its workflow jobs remain available.
+    try:
+        return api(path)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
 def load(run: Row) -> Row:
     jobs: dict[int, Row] = {}
     for attempt in range(1, run["run_attempt"] + 1):
@@ -66,15 +75,16 @@ def load(run: Row) -> Row:
     run["number"] = pr["number"] if pr else None
     if run["event"] == "pull_request" and any(map(mac, run["jobs"])):
         run["shadow"] = next((s["name"][7:] for j in jobs.values() if j["name"] == "changes"
-                              for s in j["steps"] if s["name"].startswith("Shadow ") and s["conclusion"] == "success"), "")
+                              for s in j["steps"] if s["name"].startswith("Shadow ") and s["conclusion"] == "success"
+                              and s["name"].count("/") == 1 and all(s["name"][7:].split("/"))), "")
         if not pr:
-            candidates = api(f"commits/{run['head_sha']}/pulls?per_page=100")
+            candidates = optional_api(f"commits/{run['head_sha']}/pulls?per_page=100") or []
             matches = [p for p in candidates if p["head"]["ref"] == run["head_branch"]]
             if len(matches) == 1:
                 pr = matches[0]
                 run["number"] = pr["number"]
         if pr and not run["shadow"] and pr["head"]["sha"] == run["head_sha"]:
-            diff = api(f"compare/{pr['base']['sha']}...{run['head_sha']}")
+            diff = optional_api(f"compare/{pr['base']['sha']}...{run['head_sha']}") or {}
             files = diff.get("files", [])
             if 0 < len(files) < 300:
                 run["paths"] = [f[k] for f in files for k in ("filename", "previous_filename") if k in f]
@@ -87,7 +97,7 @@ def quantiles(seconds: list[float]) -> Row:
                                   for p in (50, 95) if ordered}}
 
 
-def replay(run: Row, costs: dict[int, float]) -> Row:
+def replay(run: Row, costs: dict[int, float], start: float, end: float) -> Row:
     if run.get("shadow"):
         desktop, ios = run["shadow"].split("/")
         native, phone = set(desktop.split(",")), set(ios.split(","))
@@ -99,7 +109,8 @@ def replay(run: Row, costs: dict[int, float]) -> Row:
     keep.update(f"iphone ({n})" for n in phone)
     omitted = [j for j in run["jobs"] if mac(j) and j["name"] not in keep]
     return {"omitted": [j["name"] for j in omitted if j["run_attempt"] == 1], "saved": sum(costs.get(j["id"], 0) for j in omitted),
-            "misses": sorted({j["name"] for j in omitted if j["conclusion"] in ("failure", "timed_out")})}
+            "misses": sorted({j["name"] for j in omitted if j["conclusion"] in ("failure", "timed_out")
+                              and j["completed_at"] and start <= stamp(j["completed_at"]) < end})}
 
 
 def profile(jobs: list[Row], start: float, end: float) -> Row:
@@ -137,14 +148,18 @@ def profile(jobs: list[Row], start: float, end: float) -> Row:
 
 
 def count_shadow(r: Row, start: float, end: float, shadow: collections.Counter[str]) -> None:
-    if r.get("shadow") and start <= stamp(r["created_at"]) < end:
-        desktop, ios = r["shadow"].split("/")
-        done = {j["name"] for j in r["jobs"] if j["run_attempt"] == 1 and j["conclusion"] == "success"
-                and j["completed_at"] and stamp(j["completed_at"]) <= end}
-        if len(desktop.split(",")) < 1 + len(ci_matrix.NATIVE) and {SWIFT, *(f"macos-swift (native-ui-{n})" for n in ci_matrix.NATIVE)} <= done:
-            shadow["desktop"] += 1
-        if len(ios.split(",")) < 1 + len(ci_matrix.PHONE) and {f"iphone ({n})" for n in (*ci_matrix.PHONE, "remaining")} <= done:
-            shadow["ios"] += 1
+    if not r.get("shadow"):
+        return
+    desktop, ios = r["shadow"].split("/")
+    done = {j["name"]: stamp(j["completed_at"]) for j in r["jobs"]
+            if j["run_attempt"] == 1 and j["conclusion"] == "success" and j["completed_at"]}
+    for platform, proposal, required in (
+        ("desktop", desktop, {SWIFT, *(f"macos-swift (native-ui-{n})" for n in ci_matrix.NATIVE)}),
+        ("ios", ios, {f"iphone ({n})" for n in (*ci_matrix.PHONE, "remaining")}),
+    ):
+        if len(proposal.split(",")) < len(required) and required <= done.keys():
+            if start <= max(done[name] for name in required) < end:
+                shadow[platform] += 1
 
 
 def score(history: list[Row], start: float, end: float) -> Row:
@@ -165,11 +180,12 @@ def score(history: list[Row], start: float, end: float) -> Row:
         if r["event"] != "pull_request" or not any(map(mac, r["jobs"])):
             continue
         count_shadow(r, start, end, shadow)
-        prediction = replay(r, costs)
+        prediction = replay(r, costs, start, end)
         saved += prediction["saved"]
-        if r.get("number") and r.get("conclusion") == "cancelled" and latest[r["number"]] > r["id"] and stamp(r["created_at"]) >= start:
+        created = start <= stamp(r["created_at"]) < end
+        if created and r.get("number") and r.get("conclusion") == "cancelled" and latest[r["number"]] > r["id"]:
             superseded += 1
-        if (r.get("paths") or r.get("shadow")) and stamp(r["created_at"]) >= start:
+        if created and (r.get("paths") or r.get("shadow")):
             projected += sum(report["jobs"].get(n, {}).get("run_min", {}).get("p50", 0) for n in prediction["omitted"])
             replayed += 1
         if prediction["misses"]:

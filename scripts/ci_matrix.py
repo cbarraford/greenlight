@@ -111,7 +111,7 @@ def emit() -> None:
             paths = os.fsdecode(diff.stdout).split("\0")[:-1]
     native, phone = affected(paths)
     print("Proposed native:", sorted(native), "iPhone:", sorted(phone))
-    enabled = set(os.getenv("CI_AFFECTED", "").split(","))
+    enabled = {name.strip() for name in os.getenv("CI_AFFECTED", "").split(",")}
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"skip_swift={str('desktop' in enabled and not needs_swift(paths)).lower()}", file=out)
         if needs_swift(paths):
