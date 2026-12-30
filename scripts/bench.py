@@ -41,6 +41,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions as decisions_mod  # noqa: E402
 import diag  # noqa: E402
+import fullsend  # noqa: E402
 
 COST_HARNESSES = frozenset({"claude"})  # the harnesses whose cost_cents is their own exact figure (DESIGN.md §11: no invented prices)
 GATE_OPS = frozenset({"gate", "review"})
@@ -513,7 +514,8 @@ def _latency(xs):
 
 def _handoffs(events, now):
     """Membership bounds a generation. A done flow alone says nothing about a forge merge."""
-    members: dict = {}
+    enrolled = set()
+    departures: dict = {}
     observed: dict = {}
     ready: dict = {}
     verifies: Counter = Counter()
@@ -522,7 +524,10 @@ def _handoffs(events, now):
         if not gen or e["ts"] > now:
             continue
         if e.get("kind") == "full_send":
-            members[gen] = e
+            if e.get("did") == "on":
+                enrolled.add(gen)
+            else:
+                departures[gen] = e
         elif e.get("kind") == "flow":
             observed.setdefault(gen, _num(e.get("observed")) or e["ts"])
             if e.get("ready"):
@@ -534,7 +539,7 @@ def _handoffs(events, now):
                 ready.pop(gen, None)
             if e.get("reason"):
                 verifies[gen] += 1
-    return members, observed, ready, verifies
+    return departures, observed, ready, verifies, enrolled
 
 
 _UNSET: Any = object()
@@ -562,15 +567,16 @@ def _covered_days(events, after, now, trail_start):
 
 
 def _assignments(events, after, now, trail_start=_UNSET):
-    members, observed, ready, verifies = _handoffs(events, now)
-    durations, first, waits, ages, retries = [], [], [], [], []
+    departures, observed, ready, verifies, enrolled = _handoffs(events, now)
+    # Live membership outlasts rotated enrollment records. Never emit identifiers from the snapshot.
+    ages = [now - start for m in fullsend.members().values() if not m.get("joining")
+            and (start := _num(m.get("since"))) is not None and 0 <= start <= now]
+    durations, first, waits, retries = [], [], [], []
+    partial = 0
     missing = withdrawn = merged = closed = 0
-    for gen, e in members.items():
+    for gen, e in departures.items():
         start, end = _num(e.get("enrolled")), _num(e.get("merged"))
-        if e.get("did") == "on":
-            if start is not None and start <= now:
-                ages.append(now - start)
-        elif end is None or start is None or not start <= end <= now:
+        if end is None or start is None or not start <= end <= now:
             if e["ts"] >= after:
                 if e.get("result") == "withdrawn":
                     withdrawn += 1
@@ -585,7 +591,9 @@ def _assignments(events, after, now, trail_start=_UNSET):
                 first.append(end - observed[gen])
             if start <= ready.get(gen, math.inf) <= end:
                 waits.append(end - ready[gen])
-            if verifies[gen]:
+            if gen not in enrolled:  # Earlier launches may have rotated out with the enrollment.
+                partial += 1
+            elif verifies[gen]:
                 retries.append(verifies[gen] - 1)
     days = _covered_days(events, after, now, trail_start)
     return {"merged": merged, "covered_days": round(days, 3) if days else None,
@@ -594,7 +602,7 @@ def _assignments(events, after, now, trail_start=_UNSET):
             "enrollment_to_merge_secs": _latency(durations), "observed_to_merge_secs": _latency(first),
             "ready_to_merge_secs": _latency(waits), "open_age_secs": _latency(ages),
             "closed": closed, "withdrawn": withdrawn, "missing_evidence": missing, "verify_retries": _spread(retries),
-            "single_verify_merges": retries.count(0)}
+            "single_verify_merges": retries.count(0), "partial_histories": partial}
 
 
 def _wall_time(intervals):

@@ -22,7 +22,8 @@ from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
-SUITE_SECS = 3 * 3600  # the 107 UI tests take about two hours on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SUITE_SECS = 12600  # the ~122 UI tests need headroom on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SHOW_SECS = (15, 30)  # how long a screen may take: normally, and at most. The phone waits 40 for more of a reply, so one that needed a second ask still fails
 EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
@@ -54,6 +55,110 @@ def pucks(now):
             puck("notes", "Tidy the release notes", state="quiet", agent="idle", drive=False, step="threads", at=1, do="Two comments are waiting for a reply.", by="reviewers"),
             puck("docs", "Explain refunds in the help pages", state="done", mr={"state": "merged", "ref": "#7"},
                  activity=[{"ts": now - 60, "kind": "merge", "ok": True}])]
+
+
+def runway_board(now):
+    """A full Runway board: tracks across all five stages, step moves, a sent-back change, a parked change, and merged proof."""
+    steps = ["mr_open", "reviewed", "ci_green", "no_conflicts", "verified", "merge"]
+
+    def track(name, goal, step, idx, pr, state="working", **more):
+        return {
+            "name": name, "path": f"/work/{name}", "owner": "working", "project": "shop", "goal": goal,
+            "state": state, "step": step, "steps": list(steps), "step_index": idx,
+            "full_send": True, "full_send_since": now - 7200, "agent": {"state": "working"},
+            "mr": {"iid": pr, "ref": f"#{pr}", "web_url": f"https://example.com/{pr}", "state": "opened", "title": goal},
+            "activity": [], **more,
+        }
+
+    pucks_list = [
+        track("sign-in", "Remember who signed in", "mr_open", 0, 50, state="needs", agent={"state": "waiting"}, action="Answer its agent"),
+        track("sent-back", "Fix flaky retry queue", "reviewed", 1, 41, activity=[
+            {"kind": "stage", "ts": now - 120, "summary": "verified/agent → reviewed/agent"},
+            {"kind": "stage", "ts": now - 100000, "summary": "mr_open/agent → verified/agent"},
+        ]),
+        track("search", "Search finds words with typos", "ci_green", 2, 35, activity=[
+            {"kind": "stage", "ts": now - 180, "summary": "reviewed/agent → ci_green/ci"},
+            {"kind": "stage", "ts": now - 1800, "summary": "(new) → reviewed/agent"},
+        ]),
+        track("parked-ws", "Tidy billing emails", "ci_green", 2, 22, state="quiet", hidden=True),
+        track("ready-ws", "Import last year's orders", "merge", 5, 19, state="raised", action="Read the result and approve it"),
+    ]
+    all_full = {k: {"state": "full", "note": "checked"} for k in ("goal", "bugs", "reliability", "security", "speed", "design", "clean_code")}
+    part_proof = {**all_full, "security": {"state": "none", "note": ""}, "speed": {"state": "part", "note": "partial"}}
+    merged_list = [
+        {"name": "webhooks", "path": "/work/webhooks", "project": "shop", "state": "done",
+         "mr": {"iid": 91, "ref": "#91", "state": "merged", "title": "Ship payment webhooks", "merged_at": "2026-12-28T10:30:00Z",
+                "verify": {"phase": "pass", "quality": part_proof}}},
+        {"name": "refunds", "path": "/work/refunds", "project": "shop", "state": "done",
+         "mr": {"iid": 90, "ref": "#90", "state": "merged", "title": "Explain refunds in the help pages", "merged_at": "2026-12-28T09:00:00Z",
+                "verify": {"phase": "pass", "quality": all_full}}},
+        {"name": "notes-m", "path": "/work/notes-m", "project": "shop", "state": "done",
+         "mr": {"iid": 88, "ref": "#88", "state": "merged", "title": "Update changelog wording", "merged_at": "2026-12-27T18:00:00Z"}},
+    ]
+    return {"pucks": pucks_list, "merged": merged_list, "scanned": 1}
+
+
+def runway_many_board(now):
+    """Runway board with 55 merged changes to exercise both the 10-row default and 50-row search pagination limits."""
+    merged_list = [
+        {"name": f"m-{i}", "path": f"/work/m-{i}", "project": "shop", "state": "done",
+         "mr": {"iid": 200 + i, "ref": f"#{200 + i}", "state": "merged", "title": f"Batch merge item {i:02d}"},
+         "activity": [{"kind": "merge", "ts": now - (56 - i) * 3600, "ok": True}]}
+        for i in range(1, 56)
+    ]
+    return {"pucks": [], "merged": merged_list, "scanned": 1}
+
+
+def projects_board(now, side="a"):
+    """Multi-project boards across hosts (and an older-host variant carrying no project) for project-filter UI tests."""
+    steps = ["mr_open", "reviewed", "ci_green", "no_conflicts", "verified", "merge"]
+
+    def item(name, project, goal, step, idx, pr, state="working", **more):
+        return {
+            "name": name, "path": f"/work/{side}-{name}", "owner": "working", "project": project, "repo": "",
+            "goal": goal, "state": state, "step": step, "steps": list(steps), "step_index": idx,
+            "full_send": True, "full_send_since": now - 7200, "agent": {"state": "working"},
+            "mr": {"iid": pr, "ref": f"#{pr}", "web_url": f"https://example.com/{pr}", "state": "opened", "title": goal},
+            "activity": [], **more,
+        }
+
+    if side == "b":
+        return {
+            "pucks": [
+                item("docs-guide", "acme/docs", "Write API migration guide", "reviewed", 1, 71),
+            ],
+            "merged": [
+                {"name": "docs-faq", "path": "/work/b-docs-faq", "project": "acme/docs", "repo": "", "state": "done",
+                 "mr": {"iid": 70, "ref": "#70", "state": "merged", "title": "Update onboarding FAQ", "merged_at": "2026-12-28T11:00:00Z"}},
+            ],
+            "scanned": 1,
+        }
+    if side == "old":
+        return {
+            "pucks": [
+                item("legacy-fix", "", "Legacy host fix", "ci_green", 2, 81),
+            ],
+            "merged": [],
+            "scanned": 1,
+        }
+    chose_shop = {"ts": now - 3600, "kind": "decided", "ok": True, "summary": "Chief kept shop checkout flow", "detail": "Lower risk."}
+    chose_bill = {"ts": now - 1800, "kind": "decided", "ok": True, "summary": "Chief kept billing retries", "detail": "Avoids duplicates."}
+    return {
+        "pucks": [
+            item("shop-cart", "acme/shop", "Speed up shop checkout", "ci_green", 2, 61, activity=[chose_shop]),
+            item("bill-tax", "acme/billing", "Fix billing tax rounding", "reviewed", 1, 62, state="raised", action="Review tax rules", activity=[chose_bill]),
+            {"name": "shop-done", "path": "/work/a-shop-done", "project": "acme/shop", "repo": "", "goal": "Ship shop coupons",
+             "state": "done", "full_send": True, "mr": {"iid": 60, "ref": "#60", "state": "merged", "title": "Ship shop coupons"},
+             "activity": [{"kind": "merge", "ts": now - 300, "ok": True}]},
+        ],
+        "merged": [
+            {"name": "shop-done", "path": "/work/a-shop-done", "project": "acme/shop", "repo": "", "state": "done",
+             "mr": {"iid": 60, "ref": "#60", "state": "merged", "title": "Ship shop coupons", "merged_at": "2026-12-28T10:30:00Z"}},
+            {"name": "bill-done", "path": "/work/a-bill-done", "project": "acme/billing", "repo": "", "state": "done",
+             "mr": {"iid": 59, "ref": "#59", "state": "merged", "title": "Ship billing exports", "merged_at": "2026-12-28T09:00:00Z"}},
+        ],
+        "scanned": 1,
+    }
 
 
 RULE = "─" * 60
@@ -191,10 +296,8 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
-        import phone_live  # noqa: PLC0415
         import voice_standin  # noqa: PLC0415
         self.voice = voice_standin.Voice()
-        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.somebody_here = True  # to click Allow
         self.start()
@@ -332,6 +435,12 @@ class Control:
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
+        if self.pucks == "runway":
+            return runway_board(self.set_at)
+        if self.pucks == "runway_many":
+            return runway_many_board(self.set_at)
+        if self.pucks in ("projects", "projects_b", "projects_old"):
+            return projects_board(self.set_at, {"projects": "a", "projects_b": "b", "projects_old": "old"}[self.pucks])
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
         if self.pucks == "opened":
@@ -356,16 +465,19 @@ class Control:
         return {"worktreeId": wid, "path": wid}, {"state": state, "agentType": "claude", "paneKey": "t:1", "stateStartedAt": self.began,
                                                   "lastAssistantMessage": ""}, "%1", self.orca("terminal", "read")["terminal"]
 
-    def ask(self, name, mins="12", id="", workspace="", **_):  # noqa: A002
-        kind, question, acts = ASKS[name]
+    def ask(self, name, mins="12", id="", workspace="", repo="", question="", **_):  # noqa: A002
+        kind, default_question, acts = ASKS[name]
+        qtext = question or default_question
         with self.decisions.book() as recs:
-            rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
+            rec = self.decisions.record(f"{qtext}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}:{id or len(recs)}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
             ts = rec["ts"] - 60 * int(mins)
             rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": ts,
                     "attention": {"why": "blocking", "ts": ts, "stuck": [], "origin": qid}}
             if workspace:
                 rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
+            if repo:
+                rec["repo"] = repo
             recs.append(rec)
         return {"id": rec["id"]}
 
@@ -474,10 +586,12 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     import chief_standin  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import phone_center  # noqa: PLC0415
+    import phone_live  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
     os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
+    phone_live.connect = ctrl.voice.connect  # only override the real connector in this disposable host process
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
@@ -579,6 +693,20 @@ def ios(env, *args):
         return {"ok": False, "error": (err or out)[-2000:]}
 
 
+def wait_for_push(udid, secs=240):
+    """Whether the simulator's push service has its tokens, which takes a minute or more after a boot. iOS 27.3 never gives one to an app
+    if SpringBoard last started before that, so the tests must not restart it any sooner."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            log = subprocess.run(["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "1h", "--style", "compact", "--predicate",
+                                  'process == "apsd" AND eventMessage CONTAINS "Token acknowledged by"'], capture_output=True, text=True, timeout=60, check=False)
+            if "Token acknowledged by com." in log.stdout:  # the first line repeats the predicate
+                return True
+        time.sleep(2)
+    return False
+
+
 def export_shots(bundle, out):
     """The screenshots the tests attached, by name."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -595,7 +723,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
+    ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator and its push service before xcodebuild starts its launch timer")
     ap.add_argument("--only", default="")
+    ap.add_argument("--skip", default="")
+    ap.add_argument("--show-secs", type=int, default=SHOW_SECS[0], help="seconds a test may wait for something to show; more only for a Mac known to be slow")
     ap.add_argument("--device", default="")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
@@ -604,6 +735,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.workers < 1:
         ap.error("--workers must be at least 1")
+    if not SHOW_SECS[0] <= a.show_secs <= SHOW_SECS[1]:
+        ap.error("--show-secs must be from {} to {}".format(*SHOW_SECS))
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -615,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(a: argparse.Namespace) -> int:
-    real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
+    real_env = os.environ | {"TEST_RUNNER_GL_SHOW_SECS": str(a.show_secs)}  # what ios.py runs with: its simulators and builds live in the real home
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
     janitor, owned_root, alive = _start_janitor(project, a.keep)
@@ -631,7 +764,17 @@ def _run(a: argparse.Namespace) -> int:
                 urls.append(url)
             real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        device = ["--device", a.device] if a.device else []
+        if a.preboot:
+            r = ios(real_env, "sim", "boot", "--cold", "--cwd", project, *device)
+            if r.get("ok") and r.get("udid") and not wait_for_push(r["udid"]):
+                print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
+        if not a.preboot or r.get("ok"):
+            r = ios(real_env, "test", "--cold", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
+                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
+        counts = r.get("tests") or {}
+        if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
+            r.update(ok=False, error="Selected iPhone tests did not all run")
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)

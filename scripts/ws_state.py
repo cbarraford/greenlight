@@ -57,6 +57,7 @@ from urllib.parse import quote
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
 import diag  # noqa: E402
 import fullsend  # noqa: E402
 import phone_origin  # noqa: E402
@@ -1172,8 +1173,8 @@ def git(p, *args):
 
 
 def base_ref(p, mr):
-    """The ref a branch is measured against: origin/<its MR's target>, else the remote's default branch."""
-    refs = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else ["origin/HEAD", "origin/main", "origin/master"]
+    """The ref a branch is measured against: <base_remote>/<its MR's target>, else the remote's default branch."""
+    refs = ade_common.target_refs(p, mr["target_branch"]) if mr.get("target_branch") else ade_common.default_branch_refs(p)
     return next((ref for ref in refs if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip()), None)
 
 

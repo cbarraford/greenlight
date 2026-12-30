@@ -63,6 +63,21 @@ struct Known: Sendable {
         // no room, say: one you took back must not go after a restart, and those saved before stay when none was
         if !Set(now).isSuperset(of: was) { try? FileManager.default.removeItem(at: waiting) }
     }
+
+    // ---- chosen project filter
+
+    private var projectsFile: URL { root.appending(path: "projects") }
+    var selectedProjects: [String] { (try? JSONDecoder().decode([String].self, from: Data(contentsOf: projectsFile))) ?? [] }
+    func saveSelectedProjects(_ now: [String], write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+        if now.isEmpty {
+            try? FileManager.default.removeItem(at: projectsFile)
+            return
+        }
+        ready()
+        if (try? write(JSONEncoder().encode(now), projectsFile)) != nil { return }
+        // no room, say: the choice saved before stays, unless it names a project since taken off, whose host may be gone
+        if !Set(now).isSuperset(of: selectedProjects) { try? FileManager.default.removeItem(at: projectsFile) }
+    }
 }
 
 /// An answer given while its host couldn't be reached. It's sent only to the question that was on screen.

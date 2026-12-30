@@ -782,7 +782,12 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
             if via == "ping" and _same_ping(r, rec, held=held):
                 if rec.get("loop_snapshot"):
                     return _reuse_loop(recs, r, key, rec)  # keep the actions and labels the user actually saw
-                r["kind"] = rec["kind"]
+                if (r.get("attention") or "attention" not in r) and (
+                        r.get("kind") != rec["kind"] or r.get("deadline") or (extra or {}).get("deadline")):
+                    # the app drops its interrupt too: weigh it afresh. An unset one may be inherited (attention.sent): None ends that
+                    r["attention"], r["attention_gen"] = None, _next_attention_gen(r)
+                if r.get("kind") != rec["kind"]:
+                    r["kind"], r["situation"] = rec["kind"], rec["situation"]  # match_ping finds it by its kind now, not the old one
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
                 r.update({f: v for f, v in (extra or {}).items() if f != "raw"})
@@ -863,6 +868,41 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
         for row in rows():
             if row.get("id") in ids and row.get("path"):  # greenlight answering itself counts toward CHAIN_MAX
                 microtick.enqueue(row["path"], "auto_answer" if via in ("auto", "deadline") else "answer", blocking=now, immediate=now)
+
+
+def undo_answer(r: dict[str, Any]) -> None:
+    """Undo a recorded answer that was never acted on, returning the record to open."""
+    r.update(answer=None, answered=None, answer_via=None, choice=None)
+    for k in ("answered_ns", "answered_head", "chief", "device", "picked", "retired"):
+        r.pop(k, None)
+    if r.get("via") == "ping":
+        r["attention"] = None
+        r["attention_gen"] = _next_attention_gen(r)
+
+
+def emit_revoked_reopen(rec: dict[str, Any]) -> bool:
+    """Tell screens to reopen a ping whose phone answer was undone before Chief took it."""
+    ev: dict[str, Any] = {
+        "reopen": str(rec.get("key") or ""),
+        "record": rec["id"],
+        "revoked": True,
+        "question": str(rec.get("question") or ""),
+        "options": list(rec.get("shown") or rec.get("options") or []),
+        "ts": int(time.time()),
+    }
+    if rec.get("key"):
+        ev["key"] = rec["key"]
+    ws = [str(w["workspace"]) for w in (rec.get("workspaces") or []) if isinstance(w, dict) and w.get("workspace")]
+    if not ws and rec.get("workspace"):
+        ws = [str(rec["workspace"])]
+    if ws:
+        ev["ws"] = ws
+    if raw_kind := rec.get("kind"):
+        kind_slug = slug(str(raw_kind))
+        ev["ping_kind"] = kind_slug if kind_slug in diag.KNOWN_KINDS else "custom"
+    if rec.get("deadline"):
+        ev["deadline"] = rec["deadline"]
+    return _emit_outbox(ev)
 
 
 def _follow_superseded_chat(recs, rec, chat):

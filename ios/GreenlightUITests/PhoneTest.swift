@@ -65,6 +65,16 @@ final class HostControlTests: XCTestCase {
     }
 }
 
+/// Nothing but the fixture's own option gives a screen longer than 15 s.
+final class ShowSecsTests: XCTestCase {
+    func testFifteenSecondsUnlessTheFixtureSaysMore() {
+        XCTAssertEqual(PhoneTest.showLimit([:]), 15)
+        XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": "", "GITHUB_ACTIONS": "true"]), 15)
+        XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": "30"]), 30)
+        for bad in ["0", "31", "inf", "nan", "long"] { XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": bad]), 15, bad) }
+    }
+}
+
 extension XCUIElement {
     // XCTest's own waits first look after a whole second, and mostly what they wait for is there already
     func comes(_ secs: TimeInterval) -> Bool { exists || waitForExistence(timeout: secs) }
@@ -73,6 +83,11 @@ extension XCUIElement {
 
 /// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
+    /// How long anything may take to show, unless a test says otherwise: 15 s, or what ios_fixture.py's --show-secs asked for.
+    static let showSecs = showLimit(ProcessInfo.processInfo.environment)
+    nonisolated static func showLimit(_ env: [String: String]) -> TimeInterval {
+        env["GL_SHOW_SECS"].flatMap(TimeInterval.init).flatMap { (15...30).contains($0) ? $0 : nil } ?? 15
+    }
     let host = HostControl(envKey: "GL_CONTROL")
     let host2 = HostControl(envKey: "GL_CONTROL2")
     let app = XCUIApplication()
@@ -88,12 +103,12 @@ extension XCUIElement {
     }
 
     /// The lock asks in every test, and hears yes unless the test says otherwise.
-    private func arguments(poll: Int, _ more: [String]) -> [String] {
+    private func arguments(poll: Double, _ more: [String]) -> [String] {
         (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)", "-still", "yes"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
     }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
-    func launch(poll: Int = 1, _ more: String...) {
+    func launch(poll: Double = 1, _ more: String...) {
         app.launchArguments = arguments(poll: poll, more)
         app.launch()
     }
@@ -124,7 +139,7 @@ extension XCUIElement {
     func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         try openPairLink(target, open: open)
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")  // it covers the tabs
+        XCTAssertTrue(app.buttons["pair"].goes(Self.showSecs), "the pairing sheet stayed open")  // it covers the tabs
     }
 
     /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
@@ -135,7 +150,7 @@ extension XCUIElement {
         let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
         if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
         f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: Self.showSecs) == .completed
         XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
@@ -147,17 +162,17 @@ extension XCUIElement {
         fill("Address", try XCTUnwrap(c["url"] as? String))
         fill("Code", try XCTUnwrap(c["code"] as? String))
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")
+        XCTAssertTrue(app.buttons["pair"].goes(Self.showSecs), "the pairing sheet stayed open")
         app.navigationBars.buttons.firstMatch.tap()
     }
 
-    func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
+    func see(_ e: XCUIElement, _ secs: TimeInterval = showSecs, line: UInt = #line) {
         XCTAssertTrue(e.comes(secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }
 
     func title(_ words: String, line: UInt = #line) {
         let wanted = app.staticTexts.matching(NSPredicate(format: "identifier == 'title' AND label == %@", words)).firstMatch
-        guard !wanted.comes(15) else { return }
+        guard !wanted.comes(Self.showSecs) else { return }
         let t = app.staticTexts["title"].firstMatch
         XCTFail("the title is \((try? t.snapshot())?.label ?? "gone"), not \(words)", line: line)
     }
@@ -285,6 +300,16 @@ extension XCUIElement {
         guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }
         let ratios = light.map { (max($0, back) + 0.05) / (min($0, back) + 0.05) }.sorted()
         return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
+    }
+
+    /// Scrolls on until no line is half under the status bar, where iOS blurs it.
+    func clearOfTheClock() {
+        let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
+        for _ in 0..<12 {
+            guard app.staticTexts.allElementsBoundByIndex.map(\.frame).contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
+            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
     }
 
     /// Asks the host, or anything else that takes a moment, until it's so.

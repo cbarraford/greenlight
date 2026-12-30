@@ -2066,8 +2066,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.termSaveWork.removeValue(forKey: wid)?.cancel()
             self.lastSavedTermStateData.removeValue(forKey: wid)
             self.pendingPalette[wid] = nil
-            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.closingTermWins.remove(wid); self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
-            let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.closingTermWins.remove(wid); self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
             let url = self.termState(wid)
             self.termSaveQ.sync { try? FileManager.default.removeItem(at: url) }  // behind a write already queued, never before it
@@ -2355,9 +2354,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // wheel sends SGR wheel events (after paneCmd's tmuxMark): copy-mode (-e: out again at the bottom), a line each; ⌃⌥⇧-wheel
         // down leaves copy-mode before a keystroke, ⌃⌥⇧-wheel up is ⌘K's clear-history. The page sends no clicks, so they stay its own; drags below.
         // A selection being dragged or kept stops the wheel a line short of the bottom, where -e would leave copy-mode and drop it.
-        "set -g mouse on", "bind -T copy-mode WheelUpPane send -X scroll-up", "bind -T copy-mode-vi WheelUpPane send -X scroll-up",
+        // One key table whatever $EDITOR says (no prefix, and any key leaves copy-mode): tmux 3.8's vi wheel moves a drag's end with the text.
+        "set -g mouse on", "set -g mode-keys emacs", "bind -T copy-mode WheelUpPane send -X scroll-up",
         "bind -T copy-mode WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
-        "bind -T copy-mode-vi WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
         // ⌃⌥⇧ in the root table: copy-mode falls back to it, and an app that asked for the mouse never sees them
         "bind -n C-M-S-WheelDownPane if -F '#{pane_in_mode}' 'send -X cancel'", "bind -n C-M-S-WheelUpPane clear-history",
         // the page's drags (terminal.html tmuxDrag): copy-mode selects in tmux's history, so output can't move it, the wheel extends it
@@ -2368,8 +2367,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // -H: the drag's copy-mode draws no position badge ([0/N]), even once the wheel or an edge row scrolls it into the history;
         // a wheel up that starts its own copy-mode still shows it.
         "bind -n MouseDown1Pane select-pane -t =", "bind -n MouseDrag1Pane if -F '#{pane_in_mode}' 'send -M' 'copy-mode -MH'",
+        // clear-selection: tmux 3.8 takes a drag that starts inside the kept selection as adjusting it, not as a new one
+        "bind -T copy-mode MouseDrag1Pane 'select-pane; send -X clear-selection; send -X begin-selection'",
         "bind -T copy-mode MouseDragEnd1Pane 'send -X copy-pipe-no-clear; send -X stop-selection'",
-        "bind -T copy-mode-vi MouseDragEnd1Pane 'send -X copy-pipe-no-clear; send -X stop-selection'",
         "set -g mode-style 'fg=default,bg=default,reverse'",
         // a pane keeps copy-mode across a detach (quit, reload): a reattach leaves it, as the new page doesn't know to
         "set-hook -g client-attached 'if -F \"#{pane_in_mode}\" \"send -X cancel\"'",
@@ -2812,7 +2812,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
+    var termLoaded = false, tunnels: [String: Process] = [:]
     /// Open in editor's app: Settings › General › Editor's pick, else the first installed (the list is cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         TermMetadataCache.pickEditor(termMetadata.cachedEditors(), greenlight.editor).map { ($0.bid, $0.url, $0.name) }
@@ -3362,7 +3362,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
-        done([.banner, .sound])
+        done(Self.presentation(n.request.content.interruptionLevel))
+    }
+    /// With Greenlight in front: a passive one goes to Notification Center only.
+    nonisolated static func presentation(_ level: UNNotificationInterruptionLevel) -> UNNotificationPresentationOptions {
+        level == .passive ? [.list] : [.banner, .sound]
     }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,

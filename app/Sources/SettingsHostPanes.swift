@@ -115,7 +115,7 @@ extension SettingsView {
                 Button("Open System Settings") { NSWorkspace.shared.open(notificationSettingsURL) }
             }
         }
-        box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
+        box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round summary. Past the daily budget, non-exempt banner pings wait for the next round.") {
             row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
                     TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
@@ -147,7 +147,7 @@ extension SettingsView {
                     if let err = c.alwaysInterruptError { fieldError(err) }
                 }
             }
-            row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat and as one notification.") {
+            row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat.") {
                 Toggle("Morning brief & handoff", isOn: $c.briefsEnabled).labelsHidden().toggleStyle(.switch)
             }
         }.onAppear { c.syncDeskDrafts(); c.readBannersOff() }
@@ -806,7 +806,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var autoRun: some View {
-        banner("bolt", "Runs in the \(rs.mrWord)'s workspace in a background tab, once per head commit, one job at a time. Never on goals marked hold, parked or automation. You're notified when it finishes or needs you. Saved as you change it.")
+        banner("bolt", "Runs in the \(rs.mrWord)'s workspace in a background tab, once per head commit, one job at a time. Never on goals marked hold, parked or automation. You're notified only if it needs you. Saved as you change it.")
         box {
             ForEach(rs.autoKinds, id: \.kind) { k in
                 toggleRow(RulesStore.kinds.first { $0.0 == k.kind }?.1 ?? k.kind.capitalized, k.when, Binding(get: { rs.autoOn[k.kind] != nil }, set: { rs.setAuto(k.kind, $0 ? 0 : nil) }))

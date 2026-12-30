@@ -28,7 +28,7 @@ asks you what only you can answer.
   `R` replies, `S` skips, `Z` snoozes, `B` opens the Basement; a merge or a risky approval needs a second press.
 - **A glance in the menu bar**: click the icon for what needs you, the top question (answer it in one tap), plan usage
   and quick actions (Center, Basement, Voice, Quiet). Settings › General › Menu bar click swaps it to right-click; ⌃⌥M still toggles the window.
-- **Replyable notifications**: when Greenlight needs you, answer from the banner (Quiet in the glance turns them off).
+- **Replyable notifications**: when other work is stuck behind a question, or all full-send work has stopped, answer from the banner (Quiet in the glance turns them off). Everything else shows in the app, with no notification.
 - **Independent workspaces**: Worktrunk manages worktrees, Greenlight runs agents in its own tmux server, and Orca, cmux, herdr and T3 Code remain import sources.
 
 ## How it works
@@ -304,7 +304,7 @@ sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
 
 Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
 
-Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time.
+Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time. Remote Macs with 8 GB or less also share one slot across pools. To cap other hosts, set `"tryout": {"heavy_slots": {"mini": 1}}`. Queue jobs through `scripts/tryout.py run`, including on the test Mac. Clean revisions reuse successful CI checks by default and wait up to 120 seconds for mapped jobs in progress (`tryout.ci_wait_secs`, or `--no-reuse-ci` to run independently). After all five iPhone shards pass, the Notifications suite still runs on a test Mac. Its tests require a push token.
 
 ## Agent harnesses
 

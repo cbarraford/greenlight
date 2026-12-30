@@ -3,13 +3,16 @@ still asked whether tests were weakened, and a block on any part still refuses t
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import audit
+import fullsend
 
 COUNT = "Test files: 1 assertion lines removed, 0 added."
 QUESTION = audit.CONTRACTS["tests_not_weakened"][1]
@@ -34,7 +37,9 @@ def _questions(diff: str) -> list[dict]:
     qs, ev = audit._contract_questions(("tests_not_weakened",), goal="g", diff=diff)
     assert len(qs) == len(audit.diff_contexts("g", diff)), "one question per part"
     assert [q["question"] for q in qs.values()] == [QUESTION] * len(qs), "every part is asked the same question"
-    assert ev["tests_not_weakened"] == audit.test_signals(diff), "what a block reports is still about the whole diff"
+    sig = audit.test_signals(diff)
+    assert ev == {k: sig if sig.partition("\n")[0] in q["context"] else "" for k, q in qs.items()}, \
+        "what a block reports is still about the whole diff, on each part that is told the count"
     return list(qs.values())
 
 
@@ -94,7 +99,49 @@ def test_a_block_on_any_part_refuses_the_whole_diff(monkeypatch: pytest.MonkeyPa
     res = audit.contracts({}, ("tests_not_weakened",), goal="g", diff=APP + DOCS + TESTS)
     assert asked == ["tests_not_weakened", "tests_not_weakened@2", "tests_not_weakened@3"]
     assert not res["ok"] and [f["check"] for f in res["failed"]] == [key]
+    if bad != 2:  # a part without test files has no count to show
+        assert res["failed"][0]["evidence"] == ""
+        return
     assert res["failed"][0]["evidence"] == COUNT
+
+
+def test_evidence_goes_only_to_the_parts_with_test_files():
+    skip = _file("tests/test_page.py", "-    assert page.title\n+it.skip('opens')\n" + _filler())
+    long = _file("tests/test_page.py", "-    assert page.title == 'Goal'\n" + _filler(3 * audit.MAXC))
+    moved = _file("tools/page.py", _filler(), old="tests/test_page.py") + _file("tests/test_x.py", "-    assert x\n")
+    for diff, has in ((APP + DOCS + TESTS, [False, False, True]), (APP + skip, [False, True]), (APP + moved, [False, True]),
+                      (long, [True] * len(audit.diff_contexts("g", long)))):
+        _qs, ev = audit._contract_questions(("tests_not_weakened",), goal="g", diff=diff)
+        assert list(ev.values()) == [audit.test_signals(diff) if h else "" for h in has]
+
+
+def test_non_test_part_block_gets_second_read_while_test_part_block_does_not(tmp_path: Path):
+    forty = _file("tests/test_page.py", "-    assert page.title == 'Goal'\n" * 40 + _filler())
+    diff = APP + DOCS + forty
+    for bad, should_rejudge in ((0, True), (1, True), (2, False)):
+        key = "tests_not_weakened" + audit._sfx(bad)
+        second_calls: list[list[str]] = []
+
+        def fake_batch(state: dict, qs: dict, **_kw: object) -> dict:
+            if state.get("merge_rejudge"):
+                second_calls.append(sorted(qs))
+                return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
+            return {k: {"value": k != key, "prob": 0.05 if k == key else 0.95, "provider": "haiku"} for k in qs}
+
+        dc = types.SimpleNamespace(batch=fake_batch)
+        with mock.patch.object(audit, "_decide", return_value=dc), \
+             mock.patch.object(fullsend, "is_member", return_value=True), \
+             mock.patch.object(fullsend, "generation", return_value="g1"), \
+             mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+            first = audit.contracts({"cwd": str(tmp_path), "action": "push"}, ("tests_not_weakened",), goal="g", diff=diff)
+            got = audit.push_rejudge(str(tmp_path), {"cwd": str(tmp_path), "action": "push"}, first, {"path": str(tmp_path)},
+                                     "g1", goal="g", diff=diff)
+        if should_rejudge:
+            assert first["failed"][0]["evidence"] == ""
+            assert got["ok"] and second_calls == [[key]]
+        else:
+            assert "40 assertion lines removed" in first["failed"][0]["evidence"]
+            assert not got["ok"] and not second_calls
 
 
 def test_no_block_passes(monkeypatch: pytest.MonkeyPatch):

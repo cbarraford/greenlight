@@ -142,6 +142,7 @@ def test_merged_change_stays_listed_after_workspace_deleted():
     assert out["tracks"] == []
     assert out["merged"] == [{
         "id": "acme/shop #42",
+        "project": "acme/shop",
         "pr": 42,
         "ref": "#42",
         "title": "Ship cart",
@@ -150,6 +151,10 @@ def test_merged_change_stays_listed_after_workspace_deleted():
         "part": 0,
         "of": 7,
         "summary": "All checked",
+        "proof": [
+            {"name": name, "state": "full"}
+            for k, name in phone_runway.PROOF_FIELDS if k != "ux"
+        ],
     }]
 
     # When both merged.json (with verify) and pucks (without verify) hold the same PR, verify is preserved
@@ -507,6 +512,7 @@ def _run_mac_runway_js(snap: dict[str, Any], questions: list[dict[str, Any]], si
             part: ps.filter(x => x.state === "part").length,
             of: ps.length,
             summary: rwySum(ps),
+            proof: ps.map(x => ({name: x.name, state: x.state})),
           };
         });
         console.log(JSON.stringify({tracks: jsTracks, merged: jsMerged}));
@@ -549,4 +555,23 @@ def test_runway_matches_the_macs_rules():
     assert py_tracks == mac["tracks"]
     # Stateless `back` matches send-back right before the last move
     assert [t["back"] for t in py["tracks"]] == [t["pr"] == 31 for t in py["tracks"]]
-    assert [{k: m[k] for k in ("id", "title", "at", "checked", "part", "of", "summary")} for m in py["merged"]] == mac["merged"]
+    assert [{k: m[k] for k in ("id", "title", "at", "checked", "part", "of", "summary", "proof")} for m in py["merged"]] == mac["merged"]
+
+
+def test_runway_tracks_and_merged_carry_project_name_with_repo_fallback():
+    out = phone_runway.runway(
+        {
+            "pucks": [
+                puck("one", project="acme/billing", repo="billing", mr={"iid": 11, "ref": "#11", "state": "opened"}),
+                puck("two", project="", repo="fallback-repo", mr={"iid": 12, "ref": "#12", "state": "opened"}),
+                puck("three", project="", repo="", mr={"iid": 13, "ref": "#13", "state": "opened"}),
+            ],
+            "merged": [
+                {"name": "m1", "project": "acme/docs", "state": "done", "mr": {"iid": 21, "ref": "#21", "state": "merged", "merged_at": "2026-12-28T10:00:00Z"}},
+                {"name": "m2", "project": "", "repo": "legacy-repo", "state": "done", "mr": {"iid": 22, "ref": "#22", "state": "merged", "merged_at": "2026-12-28T09:00:00Z"}},
+            ],
+        },
+        [],
+    )
+    assert {t["pr"]: t["project"] for t in out["tracks"]} == {11: "acme/billing", 12: "fallback-repo", 13: ""}
+    assert {m["pr"]: m["project"] for m in out["merged"]} == {21: "acme/docs", 22: "legacy-repo"}

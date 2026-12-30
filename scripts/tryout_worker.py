@@ -84,8 +84,8 @@ WAKE_CHECK_CMD = "pmset -g sched"
 # - test-ui: launches --uitest app windows and calls focus/bringForward/activateApp
 # - bughunt-fuzz, macos-test, macos-snap: launch macOS app windows
 # - screenshots (--screenshots): launches --uitest app windows via uitest.py start
-WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios"})
-INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-webkit"})
+WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios", "test-ios-push"})
+INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-ios-push", "test-webkit"})
 
 
 # ---- Validation & pure policy helpers ----
@@ -385,6 +385,16 @@ def _server_ts_fresh(status: dict[str, Any], cur: float, stale_secs: float) -> t
     return age <= stale_secs, age
 
 
+def default_worker_max_slots() -> int:
+    """Default worker concurrency: 2 on >=16 GiB / >=8-core Macs so fast cpu gates run beside long iOS suites."""
+    if sys.platform == "darwin" and (os.cpu_count() or 1) >= 8:
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            mem = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=3))
+            if mem >= 16 * (1 << 30):
+                return 2
+    return 1
+
+
 def evaluate_worker_eligibility(
     status: dict[str, Any] | None,
     *,
@@ -403,8 +413,13 @@ def evaluate_worker_eligibility(
     fresh, age = _server_ts_fresh(status, cur, stale_secs)
     if not fresh:
         return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(age, 1)}
-    busy, any_busy = _pool_busy_flags(status, pool, max_slots, pending_jobs=pending_jobs)
-    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "age_secs": round(age, 1)}
+    worker_cap = safe_int(status.get("max_slots"), 0)
+    eff_slots = min(max(1, safe_int(max_slots, 1)), worker_cap) if worker_cap > 0 else max(1, safe_int(max_slots, 1))
+    busy, any_busy = _pool_busy_flags(status, pool, eff_slots, pending_jobs=pending_jobs)
+    end_ts = safe_float(status.get("gui_end_ts"), None)
+    rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
+    windowed_ok = status.get("in_gui_window") is True and rem >= min_gui_headroom and status.get("screen_locked") is False
+    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "windowed_ok": windowed_ok, "age_secs": round(age, 1)}
     if status.get("enabled") is not True:
         return {**base, "eligible": False, "reason": "disabled"}
     if status.get("ac_power") is not True:
@@ -414,8 +429,6 @@ def evaluate_worker_eligibility(
     if needs_window_flag:
         if status.get("in_gui_window") is not True:
             return {**base, "eligible": False, "reason": "daytime_windowless_only"}
-        end_ts = safe_float(status.get("gui_end_ts"), None)
-        rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
         if rem < min_gui_headroom:
             return {**base, "eligible": False, "reason": "window_ending"}
         if status.get("screen_locked") is not False:
@@ -1130,6 +1143,7 @@ def execute_worker_job(
     common = {
         "cwd": cwd, "out_dir": out_dir, "tier": tier, "slot_dir": locks,
         "max_slots": max(1, safe_int(job.get("max_slots"), 1)),
+        "heavy_slots": max(0, safe_int(job.get("heavy_slots"))),
         "min_free_gb": safe_float(job.get("min_free_gb"), 5.0) or 5.0,
         "gc_hours": safe_float(job.get("gc_hours"), 24.0) or 24.0,
         "runner_label": runner_label,
@@ -1497,7 +1511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--remote-code", default=DEFAULT_REMOTE_CODE)
     p_run.add_argument("--policy", default="", help="Override local host-policy.json path")
     p_run.add_argument("--heartbeat-secs", type=float, default=WORKER_HEARTBEAT_SECS)
-    p_run.add_argument("--max-slots", type=int, default=1)
+    p_run.add_argument("--max-slots", type=int, default=0, help="Concurrent jobs (0: auto by RAM/CPUs)")
 
     p_st = sub.add_parser("status", help="Inspect this Mac's policy, power, screen lock, and GUI window state")
     p_st.add_argument("--policy", default="")
@@ -1521,9 +1535,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "run":
             pol = Path(a.policy).expanduser() if a.policy else None
+            slots = a.max_slots if a.max_slots > 0 else default_worker_max_slots()
             client = WorkerClient(
                 a.server, a.worker_id, remote_home=a.remote_home, remote_code=a.remote_code,
-                policy_file=pol, heartbeat_secs=a.heartbeat_secs, max_slots=a.max_slots,
+                policy_file=pol, heartbeat_secs=a.heartbeat_secs, max_slots=slots,
             )
             return client.run_forever()
         if a.cmd == "status":

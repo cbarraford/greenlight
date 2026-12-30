@@ -92,7 +92,7 @@ class Pane:
             self.client.close()
 
 
-@pytest.fixture(params=["nano", "vim"])  # vim in $EDITOR: tmux's copy-mode-vi table
+@pytest.fixture(params=["nano", "vim"])  # vim in $EDITOR: tmux would pick its vi table
 def pane(request):
     p = Pane(request.param)
     yield p

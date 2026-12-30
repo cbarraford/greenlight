@@ -35,6 +35,8 @@ import SwiftUI
 
     static let still = argument("still") != nil  // nothing moves: XCTest waits for each animation to end
 
+    static let runwayDefaults: UserDefaults? = argument("vault").flatMap { UserDefaults(suiteName: "test-runway-" + $0) }
+
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
         if argument("fresh") != nil {  // the notification tests need the one the widget and Notify read
@@ -48,18 +50,18 @@ import SwiftUI
         #if DEBUG
         if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
         #endif
-        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Double.init) ?? 4))  // never the real pairings
     }
 }
 
 enum Screen: Hashable {
-    case answer(String)  // Store.Asked.id
+    case answer(String, everyProject: Bool = false)  // Store.Asked.id; whether "Later" goes on past the project filter
     case goal(String)    // Goal.id
     case hosts
     case space(Place), terminal(Place)
 }
 
-enum Floor: Hashable { case loft, center, chief }
+enum Floor: Hashable { case loft, runway, center, chief }
 
 /// A pairing to confirm: from a link, or empty to type one in.
 struct PairRequest: Identifiable {
@@ -72,6 +74,7 @@ struct Root: View {
     @Environment(\.scenePhase) private var phase
     let push: Push
     @State private var loft: [Screen] = []
+    @State private var runway: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
     @AppStorage(Chief.chosenKey) private var chiefHost = ""
@@ -82,6 +85,7 @@ struct Root: View {
         TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
+            Tab(value: Floor.runway) { stack($runway) { Runway(path: $runway) { pairing = PairRequest() } } } label: { name("Runway", "ci") }
             Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
             Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() } } } label: { name("Chief", "chat") }
         }
@@ -112,7 +116,7 @@ struct Root: View {
             .navigationDestination(for: Screen.self) { screen in
                 Group {
                     switch screen {
-                    case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
+                    case .answer(let id, let every): Answer(id: id, everyProject: every, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
                     case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }

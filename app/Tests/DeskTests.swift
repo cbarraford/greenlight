@@ -138,17 +138,29 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown"
           && budgetEvs[7]["ping_kind"] as? String == "agent-finished" && budgetEvs[7]["shown"] as? Bool == true)
 
-    // Also test through real Core.ping(): 4th banner ping stays in waiting/decisions for the next round
+    // Through real Core.ping() alone: a ping neither banners nor spends the budget; once its host says it can't wait it banners, 4th included
+    c.resetBannerBudget(); c.questions = []
+    var pinged: [String?] = [], interrupted: [String?] = []
+    for i in 1...4 {
+        c.lastBanner = nil
+        c.ping(#"{"text": "ws-p\#(i): watch?\nOptions: Yes | No", "key": "ws-p\#(i)", "record": "r-p\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
+        pinged.append(c.lastBanner?["text"] as? String)
+        c.ping(#"{"interrupt": "r-p\#(i)", "why": "blocking", "stuck": 2}"#)
+        interrupted.append(c.lastBanner?["text"] as? String)
+    }
+    check("desk budget: pings via Core.ping() are silent, their interrupts all banner, and none spends the budget",
+          pinged == [nil, nil, nil, nil] && interrupted == (1...4).map { "ws-p\($0): watch?" } && c.waiting.count == 4 && c.bannerBudgetUsed() == 0)
+    // The budget itself, on questions Core.ping() queued: the 4th stays in waiting/decisions for the next round
     c.resetBannerBudget(); c.questions = []; c.lastBanner = nil
     for i in 1...4 {
         c.lastBanner = nil
-        c.ping(#"{"text": "ws-\#(i): watch?\nOptions: Yes | No", "key": "ws-\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
+        c.budgeted(#"{"text": "ws-\#(i): watch?\nOptions: Yes | No", "key": "ws-\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
     }
-    check("desk budget: 4th banner ping via Core.ping() suppresses banner but stays queued for the next round",
+    check("desk budget: 4th budgeted ping suppresses banner but stays queued for the next round",
           c.lastBanner == nil && c.waiting.count == 4 && c.waiting.last?.text == "ws-4: watch?")
     // A custom kind in Always interrupt matches the outbox's raw `kind` (its ping_kind is only "custom")
     c.alwaysInterrupt = ["release-window"]; c.lastBanner = nil
-    c.ping(#"{"text": "ws-5: release window?\nOptions: Open | Wait", "key": "ws-5", "ping_kind": "custom", "kind": "release-window", "delivery": "banner"}"#)
+    c.budgeted(#"{"text": "ws-5: release window?\nOptions: Open | Wait", "key": "ws-5", "ping_kind": "custom", "kind": "release-window", "delivery": "banner"}"#)
     let customExempt = (c.lastBanner?["text"] as? String)?.hasPrefix("ws-5") == true
     c.alwaysInterrupt = Core.defaultAlwaysInterrupt
     check("desk budget: a custom always-interrupt kind banners past the budget", customExempt)
@@ -171,8 +183,14 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     // Add one ready-to-merge puck on the board so N = 2 (1 waiting desk ping + 1 raised puck)
     c.pucks = [["name": "land-ws", "path": "/w/land-ws", "state": "raised", "owner": "me", "hidden": false]]
     let atRound = c.checkRound(now: utc(2026, 12, 14, 8, 30), calendar: cal)
+    let roundSilent = c.lastBanner == nil && c.pendingRound?.n == 2 && c.pendingRound?.settled == 2
+    // One an app from before silent news posted can still sit in Notification Center: it keeps its text, kind and settled count, costs no budget
+    c.notify(title: c.name, body: "Round: 2 decisions, 2 settled without you", subtitle: nil, reply: false, id: "round:2026-12-14 08:30",
+             delivery: "banner", pingKind: "round", roundMeta: ["slot": "2026-12-14 08:30", "settled": 2], now: utc(2026, 12, 14, 8, 30), calendar: cal)
     let roundBanner = c.lastBanner
+    c.lastBanner = nil
     let repeatRound = c.checkRound(now: utc(2026, 12, 14, 8, 35), calendar: cal)
+    check("quiet: a round, and a second look at its slot, post no banner; its counts wait in pendingRound", roundSilent && c.lastBanner == nil)
     let dqPings = (c.decisions["pings"] as? [[String: Any]]) ?? []
     let dqRound = c.decisions["round"] as? [String: Any]
     check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, spends no banner budget, exposes kind+round in decisions",
@@ -296,7 +314,7 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let waitedOut = c.checkRound(now: utc(2026, 12, 16, 8, 43).addingTimeInterval(Core.deskReadyWait), calendar: cal)
     check("desk round: a launch waits for the board before announcing or emptying a slot, then catches up with every workspace",
           early == nil && untouched && stillWaiting == nil && caughtUp?.n == 3 && caughtUp?.slot == "2026-12-16 08:30"
-          && (c.lastBanner?["text"] as? String) == "Round: 3 decisions, 0 settled without you" && waitedOut?.n == 3)
+          && c.lastBanner == nil && c.pendingRound?.n == 3 && c.pendingRound?.settled == 0 && waitedOut?.n == 3)
     // Past the wait with a host still out, an empty board isn't known empty: the slot stays open for its workspaces (review)
     c.lastRoundSlot = ""; c.emptySlot = ""; c.pucks = []
     let outEmpty = c.checkRound(now: utc(2026, 12, 16, 8, 50), calendar: cal)

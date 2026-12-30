@@ -3335,10 +3335,10 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
 
 
 def verify_away_hours(ui1: uitest.UITestSession) -> None:
-    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery) and the banner router: a Banner
-    kind at 04:00 makes no banner but waits in the Decision Queue; a CI outage is held too (not an always-interrupt default: no
-    release-branch notion), while a crashed automation still banners; after 08:00 the held one is shown; several held become one
-    round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
+    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery), the interrupt attention.py adds and
+    the banner router: one that can't wait makes no banner at 04:00 but waits in the Decision Queue, and so does a CI outage; a
+    crashed automation that stops nothing never banners; after 08:00 the held one is shown; several held become one round-up whose
+    click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
     The pinned clock is reset however it ends."""
     assert ui1.home
     run = uuid.uuid4().hex[:6]  # greenlight.py ping skips a key asked in the last day: a rerun in this session gets its own
@@ -3353,7 +3353,7 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # each kind with its own delivery, as the backend sends it
+    def put(text: str, key: str, kind: str, delivery: str = "banner", interrupt: bool = True) -> None:  # each kind with its own delivery, as the backend sends it
         box = ui1.home / "outbox.jsonl"
         before = box.stat().st_size if box.exists() else 0
         cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later")
@@ -3362,6 +3362,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         sent = [e for e in new if e.get("key") == key]
         assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+        if interrupt and delivery == "banner":
+            line({"interrupt": sent[-1]["record"], "why": "blocking", "stuck": 2})
 
     def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
         js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
@@ -3377,11 +3379,12 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         time.sleep(0.5)
         assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
         cli("resolve", keys[3], "uitest: CI back")
-        put("uitest nightly crashed?", keys[4], "automation-failed")
-        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
-                   "the crashed automation banner at 04:00", timeout=20.0)
+        put("uitest nightly crashed?", keys[4], "automation-failed", interrupt=False)
+        queued(["uitest nightly crashed?"])
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a crashed automation that stops nothing made a banner"
         cli("resolve", keys[4], "uitest done")
-        print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
+        print("ok  away hours: a 04:00 interrupt, a CI outage and a crashed automation wait in the Decision Queue with no banner")
 
         st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
         one = st["lastBanner"]
@@ -3406,24 +3409,46 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
 
-        # #688: a scheduled Desk round firing during away hours holds its banner and replays it with roundMeta intact
+        # #688: a scheduled Desk round fires silently: Center's round line opens it, with its slot and settled count
+        for k in keys[:3]:  # their banners would hold that line
+            cli("resolve", k, "uitest done")
+        ui1.wait_for("dashboard", "!['away-one', 'away-two', 'away-three'].some(t => JSON.stringify(dqItems()).includes(t))", timeout=20)
         ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
         rs = ui1.action("deskRound", times=["04:00"], settled=2)
         pending = rs.get("pendingRound")
         assert rs["ok"] and pending and pending["slot"].endswith(" 04:00") and pending["settled"] == 2 and rs["lastBanner"] is None, rs
         st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
+        assert st["flushed"] == 0 and st["lastBanner"] is None, f"a round posts no banner, then or later: {st}"
+
+        def round_open(slot: str) -> str:
+            return (f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {json.dumps(slot)} && ui.dq.round.settled === 2 "
+                    "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')")
+
+        round_line = '.bar button.deskline[data-state="round"]'
+        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
+        ui1.wait_for("dashboard", f"(document.querySelector({json.dumps(round_line)})?.textContent || '').includes('04:00 round')", timeout=10)
+        assert ui1.native_click("dashboard", round_line)["ok"]
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        # #688: a round banner held before the update replays with roundMeta intact, and its click opens that round
+        pending = {**pending, "slot": pending["slot"].replace(" 04:00", " 03:45")}  # its own slot: the one just opened is spent
+        ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
+        assert ui1.action("olderBanner", kind="round", slot=pending["slot"], settled=2, text="Round: 0 decisions, 2 settled without you")["info"] is None
+        st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
         rb = st["lastBanner"]
         assert st["flushed"] == 1 and rb and rb.get("pingKind") == "round", st
         assert rb.get("round") == {"slot": pending["slot"], "settled": 2}, rb
-        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
         time.sleep(0.4)
         assert ui1.action("bannerClick", info=rb)["ok"]
-        slot_js = json.dumps(pending["slot"])
-        ui1.wait_for("dashboard", f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {slot_js} && ui.dq.round.settled === 2 "
-                     "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')",
-                     timeout=10)
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: a scheduled round held overnight replays at 08:05 with roundMeta; clicking it opens #dq on that round with settled=2")
+        # one already sitting in Notification Center opens its own round
+        older = pending["slot"].replace(" 03:45", " 03:30")
+        time.sleep(0.4)
+        assert ui1.action("bannerClick", info={"pingKind": "round", "round": {"slot": older, "settled": 2}})["ok"]
+        ui1.wait_for("dashboard", round_open(older), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: a scheduled round posts no banner; a real click on Center's round line opens #dq on it with settled=2; a round held before the update replays at 08:05 and its click opens it too")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
@@ -3443,8 +3468,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
 
 
 def verify_morning_brief(ui1: uitest.UITestSession) -> None:
-    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat, posts one openChat banner,
-    and clicking that banner opens Center's chat."""
+    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat and posts no banner;
+    a click on an older brief's banner still opens Center's chat."""
     def main_chat() -> dict:
         return ui1.action("l1State")["l1"]["main"]["chat"]
 
@@ -3460,15 +3485,16 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
 
         deadline = time.monotonic() + 15
         chat_st: dict = {}
-        banner = None
         while time.monotonic() < deadline:
             chat_st = main_chat()
-            banner = ui1.action("lastBanner").get("info")
-            if "**Morning brief**" in (chat_st.get("lastMsg") or "") and isinstance(banner, dict) and banner.get("pingKind") == "morning-brief":
+            if "**Morning brief**" in (chat_st.get("lastMsg") or ""):
                 break
             time.sleep(0.25)
 
         assert "**Morning brief**" in (chat_st.get("lastMsg") or ""), f"Morning brief missing from Center chat: {chat_st}"
+        assert ui1.action("lastBanner").get("info") is None, "the morning brief must not post a banner"
+        # a brief's banner from before the update, as the app built it
+        banner = ui1.action("olderBanner", kind="morning-brief", text="Nothing needs you")["info"]
         assert isinstance(banner, dict) and banner.get("pingKind") == "morning-brief", f"Expected morning-brief banner: {banner}"
         assert banner.get("openChat") is True, f"Expected openChat=true on morning-brief banner: {banner}"
         assert chat_st.get("hidden") is True and chat_st.get("missed", 0) >= 1, f"Expected missed count while chat hidden: {chat_st}"
@@ -3479,7 +3505,7 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
             time.sleep(0.15)
         opened = main_chat()
         assert opened["hidden"] is False and "**Morning brief**" in (opened.get("lastMsg") or ""), opened
-        print("ok  morning brief: first day round runs brief.py, posts to Center chat + one morning-brief banner, click opens chat")
+        print("ok  morning brief: first day round runs brief.py, posts to Center chat with no banner; an older banner's click opens chat")
     finally:
         ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)
@@ -3491,7 +3517,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
     and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
     run = uuid.uuid4().hex[:6]
-    keys = tuple(f"@clear-uitest-{n}-{run}" for n in ("d1", "d2", "ci"))
+    keys = tuple(f"@clear-uitest-{n}-{run}" for n in ("d1", "d2", "ci", "now"))
 
     def line(ev: dict) -> None:
         with open(ui1.home / "outbox.jsonl", "a") as f:
@@ -3502,7 +3528,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def put(text: str, key: str, kind: str, delivery: str) -> None:
+    def put(text: str, key: str, kind: str, delivery: str) -> str:
         box = ui1.home / "outbox.jsonl"
         before = box.stat().st_size if box.exists() else 0
         cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: Proceed | Hold")
@@ -3511,6 +3537,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         sent = [e for e in new if e.get("key") == key]
         assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+        return sent[-1]["record"]
 
     def wait_deskline(sel: str, check: str) -> None:
         ui1.wait_for(
@@ -3573,6 +3600,8 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         # 3. Banner waiting state: always-interrupt CI outage explains why it couldn't wait, lights needs-you mark
         ui1.action("lastBanner", clear=True)
         put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        # an app from before this rule held it overnight: that one still notifies in the morning, without a mark from its host
+        wait_state(ui1, lambda _s: ui1.action("olderHeld", key=keys[2])["ok"], "the question an older app held", timeout=20)
         wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("pingKind") == "ci-outage",
                    "ci-outage banner with promise-breaker subtitle", timeout=20)
         b = ui1.action("lastBanner")["info"]
@@ -3585,6 +3614,29 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         # Real user click on Center's top bar banner button opens Decision Queue with the promise-breaker reason visible
         assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
         ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === 'Couldn’t wait: CI outage (always interrupts)'",
+                     timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        cli("resolve", keys[2], "uitest done")
+        wait_state(ui1, lambda s: s["menuBarCount"] == 0, "the older question closed", timeout=20)
+
+        # 4. The same wait, as a host sends it now: a question in silence, then its host says two workspaces are stuck behind it
+        ui1.action("lastBanner", clear=True)
+        rec = put("clear-now: CI outage on main?", keys[3], "ci-outage", "banner")
+        wait_state(ui1, lambda s: s["menuBarCount"] == 1 and s["menuBarMark"] == "needs", "the silent question's needs-you mark", timeout=20)
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a question notified before its host said it can't wait"
+        line({"interrupt": rec, "why": "blocking", "stuck": 2})
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("pingKind") == "ci-outage",
+                   "the interrupt's banner", timeout=20)
+        b = ui1.action("lastBanner")["info"]
+        assert b.get("subtitle") == "2 workspaces are stuck behind this", b
+        st = wait_state(ui1, lambda s: s.get("deskStatus", {}).get("line") == "Needs you · 2 stuck behind it" and s.get("menuBarMark") == "needs",
+                        "the reason in the desk status, and the needs-you menu bar mark", timeout=10)
+        assert st["menuBarCount"] == 1 and st["deskStatus"]["state"] == "banner", st
+        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · 2 stuck behind it'")
+        # Real user click on Center's top bar banner button opens Decision Queue with its reason visible
+        assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === '2 workspaces are stuck behind this'",
                      timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
         shoot_glance("banner")
@@ -3604,7 +3656,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 with contextlib.suppress(Exception):
                     line({"resolve": k, "why": "uitest done"})
         with contextlib.suppress(Exception):
-            ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return !['clear-d1', 'clear-d2', 'clear-ci'].some(t => all.includes(t)); })()",
+            ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return !['clear-d1', 'clear-d2', 'clear-ci', 'clear-now'].some(t => all.includes(t)); })()",
                          timeout=20)
         ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)

@@ -240,6 +240,7 @@ def test_a_late_no_leaves_a_phone_allowed_meanwhile(srv, monkeypatch):
 
 def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     old = paired(srv)
+    was = device()["id"]
     asked = []
     srv.confirm = lambda *a: asked.append(a)
     again = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, old)
@@ -248,6 +249,7 @@ def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     assert call(srv, "DELETE", "/v1/device", token=old).code == 200
     third = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, again.doc["token"])
     assert call(srv, "GET", "/v1/host", token=third.doc["token"]).code == 200 and not asked
+    assert {was, again.doc["device"], third.doc["device"]} <= phone_api._paired()  # an answer given before still counts
     old = third.doc["token"]
     waiting = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "B"}).doc["token"]
     for held in (waiting, "made-up", ""):
@@ -263,6 +265,15 @@ def test_the_allow_command_lets_a_phone_in(srv, home, capsys):
     assert phone_api.main(["devices"]) == 0 and "not allowed yet" in capsys.readouterr().out
     assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
     assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
+
+
+def test_a_turn_from_the_phone_lets_no_phone_in(srv, home, monkeypatch):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    monkeypatch.setenv(phone_api.phone_origin.ENV, "phone")
+    for argv in (["allow", r.doc["device"]], ["pair"]):
+        with pytest.raises(SystemExit, match="your Mac"):
+            phone_api.main(argv)
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 403
 
 
 def test_a_pairing_runs_out(srv):
@@ -973,6 +984,7 @@ if __name__ == "__main__":
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
     SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
+    SIM.with_name("show_secs").write_text(os.environ["TEST_RUNNER_GL_SHOW_SECS"])
     if where := os.environ.get("GL_ENV"):
         Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
@@ -1148,7 +1160,7 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
 def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
-    assert "--each-test-secs 1200 --suite-secs 10800" in (tmp_path / "argv").read_text()
+    assert "--each-test-secs 1200 --suite-secs 12600" in (tmp_path / "argv").read_text()
 
 
 def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):
@@ -1172,3 +1184,65 @@ def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
     assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
+@pytest.mark.parametrize("counts", [{"passed": 0}, {"passed": 1, "skipped": 1}])
+def test_a_filtered_iphone_run_needs_evidence(tmp_path, counts):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": counts}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"], cwd=co, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and "Selected iPhone tests did not all run" in p.stderr
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1" if ready else "", RESULT=json.dumps({"tests": {"passed": 1}}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications", "--device", "phone"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    last = (tmp_path / "argv").read_text()
+    assert (p.returncode == 0) is ready and "--device phone" in last
+    assert "--cold" in last.split()
+    assert last.startswith("test ") if ready else last.startswith("sim boot ")
+
+
+@pytest.mark.parametrize("asked,given", [([], "15"), (["--show-secs", "30"], "30"), (["--show-secs", "14"], ""), (["--show-secs", "31"], "")])
+def test_iphone_screens_get_fifteen_seconds_unless_the_run_asks_for_more(tmp_path, asked, given):
+    """A slow hosted Mac once raised the limit for every run. Only a run that asks gets more, and never as much as a second ask for a reply takes."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": {"passed": 1}}))
+    env |= {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "TEST_RUNNER_GL_SHOW_SECS": "99"}
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", *asked], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert (p.returncode == 0) is bool(given), p.stderr
+    if given:
+        assert (tmp_path / "show_secs").read_text() == given and "--cold" in (tmp_path / "argv").read_text().split()
+    else:
+        assert "--show-secs must be from 15 to 30" in p.stderr
+
+
+def test_iphone_preboot_waits_for_the_push_service(tmp_path):
+    """The first push test got no token when it restarted SpringBoard before the push service had connected."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"udid": "phone", "tests": {"passed": 1}}))
+    looks = tmp_path / "looks"
+    (co / "bin/xcrun").write_text(f"""#!/bin/sh
+echo "$@" >> {looks}
+echo 'Filtering the log data using "eventMessage CONTAINS "Token acknowledged by""'
+[ "$(wc -l < {looks})" -lt 2 ] || echo 'apsd[1:2] <APSConnectionServer>: Token acknowledged by com.apple.aps.routined'
+""")
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    asked = looks.read_text().splitlines()
+    assert p.returncode == 0 and len(asked) == 2 and asked[0].startswith("simctl spawn phone log show ")
+    assert (tmp_path / "argv").read_text().startswith("test ")
+
+
+def test_questions_carry_single_multi_and_absent_project_names():
+    base = {"id": "1-1", "ts": 100, "via": "ping", "kind": "agent-stuck", "question": "Retry?", "options": ["Yes"], "shown": ["Yes"], "acts": []}
+    one = phone_answers.view(base | {"repo": "acme/shop"})
+    assert one["project"] == "acme/shop" and "projects" not in one
+
+    same = phone_answers.view(base | {"repo": "acme/shop", "workspaces": [{"workspace": "a", "repo": "acme/shop"}, {"workspace": "b", "repo": "acme/shop"}]})
+    assert same["project"] == "acme/shop" and "projects" not in same
+
+    multi = phone_answers.view(base | {"repo": None, "workspaces": [{"workspace": "a", "repo": "acme/shop"}, {"workspace": "b", "repo": "acme/billing"}]})
+    assert multi["project"] is None and multi["projects"] == ["acme/shop", "acme/billing"]
+
+    host_wide = phone_answers.view(base | {"repo": None})
+    assert host_wide["project"] is None and "projects" not in host_wide

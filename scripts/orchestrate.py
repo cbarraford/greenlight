@@ -84,6 +84,7 @@ from orch import executor as _orch_exec  # noqa: E402
 from orch import guards as _orch_guards  # noqa: E402
 from orch import phases as _orch_phases  # noqa: E402
 from orch import planner as _orch_planner  # noqa: E402
+from orch import policy as _orch_policy  # noqa: E402
 from orch.context import (  # noqa: E402
     AGENT_TOKENS,
     AUTH_FIX as AUTH_FIX,
@@ -155,23 +156,22 @@ def _triage_rig_min(thresh=None):
     """Effective rig-only confidence bar for fullsend_triage: Balanced (0.75) keeps TRIAGE_RIG_MIN (0.5);
     Cautious (> 0.75) raises it to match; lower thresholds lower it down to 0.0 in YOLO mode."""
     t = _min_confidence() if thresh is None else thresh
-    if t > fullsend.DEFAULT_MIN_CONFIDENCE:
-        return t
-    return min(TRIAGE_RIG_MIN, t)
+    return _orch_policy.triage_rig_min(t, default_min=fullsend.DEFAULT_MIN_CONFIDENCE, rig_min=TRIAGE_RIG_MIN)
 
 
 def _released_by_dial(r, cached, answered, generation):
     """True when lowering the Full send confidence dial clears a cached confidence-only fork hold.
     Excludes pre-handoff verdicts (stale_for_full_send must re-judge those on the Full send model first)."""
-    if (not generation or not cached or answered or cached.get("human_only") or cached.get("awaiting_nonagent")
-            or cached.get("choice") != FORK[-1] or stale_for_full_send(r, cached, answered)):
+    if not generation or not cached or answered:
         return False
-    picked, conf = cached.get("picked"), fullsend.valid_confidence(cached.get("confidence"))
-    provider = str(cached.get("provider") or "local")
-    if (picked not in (FORK[0], FORK[1]) or conf is None
-            or provider in ("rule", "user", "auto", "deadline") or provider.startswith(("local", "decide error"))):
-        return False
-    return conf >= _min_confidence()
+    return _orch_policy.released_by_dial(
+        cached,
+        answered,
+        generation,
+        stale=stale_for_full_send(r, cached, answered),
+        min_confidence=_min_confidence(),
+        valid_confidence_fn=fullsend.valid_confidence,
+    )
 
 
 def decide_choice(state, question, options, context="", model=None):
@@ -271,8 +271,16 @@ def scanned_mr_state(r):
 
 def branch_has_open_mr(r):
     """A free-form dispatch needs a fresh scan when a request opened after its scan."""
+    head_repo = greenlight._row_head_repo(r) if r["forge"] == "github" else ""
     for branch in {r["branch"], greenlight.lookup_branch(r)[0]}:  # never the default branch: a fork's open main isn't ours
         if r["forge"] == "github":
+            if head_repo:
+                hits, truncated = greenlight._forge.gh_find_fork_prs(
+                    r["project"], branch, head_repo, states=("OPEN",), first_only=True, gl=greenlight._SELF,
+                )
+                if truncated or any(greenlight._forge.gh_matches_head_repo(p, head_repo) for p in hits):
+                    return True
+                continue
             hits = greenlight.gh("pr", "list", "-R", r["project"], "--head", branch, "--state", "open", "--json", "number")
         else:
             query = urllib.parse.urlencode({"source_branch": branch, "state": "opened", "per_page": 1})
@@ -337,40 +345,27 @@ def _push_head_cleared(r):
 
 
 def _push_pr_sha(d):
-    _, _, at = str(d.get("sig") or "").partition("@")
-    return at.split(":", 1)[1] if ":" in at else at
+    return _orch_policy.push_pr_sha(d)
 
 
 def _same_sha(a, b):
-    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+    return _orch_policy.same_sha(a, b)
 
 
 def _legacy_push_only_dispatches(card, key):
     """True when `key` is a `verified@<sha>` key whose recorded dispatches are all legacy `role='push'`."""
-    if not key.startswith("verified@"):
-        return False
-    prior = [d for d in card.get("dispatches") or [] if d.get("sig") == key]
-    return bool(prior) and all(d.get("role") == "push" for d in prior)
+    return _orch_policy.legacy_push_only_dispatches(card, key)
 
 
 def _is_push_only_fork(card, key):
     """True when `card['forks'][key]` is a push-caused fork stored at `verified@<sha>`
     (either an explicit `push_fork` from a dirty/diverged push or an untagged legacy push-only fork)."""
-    forks = card.get("forks") or {}
-    v = forks.get(key)
-    if not (key.startswith("verified@") and isinstance(v, dict)):
-        return False
-    if v.get("push_fork"):
-        return True
-    return _legacy_push_only_dispatches(card, key) and not v.get("for_verify")
+    return _orch_policy.is_push_only_fork(card, key)
 
 
 def legacy_push_fork_key(card, s, pr_sha=""):
     """When `s` is a `verified-push@` turn and `card` holds a push-only fork at `verified@<pr>`, return that key."""
-    if not (s.startswith("verified-push@") and pr_sha):
-        return None
-    legacy = f"verified@{pr_sha}"
-    return legacy if _is_push_only_fork(card, legacy) else None
+    return _orch_policy.legacy_push_fork_key(card, s, pr_sha)
 
 
 def legacy_push_fork_cleared(r, card, key):
@@ -387,7 +382,7 @@ def _spend_bridged_fork(card, source):
 
 def _carries_over(v):
     """A verdict that is still about its question: unanswered, or a Full send re-judge of it that no launch has taken yet."""
-    return isinstance(v, dict) and (v.get("choice") == FORK[-1] or bool(v.get("rejudged") and not v.get("done")))
+    return _orch_policy.carries_over(v)
 
 
 def fork_entry(r, card, *, s=None):
@@ -420,13 +415,7 @@ def fork_entry(r, card, *, s=None):
 def _same_situation(d, s, pr_sha=""):
     """Whether dispatch `d` represents situation `s`, keeping push-only turns separate from fresh verifiers
     (including legacy cards where push turns were recorded under `verified@<sha>` with `role='push'`)."""
-    if s.startswith("verified-push@"):
-        if d.get("sig") == s:
-            return True
-        return bool(pr_sha and d.get("role") == "push" and d.get("sig") == f"verified@{pr_sha}")
-    if d.get("sig") != s:
-        return False
-    return not (s.startswith("verified@") and d.get("role") == "push")
+    return _orch_policy.same_situation(d, s, pr_sha)
 
 
 def _dispatch_moved_on(d, r, dispatches, *, cleared=_UNSET):
@@ -473,22 +462,20 @@ def sig(r):
 
 def ci_jobs(r):
     """Which run failed: a re-run's jobs get new ids (GitLab) or run URLs (GitHub). '' when none are listed."""
-    keys = sorted(str(j.get("id") or j.get("url") or j.get("name")) for j in (r.get("mr") or {}).get("failed_jobs") or []
-                  if isinstance(j, dict))
-    return ws_state.digest(" ".join(keys)) if keys else ""
+    return _orch_policy.ci_jobs_digest(r, digest_fn=ws_state.digest)
 
 
 def ci_mark(r):
     """The CI run a ci_green dispatch or fork verdict is about: {} for any other step, or when no failed jobs are listed."""
-    return {"ci": c} if r["next"]["step"] == "ci_green" and (c := ci_jobs(r)) else {}
+    return _orch_policy.ci_mark(r, digest_fn=ws_state.digest)
 
 
 def ci_superseded(r, f, records):
     """An automatic fork verdict on a CI run that has since been re-run: the new failure is judged afresh, not held by the old
     one. Never a verdict the user gave or answered, or one from before verdicts kept their run (no `ci`)."""
-    if not f or not f.get("ci") or _human_verdict(f, records):
+    if not f or not f.get("ci"):
         return False
-    return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
+    return _orch_policy.ci_superseded(r, f, is_human=_human_verdict(f, records), digest_fn=ws_state.digest)
 
 
 def fork_superseded(r, f, records, *, allow_conflict_reset=True, card=None, s=None):
@@ -695,8 +682,9 @@ def _review_round(r, mr):
         return ""
     scope = lifestage.review_scope(target, sha, lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"}))
     cmd = shlex.join(["python3", str(update.stable_script("lifestage.py", lifestage.__file__)), "reviewed", r["project"], str(iid), sha, target])
-    return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch origin {target} && git merge-base "
-            f"origin/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
+    remote = greenlight.ade_common.base_remote_name(r.get("path"))
+    return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch {remote} {target} && git merge-base "
+            f"{remote}/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
             f"reviewers the step calls for {scope}, with that base in place of `<base>`, and the goal. "
             f"When you're done (fixes pushed, the PR lists what each reviewer found), record the head they read, not the one you "
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
@@ -709,6 +697,7 @@ def _conflict_prompt(r, text):
         target=r["mr"]["target_branch"],
         sha=r["mr"]["sha"],
         fullsend_script=greenlight.HERE / "fullsend.py",
+        base_remote=greenlight.ade_common.base_remote_name(r.get("path")),
     )
 
 
@@ -847,7 +836,9 @@ def _gate_outlasts(path, base, gates, budget):
     """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
     import tryout  # noqa: PLC0415
     cfg = tryout.load_config(path)
-    slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget]
+    # The built-in limits above 600 s are hang guards: these gates still usually finish within a tick, as before. Simulators and fuzz don't.
+    slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget
+            and (g in tryout.IOS_REMOTE_GATES | {"bughunt-fuzz"} or tryout.gate_secs(cfg, g) > tryout.GATE_SECS.get(g, 0))]
     if not slow:
         return False
     tree, base_sha = tryout._tree_and_base(Path(path), base)
@@ -953,7 +944,8 @@ def prebake_tryout(r):
         if TICK_LOCK_FD is None and budget < 30:
             return None
         target = mr.get("target_branch") or ""
-        base = local_gates.base_ref(path, target) or (f"origin/{target}" if target else "origin/main")
+        remote = greenlight.ade_common.base_remote_name(path)
+        base = local_gates.base_ref(path, target) or (f"{remote}/{target}" if target else f"{remote}/main")
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
@@ -1419,12 +1411,7 @@ def stay_draft(r, goal=None):
 
 def backfill_goal(r):
     """The goal an MR row with none gets, or None."""
-    mr = r.get("mr") or {}
-    if r.get("goal") or not mr.get("iid") or mr.get("state") != "opened":
-        return None
-    goal = f"{'Merge' if mr.get('role') == 'author' else 'Review'} {ref_of(r)}: {mr.get('title') or ''}".strip()
-    old = r.get("comment") or ""
-    return goal + (f"\n\nPrevious workspace note: {old}" if old else "")
+    return _orch_policy.backfill_goal(r, ref_str=ref_of(r))
 
 
 def store_backfill(r, goal):
@@ -1497,18 +1484,16 @@ def _hold_answer(ans, hold, r):
     did = ans.get("did")
     if did and did not in ("done", "over"):
         return None
-    if ans.get("answer_via") in ("auto", "deadline"):
-        picked = (asks.chosen(ans) or {}).get("id")
-        if picked == "o0" and yolo.on(r):
-            return "release"
-        if picked not in asks.ACTING and not (picked == "fresh" and yolo.on(r)):  # YOLO's last turn: another agent, then on
-            return None
-        return "wait" if not did and fullsend.is_member(r) else "release"
-    if ans.get("choice") is not None:
-        return "release" if ans["choice"] == 0 else "paused"
-    if (asks.chosen(ans) or {}).get("id") in asks.OWN:
-        return "release" if did or not fullsend.is_member(r) else "wait"
-    return "paused"
+    picked = (asks.chosen(ans) or {}).get("id")
+    return _orch_policy.classify_hold_answer(
+        ans,
+        hold,
+        chosen_id=picked,
+        is_acting=picked in asks.ACTING,
+        is_own=picked in asks.OWN,
+        is_member=fullsend.is_member(r),
+        yolo_on=yolo.on(r),
+    )
 
 
 def _review_plan(r, card, sha, target, records):
@@ -1992,21 +1977,15 @@ def _note_fleet_cap(acts, why, rows, cards):
 
 def fork_record(v, records):
     """Undo re-asks under its own key. The most recent question supersedes the old automatic answer."""
-    keys = {v.get("ping_key")} if v.get("ping_key") else set()
-    if v.get("auto_id"):
-        keys.add(f"@undo:{v['auto_id']}")
-    return next((d for d in reversed(records) if isinstance(d, dict) and (d.get("key") in keys or keys.intersection(d.get("loop_keys", ())))), None)
+    return _orch_policy.fork_record(v, records)
 
 
 def fork_answer(v, records):
-    rec = fork_record(v, records)
-    if (not rec or rec.get("undone") or rec.get("did") in ("undone", "stale", "failed", "late")
-            or (rec.get("answer_via") == "deadline" and rec.get("did") not in ("done", "over"))):
-        return None
-    return rec if greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
+    return _orch_policy.fork_answer(v, records)
 
 
 def _human_verdict(v, records):
+    v = _with_auto_id(v, records)  # here, so the scan's hold and the planner agree: an undone answer's question is yours
     if v.get("auto_id") and (fork_record(v, records) or {}).get("key") == f"@undo:{v['auto_id']}":
         return True
     ans = fork_answer(v, records)
@@ -2015,28 +1994,17 @@ def _human_verdict(v, records):
 
 def _attempt_key(r, s, assignment, generation):
     """The step and head (sig), assignment, enrollment and step-specific evidence. Job IDs are checked separately."""
-    mr = r.get("mr") or {}
-    evidence = ((mr.get("threads_fingerprint"), mr.get("threads")) if s.startswith("threads@") else
-                (mr.get("verify") or {}).get("ts") if s.startswith("verified-fix@") else None)
-    return ws_state.digest(json.dumps([assignment, generation, s, evidence]))
+    return _orch_policy.attempt_key(r, s, assignment, generation, digest_fn=ws_state.digest)
 
 
 def _attempts(r, card, s, generation):
     if not generation:
         return 0
-    rec = card.get("fs_recovery") or {}
-    if rec.get("key") != _attempt_key(r, s, ws_state.situation_token(card), generation):
-        return 0
-    ci = ci_mark(r).get("ci")
-    if ci and rec.get("ci") and ci != rec["ci"]:
-        return 0  # a different failed run, even if the jobs have the same names
-    return rec["attempts"]
+    return _orch_policy.count_attempts(r, card, s, ws_state.situation_token(card), generation, digest_fn=ws_state.digest)
 
 
 def _conflict_turn(r):
-    mr = r.get("mr") or {}
-    return (r["next"]["step"] == "no_conflicts" and not r["next"].get("cascade")
-            and mr.get("role") == "author" and mr.get("conflicts") is True and mr.get("sha") and mr.get("target_branch"))
+    return _orch_policy.conflict_turn(r)
 
 
 def _record_conflict(r, card, pending):
@@ -2068,19 +2036,11 @@ def _record_attempt(r, card, pending):
 
 def _retry_limit(r, s, cached, answered, attempts, repeated=None):
     """A human can release the pause once. A model, new ping key, or completion event cannot renew the budget."""
-    if not repeated and attempts < MAX_AUTO_ATTEMPTS:
-        return None
-    if cached and (cached["choice"] == FORK[-1] or not cached.get("done")):
-        if answered and answered.get("answer_via") not in ("auto", "deadline"):
-            return None
-        if cached.get("human_only") and not answered and cached["choice"] == FORK[-1]:
-            return None
-    why = f"{attempts} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
-    if repeated:
-        why = ("Conflict recovery tried a policy-checked integration without publishing. The PR and target are unchanged. "
-               "Inspect the unresolved edits or authorize one retry with new instructions")
-    return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r),
-            **({"conflict_target": repeated["onto"]} if repeated else {})}
+    return _orch_policy.retry_limit(
+        r, s, cached, answered, attempts, repeated,
+        max_auto_attempts=MAX_AUTO_ATTEMPTS,
+        digest_fn=ws_state.digest,
+    )
 
 
 def stale_for_full_send(r, cached, answered):
@@ -2091,31 +2051,28 @@ def stale_for_full_send(r, cached, answered):
     if (not cached or cached.get("choice") != FORK[-1] or answered or cached.get("provider") == "rule"
             or cached.get("awaiting_nonagent") or cached.get("rejudged")):
         return False
-    m = fullsend.entry(r)
-    return bool(m) and (cached.get("retry_model") or (cached.get("ts") or 0) < (m.get("since") or 0))
-
-
+    return _orch_policy.stale_for_full_send(cached, answered, fullsend.entry(r))
 
 
 def rejudged(stale, v, ans):
     """The full-send model's verdict on a stale question, keeping the question's key and time (answers to it still count);
     None when the model didn't answer (an error, the local fallback): the one re-judge isn't spent, the next tick retries."""
-    if str(ans.get("provider") or "local").startswith(("local", "decide error")):
-        return None
-    v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
     pk = stale.get("ping_key")
-    if pk and (v["choice"] != FORK[-1] or pk in greenlight.pinged()):  # acting: a late answer to it still counts; unsure:
-        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1]}          # the open question stays the one
-    return v  # unsure and its question's gone: asked under a new key, as _ping skips a key sent in the last day
+    need_ping = bool(
+        pk and v.get("choice") == FORK[-1]
+        and not str(ans.get("provider") or "local").startswith(("local", "decide error"))
+    )
+    return _orch_policy.rejudged(
+        stale, v, ans,
+        ping_open=(pk in greenlight.pinged()) if need_ping else False,
+    )
 
 
 def given_back(stale, fails):
     """A stale verdict after a failed re-judge: counted, and after REJUDGE_TRIES the question is the user's again (asked
     under a new key if its own isn't open)."""
-    v = stale | {"rejudge_fails": fails, "rejudge_at": int(time.time()), "rejudged": fails >= REJUDGE_TRIES}
-    if fails >= REJUDGE_TRIES and stale.get("ping_key") not in greenlight.pinged():
-        v = {k: x for k, x in v.items() if k != "ping_key"} | {"done": False}
-    return v
+    ping_open = stale.get("ping_key") in greenlight.pinged() if fails >= REJUDGE_TRIES else True
+    return _orch_policy.given_back(stale, fails, ping_open=ping_open, rejudge_tries=REJUDGE_TRIES)
 
 
 def left_it(v):
@@ -2173,23 +2130,9 @@ def plan_tick(rows, cards, judge=True, peers=None):
 
 def _priority_blocked(r, card, generation, records, at_capacity):
     """A queued step waiting for a person, an audit or fresh evidence has nothing to protect."""
-    mr, nxt = r.get("mr") or {}, r["next"]
-    wait = card.get("full_send_wait") or {}
-    if wait.get("generation", generation) != generation:
-        wait = {}
-    why = str(wait.get("why") or "")
-    audit_wait = (wait.get("state") == "audit"
-                  and not why.startswith("Checking published changes")
-                  and not why.endswith("diff re-review waits for the workspace to resume")
-                  and not (mr.get("sha") and card.get("steward_reviewed_sha") == mr.get("sha")
-                           and not card.get("rereview_hold") and not why.startswith("Publication ")))
-    cached_wait = wait.get("state") in ("human", "approval") or audit_wait or why.startswith("Decision required")
-    if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
+    if _orch_policy.priority_blocked_base(r, card, generation):
         return True
-    if (r.get("_fs_generation", generation) != generation
-            or r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error") or r.get("_watchdog")
-            or card.get("steward_drift") or mr.get("state") in ("merged", "closed")):
-        return True
+    nxt = r["next"]
     intents = r.get("_intents") or {}
     if (_agent_waits(r) or intents.get("is_held") or intents.get("is_parked") or greenlight.publish_stop(r)
             or parked(r, {r["card"]: card}, records) or open_question(r)):
@@ -2333,9 +2276,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation,
         cached = {**cached, "choice": cached["picked"], "done": False, "dial_released": True}
     if not judge and not cached:
         return {"do": "fork", "sig": s, "why": why}, False, records
-    if stale and stale.get("rejudge_at") and time.time() - stale["rejudge_at"] < REJUDGE_EVERY:
-        return {"do": "skip", "why": "the full-send model didn't answer; it's asked again in a few minutes",
-                "recheck_at": stale["rejudge_at"] + REJUDGE_EVERY}, False, records
+    if cooldown := _orch_policy.rejudge_cooldown(stale, rejudge_every=REJUDGE_EVERY):
+        return cooldown, False, records
     if not cached:
         rejudge_push = push_fork or bool(stale and stale.get("push_fork") and not latest)
         cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale, generation, push_fork=rejudge_push)
@@ -2408,13 +2350,7 @@ def _waiting_for_slot(recovery, why):
 
 def _handoff_pane_key(r):
     """The exhausted pane's key for a scan-driven out-of-tokens handoff, or ''."""
-    if hp := r.get("_handoff_pane"):
-        return str(hp)
-    nxt = r.get("next") or {}
-    if not (nxt.get("agent") and "out of tokens" in (nxt.get("action") or "")):
-        return ""
-    ag = r.get("agent") or {}
-    return str(ag.get("pane_key") or ag.get("terminal") or "")
+    return _orch_policy.handoff_pane_key(r)
 
 
 def _emit_quota_handoff(r, name, to_agent, outcome, *, reason="rate_limit", model=None):
@@ -2438,20 +2374,15 @@ STALL_RESTART_CARD_FIELDS = (
 
 
 def _is_dirty_hold(recovery):
-    hold = recovery.get("hold") if isinstance(recovery, dict) else None
-    return bool(recovery and recovery.get("local_hold") and isinstance(hold, dict)
-                and hold.get("status") == "dirty" and not hold.get("undo_of"))
+    return _orch_policy.is_dirty_hold(recovery)
 
 
 def _can_retry_stall_dispatch(r, card, generation, *, s, attempts, waiting, records):
     """Core eligibility for a one-time automatic stall retry of card['dispatches'][0]."""
-    if not generation or not r.get("card") or not card.get("dispatches"):
+    if not _orch_policy.stall_dispatch_matches(r, card, generation, sig_val=s, assignment=ws_state.situation_token(card),
+                                               attempts=attempts, max_auto_attempts=MAX_AUTO_ATTEMPTS):
         return False
-    d = card["dispatches"][0]
-    if (d.get("sig") != s or d.get("generation") != generation
-            or d.get("assignment") != ws_state.situation_token(card)):
-        return False
-    if _conflict_turn(r) or held(r) or open_question(r) or attempts >= MAX_AUTO_ATTEMPTS:
+    if held(r) or open_question(r):
         return False
     fork_key, f = fork_entry(r, card, s=s)
     if f and not fork_superseded(r, f, records, allow_conflict_reset=attempts < MAX_AUTO_ATTEMPTS, card=card, s=fork_key):
@@ -3897,7 +3828,7 @@ def _recover_local(r, card, ask=False):
     import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
-    target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
+    target = (local_gates._git(r["path"], "rev-parse", "--verify", greenlight.ade_common.target_ref(r["path"], mr.get("target_branch"))) or "").strip()
     situation = f"publish@{head}:{mr['sha']}"
     token = f"{situation}:{target}"
     if undo := fullsend.publication_undo(r, head, status):
@@ -4134,10 +4065,7 @@ def _prepare_verified_turn(r, name, key, ref, v):
         pb = prebake["bundle"]
         pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
         pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
-        real_failed = [
-            g for g in pb_gates
-            if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124
-        ]
+        real_failed = _orch_planner.failed_tryout_gates(pb_gates)
         if real_failed:
             r2, tryout_failed = as_tryout_builder_fix(r, pb)
             return r2, None, tryout_failed, None
@@ -5001,7 +4929,9 @@ def tick(workspace=None, generation=None):
     except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
         out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
-        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(mine, cards, OPTS, full=whole, skip=held_ids)}
+        with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
+            stalled = guardrails.watchdog(mine, cards, OPTS, full=whole, skip=held_ids)
+        out["phases"]["watchdog"] = {"ok": True, "done": stalled}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
         out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
     try:

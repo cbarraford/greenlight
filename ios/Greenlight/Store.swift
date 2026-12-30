@@ -26,13 +26,17 @@ struct Draft {
         var trouble: Trouble?
         var fresh = false       // its list is from now: until it has answered since the app was opened, this is what it said last time
         var loftPage = Paged<LoftPage>()
+        var runwayPage = Paged<RunwayPage>()
         var boardPage = Paged<BoardPage>()
         var loft: LoftPage? { loftPage.page }
+        var runway: RunwayPage? { runwayPage.page }
         var round = 0           // goes up on settle, revocation or an answer that waits, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
         /// When all that the Loft shows of it was last known to be right.
         var since: Date? { [updated, loftPage.updated].compactMap(\.self).min() }
+        /// When all that Runway shows of it (including goals that inform its heading) was last known to be right.
+        var runwaySince: Date? { [updated, runwayPage.updated, loftPage.updated].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
@@ -40,12 +44,19 @@ struct Draft {
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
             if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, updated: was.at) }
+            if let was = known.last(RunwayPage.self, "runway", host) { runwayPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, updated: was.at) }
         }
     }
 
-    /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
-    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
+    /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `fresh`: answered since foregrounding. `seq` goes up on each fetch, so an older one ending last is dropped.
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, fresh = false, seq = 0 }
+
+    /// A change Chief is driving, and the host it's on.
+    struct RunwayItem: Identifiable, Hashable {
+        let host: Host, track: RunwayPage.Track
+        var id: String { track.ref.isEmpty && track.pr == nil ? "\(host.id.absoluteString)#\(track.id)" : track.id }
+    }
 
     /// A workspace and the host it's on.
     struct Spot: Identifiable, Hashable {
@@ -89,6 +100,7 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
+    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
@@ -111,6 +123,8 @@ struct Draft {
                 hosts = loaded.map { HostState(host: $0, known: known) }
                 let waiting = known.held
                 if !waiting.isEmpty { held = waiting }
+                let saved = known.selectedProjects.compactMap(Self.cleanProject)
+                if !saved.isEmpty { selectedProjects = Set(saved) }
             }
             return true
         case .failure(let err):
@@ -123,7 +137,7 @@ struct Draft {
     @discardableResult func resetVault() -> Bool {
         guard vaultError == .corrupt, vault.clear() else { return false }
         vaultError = nil
-        (hosts, held) = ([], [])
+        (hosts, held, selectedProjects) = ([], [], [])
         known.forgetAll()
         hostNotices = [:]
         pruneQuestionState()
@@ -159,14 +173,109 @@ struct Draft {
 
     /// How old the oldest part of the Loft is, when that isn't simply now.
     var asOf: Date? { oldest(hosts.map(\.since)) }
+    /// How old the oldest part of Runway is, when that isn't simply now.
+    var runwayAsOf: Date? { oldest(hosts.map(\.runwaySince)) }
     func oldest(_ dates: [Date?]) -> Date? {
         dates.compactMap(\.self).min().flatMap { offline || isOld($0) ? $0 : nil }
     }
 
+    // ---- project filter (shared across Loft, Runway and Center; Chief, notifications and widgets stay unfiltered)
+
+    static func cleanProject(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    var isProjectFiltered: Bool { !selectedProjects.isEmpty }
+
+    func toggleProject(_ project: String) {
+        guard let name = Self.cleanProject(project) else { return }
+        if selectedProjects.contains(name) { selectedProjects.remove(name) } else { selectedProjects.insert(name) }
+    }
+
+    func clearProjectFilter() { selectedProjects = [] }
+
+    /// Every project one host named (Loft, Runway, Center, questions and answers waiting for it).
+    private func projects(of h: HostState) -> Set<String> {
+        var found: Set<String> = []
+        func add(_ raw: String?) { if let name = Self.cleanProject(raw) { found.insert(name) } }
+        for q in h.questions { found.formUnion(q.allProjects) }
+        for g in h.loft?.goals ?? [] { found.formUnion(g.allProjects) }
+        for s in h.loft?.shipped ?? [] { add(s.project) }
+        for d in h.loft?.decided ?? [] { add(d.project) }
+        for t in h.runway?.tracks ?? [] { add(t.project) }
+        for m in h.runway?.merged ?? [] { add(m.project) }
+        for w in h.boardPage.page?.workspaces ?? [] { add(w.project) }
+        for item in held where item.host == h.id { found.formUnion(item.q.allProjects) }
+        return found
+    }
+
+    /// Every project the paired hosts name.
+    var availableProjects: [String] {
+        hosts.reduce(into: Set<String>()) { $0.formUnion(projects(of: $1)) }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Projects listed in the picker: all known projects plus any remembered selection so it can always be unticked.
+    var pickerProjects: [String] {
+        Set(availableProjects).union(selectedProjects).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var showProjectPicker: Bool { !hosts.isEmpty && (availableProjects.count > 1 || isProjectFiltered) }
+
+    var projectFilterLabel: String {
+        if selectedProjects.isEmpty { return "All projects" }
+        if selectedProjects.count == 1, let only = selectedProjects.first { return only }
+        return "\(selectedProjects.count) projects"
+    }
+
+    /// The heading of a page with nothing waiting. It speaks only for the projects shown.
+    var nothingNeedsYou: String { isProjectFiltered ? "Nothing needs you in \(projectFilterLabel)" : "Nothing needs you" }
+
+    var projectFilterSummary: String {
+        if selectedProjects.isEmpty { return "All projects" }
+        return selectedProjects.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.joined(separator: ", ")
+    }
+
+    /// Items carrying no project (e.g. from an older host, or host-wide questions) stay visible while filtered.
+    func matchesProject(_ raw: String?) -> Bool {
+        guard isProjectFiltered, let name = Self.cleanProject(raw) else { return true }
+        return selectedProjects.contains(name)
+    }
+
+    func matchesProjects(_ projects: [String]) -> Bool {
+        guard isProjectFiltered, !projects.isEmpty else { return true }
+        return projects.contains { selectedProjects.contains($0) }
+    }
+
+    var filteredAsked: [Asked] { isProjectFiltered ? asked.filter { matchesProjects($0.q.allProjects) } : asked }
+    /// The questions "Later" goes through from this one. One the filter hides (opened from a notification) is among them all, and so are those after it.
+    func queue(for id: String, everyProject: Bool = false) -> (asked: [Asked], every: Bool) {
+        if everyProject { return (asked, true) }
+        let shown = filteredAsked
+        return shown.contains { $0.id == id } ? (shown, false) : (asked, true)
+    }
+    var hiddenAskedCount: Int { asked.count - filteredAsked.count }
+    func askedCount(in project: String) -> Int { asked.count { $0.q.allProjects.contains(project) } }
+    func projectNote(for project: String) -> (text: String, urgent: Bool) {
+        let q = askedCount(in: project)
+        if q > 0 { return (q == 1 ? "1 answer needed" : "\(q) answers needed", true) }
+        let g = goals.count { $0.allProjects.contains(project) }
+        if g > 0 { return (g == 1 ? "1 goal" : "\(g) goals", false) }
+        let w = spots.count { Self.cleanProject($0.space.project) == project }
+        if w > 0 { return (w == 1 ? "1 workspace" : "\(w) workspaces", false) }
+        return ("No active items", false)
+    }
+    var filteredGoals: [Goal] { isProjectFiltered ? goals.filter { matchesProjects($0.allProjects) } : goals }
+    var filteredShipped: [LoftPage.Shipped] { isProjectFiltered ? shipped.filter { matchesProject($0.project) } : shipped }
+    var filteredDecided: [Decided] { isProjectFiltered ? decided.filter { matchesProject($0.what.project) } : decided }
+    var filteredRunwayTracks: [RunwayItem] { isProjectFiltered ? runwayTracks.filter { matchesProject($0.track.project) } : runwayTracks }
+    var filteredRunwayMerged: [RunwayPage.Merged] { isProjectFiltered ? runwayMerged.filter { matchesProject($0.project) } : runwayMerged }
+    var filteredSpots: [Spot] { isProjectFiltered ? spots.filter { matchesProject($0.space.project) } : spots }
+
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
-    var loadingGoals: Bool { goals.isEmpty && awaitingGoals }
+    var loadingGoals: Bool { awaitingGoals && filteredGoals.isEmpty }
     /// Every host's goals are here: only then does an empty list say there are none.
     var knowsGoals: Bool { hosts.allSatisfy { $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil } }
     /// A host's goals are still to come.
@@ -177,7 +286,11 @@ struct Draft {
 
     private static func parts(_ copies: [Goal]) -> [Goal.Part] {
         Dictionary(grouping: copies.flatMap { $0.parts ?? [] }, by: \.id).values
-            .compactMap { $0.min { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) } }
+            .compactMap { group in
+                guard var best = group.min(by: { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) }) else { return nil }
+                if cleanProject(best.project) == nil { best.project = group.compactMap { cleanProject($0.project) }.first }
+                return best
+            }
             .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
     }
 
@@ -211,6 +324,9 @@ struct Draft {
         // a merged part with a question still open is `needs` here, and done in its host's own count
         if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
         (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
+        if cleanProject(g.project) == nil {
+            g.project = copies.compactMap { cleanProject($0.project) }.first ?? parts.compactMap { cleanProject($0.project) }.first
+        }
         return g
     }
 
@@ -244,13 +360,26 @@ struct Draft {
 
     /// The workspace a part's row opens, on the host this copy of it came from.
     func place(_ p: Goal.Part, of goal: String) -> Place? {
-        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains(p) == true }) else { return nil }
+        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains { $0.isCopy(p) } == true }) else { return nil }
         return Place(host: c.host.id, id: id)
     }
 
     var shipped: [LoftPage.Shipped] {
-        var seen: Set<String> = []
-        return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
+        var byID: [String: LoftPage.Shipped] = [:]
+        for h in hosts {
+            for s in h.loft?.shipped ?? [] {
+                if let prev = byID[s.id] {
+                    let newer = s.at >= prev.at ? s : prev
+                    let older = s.at >= prev.at ? prev : s
+                    var merged = newer
+                    if Self.cleanProject(merged.project) == nil { merged.project = Self.cleanProject(older.project) }
+                    byID[s.id] = merged
+                } else {
+                    byID[s.id] = s
+                }
+            }
+        }
+        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
     }
 
     /// What Chief decided, and the host it did that on.
@@ -259,8 +388,20 @@ struct Draft {
         var id: Self { self }
     }
     var decided: [Decided] {
-        var seen: Set<LoftPage.Decided> = []  // the same one from two hosts, or twice from one, is one row
-        return hosts.flatMap { h in (h.loft?.decided ?? []).map { Decided(host: h.id, what: $0) } }.sorted { $0.what.at > $1.what.at }.filter { seen.insert($0.what).inserted }
+        struct Key: Hashable { let what, why, goal, workspace: String; let at: Double }
+        var byKey: [Key: Decided] = [:]  // the same one from two hosts (even one older without project), or twice from one, is one row
+        for h in hosts {
+            for d in h.loft?.decided ?? [] {
+                let item = Decided(host: h.id, what: d)
+                let key = Key(what: d.what, why: d.why, goal: d.goal, workspace: d.workspace, at: d.at)
+                if let prev = byKey[key] {
+                    if Self.cleanProject(prev.what.project) == nil, Self.cleanProject(d.project) != nil { byKey[key] = item }
+                } else {
+                    byKey[key] = item
+                }
+            }
+        }
+        return byKey.values.sorted { ($0.what.at, $0.what.what, $0.what.workspace, $0.what.goal, $0.what.why) > ($1.what.at, $1.what.what, $1.what.workspace, $1.what.goal, $1.what.why) }
     }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
@@ -278,6 +419,71 @@ struct Draft {
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
         joined.first { Self.waits($0.copies, on: a) }.flatMap { Self.goal($0.copies.map(\.goal)) }.map { "Holds up \($0.title)" } ?? a.q.headline
+    }
+
+    // ---- Runway, across hosts
+
+    var knowsRunway: Bool { hosts.allSatisfy { $0.runway != nil && !$0.runwayPage.failed && $0.trouble == nil } }
+    var awaitingRunway: Bool { hosts.contains { $0.runway == nil && !$0.runwayPage.failed && $0.trouble == nil } }
+    /// At least one host has answered `/v1/runway` since the app opened or resumed (not only cached offline data or fresh questions).
+    var hasFreshRunway: Bool { hosts.contains { $0.runwayPage.fresh && !$0.runwayPage.failed && $0.trouble == nil && $0.runway != nil } }
+
+    var runwayStages: [String] {
+        hosts.compactMap(\.runway?.stages).first { $0.count == 5 } ?? ["Build", "Review", "Check", "Try it out", "Merge"]
+    }
+
+    /// Every change Chief is driving across hosts, earliest stage first then highest PR number (renderRunway in app/dashboard.html).
+    /// The same PR on two hosts shows once, from the copy that needs attention most (else furthest along).
+    /// A PR another host already saw merge is excluded so an offline host's cached track never shows beside its merge.
+    var runwayTracks: [RunwayItem] {
+        let mergedIDs = Set(hosts.flatMap { ($0.runway?.merged ?? []).map(\.id) })
+        var best: [String: RunwayItem] = [:]
+        for h in hosts {
+            for t in h.runway?.tracks ?? [] {
+                if (!t.ref.isEmpty || t.pr != nil), mergedIDs.contains(t.id) { continue }
+                let item = RunwayItem(host: h.host, track: t)
+                if let prev = best[item.id] {
+                    let a = (t.kind.rank, -t.clampedPos, -t.at, h.host.name)
+                    let b = (prev.track.kind.rank, -prev.track.clampedPos, -prev.track.at, prev.host.name)
+                    var winner = a < b ? item : prev
+                    let loser = a < b ? prev : item
+                    if Self.cleanProject(winner.track.project) == nil, let proj = Self.cleanProject(loser.track.project) {
+                        var updated = winner.track
+                        updated.project = proj
+                        winner = RunwayItem(host: winner.host, track: updated)
+                    }
+                    best[item.id] = winner
+                } else {
+                    best[item.id] = item
+                }
+            }
+        }
+        return best.values.sorted {
+            ($0.track.clampedPos, -($0.track.pr ?? 0), -$0.track.at, -$0.track.since, $0.track.id, $0.host.name)
+                < ($1.track.clampedPos, -($1.track.pr ?? 0), -$1.track.at, -$1.track.since, $1.track.id, $1.host.name)
+        }
+    }
+
+    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
+    var runwayMerged: [RunwayPage.Merged] {
+        func proofRank(_ m: RunwayPage.Merged) -> (Int, Int, Int) { (m.checked, m.part, m.proof?.count ?? 0) }
+        var byID: [String: RunwayPage.Merged] = [:]
+        for h in hosts {
+            for m in h.runway?.merged ?? [] {
+                guard let prev = byID[m.id] else { byID[m.id] = m; continue }
+                let newer = m.at >= prev.at ? m : prev
+                let older = m.at >= prev.at ? prev : m
+                let bestProof = proofRank(newer) >= proofRank(older) ? newer : older
+                byID[m.id] = RunwayPage.Merged(
+                    id: newer.id, pr: newer.pr ?? older.pr, ref: newer.ref.isEmpty ? older.ref : newer.ref,
+                    title: newer.title, at: max(m.at, prev.at),
+                    checked: bestProof.checked, part: bestProof.part, of: bestProof.of,
+                    summary: bestProof.summary, proof: bestProof.proof,
+                    project: Self.cleanProject(newer.project) ?? Self.cleanProject(older.project)
+                )
+            }
+        }
+        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
     }
 
     // ---- the Center, across hosts
@@ -341,9 +547,10 @@ struct Draft {
             hostNotices[host] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
             return
         }
+        let named = hosts.first { $0.host == host }.map { projects(of: $0) } ?? []
         hosts = remaining
         dropDrafts(host.id)
-        forget(host)
+        forget(host, named: named)
         pruneQuestionState()
         if !told {
             hostNotices[host] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -355,9 +562,15 @@ struct Draft {
     /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
     private func dropDrafts(_ host: URL) { drafts = drafts.filter { $0.key.host != host } }
 
-    private func forget(_ h: Host) {
+    /// Drops what a host said. `named`: its projects, which leave your choice unless another host has them too.
+    private func forget(_ h: Host, named: Set<String>) {
         known.forget(h)
         held.removeAll { $0.host == h.id }
+        if hosts.allSatisfy({ $0.trouble == .unpaired }) {
+            clearProjectFilter()  // also a chosen project that no page names any more: it was one of theirs
+        } else {
+            selectedProjects = selectedProjects.subtracting(named.subtracting(availableProjects))
+        }
     }
 
     // ---- questions
@@ -400,7 +613,14 @@ struct Draft {
     }
 
     /// Nothing here counts as current until its host has been asked again.
-    func rest() { for i in hosts.indices { hosts[i].fresh = false } }
+    func rest() {
+        for i in hosts.indices {
+            hosts[i].fresh = false
+            hosts[i].loftPage.fresh = false
+            hosts[i].runwayPage.fresh = false
+            hosts[i].boardPage.fresh = false
+        }
+    }
 
     /// A push names a question this phone hasn't got from its host yet: it's on its way, not settled.
     func doubt(_ host: URL, unlessKnown id: String) {
@@ -426,11 +646,13 @@ struct Draft {
         }
     }
 
-    /// Its goals and its workspaces: the two pages read from its board.
+    /// Its goals, its Runway tracks and its workspaces: the pages read from its board.
     private func refreshPages(_ host: Host) async {
         async let goals: Void = refresh(host, "loft", \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
+        async let runway: Void = refresh(host, "runway", \.runwayPage) { h, etag throws(Trouble) in try await API.runway(h, etag: etag) }
         await refresh(host, "board", \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
         await goals
+        await runway
     }
 
     private func refresh<T: Codable & Sendable>(_ host: Host, _ name: String, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
@@ -445,9 +667,9 @@ struct Draft {
         guard let i = hosts.firstIndex(where: { $0.host == was.host }), hosts[i].round == was.round, hosts[i][keyPath: at].seq == seq else { return }
         if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
-        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
-        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
-        case .failure: hosts[i][keyPath: at].failed = true
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, fresh: true, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated, hosts[i][keyPath: at].fresh) = (false, .now, true)
+        case .failure: (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].fresh) = (true, false)
         }
     }
 
@@ -592,12 +814,13 @@ struct Draft {
 
     private func markUnpaired(_ host: Host) {
         if let i = hosts.firstIndex(where: { $0.host == host }) {
+            let named = projects(of: hosts[i])  // none when it says so again
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
-            (hosts[i].loftPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), nil)
+            (hosts[i].loftPage, hosts[i].runwayPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), Paged(), nil)
             hosts[i].round += 1
-            forget(host)
+            forget(host, named: named)
         }
         pruneQuestionState()
     }
