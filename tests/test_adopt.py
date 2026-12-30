@@ -325,7 +325,7 @@ def test_create_args_and_git_fetch_calls(gl_home):
         return [x.args[1:] for x in g.call_args_list], o.call_args.args
 
     g, o = calls(mine)
-    assert g == [("fetch", "origin", "--", "refs/heads/me/x")] and o[o.index("--base-branch") + 1] == "origin/me/x"
+    assert g == [("fetch", "--", "origin", "+refs/heads/me/x:refs/remotes/origin/me/x")] and o[o.index("--base-branch") + 1] == "origin/me/x"
     g, o = calls(theirs)
     tmp_ref = f"refs/greenlight/adopt/{adopt.os.getpid()}-6"
     assert g == [
@@ -1380,3 +1380,203 @@ def test_draft_review_does_not_fetch_approval(gl_home, monkeypatch):
     monkeypatch.setattr(adopt, "review_done", lambda *_: None)
     adopt._evaluate_candidate(c, {}, set(), set(), {}, set(), {}, NOW, {c["key"]: {"ts": 1}}, {}, [], 1)
     assert c["cleared"]
+
+
+def test_authored_fork_pr_on_direct_clone_fetches_pr_ref(gl_home, tmp_path, monkeypatch):
+    """Authored fork PRs on a direct upstream clone fetch refs/pull/<N>/head (or merge-requests), never upstream's branch."""
+    import worktree_trust
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    g = tmp_path / "git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(g / "upstream.git"))
+    sh("git", "clone", "-q", str(g / "upstream.git"), str(g / "seed"))
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "up-main", cwd=g / "seed")
+    c_main = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/main", cwd=g / "seed")
+
+    # Fork commit pushed ONLY to PR/MR head refs on upstream, NOT refs/heads/fork-feat or refs/heads/main
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "fork-pr", cwd=g / "seed")
+    c_fork = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/pull/42/head", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/merge-requests/43/head", cwd=g / "seed")
+
+    sh("git", "clone", "-q", str(g / "upstream.git"), str(g / "direct"))
+    direct = g / "direct"
+
+    # 1. Non-existent upstream branch name: must fetch refs/pull/42/head, not fail on refs/heads/fork-feat
+    cand_gh = {"role": "author", "fork": True, "source_branch": "fork-feat", "iid": 42, "forge": "github", "sha": c_fork,
+               "title": "Fork feat", "project": "org/repo", "repo": {"id": str(direct), "path": str(direct), "forge": "github"}}
+    base, want, upstream, tmp_ref = adopt._fetch_adopt_base(str(direct), cand_gh, None)
+    try:
+        assert (base, want, upstream) == (c_fork, "fork-feat", None)
+        assert tmp_ref and tmp_ref.startswith("refs/greenlight/adopt/")
+    finally:
+        if tmp_ref:
+            sh("git", "update-ref", "-d", tmp_ref, cwd=direct)
+
+    # 2. Same-named branch as upstream's main: must resolve to c_fork (PR head), never upstream's c_main
+    cand_main = cand_gh | {"source_branch": "main"}
+    base_m, want_m, upstream_m, tmp_ref_m = adopt._fetch_adopt_base(str(direct), cand_main, None)
+    try:
+        assert base_m == c_fork and base_m != c_main
+        assert want_m == "main" and upstream_m is None and tmp_ref_m
+    finally:
+        if tmp_ref_m:
+            sh("git", "update-ref", "-d", tmp_ref_m, cwd=direct)
+
+    # 3. GitLab authored fork MR on direct clone: fetches refs/merge-requests/43/head
+    cand_gl = cand_gh | {"iid": 43, "forge": "gitlab"}
+    base_gl, want_gl, upstream_gl, tmp_ref_gl = adopt._fetch_adopt_base(str(direct), cand_gl, None)
+    try:
+        assert (base_gl, want_gl, upstream_gl) == (c_fork, "fork-feat", None) and tmp_ref_gl
+    finally:
+        if tmp_ref_gl:
+            sh("git", "update-ref", "-d", tmp_ref_gl, cwd=direct)
+
+    # 4. Full adopt.create(): lands on c_fork, no upstream tracking to origin, marked untrusted
+    def fake_orca(*args):
+        name = args[args.index("--name") + 1]
+        b = args[args.index("--base-branch") + 1]
+        dest = g / f"wt-{name}"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", name, str(dest), b, cwd=direct)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    out = adopt.create(cand_gh)
+    assert out["branch"] == "fork-feat"
+    assert sh("git", "rev-parse", "HEAD", cwd=out["path"]) == c_fork
+    assert subprocess.run(["git", "-C", out["path"], "config", "branch.fork-feat.remote"], capture_output=True, text=True).stdout.strip() == ""
+    assert worktree_trust.is_untrusted_checkout(out["path"]) is True
+
+
+def test_single_branch_clone_adopt_creates_remote_tracking_ref(gl_home, tmp_path, monkeypatch):
+    """Adopting an authored non-fork PR on a --single-branch clone updates refs/remotes/origin/<branch> cleanly."""
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    g = tmp_path / "git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(g / "origin.git"))
+    sh("git", "clone", "-q", str(g / "origin.git"), str(g / "seed"))
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/main", cwd=g / "seed")
+    sh("git", "checkout", "-q", "-b", "upstream-feat", cwd=g / "seed")
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "feat1", cwd=g / "seed")
+    c_feat1 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/upstream-feat", cwd=g / "seed")
+
+    sh("git", "clone", "-q", "--single-branch", "--branch", "main", str(g / "origin.git"), str(g / "single"))
+    single = g / "single"
+    assert subprocess.run(["git", "-C", str(single), "rev-parse", "--verify", "origin/upstream-feat"], capture_output=True).returncode != 0
+
+    cand = {"role": "author", "fork": False, "source_branch": "upstream-feat", "iid": 7, "forge": "github", "title": "Feat",
+            "project": "org/repo", "repo": {"id": str(single), "path": str(single), "forge": "github"}}
+    assert adopt._fetch_adopt_base(str(single), cand, None) == ("origin/upstream-feat", "upstream-feat", "upstream-feat", None)
+    assert sh("git", "rev-parse", "--verify", "origin/upstream-feat", cwd=single) == c_feat1
+
+    # Force-push on origin must also update refs/remotes/origin/upstream-feat cleanly
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--amend", "--allow-empty", "-m", "feat2", cwd=g / "seed")
+    c_feat2 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "-f", "origin", "HEAD:refs/heads/upstream-feat", cwd=g / "seed")
+
+    def fake_orca(*args):
+        name = args[args.index("--name") + 1]
+        b = args[args.index("--base-branch") + 1]
+        dest = g / f"wt-{name}"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", name, str(dest), b, cwd=single)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    out = adopt.create(cand)
+    assert out["branch"] == "upstream-feat"
+    assert sh("git", "rev-parse", "HEAD", cwd=out["path"]) == c_feat2
+    assert sh("git", "config", "branch.upstream-feat.remote", cwd=out["path"]) == "origin"
+    assert sh("git", "config", "branch.upstream-feat.merge", cwd=out["path"]) == "refs/heads/upstream-feat"
+
+
+def test_fork_pr_not_skipped_as_covered_branch(gl_home, tmp_path):
+    """Cross-repo fork PRs/MRs from 'main' or another locally checked-out branch are not falsely skipped as covered."""
+    # GitHub review fork PR from 'main' while a local worktree is on 'main' -> must adopt as mr-99
+    fork_pr = {
+        "key": "org/repo!99", "project": "org/repo", "project_id": None, "iid": 99, "forge": "github",
+        "title": "Fork from main", "source_branch": "main", "draft": False, "role": "review", "author": "contrib",
+        "fork": True, "head_repo": "contrib/repo", "updated_at": "2033-05-18T03:00:00Z", "sha": "a" * 40,
+        "web_url": "https://github.com/org/repo/pull/99", "_gh_login": "octo", "_latest_reviews": [], "_review_requests": [],
+    }
+    same_repo_pr = {
+        "key": "org/repo!100", "project": "org/repo", "project_id": None, "iid": 100, "forge": "github",
+        "title": "Same repo feat", "source_branch": "feat", "draft": False, "role": "review", "author": "peer",
+        "fork": False, "head_repo": "org/repo", "updated_at": "2033-05-18T03:00:00Z", "sha": "b" * 40,
+        "web_url": "https://github.com/org/repo/pull/100", "_gh_login": "octo", "_latest_reviews": [], "_review_requests": [],
+    }
+    authored_fork_main = {
+        "key": "org/repo!101", "project": "org/repo", "project_id": None, "iid": 101, "forge": "github",
+        "title": "My fork main", "source_branch": "main", "draft": False, "role": "author", "author": "octo",
+        "fork": True, "head_repo": "octo/repo", "updated_at": "2033-05-18T03:00:00Z", "sha": "c" * 40,
+        "web_url": "https://github.com/org/repo/pull/101",
+    }
+    rows = [
+        _row(None, branch="main", wid="w-main", proj="org/repo"),
+        _row(None, branch="feat", wid="w-feat", proj="org/repo"),
+    ]
+    repos = {"org/repo": {"id": "r1", "path": str(tmp_path / "direct"), "forge": "github"}}
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(fork_pr), dict(same_repo_pr), dict(authored_fork_main)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={"main": str(tmp_path / "direct")}),
+    ):
+        p = adopt.plan(rows, NOW - 60, now=NOW)
+    assert _verdicts(p) == {
+        "99": ("create", "review MR with no workspace"),
+        "100": ("skip", "covered"),
+        "101": ("busy", f"main is checked out in {tmp_path / 'direct'}"),
+    }, _verdicts(p)
+    assert [c["name"] for c in p["create"]] == ["mr-99"]
+
+    # If the fork PR IS already linked to a row (by MR iid), k in cur still marks it covered
+    rows_linked = [*rows, _row(99, branch="mr-99", wid="w-99", proj="org/repo")]
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(fork_pr)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p_linked = adopt.plan(rows_linked, NOW - 60, now=NOW)
+    assert _verdicts(p_linked) == {"99": ("skip", "covered")}
+
+    # GitLab fork MR from 'main' (source_project_id != target_project_id) is also not skipped as covered
+    gl_fork = _mr(55, author="contrib", branch="main") | {"source_project_id": 999, "target_project_id": 7}
+    p_gl, _ = _run_plan([], [gl_fork], rows=[_row(None, branch="main", wid="w-main")])
+    assert _verdicts(p_gl) == {"55": ("create", "review MR with no workspace")}
+
+
+def test_apply_prunes_closed_dismissed_and_preserves_concurrent(gl_home):
+    """apply() drops closed MRs pruned by plan() instead of resurrecting them, while keeping concurrent dismissals."""
+    adopt.save(
+        adopt.DISMISSED,
+        {
+            "acme/widgets!5": {"ts": NOW - 3600, "why": "manual"},  # closed since
+            "acme/widgets!6": {"ts": NOW - 3600, "why": "manual"},  # still open
+            "acme/widgets!7": {"ts": NOW - 3600, "why": "manual"},  # closed, but concurrently re-dismissed
+        },
+    )
+    p, _ = _run_plan([_mr(6, updated="2033-05-18T02:00:00Z")], [])
+    assert set(p["dismissed"]) == {"acme/widgets!6"}
+
+    # Simulate concurrent `adopt.py dismiss` adding !99 and updating !7 between plan() and apply()
+    on_disk = json.loads(adopt.DISMISSED.read_text())
+    on_disk["acme/widgets!99"] = {"ts": NOW + 5, "why": "ignored"}
+    on_disk["acme/widgets!7"] = {"ts": NOW + 5, "why": "ignored"}
+    adopt.save(adopt.DISMISSED, on_disk)
+
+    adopt.apply(p)
+    after = json.loads(adopt.DISMISSED.read_text())
+    assert "acme/widgets!5" not in after, f"closed MR !5 was resurrected: {after}"
+    assert after["acme/widgets!6"] == {"ts": NOW - 3600, "why": "manual"}
+    assert after["acme/widgets!99"] == {"ts": NOW + 5, "why": "ignored"}
+    assert after["acme/widgets!7"] == {"ts": NOW + 5, "why": "ignored"}
+
+    # Closed-then-reopened !5 is no longer tombstoned and gets adopted on the next tick
+    p2, _ = _run_plan([_mr(5), _mr(6, updated="2033-05-18T02:00:00Z")], [])
+    assert _verdicts(p2)["5"] == ("create", "author MR with no workspace")
+    assert _verdicts(p2)["6"] == ("skip", "tombstoned")

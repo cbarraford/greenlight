@@ -614,6 +614,22 @@ def _check_tombstone_and_review(c, dismissed):
     return done, True
 
 
+def _fork_origin_for(path, project):
+    fo = greenlight.ade_common.fork_origin(path) if path and os.path.isdir(path) else None
+    if fo and project and fo[3].lower() != project.lower():
+        return None
+    return fo
+
+
+def _branch_covered(c, repo, covered_branch):
+    if (c["project"], c["source_branch"]) not in covered_branch:
+        return False
+    if not c.get("fork"):
+        return True
+    fo = _fork_origin_for(repo.get("path") if repo else None, c.get("project"))
+    return _own_fork(c, fo)
+
+
 def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
     """Return `(verdict, reason, ok)` for one candidate `c`, appending to `create` when adopted."""
     k = c["key"]
@@ -622,7 +638,7 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
         return "skip", "ambiguous: several clones match this project path", True
     if r_any and not repo:
         return "skip", f"ambiguous: {c['project']} in the ADE belongs to another host/forge ({c.get('host') or c['forge']} skipped)", True
-    if k in cur or (c["project"], c["source_branch"]) in covered_branch:
+    if k in cur or _branch_covered(c, repo, covered_branch):
         return "skip", "covered: a workspace already has it", True
     if created.get(k, 0) > rows_ts:
         return "skip", "covered: created by an earlier adopt run, not scanned yet", True
@@ -668,7 +684,8 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     # Tombstones: drop ones whose MR closed; add workspaces that vanished while their MR stayed open.
     # Without the blocking scan, an MR missing from open_keys may be a blocked-only one that's still open: keep
     # its tombstone and its seen entry until a run that can tell.
-    dismissed = dict(load(_dismissed(), {}))
+    dismissed_before = dict(load(_dismissed(), {}))
+    dismissed = dict(dismissed_before)
     for k, v in seen_before.items():
         # a swarm worker's checkout that held it is hidden now, not removed: its MR still needs a workspace
         if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed and not ade_basement.agent_worktree(v["id"]):
@@ -701,9 +718,10 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
         return k.split("!", 1)[0] in preserve_projs
 
     dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
+    pruned = {k: v for k, v in dismissed_before.items() if k not in dismissed}
     kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_ambig(k))}
     seen = {**kept_seen, **cur}
-    return {"items": items, "create": create, "dismissed": dismissed, "seen": seen, "pings": pings}
+    return {"items": items, "create": create, "dismissed": dismissed, "pruned": pruned, "seen": seen, "pings": pings}
 
 
 # --- creating --------------------------------------------------------------------------------
@@ -800,8 +818,8 @@ def _fetch_adopt_base(path, c, fo):
     want = c.get("source_branch") if author else f"mr-{c['iid']}"
     if author and not _valid_branch(want):
         raise ValueError(f"invalid source branch name: {want!r}")
-    if author and not fo:
-        git(path, "fetch", "origin", "--", f"refs/heads/{want}")
+    if author and not fo and not c.get("fork"):
+        git(path, "fetch", "--", "origin", f"+refs/heads/{want}:refs/remotes/origin/{want}")
         return f"origin/{want}", want, want, None
     if author and _own_fork(c, fo):
         _fetch_branch(path, "origin", want, c.get("sha"))
@@ -831,9 +849,7 @@ def create(c):
     import harness  # noqa: PLC0415
 
     path = c["repo"]["path"]
-    fo = greenlight.ade_common.fork_origin(path) if os.path.isdir(path) else None
-    if fo and c.get("project") and fo[3].lower() != c["project"].lower():
-        fo = None
+    fo = _fork_origin_for(path, c.get("project"))
     tmp_ref = None
     try:
         base, want, upstream, tmp_ref = _fetch_adopt_base(path, c, fo)
@@ -881,8 +897,12 @@ def apply(p):
     with (d_f.parent / "adopt.lock").open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
-        cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
-        save(d_f, cur_d | p["dismissed"])
+        pruned = _dict(p.get("pruned"))
+        cur_d = {
+            k: v for k, v in load(d_f, {}).items()
+            if k not in cleared and (k not in pruned or v != pruned[k])
+        }
+        save(d_f, p["dismissed"] | cur_d)
     st = load(_state_file(), {})
     created = {k: t for k, t in _dict(st.get("created")).items() if k not in p["seen"]}
     for c in p["create"]:

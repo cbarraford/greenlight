@@ -148,9 +148,40 @@ def test_adopt_your_fork_pr_on_a_single_branch_clone(fork, tmp_path, monkeypatch
 def test_adopt_on_a_plain_clone_never_checks_the_listed_commit(plain):
     main, wt = plain["main"], plain["wt"]
     _git(main, "remote", "set-url", "origin", str(plain["fork_bare"]))
-    c = {"role": "author", "source_branch": "feat", "sha": "f" * 40, "iid": 1, "forge": "github", "fork": True}
+    c = {"role": "author", "source_branch": "feat", "sha": "f" * 40, "iid": 1, "forge": "github", "fork": False}
     assert adopt._fetch_adopt_base(str(main), c, None) == ("origin/feat", "feat", "feat", None)
     assert _git(wt, "rev-parse", "origin/feat") == _git(wt, "rev-parse", "HEAD")
+    pr_sha = _commit(plain["fork_bare"], main.parent / "pr_scratch", _git(wt, "rev-parse", "HEAD"), "refs/pull/1/head", "pr.txt")
+    base, want, upstream, tmp_ref = adopt._fetch_adopt_base(str(main), c | {"fork": True}, None)
+    try:
+        assert (base, want, upstream) == (pr_sha, "feat", None) and tmp_ref
+    finally:
+        if tmp_ref:
+            _git(main, "update-ref", "-d", tmp_ref)
+
+
+def test_fork_clone_covered_branch_only_matches_own_fork_pr(fork, monkeypatch):
+    main = fork["main"]
+    own_pr = {
+        "key": "org/app!42", "project": "org/app", "project_id": None, "iid": 42, "forge": "github",
+        "title": "My fork PR", "source_branch": "feat", "draft": False, "role": "author", "author": "you",
+        "fork": True, "head_repo": "you/app", "updated_at": "2033-05-18T03:00:00Z", "sha": "a" * 40,
+        "web_url": "https://github.com/org/app/pull/42",
+    }
+    stranger_pr = {
+        "key": "org/app!43", "project": "org/app", "project_id": None, "iid": 43, "forge": "github",
+        "title": "Stranger fork PR", "source_branch": "feat", "draft": False, "role": "review", "author": "stranger",
+        "fork": True, "head_repo": "stranger/app", "updated_at": "2033-05-18T03:00:00Z", "sha": "b" * 40,
+        "web_url": "https://github.com/org/app/pull/43", "_gh_login": "you", "_latest_reviews": [], "_review_requests": [],
+    }
+    rows = [{"id": "w-feat", "name": "feat", "project": "org/app", "branch": "feat", "linked_mr": None, "mr": None}]
+    monkeypatch.setattr(adopt, "repo_map", lambda: {"org/app": {"id": str(main), "path": str(main), "forge": "github"}})
+    monkeypatch.setattr(adopt, "candidates", lambda *_a: ([dict(own_pr), dict(stranger_pr)], True))
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {"feat": str(fork["wt"])})
+    p = adopt.plan(rows, 1_999_999_940, now=2_000_000_000)
+    by = {i["iid"]: (i["verdict"], i["reason"]) for i in p["items"]}
+    assert by[42] == ("skip", "covered: a workspace already has it")
+    assert by[43][0] == "create" and [c["name"] for c in p["create"]] == ["mr-43"]
 
 
 def test_own_fork_pr_is_trusted_and_others_are_not(tmp_path, monkeypatch):
