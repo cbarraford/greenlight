@@ -159,6 +159,8 @@ def peer_hold_reason(peer, state):
         return f"{peer} runs an older greenlight that can't say whether it drives this PR"
     if state == "incomplete":
         return f"{peer} has an incomplete workspace scan and can't confirm whether it drives this PR"
+    if state == "error":
+        return f"{peer} returned an error while checking whether it drives this PR"
     return f"Can't reach {peer} to check that it isn't driving this PR" if state else ""
 
 

@@ -1634,6 +1634,7 @@ def test_subscription_eligible_checks_each_login_in_its_own_directory(harness_en
         {"id": "b", "home": str(gl_home / "codex-b")},
     ]}
     harness_env["claude"] = {"subscriptions": [{"id": "work", "config_dir": str(gl_home / "claude-work")}]}
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -1668,6 +1669,7 @@ def test_sign_in_check_of_a_login_at_the_default_codex_directory_ignores_an_inhe
     (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "elsewhere"))  # signed out there
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     harness_env["codex"] = {"subscriptions": [{"id": "own", "home": "~/.codex"}]}
     monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
@@ -1800,3 +1802,204 @@ def test_ask_falls_back_when_older_claude_fails_before_model(gl_home, tmp_path, 
     assert run_case("echo 'API Error: 500'; exit 1") == "" and reasons == []
     assert run_case("kill -TERM $$") == "" and reasons == []
     assert run_case("exit 0") == "" and reasons == []
+
+
+def test_codex_unavailable_checks_codex_api_key_not_openai_api_key(harness_env, gl_home, monkeypatch):
+    codex_home = gl_home / "codex-empty"
+    codex_home.mkdir()
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    probes = []
+
+    def fake_probe(cmd, **kw):
+        probes.append(cmd)
+        return harness.subprocess.CompletedProcess(cmd, 1, "", "Not logged in\n")
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_probe)
+
+    # OPENAI_API_KEY authenticates neither interactive codex nor headless codex exec
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    assert harness.unavailable("codex") == "auth"
+    assert harness.unavailable("codex", headless=True) == "auth"
+    assert len(probes) == 2
+
+    # Blank CODEX_API_KEY does not count as authenticated in either mode
+    monkeypatch.setenv("CODEX_API_KEY", "   ")
+    assert harness.unavailable("codex") == "auth"
+    assert harness.unavailable("codex", headless=True) == "auth"
+
+    # CODEX_API_KEY authenticates headless codex exec without auth.json/probe,
+    # but interactive codex TUI ignores CODEX_API_KEY and must still return "auth"
+    probes.clear()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("CODEX_API_KEY", "sk-codex-key")
+    assert harness.unavailable("codex", headless=True) is None
+    assert probes == []
+    assert harness.unavailable("codex") == "auth"
+    assert len(probes) == 1
+    chain = [("codex", None, None)]
+    assert harness.eligible(chain)[0] == []
+    assert harness.eligible(chain, headless=True)[0] == chain
+    assert harness.subscription_eligible(chain)[0] == []
+    assert harness.subscription_eligible(chain, headless=True)[0] == chain
+
+    # Saved auth.json OPENAI_API_KEY (written by `codex login --with-api-key`) authenticates both modes
+    probes.clear()
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    (codex_home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-saved"}))
+    assert harness.unavailable("codex") is None
+    assert harness.unavailable("codex", headless=True) is None
+    assert probes == []
+
+
+def test_interactive_protects_dash_prefixed_and_quoted_prompts(harness_env):
+    dash_prompts = (
+        "- Fix bug",
+        "--help",
+        "-h",
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-v",
+        "--version",
+        "- item 1\n- a=b",
+        '-"foo"',
+        "-'foo'",
+    )
+    for prompt in dash_prompts:
+        assert harness.interactive("opencode", prompt)[-1] == f"--prompt={prompt}"
+        assert harness.interactive("gemini", prompt)[-1] == f"--prompt-interactive={prompt}"
+        assert harness.interactive("agy", prompt)[-1] == f"--prompt-interactive= {prompt}"
+        assert harness.interactive("antigravity", prompt)[-1] == f"--prompt-interactive= {prompt}"
+        for name in ("opencode", "gemini", "agy", "antigravity"):
+            cmd = harness.interactive(name, prompt)
+            assert prompt not in cmd, (name, cmd)
+        for name in ("claude", "codex", "pi"):
+            assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+    # Non-dash prompts stay separate tokens so yargs-based CLIs (opencode, gemini) preserve matching outer quotes
+    for prompt in ('"go"', "'go'", '""', "''", '"-foo"', "'--help'", '"a" "b"', " --model", " -i"):
+        assert harness.interactive("opencode", prompt)[-2:] == ["--prompt", prompt]
+        assert harness.interactive("gemini", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("agy", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("antigravity", prompt)[-2:] == ["-i", prompt]
+        for name in ("claude", "codex", "pi"):
+            assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+
+def test_interactive_agy_real_parser_accepts_recognized_flags(gl_home, tmp_path):
+    """Exercise harness.interactive('agy', ...) through the real agy parser when installed."""
+    import shutil
+
+    agy_bin = harness.binary("agy")
+    resolved = agy_bin if os.path.isabs(agy_bin) else shutil.which(agy_bin)
+    if not resolved or not os.access(resolved, os.X_OK):
+        return
+    iso = tmp_path / "agy-iso"
+    iso.mkdir()
+    env = {**os.environ, "HOME": str(iso), "XDG_CONFIG_HOME": str(iso), "XDG_DATA_HOME": str(iso), "AGY_HOME": str(iso)}
+
+    # Control: bare --prompt-interactive=<recognized flag> still triggers agy's exit-2 guard
+    control = subprocess.run(
+        [resolved, "--mode", "accept-edits", "--prompt-interactive=--dangerously-skip-permissions"],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        start_new_session=True, check=False,
+    )
+    assert control.returncode == 2 and "took" in (control.stderr or ""), (control.returncode, control.stderr)
+
+    # Every recognized flag name, =form, single-dash Go flag, help flag, and non-dash variant must pass CLI parsing
+    # and reach interactive TUI startup (bubbletea opening /dev/tty, which fails fast in a detached session).
+    prompts = (
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-c",
+        "-r",
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "- Fix bug",
+        " --model",
+    )
+    for prompt in prompts:
+        cmd = harness.interactive("agy", prompt)
+        assert cmd[0] == resolved
+        res = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            start_new_session=True, check=False,
+        )
+        assert res.returncode == 0, (prompt, cmd, res.returncode, res.stdout, res.stderr)
+        assert "Usage of agy" not in (res.stderr or "") and "Error:" not in (res.stderr or ""), (
+            prompt, cmd, res.stdout, res.stderr,
+        )
+        assert "TTY" in (res.stdout or "") or "tty" in (res.stdout or ""), (prompt, cmd, res.stdout, res.stderr)
+
+
+def test_ask_keyed_exclude_sets_quota_wait_and_skips_excluded_in_fallback_event(gl_home, tmp_path, monkeypatch):
+    """_ask_order filters keyed exclusions before cap checks so quota_wait and _emit_fallback ignore excluded logins."""
+    work_dir, home_dir = tmp_path / "sub-work", tmp_path / "sub-home"
+    work_dir.mkdir()
+    home_dir.mkdir()
+    log_file = tmp_path / "ask-calls.jsonl"
+    fake_claude = tmp_path / "fake-claude"
+    fake_claude.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        "cfg = os.environ.get('CLAUDE_CONFIG_DIR')\n"
+        "model = sys.argv[sys.argv.index('--model') + 1]\n"
+        f"with pathlib.Path({str(log_file)!r}).open('a') as f:\n"
+        "    f.write(json.dumps({'cfg': cfg, 'model': model}) + '\\n')\n"
+        "print(json.dumps({'type': 'result', 'is_error': False, 'subtype': 'success', 'result': f'from {model}'}))\n"
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
+    monkeypatch.setattr(harness, "binary", lambda name: str(fake_claude))
+    monkeypatch.setitem(
+        harness.CONFIG,
+        "harnesses",
+        {
+            "claude": {
+                "bin": str(fake_claude),
+                "subscriptions": [{"id": "work", "config_dir": str(work_dir)}, {"id": "home", "config_dir": str(home_dir)}],
+            },
+        },
+    )
+    emitted = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: emitted.append(a))
+
+    # Cap work on haiku only; home remains uncapped.
+    harness.record_limit("claude#work", "model_capacity_exhausted", model="claude-haiku-5-5")
+
+    # 1. Excluding uncapped home leaves only capped work -> quota_wait=True, no subprocess, no fallback event.
+    t1: dict[str, object] = {}
+    assert harness.ask("hi", model="claude-haiku-5-5", fallbacks=[], exclude=("claude#home",), timing=t1) == ""
+    assert t1.get("quota_wait") is True and not log_file.exists() and emitted == [], (t1, emitted)
+
+    # 2. Excluding every login leaves nothing to check for caps -> quota_wait stays unset.
+    t2: dict[str, object] = {}
+    assert harness.ask("hi", model="claude-haiku-5-5", fallbacks=[], exclude=("claude#work", "claude#home"), timing=t2) == ""
+    assert "quota_wait" not in t2 and not log_file.exists() and emitted == [], (t2, emitted)
+
+    # 3. With a Sonnet fallback and home excluded, emitted fallback targets claude-sonnet-4-6 on work (not excluded home on haiku).
+    t3: dict[str, object] = {}
+    out = harness.ask(
+        "hi",
+        model="claude-haiku-5-5",
+        fallbacks=["claude:claude-sonnet-4-6"],
+        exclude=("claude#home",),
+        timing=t3,
+    )
+    assert out == "from claude-sonnet-4-6" and "quota_wait" not in t3, (out, t3)
+    assert emitted == [("claude", "claude", "claude-sonnet-4-6", "cooldown")], emitted
+    calls = [(c["cfg"], c["model"]) for c in (json.loads(ln) for ln in log_file.read_text().splitlines())]
+    assert calls == [(str(work_dir), "claude-sonnet-4-6")], calls

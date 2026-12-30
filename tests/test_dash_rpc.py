@@ -1947,3 +1947,475 @@ def test_review_fail_closed_invariants_for_damaged_rows(tmp_path, monkeypatch):
         scan_error=lambda *a, **kw: None,
     )
     assert [p["name"] for p in snap_mod.snapshot(source=hooks)["pucks"]] == ["feat"]
+
+
+def test_tree_info_bounded_subprocesses_and_scoped_lsof(tmp_path, monkeypatch):
+    """tree_info() bounds git subprocesses, scopes lsof to pane PIDs, skips lsof with no panes, and avoids ps on macOS."""
+    import external
+    from dash_rpc import trees as trees_mod
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    local_only = tmp_path / "local_only"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True)
+    git(repo, "config", "user.email", "test")
+    git(repo, "config", "user.name", "T")
+    git(repo, "remote", "add", "origin", str(origin))
+    (repo / "a.txt").write_text("hello\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "push", "-q", "-u", "origin", "HEAD:main")
+    git(repo, "remote", "set-head", "origin", "main")
+    (repo / ".greenlight.json").write_text('{"teardown": "echo bye"}\n')
+    git(repo, "worktree", "add", "-q", "-b", "feat", str(wt))
+    (wt / "a.txt").write_text("hello\nworld\n")
+    (wt / "b.txt").write_text("new\n")
+
+    subprocess.run(["git", "init", "-q", str(local_only)], check=True)
+    git(local_only, "config", "user.email", "test")
+    git(local_only, "config", "user.name", "T")
+    (local_only / "x.txt").write_text("1\n")
+    git(local_only, "add", "x.txt")
+    git(local_only, "commit", "-q", "-m", "local")
+
+    wt_real = os.path.realpath(str(wt))
+    me_pid = os.getpid()
+    calls: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def traced_run(cmd, *a, **kw):
+        argv = list(cmd) if isinstance(cmd, list | tuple) else [str(cmd)]
+        calls.append(argv)
+        if argv and os.path.basename(argv[0]) == "lsof" and "-iTCP" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"p{me_pid}\ncnode\nn*:5173\n", stderr="")
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    monkeypatch.setattr(external, "_tmux_roots", lambda: {me_pid: wt_real})
+    external.clear_ps_cache()
+
+    # 1) Worktree at HEAD == origin/HEAD with a live tmux pane
+    info = trees_mod.tree_info(wt_real)
+    assert info["dirty"] == 2 and info["untracked"] == 1 and info["unpushed"] == 0
+    assert info["added"] == 1 and info["removed"] == 0
+    assert info["ports"] == [5173] and info["procs"] == {"5173": "node"}
+    assert info["teardown"] == "echo bye" and info["outside"] is None
+    assert info["files"] == [["M", "a.txt"], ["??", "b.txt"]]
+
+    git_calls = [c for c in calls if os.path.basename(c[0]) == "git"]
+    lsof_listen = [c for c in calls if os.path.basename(c[0]) == "lsof" and "-iTCP" in c]
+    ps_calls = [c for c in calls if os.path.basename(c[0]) == "ps"]
+    assert len(git_calls) <= 4, f"expected <=4 git calls when HEAD==origin/HEAD, got {len(git_calls)}: {git_calls}"
+    assert len(lsof_listen) == 1 and "-a" in lsof_listen[0] and "-p" in lsof_listen[0], f"lsof must be scoped with -a -p: {lsof_listen}"
+    if sys.platform == "darwin":
+        assert ps_calls == [], f"macOS tree_info should use native libproc/sysctl, not ps: {ps_calls}"
+
+    # 2) Worktree with an unpushed commit ahead of origin/HEAD and NO tmux pane -> lsof skipped, <=5 git calls
+    (wt / "c.txt").write_text("c1\nc2\n")
+    git(wt, "add", "c.txt")
+    git(wt, "commit", "-q", "-m", "feat commit")
+    calls.clear()
+    monkeypatch.setattr(external, "_tmux_roots", dict)
+    external.clear_ps_cache()
+    info2 = trees_mod.tree_info(wt_real)
+    assert info2["unpushed"] == 1 and info2["commits"][0].endswith(" feat commit")
+    assert info2["added"] == 3 and info2["ports"] == []
+    git_calls2 = [c for c in calls if os.path.basename(c[0]) == "git"]
+    lsof_listen2 = [c for c in calls if os.path.basename(c[0]) == "lsof" and "-iTCP" in c]
+    assert len(git_calls2) <= 5, f"expected <=5 git calls on feature branch, got {len(git_calls2)}: {git_calls2}"
+    assert lsof_listen2 == [], f"lsof must be skipped when no tmux pane in worktree: {lsof_listen2}"
+
+    # 3) Local-only repo (no remotes) -> <=4 git calls (no 4x failed merge-base or remote get-url calls)
+    calls.clear()
+    external.clear_ps_cache()
+    info3 = trees_mod.tree_info(os.path.realpath(str(local_only)))
+    assert info3["unpushed"] == 1 and info3["dirty"] == 0
+    git_calls3 = [c for c in calls if os.path.basename(c[0]) == "git"]
+    assert len(git_calls3) <= 4, f"expected <=4 git calls on local-only repo, got {len(git_calls3)}: {git_calls3}"
+
+
+def test_main_of_avoids_git_subprocesses_for_checkout_and_worktree(tmp_path, monkeypatch):
+    """main_of() resolves main checkout and linked worktree via .git without spawning git, and falls back for subdirs."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    sub = repo / "nested" / "dir"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "feat", str(wt)], check=True)
+    sub.mkdir(parents=True)
+
+    calls: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def traced_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    expected = os.path.realpath(str(repo))
+    assert trees_mod.main_of(str(repo)) == expected
+    assert trees_mod.main_of(str(wt)) == expected
+    assert calls == [], f"expected 0 git subprocesses for main/wt, got {calls}"
+    assert trees_mod.main_of(str(sub)) == expected
+    assert len(calls) == 1, f"expected 1 git fallback for subdir, got {calls}"
+
+
+def test_outside_agent_skips_cleanup_import_when_no_agent_near(tmp_path, monkeypatch):
+    """outside_agent() does not import cleanup when no agent runs near the worktree."""
+    import external
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: [])
+    saved_cleanup = sys.modules.pop("cleanup", None)
+    try:
+        assert trees_mod.outside_agent(str(tmp_path)) is None
+        assert "cleanup" not in sys.modules, "outside_agent must not import cleanup when no agent is near"
+    finally:
+        if saved_cleanup is not None:
+            sys.modules["cleanup"] = saved_cleanup
+
+
+def test_branch_base_packed_refs_and_fallbacks(tmp_path, monkeypatch):
+    """_branch_base_fast resolves packed-refs lazily, reloads after git pack-refs, and falls back on OSError/reftable."""
+    from dash_rpc import trees as trees_mod
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True, text=True)
+    git(repo, "config", "user.email", "test")
+    git(repo, "config", "user.name", "T")
+    git(repo, "remote", "add", "origin", str(origin))
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "push", "-q", "-u", "origin", "HEAD:main")
+    git(repo, "remote", "set-head", "origin", "main")
+    git(repo, "tag", "-a", "v1.0", "-m", "tag")
+    git(repo, "worktree", "add", "-q", "-b", "feat", str(wt))
+    git(repo, "pack-refs", "--all")
+    assert not (repo / ".git" / "refs" / "remotes" / "origin" / "main").exists()
+
+    wt_real = os.path.realpath(str(wt))
+    head_sha = git(wt, "rev-parse", "HEAD").stdout.strip()
+    git_calls: list[tuple[str, ...]] = []
+
+    def fake_git(*a: str) -> subprocess.CompletedProcess[str]:
+        git_calls.append(a)
+        return subprocess.run(["git", "-C", wt_real, *a], capture_output=True, text=True)
+
+    # Packed ref matches HEAD -> resolved with 0 merge-base subprocesses
+    base, ref, remote = trees_mod._branch_base(wt_real, fake_git)
+    assert (base, ref, remote) == (head_sha, "refs/remotes/origin/HEAD", "origin")
+    assert git_calls == []
+
+    # Feature commit ahead of packed origin/main -> 1 merge-base call
+    (wt / "b.txt").write_text("two\n")
+    git(wt, "add", "b.txt")
+    git(wt, "commit", "-q", "-m", "feat")
+    base2, ref2, remote2 = trees_mod._branch_base(wt_real, fake_git)
+    assert (base2, ref2, remote2) == (head_sha, "refs/remotes/origin/HEAD", "origin")
+    assert len(git_calls) == 1 and git_calls[0][0] == "merge-base"
+
+    # Loose-only lookup never opens packed-refs
+    loose_repo = tmp_path / "loose_repo"
+    subprocess.run(["git", "init", "-q", str(loose_repo)], check=True)
+    git(loose_repo, "config", "user.email", "test")
+    git(loose_repo, "config", "user.name", "T")
+    git(loose_repo, "remote", "add", "origin", str(origin))
+    git(loose_repo, "fetch", "-q", "origin")
+    git(loose_repo, "remote", "set-head", "origin", "main")
+    git(loose_repo, "checkout", "-q", "-B", "main", "origin/main")
+    orig_read_packed = trees_mod._read_packed_refs
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", lambda _c: (_ for _ in ()).throw(AssertionError("should not read packed-refs")))
+    assert trees_mod._branch_base_fast(
+        os.path.realpath(str(loose_repo)), (("refs/remotes/origin/HEAD", "origin"),), fake_git,
+    ) == (head_sha, "refs/remotes/origin/HEAD", "origin")
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", orig_read_packed)
+
+    # Reusing one cache across a real ref update + git pack-refs --all invalidates by stamp and returns the new OID
+    shared_cache: list = []
+    common_dir = repo / ".git"
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", shared_cache) == head_sha
+    (repo / "c.txt").write_text("three\n")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-q", "-m", "second")
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    new_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "pack-refs", "--all")
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", shared_cache) == new_sha
+
+    # Unreadable packed-refs -> _branch_base_fast returns None so _branch_base falls back to git merge-base
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", lambda _common: None)
+    git_calls.clear()
+    assert trees_mod._branch_base_fast(wt_real, (("refs/remotes/origin/HEAD", "origin"),), fake_git) is None
+    base3, ref3, remote3 = trees_mod._branch_base(wt_real, fake_git)
+    assert (base3, ref3, remote3) == (head_sha, "refs/remotes/origin/HEAD", "origin") and len(git_calls) >= 1
+
+    # Non-regular packed-refs (FIFO and symlink) fall back immediately without blocking or following symlinks
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", orig_read_packed)
+    pf = common_dir / "packed-refs"
+    pf.unlink()
+    os.mkfifo(pf)
+    assert trees_mod._read_packed_refs(common_dir) is None
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", []) is trees_mod._REF_FALLBACK
+    pf.unlink()
+    pf.symlink_to("/dev/null")
+    assert trees_mod._read_packed_refs(common_dir) is None
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", []) is trees_mod._REF_FALLBACK
+
+    # reftable directory -> _branch_base_fast returns None
+    (repo / ".git" / "reftable").mkdir()
+    assert trees_mod._branch_base_fast(wt_real, (("refs/remotes/origin/HEAD", "origin"),), fake_git) is None
+
+
+def test_resolve_git_ref_rejects_traversal_and_symlinks(tmp_path):
+    """_resolve_git_ref rejects path traversal, absolute symrefs, symlinks, and oversized loose refs."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git_dir = repo / ".git"
+    outside = tmp_path / "outside"
+    outside.write_text("a" * 40 + "\n")
+
+    cache: list = []
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/../../outside", cache) is trees_mod._REF_FALLBACK
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, str(outside), cache) is trees_mod._REF_FALLBACK
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/heads/bad\x00name", cache) is trees_mod._REF_FALLBACK
+
+    rem = git_dir / "refs" / "remotes" / "origin"
+    rem.mkdir(parents=True, exist_ok=True)
+    (rem / "abs_sym").write_text(f"ref: {outside}\n")
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/origin/abs_sym", cache) is trees_mod._REF_FALLBACK
+
+    (rem / "link_ref").symlink_to(outside)
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/origin/link_ref", cache) is trees_mod._REF_FALLBACK
+
+    # Oversized symbolic ref (>4096 bytes) falls back instead of silently truncating
+    (rem / "huge_sym").write_text("ref: refs/remotes/origin/" + "a" * 4100 + "\n")
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/origin/huge_sym", cache) is trees_mod._REF_FALLBACK
+
+
+def test_git_dirs_rejects_malformed_checkouts_and_env_overrides(tmp_path, monkeypatch):
+    """ade_common.git_dirs rejects fake .git/HEAD dirs and bogus commondir targets, and respects GIT_* env overrides."""
+    import ade_common
+
+    fake_dir = tmp_path / "fake_dir"
+    (fake_dir / ".git").mkdir(parents=True)
+    (fake_dir / ".git" / "HEAD").write_text("")
+    assert ade_common.git_dirs(str(fake_dir)) is None
+    assert ade_common.git_roots(str(fake_dir)) == ("", "")
+
+    # Valid objects/refs but corrupt HEAD content
+    (fake_dir / ".git" / "objects").mkdir()
+    (fake_dir / ".git" / "refs").mkdir()
+    (fake_dir / ".git" / "HEAD").write_text("not-a-ref-or-oid\n")
+    assert ade_common.git_dirs(str(fake_dir)) is None
+
+    # Linked .git file pointing at a bogus commondir (not a git repo)
+    bogus_common = tmp_path / "bogus_common"
+    bogus_common.mkdir()
+    fake_wt_gd = tmp_path / "fake_wt_gd"
+    fake_wt_gd.mkdir()
+    (fake_wt_gd / "HEAD").write_text("ref: refs/heads/main\n")
+    (fake_wt_gd / "commondir").write_text(str(bogus_common) + "\n")
+    fake_wt = tmp_path / "fake_wt"
+    fake_wt.mkdir()
+    (fake_wt / ".git").write_text(f"gitdir: {fake_wt_gd}\n")
+    assert ade_common.git_dirs(str(fake_wt)) is None
+    assert ade_common.git_roots(str(fake_wt)) == ("", "")
+
+    # Valid repo defers to git when GIT_WORK_TREE or GIT_OBJECT_DIRECTORY is set
+    real_repo = tmp_path / "real_repo"
+    subprocess.run(["git", "init", "-q", str(real_repo)], check=True)
+    assert ade_common.git_dirs(str(real_repo)) is not None
+    monkeypatch.setenv("GIT_WORK_TREE", str(real_repo))
+    assert ade_common.git_dirs(str(real_repo)) is None
+
+
+def test_ports_batches_over_256_pids(monkeypatch):
+    """ports() splits >256 descendant PIDs into 256-PID lsof batches and merges sorted results."""
+    import external
+    from dash_rpc import trees as trees_mod
+
+    root_pid = 1000
+    pairs = [(root_pid + i, root_pid) for i in range(1, 300)]
+    monkeypatch.setattr(external, "tmux_roots", lambda: {root_pid: "/srv/wt"})
+    monkeypatch.setattr(external, "ps_pairs", lambda: pairs)
+    batches: list[list[str]] = []
+
+    def fake_run(cmd, *a, **kw):
+        p_idx = cmd.index("-p")
+        pids = cmd[p_idx + 1].split(",")
+        batches.append(pids)
+        if str(root_pid + 5) in pids:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"p{root_pid + 5}\ncnode\nn*:8080\n", stderr="")
+        if str(root_pid + 290) in pids:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"p{root_pid + 290}\ncpython\nn*:3000\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = trees_mod.ports("/srv/wt")
+    assert len(batches) == 2 and len(batches[0]) == 256 and len(batches[1]) == 44
+    assert res == [(3000, "python"), (8080, "node")]
+
+
+def _make_two_commit_dirty_repo(repo):
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+    git("config", "user.email", "test")
+    git("config", "user.name", "T")
+    (repo / "a.txt").write_text("base\n")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "c1")
+    prev_sha = git("rev-parse", "HEAD").stdout.strip()
+    (repo / "a.txt").write_text("base\ncommit2\n")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "c2")
+    head_sha = git("rev-parse", "HEAD").stdout.strip()
+    (repo / "a.txt").write_text("base\ncommit2\ndirty\n")
+    return git, prev_sha, head_sha
+
+
+def test_branch_base_packed_refs_unicode_and_raw_bytes(tmp_path, monkeypatch):
+    """packed-refs and loose symrefs preserve raw byte identity and split only at LF."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    git, prev_sha, head_sha = _make_two_commit_dirty_repo(repo)
+
+    # 1) Packed ref with U+2028 LINE SEPARATOR must not be split by splitlines()
+    git("update-ref", "refs/remotes/origin/main", prev_sha)
+    git("update-ref", "refs/remotes/origin/release\u2028next", head_sha)
+    git("pack-refs", "--all")
+    assert not (repo / ".git" / "refs" / "remotes" / "origin" / "release\u2028next").exists()
+
+    repo_real = os.path.realpath(str(repo))
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {"mr": {"target_branch": "release\u2028next"}})
+    info = trees_mod.tree_info(repo_real)
+    diff = trees_mod.tree_diff(repo_real, "branch")
+    assert info["added"] == 1
+    assert diff["base"] == "release\u2028next"
+
+    # 2) Packed U+FFFD ref must not collide with raw non-UTF-8 \xfe / \xff refs
+    head_ref = git("symbolic-ref", "HEAD").stdout.strip().encode()
+    pf = repo / ".git" / "packed-refs"
+    pf.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + head_sha.encode() + b" " + head_ref + b"\n"
+        + head_sha.encode() + b" refs/remotes/origin/main\n"
+        + prev_sha.encode() + b" refs/remotes/origin/release\xef\xbf\xbd\n"
+        + head_sha.encode() + b" refs/remotes/origin/release\xfe\n"
+        + head_sha.encode() + b" refs/remotes/origin/release\xff\n"
+    )
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {"mr": {"target_branch": "release\ufffd"}})
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+    assert trees_mod.tree_diff(repo_real, "branch")["base"] == "release\ufffd"
+
+    # 3) Loose symref preserves trailing U+2028 and raw \xff bytes without replacement or Unicode whitespace stripping
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {})
+    rem = repo / ".git" / "refs" / "remotes" / "origin"
+    rem.mkdir(parents=True, exist_ok=True)
+    pf.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + head_sha.encode() + b" " + head_ref + b"\n"
+        + head_sha.encode() + b" refs/remotes/origin/foo\n"
+        + prev_sha.encode() + b" refs/remotes/origin/foo\xe2\x80\xa8\n"
+        + head_sha.encode() + b" refs/remotes/origin/raw\xef\xbf\xbd\n"
+        + prev_sha.encode() + b" refs/remotes/origin/raw\xff\n"
+    )
+    (rem / "HEAD").write_bytes(b"ref: refs/remotes/origin/foo\xe2\x80\xa8\n")
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+    (rem / "HEAD").write_bytes(b"ref: refs/remotes/origin/raw\xff\n")
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+
+
+def test_branch_base_qualified_refs_and_per_worktree_routing(tmp_path):
+    """_branch_base resolves qualified refs/remotes/* without local-branch/tag shadowing and routes per-worktree refs."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    git, prev_sha, head_sha = _make_two_commit_dirty_repo(repo)
+    repo_real = os.path.realpath(str(repo))
+    gd = repo / ".git"
+
+    def assert_matches_qualified(path_str: str, expected_added: int, expected_oid: str) -> None:
+        git_mb = subprocess.run(
+            ["git", "-C", path_str, "merge-base", "HEAD", "refs/remotes/origin/main"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        assert git_mb == expected_oid
+        assert trees_mod._resolve_git_ref(gd, gd, "refs/remotes/origin/main", []) == expected_oid
+        calls: list[tuple[str, ...]] = []
+
+        def traced_git(*a: str) -> subprocess.CompletedProcess[str]:
+            calls.append(a)
+            return subprocess.run(["git", "-C", path_str, *a], capture_output=True, text=True)
+
+        base, ref, remote = trees_mod._branch_base(path_str, traced_git)
+        assert (base, ref, remote) == (git_mb, "refs/remotes/origin/main", "origin")
+        if expected_oid == head_sha:
+            assert calls == []
+        assert trees_mod.tree_info(path_str)["added"] == expected_added
+
+    # 1) Conflicting local branch, tag, refs/origin/main, and $GIT_DIR/origin/main never shadow refs/remotes/origin/main
+    git("update-ref", "refs/remotes/origin/main", prev_sha)
+    git("branch", "origin/main", head_sha)
+    git("pack-refs", "--all")
+    git("update-ref", "refs/tags/origin/main", head_sha)
+    (gd / "refs" / "origin").mkdir(parents=True, exist_ok=True)
+    (gd / "refs" / "origin" / "main").write_text(head_sha + "\n")
+    (gd / "origin").mkdir(parents=True, exist_ok=True)
+    (gd / "origin" / "main").write_text(head_sha + "\n")
+    assert_matches_qualified(repo_real, 2, prev_sha)
+    diff = trees_mod.tree_diff(repo_real, "branch")
+    assert "error" not in diff and diff["base"] == "main"
+
+    # Updating refs/remotes/origin/main to head_sha short-circuits with 0 git calls
+    git("update-ref", "refs/remotes/origin/main", head_sha)
+    assert_matches_qualified(repo_real, 1, head_sha)
+
+    # 2) Linked worktree routes per-worktree refs/worktree/* to git_dir over conflicting common_dir
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "wt-branch", str(wt))
+    (wt / "a.txt").write_text("base\ncommit2\ndirty\n")
+    wt_real = os.path.realpath(str(wt))
+    wt_gd = Path(subprocess.run(["git", "-C", wt_real, "rev-parse", "--path-format=absolute", "--git-dir"],
+                                check=True, capture_output=True, text=True).stdout.strip())
+    (gd / "refs" / "worktree").mkdir(parents=True, exist_ok=True)
+    (gd / "refs" / "worktree" / "target").write_text(head_sha + "\n")
+    (wt_gd / "refs" / "worktree").mkdir(parents=True, exist_ok=True)
+    (wt_gd / "refs" / "worktree" / "target").write_text(prev_sha + "\n")
+    (gd / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/worktree/target\n")
+    wt_mb = subprocess.run(["git", "-C", wt_real, "merge-base", "HEAD", "refs/remotes/origin/HEAD"], capture_output=True, text=True).stdout.strip()
+    assert wt_mb == prev_sha
+    wt_base, wt_ref, wt_remote = trees_mod._branch_base(
+        wt_real, lambda *a: subprocess.run(["git", "-C", wt_real, *a], capture_output=True, text=True),
+    )
+    assert (wt_base, wt_ref, wt_remote) == (prev_sha, "refs/remotes/origin/HEAD", "origin")
+    assert trees_mod.tree_info(wt_real)["added"] == 2
+    assert trees_mod.tree_info(repo_real)["added"] == 1
+
+    # 3) Local-only feature branch resolves refs/heads/main via fast path without calling git remote or symbolic-ref
+    local = tmp_path / "local_feat"
+    _init_committed_repo(local, "main")
+    _git_run(local, "checkout", "-q", "-b", "feat-fast")
+    local_real = os.path.realpath(str(local))
+    local_head = _git_run(local, "rev-parse", "HEAD")
+    local_calls: list[tuple[str, ...]] = []
+    lb, lr, lrem = trees_mod._branch_base(
+        local_real,
+        lambda *a: (local_calls.append(a), subprocess.run(["git", "-C", local_real, *a], capture_output=True, text=True))[1],
+    )
+    assert (lb, lr, lrem) == (local_head, "refs/heads/main", "")
+    assert local_calls == []
