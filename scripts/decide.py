@@ -488,13 +488,13 @@ def _claude_answers(reply, schema=None):
     return _answer_fields(schema, d) if schema else d
 
 
-def _claude_sub_turn(cmd, prompt, sub_id, keyed, api_model, qs, keys, schema, base_env, c):
+def _claude_sub_turn(cmd, prompt, keyed, api_model, qs, keys, schema, run_env, c):
     """Run one Claude subscription turn, retrying once on a complete but malformed reply.
-    Returns (answers, None) on success, or (None, (limited, logged_out, never_ran, err_text)) on fallback-eligible error."""
+    Returns (answers, None, used_retry) on success, or (None, (reason, err_text), used_retry) on fallback-eligible error."""
     import harness  # noqa: PLC0415
-    import subscriptions  # noqa: PLC0415
-    run_env = subscriptions.child_env(base_env, "claude", sub_id)
-    for attempt in range(2):
+    asked_again = _BOOL(c.get("_asked_again"))
+    used_retry = False
+    for _ in range(2):
         cli_timeout = _cli_timeout(c, 60)
         started = time.time()
         try:
@@ -514,11 +514,12 @@ def _claude_sub_turn(cmd, prompt, sub_id, keyed, api_model, qs, keys, schema, ba
             except RuntimeError:  # a complete but malformed reply (the schema sent back, a field left out) is asked once more,
                 # on every route (agent_answer too); an interrupted turn isn't. A second bad reply leaves the batch to local.
                 # An empty reply is no answer to re-ask, as agent_answer's isn't.
-                if attempt or c.get("_asked_again") or not harness.complete_text_result(d) or not d["result"].strip():
+                if asked_again or not harness.complete_text_result(d) or not d["result"].strip():
                     raise
+                asked_again = used_retry = True
                 continue
             harness.clear_limit(keyed, api_model, started=started)
-            return answers, None
+            return answers, None, used_retry
         detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else "\n".join(harness.diagnostic_lines(p.stdout))
         err_text = f"{p.stderr}\n{detail}".strip()
         limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
@@ -527,49 +528,66 @@ def _claude_sub_turn(cmd, prompt, sub_id, keyed, api_model, qs, keys, schema, ba
             raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}")
         if limited:
             harness.record_limit(keyed, err_text, model=api_model)
-        return None, (limited, logged_out, never_ran, err_text)
+        reason = "auth" if logged_out else ("rate_limit" if limited else "never_ran")
+        return None, (reason, err_text), used_retry
     raise RuntimeError("haiku via claude -p: expected a complete text result")  # pragma: no cover
+
+
+def _run_claude_subs(ordered, cmd, prompt, api_model, qs, keys, schema, c):
+    """Try uncapped Claude subscriptions in order; returns (answers, exclude, detail, c) or raises."""
+    import harness  # noqa: PLC0415
+    import subscriptions  # noqa: PLC0415
+    base_env = os.environ if c.get("_cli_env") is None else c["_cli_env"]
+    logged_out_keys: list[str] = []
+    auth_err = ""
+    for idx, (keyed, _m, _eff) in enumerate(ordered):
+        run_env = subscriptions.child_env(base_env, "claude", subscriptions.split(keyed)[1])
+        try:
+            answers, failure, used_retry = _claude_sub_turn(cmd, prompt, keyed, api_model, qs, keys, schema, run_env, c)
+        except FileNotFoundError:
+            return None, ("claude",), "", c
+        if answers is not None:
+            return answers, (), "", c
+        if used_retry:
+            c = c | {"_asked_again": True}
+        reason, err = failure
+        if reason == "never_ran":
+            return None, ("claude",), err, c
+        if reason == "auth":
+            logged_out_keys.append(keyed)
+            auth_err = err
+        if idx + 1 < len(ordered):
+            harness.emit_fallback("claude", "claude", api_model, reason)
+    all_subs = {subscriptions.key("claude", s["id"]) for s in subscriptions.for_harness("claude")}
+    if all_subs and all_subs.issubset(logged_out_keys):
+        return None, ("claude",), auth_err, c
+    return None, tuple(logged_out_keys), "", c
 
 
 def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     import harness  # noqa: PLC0415
-    import subscriptions  # noqa: PLC0415
     if c.get("_deadline") is not None and c["_deadline"] < 2.0:
         raise RuntimeError("haiku via claude -p: deadline too short for CLI startup")
     if h != "claude":
         return agent_answer(h, model, text, schema, qs, keys, c)
     ordered = harness.subscription_fallbacks([("claude", api_model, "low")])
     if not ordered:
+        if c.get("_pinned"):
+            raise RuntimeError("haiku via claude -p: all logins capped")
         return agent_answer(h, api_model, text, schema, qs, keys, c)
     # --json-schema registers StructuredOutput even with --tools "".
     cmd, prompt = harness.argv("claude", _json_prompt(text, schema), model=api_model, effort="low", tools=False, system=HAIKU_SYSTEM)
     cmd.extend(["--output-format", "json"])
-    base_env = os.environ if c.get("_cli_env") is None else c["_cli_env"]
-    skip_claude, saw_limited, err_text = False, False, ""
-    for idx, (keyed, _m, _eff) in enumerate(ordered):
-        _, sub_id = subscriptions.split(keyed)
-        try:
-            answers, failure = _claude_sub_turn(cmd, prompt, sub_id, keyed, api_model, qs, keys, schema, base_env, c)
-        except FileNotFoundError:
-            return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
-        if answers is not None:
-            return answers
-        limited, logged_out, never_ran, err = failure
-        if never_ran and not limited and not logged_out:
-            skip_claude, err_text = True, err
-            break
-        saw_limited |= _BOOL(limited)
-        if logged_out or not limited:
-            skip_claude = True
-        if not saw_limited or not err_text:
-            err_text = err
-        if idx + 1 < len(ordered):
-            harness.emit_fallback("claude", "claude", api_model, "rate_limit" if limited else "auth")
+    answers, exclude, detail, c = _run_claude_subs(ordered, cmd, prompt, api_model, qs, keys, schema, c)
+    if answers is not None:
+        return answers
+    if c.get("_pinned"):
+        raise RuntimeError(f"haiku via claude -p: {_login_line(detail) if detail else 'all logins unavailable'}")
     try:
-        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if skip_claude else ())
+        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=exclude)
     except Exception as e:
-        if skip_claude and not saw_limited:
-            raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
+        if detail:
+            raise RuntimeError(f"{e}; claude -p: {_login_line(detail)}") from None
         raise
 
 
@@ -586,8 +604,8 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
     cli_timeout = _cli_timeout(c, 90)
     try:
         out = harness.ask(prompt, model=f"{h}:{model}" if model else h, effort="low", timeout=cli_timeout,
-                          slot="decide", exclude=() if c.get("_pinned") else exclude, deadline=c.get("_deadline_at"),
-                          env=c.get("_cli_env"), fallbacks=[] if c.get("_pinned") else None)  # pinned: that model, any login
+                          slot="decide", exclude=exclude, deadline=c.get("_deadline_at"),
+                          env=c.get("_cli_env"), fallbacks=[] if c.get("_pinned") else None)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RuntimeError(f"haiku via {h}: {e}") from None
     try:

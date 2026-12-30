@@ -1105,6 +1105,13 @@ def complete_text_result(reply):
             and isinstance(reply.get("result"), str))
 
 
+def _ask_order(candidates, exclude, timing):
+    avail = subscription_fallbacks(candidates)
+    if candidates and not avail and timing is not None:
+        timing["quota_wait"] = True
+    return [entry for entry in avail if entry[0] not in exclude] if exclude else avail
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
@@ -1114,9 +1121,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
     candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
-    ordered = subscription_fallbacks(candidates)
-    if candidates and not ordered and timing is not None:
-        timing["quota_wait"] = True
+    ordered = _ask_order(candidates, exclude, timing)
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
         started = time.time()

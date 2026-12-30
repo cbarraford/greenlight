@@ -1274,7 +1274,7 @@ def test_a_login_line_after_long_stderr_noise_still_opens_a_run(outage):
     assert len(noise) > 200 and outage.ask()["provider"] == "local" and decide.auth_state()
 
 
-def test_haiku_cli_holds_back_on_its_own_limit_with_logins_listed(decide_env, monkeypatch, tmp_path):
+def test_haiku_cli_uses_first_uncapped_listed_login(decide_env, monkeypatch, tmp_path):
     # With subscriptions listed, `_haiku_cli` runs on the first uncapped listed login (never an unlisted inherited dir),
     # its success clears no other listed login's cap, and an unrelated bare-login limit does not block a free listed login.
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1430,24 +1430,65 @@ else:
 
 
 @pytest.mark.parametrize("out", [LOGGED_OUT, "You've hit your 5-hour limit"])
-def test_a_pinned_model_never_takes_another_harness_answer(outage, monkeypatch, out):
+def test_a_pinned_model_never_takes_another_harness_answer(decide_env, monkeypatch, tmp_path, out):
     # issue 669: the Full send scope re-judge must be that model's answer. Unpinned, a logged-out or capped claude hands the
-    # ask to any harness (whose answer is stamped "haiku"); pinned, only that model, on any of its logins, may answer.
+    # ask to any harness (whose answer is stamped "haiku"); pinned, only that model, on any of its logins, may answer,
+    # directly inside _haiku_cli without re-entering harness.ask or running logged-out logins twice.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    work_dir, home_dir = tmp_path / "pin-work", tmp_path / "pin-home"
+    work_dir.mkdir()
+    home_dir.mkdir()
+    calls_file, mode_file = tmp_path / "pin-calls.jsonl", tmp_path / "pin-mode.txt"
+    decide_env.fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        f"cfg = os.environ.get('CLAUDE_CONFIG_DIR')\n"
+        f"with pathlib.Path({str(calls_file)!r}).open('a') as f:\n"
+        "    f.write(json.dumps({'cfg': cfg, 'argv': sys.argv}) + '\\n')\n"
+        f"mode = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+        f"if mode == 'home_ok' and cfg == {str(home_dir)!r}:\n"
+        "    print(json.dumps({'type': 'result', 'is_error': False, 'subtype': 'success', 'result': json.dumps({'q0': {'p_yes': 0.97}})}))\n"
+        "    sys.exit(0)\n"
+        f"print(json.dumps({{'type': 'result', 'is_error': True, 'result': {out!r}}}))\n"
+        "sys.exit(1)\n"
+    )
+    decide_env.fake_claude.chmod(0o755)
+    monkeypatch.setitem(
+        greenlight.CONFIG["harnesses"],
+        "claude",
+        {
+            "bin": str(decide_env.fake_claude),
+            "subscriptions": [{"id": "work", "config_dir": str(work_dir)}, {"id": "home", "config_dir": str(home_dir)}],
+        },
+    )
     asked = []
-    reply = {"text": ""}
-    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), reply["text"])[1])
-    outage.reply["out"] = out
+    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), '{"q0": {"p_yes": 0.97}}')[1])
     q = {"q": {"type": "bool", "question": "In scope?", "context": "ctx"}}
+
+    # 1. Both subscriptions fail -> pinned stays local, runs each subscription once, never calls harness.ask.
+    mode_file.write_text("all_fail")
     pinned = decide.batch("rejudge", q, model="claude-opus-5-5", pinned=True)["q"]
-    assert pinned["provider"] == "local" and asked, (pinned, asked)  # no other login answered: no answer
-    assert all(k["fallbacks"] == [] and k["exclude"] == () and k["model"] == "claude:claude-opus-5-5" for k in asked), asked
-    asked.clear()
-    reply["text"] = '{"q0": {"p_yes": 0.97}}'
-    loose = decide.batch("rejudge", q, model="claude:claude-opus-5-5")["q"]  # the very id the pin asks: only "pinned" keeps the caches apart
+    assert pinned["provider"] == "local" and not asked, (pinned, asked)
+    seen = [json.loads(ln)["cfg"] for ln in calls_file.read_text().splitlines()]
+    assert seen == [str(work_dir), str(home_dir)], seen
+
+    # 2. Unpinned on the exact same model id falls through to harness.ask (and keeps its cache separate from pinned).
+    calls_file.unlink()
+    loose = decide.batch("rejudge", q, model="claude:claude-opus-5-5")["q"]
     assert loose["provider"] == "haiku" and asked and asked[0].get("fallbacks") is None, (loose, asked)
+
+    # 3. Another login of the pinned model answers directly via _haiku_cli; loose cache isn't reused, harness.ask never runs.
     asked.clear()
-    pinned = decide.batch("rejudge", q, model="claude-opus-5-5", pinned=True)["q"]  # another login of the same model answers
-    assert pinned["provider"] == "haiku" and asked and asked[-1]["fallbacks"] == [], asked  # and the loose answer isn't reused
+    harness.clear_limit("claude")
+    calls_file.unlink(missing_ok=True)
+    mode_file.write_text("home_ok")
+    pinned_ok = decide.batch("rejudge", q, model="claude-opus-5-5", pinned=True)["q"]
+    assert pinned_ok["provider"] == "haiku" and pinned_ok["value"] is True and not asked, (pinned_ok, asked)
+    seen = [json.loads(ln)["cfg"] for ln in calls_file.read_text().splitlines()]
+    assert seen == [str(work_dir), str(home_dir)], seen
 
 
 def test_a_pinned_model_on_another_harness_asks_it_alone(decide_env, monkeypatch):
@@ -1673,3 +1714,122 @@ def test_haiku_cli_uses_configured_claude_subscriptions_and_fails_over(decide_en
     calls = [json.loads(ln) for ln in log_file.read_text().splitlines()]
     assert [c["cfg"] for c in calls] == [str(work_dir), str(home_dir)], calls
 
+
+def test_haiku_cli_mixed_model_limit_and_logout_preserves_claude_model_fallback(decide_env, monkeypatch, tmp_path):
+    """A model-specific limit on one sub plus a login failure on another still falls back to another Claude model on the signed-in sub."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    work_dir, home_dir = tmp_path / "mix-work", tmp_path / "mix-home"
+    work_dir.mkdir()
+    home_dir.mkdir()
+    log_file = tmp_path / "mix-calls.jsonl"
+
+    decide_env.fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        "cfg = os.environ.get('CLAUDE_CONFIG_DIR')\n"
+        "model = sys.argv[sys.argv.index('--model') + 1]\n"
+        f"with pathlib.Path({str(log_file)!r}).open('a') as f:\n"
+        "    f.write(json.dumps({'cfg': cfg, 'model': model}) + '\\n')\n"
+        f"if cfg == {str(work_dir)!r}:\n"
+        "    if model == 'claude-haiku-5-5':\n"
+        "        print(json.dumps({'type': 'result', 'is_error': True, 'result': 'model_capacity_exhausted'}))\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps({'type': 'result', 'is_error': False, 'subtype': 'success', 'result': json.dumps({'q0': {'p_yes': 0.94}})}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'type': 'result', 'is_error': True, 'result': 'Not logged in \\u00b7 Please run /login'}))\n"
+        "sys.exit(1)\n"
+    )
+    decide_env.fake_claude.chmod(0o755)
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": ["claude:claude-sonnet-4-6"]})
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
+    monkeypatch.setitem(
+        greenlight.CONFIG["harnesses"],
+        "claude",
+        {
+            "bin": str(decide_env.fake_claude),
+            "subscriptions": [{"id": "work", "config_dir": str(work_dir)}, {"id": "home", "config_dir": str(home_dir)}],
+        },
+    )
+
+    # First call: work hits Haiku capacity limit, home is logged out -> agent_answer runs work on Sonnet without re-trying home.
+    r1 = decide.bool("mixed diff 1", "Is it ok?")
+    assert r1["provider"] == "haiku" and r1["value"] is True and decide.auth_state() is None, r1
+    calls = [(c["cfg"], c["model"]) for c in (json.loads(ln) for ln in log_file.read_text().splitlines())]
+    assert calls == [
+        (str(work_dir), "claude-haiku-5-5"),
+        (str(home_dir), "claude-haiku-5-5"),
+        (str(work_dir), "claude-sonnet-4-6"),
+    ], calls
+
+    # Second call: work is already capped on Haiku so only home runs in _haiku_cli -> still preserves work on Sonnet.
+    log_file.unlink()
+    r2 = decide.bool("mixed diff 2", "Is it ok again?")
+    assert r2["provider"] == "haiku" and r2["value"] is True and decide.auth_state() is None, r2
+    calls = [(c["cfg"], c["model"]) for c in (json.loads(ln) for ln in log_file.read_text().splitlines())]
+    assert calls == [
+        (str(home_dir), "claude-haiku-5-5"),
+        (str(work_dir), "claude-sonnet-4-6"),
+    ], calls
+
+
+def test_haiku_cli_malformed_reply_retry_budget_shared_across_subs_and_fallback(decide_env, monkeypatch, tmp_path):
+    """A malformed-reply retry spent on one subscription does not reset on the next subscription or in agent_answer."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    work_dir, home_dir = tmp_path / "retry-work", tmp_path / "retry-home"
+    work_dir.mkdir()
+    home_dir.mkdir()
+    log_file = tmp_path / "retry-calls.jsonl"
+    seq_file = tmp_path / "retry-seq.json"
+
+    decide_env.fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        f"log = pathlib.Path({str(log_file)!r})\n"
+        f"seq = json.loads(pathlib.Path({str(seq_file)!r}).read_text())\n"
+        "idx = len(log.read_text().splitlines()) if log.exists() else 0\n"
+        "with log.open('a') as f:\n"
+        "    f.write(json.dumps({'cfg': os.environ.get('CLAUDE_CONFIG_DIR')}) + '\\n')\n"
+        "item = seq[idx]\n"
+        "print(json.dumps(item['out']))\n"
+        "sys.exit(item['rc'])\n"
+    )
+    decide_env.fake_claude.chmod(0o755)
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
+    monkeypatch.setitem(
+        greenlight.CONFIG["harnesses"],
+        "claude",
+        {
+            "bin": str(decide_env.fake_claude),
+            "subscriptions": [{"id": "work", "config_dir": str(work_dir)}, {"id": "home", "config_dir": str(home_dir)}],
+        },
+    )
+
+    bad = {"rc": 0, "out": {"type": "result", "is_error": False, "subtype": "success", "result": '{"wrong": 1}'}}
+    limited = {"rc": 1, "out": {"type": "result", "is_error": True, "result": "You've hit your 5-hour limit"}}
+    good = {"rc": 0, "out": {"type": "result", "is_error": False, "subtype": "success", "result": '{"q0": {"p_yes": 0.95}}'}}
+
+    # 1. work: bad -> retry -> rate_limit; home: bad -> must fail immediately (3 calls, not 4).
+    seq_file.write_text(json.dumps([bad, limited, bad, good]))
+    r1 = decide.bool("retry subs diff", "Is it ok?")
+    assert r1["provider"] == "local", r1
+    calls = [json.loads(ln)["cfg"] for ln in log_file.read_text().splitlines()]
+    assert calls == [str(work_dir), str(work_dir), str(home_dir)], calls
+
+    # 2. Single sub: bad -> retry -> rate_limit -> agent_answer gets bad reply and must NOT retry again.
+    harness.clear_limit("claude")
+    log_file.unlink()
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"], "claude", {"bin": str(decide_env.fake_claude)})
+    seq_file.write_text(json.dumps([bad, limited]))
+    fallback_replies = iter(['{"wrong": 1}', '{"q0": {"p_yes": 0.95}}'])
+    fallback_calls = []
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: (fallback_calls.append(k), next(fallback_replies))[1])
+    r2 = decide.bool("retry fallback diff", "Is it ok?")
+    assert r2["provider"] == "local" and len(fallback_calls) == 1, (r2, fallback_calls)
