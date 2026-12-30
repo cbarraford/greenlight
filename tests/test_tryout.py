@@ -2465,6 +2465,46 @@ def test_load_config_blocks_sensitive_repo_overrides_and_untrusted_worktrees(iso
     assert cfg["slot_wait_secs"] == 42
     assert tryout.gate_secs(cfg, "test-ios") == 11100
 
+    # User gate_secs merges per-gate with repo gate_secs (disjoint user keys keep repo overrides; overlapping keys win).
+    (home / "config.json").write_text(json.dumps({
+        "tryout": {"host": "mini", "gate_secs": {"typecheck": 1800}},
+    }))
+    merged_cfg = tryout.load_config(repo)
+    assert tryout.gate_secs(merged_cfg, "test-ios") == 11100
+    assert tryout.gate_secs(merged_cfg, "typecheck") == 1800
+    (home / "config.json").write_text(json.dumps({
+        "tryout": {"host": "mini", "gate_secs": {"test-ios": 9000}},
+    }))
+    over_cfg = tryout.load_config(repo)
+    assert tryout.gate_secs(over_cfg, "test-ios") == 9000
+    (home / "config.json").write_text(json.dumps({
+        "tryout": {"host": "mini", "hosts": ["mini", "studio"], "windowless_hosts": ["studio"],
+                   "reuse_ci": False, "min_free_gb": 10.0},
+    }))
+
+    # Oversized integers (310+ digits), nonfinite/invalid bounds, >16 KiB files, and POSIX FIFOs never crash or hang.
+    bad_repo = tmp_path / "bad-values-repo"
+    bad_repo.mkdir()
+    for bad_payload in (
+        f'{{"min_free_gb": {"9" * 310}, "slot_wait_secs": 0, "gate_secs": {{"test-ios": true, "lint": -5}}}}',
+        '{"min_free_gb": true, "slot_wait_secs": false}',
+        '{"min_free_gb": -1, "slot_wait_secs": 999999}',
+        '{"min_free_gb": 2048, "slot_wait_secs": 12.5}',
+        '{"min_free_gb": NaN}',
+        '{"pad": "' + ("x" * (20 * 1024)) + '", "slot_wait_secs": 50}',
+    ):
+        (bad_repo / ".greenlight-tryout.json").write_text(bad_payload)
+        bad_cfg = tryout.load_config(bad_repo)
+        assert bad_cfg["min_free_gb"] == 10.0
+        assert "slot_wait_secs" not in bad_cfg
+        assert tryout.gate_secs(bad_cfg, "test-ios") == tryout.GATE_SECS["test-ios"]
+    if hasattr(os, "mkfifo"):
+        fifo_repo = tmp_path / "fifo-repo"
+        fifo_repo.mkdir()
+        os.mkfifo(fifo_repo / ".greenlight-tryout.json")
+        fifo_cfg = tryout.load_config(fifo_repo)
+        assert "slot_wait_secs" not in fifo_cfg
+
     # Symlinked .greenlight-tryout.json is ignored.
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps({"slot_wait_secs": 77, "gate_secs": {"test-ios": 9999}}))
@@ -2498,10 +2538,75 @@ def test_load_config_blocks_sensitive_repo_overrides_and_untrusted_worktrees(iso
     assert tryout.gate_secs(pr_cfg, "test-ios") == 12900
     assert tryout.gate_secs(pr_cfg, "typecheck") == tryout.GATE_SECS["typecheck"]
 
-    # Untrusted standalone checkout loads no repo .greenlight-tryout.json at all.
+    # Remote SSH and worker execution preserve the local trust decision on git-less synced mirrors.
+    import io
+    import tarfile
+    import tryout_worker
+
+    mirror = tmp_path / "remote-mirror"
+    mirror.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(tryout._tar_bytes(pr_wt, tryout._collect_sync_files(pr_wt))), mode="r:gz") as tf:
+        tf.extractall(mirror, filter="data")
+    assert not (mirror / ".git").exists()
+    seen_timeouts: dict[str, int | None] = {}
+
+    def _capture_gate(_cwd, g, _argv, **kw):
+        seen_timeouts[g] = kw.get("timeout")
+        return {"name": g, "ok": True, "rc": 0, "secs": 0.01, "detail": "ok"}
+
+    # SSH remote command forwards GREENLIGHT_TRYOUT_GATE_SECS from trusted pr_cfg, and _exec-local honors it on the mirror.
+    ssh_cmds: list[str] = []
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": True, "remote_path": str(mirror), "complete": True}), \
+         mock.patch.object(tryout, "_remote_command", side_effect=lambda _h, cmd, *_a: (ssh_cmds.append(cmd), subprocess.CompletedProcess([], 0, b'{"ok":true,"gates":[]}', b""))[1]), \
+         mock.patch.object(tryout, "_ssh_run", return_value=subprocess.CompletedProcess([], 0, b"", b"")):
+        tryout._run_remote_tryout("mini", pr_wt, tmp_path / "rem-out", ["typecheck"], "swift", "~/.gl", pr_cfg, False, False)
+    assert 'GREENLIGHT_TRYOUT_GATE_SECS=' in ssh_cmds[0] and '{"test-ios":12900}' in ssh_cmds[0]
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_GATE_SECS", json.dumps(tryout._effective_gate_secs(pr_cfg)))
+    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
+         mock.patch.object(tryout, "_stop_when_client_goes"):
+        assert tryout.main([
+            "_exec-local", "--cwd", str(mirror), "--out", str(tmp_path / "ex-out"),
+            "--slot-dir", str(tmp_path / "ex-locks"), "--gates", "lint", "--min-free-gb", "0.01",
+        ]) == 0
+    assert seen_timeouts["lint"] == tryout.GATE_SECS.get("lint") or seen_timeouts["lint"] is None
+    seen_timeouts.clear()
+    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
+         mock.patch.object(tryout, "sys") as fake_sys:
+        fake_sys.platform = "darwin"
+        tryout.exec_local(
+            mirror, tmp_path / "ex-out2", ["test-ios", "typecheck"], "ios", tmp_path / "ex-locks2",
+            min_free_gb=0.01, gate_secs_override=tryout._effective_gate_secs(pr_cfg),
+        )
+    assert seen_timeouts["test-ios"] == 12900
+    assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
+
+    # Worker job spec carries trusted gate_secs and execute_worker_job forwards gate_secs_override.
+    enqueued_specs: list[dict] = []
+    with mock.patch.object(tryout_worker, "server_enqueue_job", side_effect=lambda _r, _w, spec, _tb: enqueued_specs.append(spec)), \
+         mock.patch.object(tryout, "_poll_worker_job", return_value={"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}):
+        tryout._run_worker_tryout("worker:macbook", pr_wt, tmp_path / "wk-out", ["test-ios"], "ios", pr_cfg, False, False)
+    assert enqueued_specs[0]["gate_secs"] == {"test-ios": 12900}
+    seen_timeouts.clear()
+    with mock.patch.object(tryout, "_run_gate_cmd", side_effect=_capture_gate), \
+         mock.patch.object(tryout, "sys") as fake_sys:
+        fake_sys.platform = "darwin"
+        tryout_worker.execute_worker_job(
+            mirror, tmp_path / "wk-exec", {"gates": ["test-ios", "typecheck"], "tier": "ios", "min_free_gb": 0.01, "gate_secs": enqueued_specs[0]["gate_secs"]},
+            slot_dir=tmp_path / "wk-locks",
+            sensors_fn=lambda: {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True},
+            poll_secs=0.05,
+        )
+    assert seen_timeouts["test-ios"] == 12900
+    assert seen_timeouts["typecheck"] == tryout.GATE_SECS["typecheck"]
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_GATE_SECS", raising=False)
+
+    # Untrusted standalone checkout (and linked worktree whose main is also untrusted) loads no repo config at all.
     worktree_trust.mark_untrusted_worktree(str(main_repo))
     main_cfg = tryout.load_config(main_repo)
     assert tryout.gate_secs(main_cfg, "test-ios") == tryout.GATE_SECS["test-ios"]
+    both_untrusted_cfg = tryout.load_config(pr_wt)
+    assert tryout.gate_secs(both_untrusted_cfg, "test-ios") == tryout.GATE_SECS["test-ios"]
+    assert tryout._effective_gate_secs(both_untrusted_cfg) == {}
 
 
 def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_base(isolated_env, tmp_path, capsys):
@@ -2527,11 +2632,27 @@ def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_
     subprocess.run([*git, "commit", "-qm", "swift and python"], check=True)
     head_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
-    # Before any remote ref is fetched: default base fails closed (never tier='docs'!).
+    # Option-like base refs are rejected.
+    with pytest.raises(ValueError, match="invalid git base ref"):
+        vg.resolve_base_ref(repo, "--all")
+    with pytest.raises(ValueError, match="invalid git base ref"):
+        vg.diff_files_git(repo, base="-foo")
+
+    # Before any remote ref is fetched: default base fails closed for diff/plan/auto-run (never tier='docs'!).
     with pytest.raises(ValueError, match="base ref"):
         vg.diff_files_git(repo)
     with pytest.raises(ValueError, match="base ref"):
         tryout.make_plan(repo, runnable=True)
+    with pytest.raises(ValueError, match="base ref"):
+        tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], do_grade=True, out_dir=str(tmp_path / "g-fail"))
+
+    # Explicit --gates (without grading/recording or explicit bad --base) still runs on a git checkout lacking remotes,
+    # while withholding revision_verified, pure_docs, tests_only, and cache writes.
+    with mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [{"name": "lint", "ok": True}], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}):
+        no_remote_res = tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], require=True, out_dir=str(tmp_path / "g-ok"))
+    assert no_remote_res["ok"] is True
+    assert no_remote_res["revision_verified"] is False
+    assert no_remote_res["pure_docs"] is False and no_remote_res["tests_only"] is False
 
     # With origin/master fetched (no origin/main): default base resolves to origin/master and classifies full.
     subprocess.run([*git, "update-ref", "refs/remotes/origin/master", base_sha], check=True)
@@ -2547,6 +2668,8 @@ def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_
         vg.diff_files_git(repo, base="origin/release/v2")
     with pytest.raises(ValueError, match="origin/release/v2"):
         tryout.make_plan(repo, base="origin/release/v2", runnable=True)
+    with pytest.raises(ValueError, match="origin/release/v2"):
+        tryout.run_tryout(cwd=repo, host="local", base="origin/release/v2", gates_override=["lint"], out_dir=str(tmp_path / "g-badbase"))
     assert tryout.main(["plan", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert tryout.main(["run", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
@@ -2554,8 +2677,34 @@ def test_diff_files_git_and_make_plan_resolve_master_and_fail_closed_on_missing_
     assert vg.main(["classify", "--cwd", str(repo), "--base", "origin/release/v2"]) == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
-    # orchestrate.prebake_tryout never runs or fast-tracks when the PR's target_branch is unfetched.
-    row = {"path": str(repo), "id": "ws", "project": "owner/repo",
-           "mr": {"sha": head_sha, "target_branch": "release/v2"}}
-    with mock.patch.object(tryout, "run_tryout", side_effect=AssertionError("must not run on unfetched target")):
-        assert orchestrate.prebake_tryout(row) is None
+    # TimeoutExpired from git probes returns JSON error (exit 1) from tryout CLI instead of crashing.
+    with mock.patch.object(vg, "resolve_base_ref", side_effect=subprocess.TimeoutExpired(["git"], 15)):
+        assert tryout.main(["plan", "--cwd", str(repo)]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert tryout.main(["run", "--cwd", str(repo)]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # orchestrate.prebake_tryout never runs on unfetched target_branch (including "main" on a master-only repo!),
+    # and DOES run when the target_branch is fetched.
+    for unfetched_target in ("release/v2", "main"):
+        row = {"path": str(repo), "id": "ws", "project": "owner/repo",
+               "mr": {"sha": head_sha, "target_branch": unfetched_target}}
+        with mock.patch.object(tryout, "run_tryout") as run_mock:
+            assert orchestrate.prebake_tryout(row) is None
+            run_mock.assert_not_called()
+    fetched_row = {"path": str(repo), "id": "ws", "project": "owner/repo",
+                   "mr": {"sha": head_sha, "target_branch": "master"}}
+    with mock.patch.object(tryout, "run_tryout", return_value={"ok": True, "sha": head_sha, "gates": []}) as run_mock:
+        res = orchestrate.prebake_tryout(fetched_row)
+    assert res is not None and run_mock.call_count == 1
+    assert run_mock.call_args.kwargs["base"] == "origin/master"
+
+    # Orphan branch with no common ancestor with origin/master: diff_files_git raises RuntimeError,
+    # while explicit --gates (Makefile typecheck/test-swift contract) still executes with revision_verified=False.
+    subprocess.run([*git, "checkout", "-q", "--orphan", "unrelated"], check=True)
+    subprocess.run([*git, "commit", "-qm", "orphan"], check=True)
+    with pytest.raises(RuntimeError, match="git diff failed"):
+        vg.diff_files_git(repo)
+    with mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [{"name": "lint", "ok": True}], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}):
+        orphan_res = tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], require=True, out_dir=str(tmp_path / "g-orphan"))
+    assert orphan_res["ok"] is True and orphan_res["revision_verified"] is False

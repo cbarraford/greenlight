@@ -231,40 +231,68 @@ def _repo_tryout_path(root: Path) -> Path | None:
     return main_cand if os.path.lexists(main_cand) else None
 
 
+def _sanitize_gate_secs(raw: Any) -> dict[str, int]:
+    """Keep positive int gate timeouts clamped to MAX_GATE_SECS."""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: min(v, MAX_GATE_SECS)
+        for k, v in raw.items()
+        if isinstance(k, str) and k and isinstance(v, int) and not isinstance(v, bool) and v > 0
+    }
+
+
 def _read_repo_tryout_config(root: Path) -> dict[str, Any]:
-    """Read validated allowlisted keys from a repo's `.greenlight-tryout.json` (no symlinks, <= 16 KiB)."""
+    """Read validated allowlisted keys from a repo's `.greenlight-tryout.json` (no symlinks/FIFOs, <= 16 KiB)."""
     path = _repo_tryout_path(root)
     if path is None or path.is_symlink():
         return {}
+    _, data, err = repo_config.open_regular_bytes(path, repo_config.CAP)
+    if err or data is None:
+        return {}
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > repo_config.CAP:
-                return {}
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                data = fh.read(repo_config.CAP + 1)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if len(data) > repo_config.CAP:
-            return {}
         raw = json.loads(data.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return {}
     if not isinstance(raw, dict) or repo_config.too_deep(raw):
         return {}
+    allowed = {k: v for k, v in raw.items() if k in REPO_CONFIG_KEYS}
     out: dict[str, Any] = {}
-    if isinstance(raw.get("gate_secs"), dict):
-        out["gate_secs"] = raw["gate_secs"]
-    min_free = raw.get("min_free_gb")
-    if isinstance(min_free, int | float) and not isinstance(min_free, bool) and math.isfinite(min_free) and 0 < min_free <= 1024:
+    clean_gates = _sanitize_gate_secs(allowed.get("gate_secs"))
+    if clean_gates:
+        out["gate_secs"] = clean_gates
+    min_free = allowed.get("min_free_gb")
+    if (
+        isinstance(min_free, int | float)
+        and not isinstance(min_free, bool)
+        and (isinstance(min_free, int) or math.isfinite(min_free))
+        and 0 < min_free <= 1024
+    ):
         out["min_free_gb"] = float(min_free)
-    slot_wait = raw.get("slot_wait_secs")
+    slot_wait = allowed.get("slot_wait_secs")
     if isinstance(slot_wait, int) and not isinstance(slot_wait, bool) and 1 <= slot_wait <= MAX_GATE_SECS:
         out["slot_wait_secs"] = slot_wait
     return out
+
+
+def _effective_gate_secs(cfg: dict[str, Any]) -> dict[str, int]:
+    """Validated per-gate timeouts derived from `cfg` for forwarding to remote/worker execution."""
+    return {
+        k: eff
+        for k in _sanitize_gate_secs(cfg.get("gate_secs"))
+        if (eff := gate_secs(cfg, k)) > 0
+    }
+
+
+def _parse_env_gate_secs() -> dict[str, int] | None:
+    """Parse `GREENLIGHT_TRYOUT_GATE_SECS` when forwarded from a trusted host (fail closed to `{}` if malformed)."""
+    if "GREENLIGHT_TRYOUT_GATE_SECS" not in os.environ:
+        return None
+    try:
+        parsed = json.loads(os.environ["GREENLIGHT_TRYOUT_GATE_SECS"])
+    except ValueError:
+        return {}
+    return _sanitize_gate_secs(parsed)
 
 
 def load_config(cwd: str | Path = ".") -> dict[str, Any]:
@@ -293,7 +321,11 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
         raw = None
     sec = raw.get("tryout") if isinstance(raw, dict) else None
     if isinstance(sec, dict):
+        repo_gates = cfg.get("gate_secs")
+        user_gates = sec.get("gate_secs")
         cfg.update({k: v for k, v in sec.items() if v is not None})
+        if isinstance(repo_gates, dict) and isinstance(user_gates, dict):
+            cfg["gate_secs"] = {**repo_gates, **user_gates}
     if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
         cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
     return cfg
@@ -325,12 +357,6 @@ def workspace_slug(ws_path: str | Path) -> str:
 def _git_head(cwd: str | Path) -> str:
     p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
     return p.stdout.strip() if p.returncode == 0 else ""
-
-
-def _is_git_repo(cwd: str | Path) -> bool:
-    p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
-                       capture_output=True, text=True, timeout=15)
-    return p.returncode == 0 and p.stdout.strip() == "true"
 
 
 def _ssh_dir() -> Path:
@@ -1120,8 +1146,9 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
-                 deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout or gate_secs(load_config(cwd), g) or None)
+                 deadline: float | None = None, *, cfg_override: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = cfg_override if cfg_override is not None else load_config(cwd)
+    eff_to = _remaining_timeout(deadline, gate_timeout or gate_secs(cfg, g) or None)
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -1140,7 +1167,7 @@ def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Eve
 def _run_parallel_gates(
     cwd: Path, gates: list[str], fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None = None, deadline: float | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, *, cfg_override: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
     """Run independent read-only local gates concurrently, cancelling siblings on fail-fast failure."""
     cancel = cancel_event if cancel_event is not None and not fail_fast else threading.Event()
@@ -1157,7 +1184,10 @@ def _run_parallel_gates(
     try:
         with ThreadPoolExecutor(max_workers=len(gates)) as ex:
             try:
-                futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
+                futs = {
+                    ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline, cfg_override=cfg_override): g
+                    for g in gates
+                }
                 for fut in as_completed(futs):
                     res = fut.result()
                     by_name[futs[fut]] = res
@@ -1185,7 +1215,7 @@ def _run_parallel_gates(
 def _run_gate_batch(
     cwd: Path, gate_list: list[str], fail_fast: bool = True, extra_env: dict[str, str] | None = None,
     gate_timeout: int | None = None, deadline: float | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, *, cfg_override: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], bool]:
     """Run a list of gates: parallel read-only local gates concurrently, remaining gates serially with fail-fast."""
     runnable: list[str] = []
@@ -1205,7 +1235,8 @@ def _run_gate_batch(
     had_fail = False
     if len(par) >= 2:
         p_res, p_def, p_ab, had_fail = _run_parallel_gates(
-            cwd, par, fail_fast, extra_env, gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
+            cwd, par, fail_fast, extra_env, gate_timeout=gate_timeout, deadline=deadline,
+            cancel_event=cancel_event, cfg_override=cfg_override,
         )
         results.extend(p_res)
         defects.extend(p_def)
@@ -1216,7 +1247,10 @@ def _run_gate_batch(
     else:
         ser = runnable
     for idx, g in enumerate(ser):
-        res = _invoke_gate(cwd, g, GATE_CMDS[g], cancel_event, extra_env, gate_timeout=gate_timeout, deadline=deadline)
+        res = _invoke_gate(
+            cwd, g, GATE_CMDS[g], cancel_event, extra_env, gate_timeout=gate_timeout,
+            deadline=deadline, cfg_override=cfg_override,
+        )
         if res.get("aborted"):
             skipped.extend(ser[idx:])
             break
@@ -1286,7 +1320,7 @@ def _try_acquire_slot(
 def _run_pool_phase(
     pool_dir: Path, batch: list[str], cwd: Path, max_slots: int, slot_wait_secs: int,
     fail_fast: bool, extra_env: dict[str, str] | None, gate_timeout: int | None, deadline: float | None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, *, cfg_override: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], bool, bool]:
     if _cancelled(cancel_event):
         return [], [], [], list(batch), False, False
@@ -1301,7 +1335,7 @@ def _run_pool_phase(
             return [], [], ["tryout slot busy within budget"], list(batch), True, True
         r, d, u, sk, failed = _run_gate_batch(
             cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout,
-            deadline=deadline, cancel_event=cancel_event,
+            deadline=deadline, cancel_event=cancel_event, cfg_override=cfg_override,
         )
     return r, d, u, sk, failed, False
 
@@ -1310,7 +1344,7 @@ def _run_gui_pool(
     gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
     slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None, deadline: float | None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, *, cfg_override: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     if _cancelled(cancel_event):
         return [], [], [], list(gui_gates), [], {}
@@ -1336,7 +1370,7 @@ def _run_gui_pool(
         if gui_gates:
             r, d, u, sk, failed = _run_gate_batch(
                 cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout,
-                deadline=deadline, cancel_event=cancel_event,
+                deadline=deadline, cancel_event=cancel_event, cfg_override=cfg_override,
             )
             results.extend(r)
             defects.extend(d)
@@ -1356,7 +1390,7 @@ def _exec_split_pools(
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
     deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS, ios_wait_secs: int = IOS_WAIT_SECS,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None, cfg_override: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
@@ -1378,7 +1412,8 @@ def _exec_split_pools(
                 skipped.extend(batch)
             continue
         r, d, u, sk, failed, over = _run_pool_phase(
-            pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline, cancel_event=cancel_event,
+            pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline,
+            cancel_event=cancel_event, cfg_override=cfg_override,
         )
         results.extend(r)
         defects.extend(d)
@@ -1393,7 +1428,7 @@ def _exec_split_pools(
     elif gui_gates or want_screenshots:
         gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
             gui_gates, want_screenshots, cwd, out_dir, gui_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
-            cancel_event=cancel_event,
+            cancel_event=cancel_event, cfg_override=cfg_override,
         )
         results.extend(gr)
         defects.extend(gd)
@@ -1423,6 +1458,7 @@ def exec_local(
     budget_secs: float | None = None,
     cancel_event: threading.Event | None = None,
     heavy_slots: int = 0,
+    gate_secs_override: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Execute requested try-out gates on the current machine under atomic slot lock(s)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1432,8 +1468,9 @@ def exec_local(
     if free_gb < min_free_gb:
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
+    eff_cfg = {"gate_secs": _sanitize_gate_secs(gate_secs_override)} if gate_secs_override is not None else load_config(cwd)
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
-    ios_wait = ios_queue_secs(load_config(cwd)) if slot_wait_secs is None else slot_wait_secs
+    ios_wait = ios_queue_secs(eff_cfg) if slot_wait_secs is None else slot_wait_secs
     default_wait = slot_wait_secs is None
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
@@ -1457,7 +1494,7 @@ def exec_local(
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
                 swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait, ios_wait_secs=ios_wait,
-                gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
+                gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event, cfg_override=eff_cfg,
             )
             telemetry.update(extra_tel)
         else:
@@ -1480,13 +1517,13 @@ def exec_local(
                         # Flat runs retain their host capacity limit and also reserve the shared desktop.
                         results, defects, unproven, skipped, shots, extra_tel = _run_gui_pool(
                             gate_list, want_screenshots, cwd, out_dir, gui_wait, fail_fast,
-                            swift_env or None, gate_timeout, deadline, cancel_event=cancel_event,
+                            swift_env or None, gate_timeout, deadline, cancel_event=cancel_event, cfg_override=eff_cfg,
                         )
                         telemetry.update(extra_tel)
                     else:
                         results, defects, unproven, skipped, _ = _run_gate_batch(
                             cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None,
-                            gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
+                            gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event, cfg_override=eff_cfg,
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
@@ -2123,11 +2160,11 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
     grade still asks for it (or for web_env.py's evidence). It asks make, so only for a checkout whose gates you run anyway."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
-    files = verify_grade.diff_files_git(root, base=base)
     try:
         resolved_base = verify_grade.resolve_base_ref(root, base)
     except ValueError:
         resolved_base = base
+    files = verify_grade.diff_files_git(root, base=resolved_base)
     info = verify_grade.classify_diff(files)
     info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, resolved_base)  # green gates can't miss a deleted test
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
@@ -2582,16 +2619,20 @@ def run_tryout(
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
+    base_unavailable = False
     try:
         plan = make_plan(root, base=base, host=host, runnable=True)
-    except ValueError:
-        if gates_override is None or base != verify_grade.DEFAULT_BASE or _is_git_repo(root):
+    except (ValueError, RuntimeError):
+        if gates_override is None or base != verify_grade.DEFAULT_BASE or do_grade or record_target:
             raise
+        base_unavailable = True
         sc = lifestage.scenarios_for({"path": str(root)})
         plan = {
             **verify_grade.classify_diff([]),
+            "pure_docs": False,
+            "tests_only": False,
             "cwd": str(root),
-            "sha": "",
+            "sha": _git_head(root),
             "base": base,
             "host": _resolve_host(host, cfg, any(g in MAC_ONLY_GATES for g in gates_override)),
             "files": [],
@@ -2611,7 +2652,7 @@ def run_tryout(
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     eff_reuse_ci = bool(cfg.get("reuse_ci", True)) if reuse_ci is None else bool(reuse_ci)
     eff_fail_fast = bool(cfg.get("fail_fast", True)) if fail_fast is None else bool(fail_fast)
-    tree_hash, base_sha = _tree_and_base(root, eff_base)
+    tree_hash, base_sha = ("", "") if base_unavailable else _tree_and_base(root, eff_base)
     committed = lifestage.committed_tree(root, sha)
     if deadline is not None:
         cfg["ci_wait_secs"] = min(tryout_worker.safe_int(cfg.get("ci_wait_secs"), 120), int((deadline - time.monotonic()) / 3))
@@ -2644,7 +2685,7 @@ def run_tryout(
             if g.get("name") == "test-ios-push":
                 g.update(name="test-ios", reused_ci=True)
     _resolve_infrastructure(bundle, pending, root, sha, cfg, eff_reuse_ci and bool(committed and tree_hash == committed), shots)
-    after_tree, after_base = _tree_and_base(root, eff_base)
+    after_tree, after_base = ("", "") if base_unavailable else _tree_and_base(root, eff_base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
     sync_complete = (bundle.get("telemetry") or {}).get("sync_complete") is not False
     if use_cache and unchanged and tree_hash and sync_complete:
@@ -2769,7 +2810,12 @@ def _run_remote_tryout(
     if want_screenshots:
         flags.append("--screenshots")
     # Pass new options via env vars so older PR branches' scripts/tryout.py _exec-local ignore them cleanly instead of argparse exit 2.
-    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}", "GREENLIGHT_TRYOUT_HELD_STDIN=1"]
+    gate_secs_json = json.dumps(_effective_gate_secs(cfg), separators=(",", ":"))
+    env_bits = [
+        f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}",
+        "GREENLIGHT_TRYOUT_HELD_STDIN=1",
+        f"GREENLIGHT_TRYOUT_GATE_SECS={shlex.quote(gate_secs_json)}",
+    ]
     if cap := host_heavy_slots(cfg, host):
         env_bits.append(f"GREENLIGHT_TRYOUT_HEAVY_SLOTS={cap}")
     if split_pools:
@@ -2966,6 +3012,7 @@ def _run_worker_tryout(
         "min_free_gb": float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB),
         "gc_hours": float(cfg.get("gc_hours") or DEFAULT_GC_HOURS),
         "slot_wait_secs": slot_wait_secs, "budget_secs": worker_budget,
+        "gate_secs": _effective_gate_secs(cfg),
         "runner_label": host,
     }
     tryout_worker.server_enqueue_job(tryout_root(), wid, spec, tar_bytes)
@@ -3300,50 +3347,53 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_worker_cli(a)
         if a.cmd == "wake-schedule":
             res = tryout_worker.wake_schedule_info()
-        else:
+        elif a.cmd in ("doctor", "status", "gc"):
             cfg = load_config(getattr(a, "cwd", "."))
+            target_host = a.host or (configured_hosts(cfg)[:1] or ["local"])[0]
             if a.cmd == "doctor":
-                res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
+                res = remote_doctor(target_host, min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
             elif a.cmd == "status":
-                res = remote_status(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], remote_root=cfg["remote_root"])
-            elif a.cmd == "gc":
-                res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
-            elif a.cmd == "plan":
-                res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
-            elif a.cmd == "_exec-local":
-                gates = [g.strip() for g in a.gates.split(",") if g.strip()]
-                env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
-                env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
-                env_wait = None
-                env_budget: float | None = None
-                with contextlib.suppress(ValueError):
-                    if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):
-                        env_wait = max(1, int(os.environ["GREENLIGHT_TRYOUT_SLOT_WAIT"]))
-                with contextlib.suppress(ValueError):
-                    if os.environ.get("GREENLIGHT_TRYOUT_BUDGET_SECS"):
-                        val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
-                        if math.isfinite(val):
-                            env_budget = max(1.0, val)
-                with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
-                    _stop_when_client_goes()
-                    res = exec_local(
-                        Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
-                        max_slots=a.max_slots, min_free_gb=a.min_free_gb,
-                        heavy_slots=max(0, int(os.environ.get("GREENLIGHT_TRYOUT_HEAVY_SLOTS") or 0)),
-                        want_fuzz=a.fuzz, want_screenshots=a.screenshots,
-                        gc_hours=a.gc_hours, runner_label=a.runner_label,
-                        fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
-                        slot_wait_secs=env_wait, budget_secs=env_budget,
-                    )
+                res = remote_status(target_host, remote_root=cfg["remote_root"])
             else:
-                gates_ov = _parse_gates_override(a.gates)
-                res = run_tryout(
-                    cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
-                    want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
-                    do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
-                    use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
+                res = remote_gc(target_host, max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
+        elif a.cmd == "plan":
+            res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
+        elif a.cmd == "_exec-local":
+            gates = [g.strip() for g in a.gates.split(",") if g.strip()]
+            env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
+            env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
+            env_wait = None
+            env_budget: float | None = None
+            env_gate_secs = _parse_env_gate_secs()
+            with contextlib.suppress(ValueError):
+                if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):
+                    env_wait = max(1, int(os.environ["GREENLIGHT_TRYOUT_SLOT_WAIT"]))
+            with contextlib.suppress(ValueError):
+                if os.environ.get("GREENLIGHT_TRYOUT_BUDGET_SECS"):
+                    val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
+                    if math.isfinite(val):
+                        env_budget = max(1.0, val)
+            with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                _stop_when_client_goes()
+                res = exec_local(
+                    Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
+                    max_slots=a.max_slots, min_free_gb=a.min_free_gb,
+                    heavy_slots=max(0, int(os.environ.get("GREENLIGHT_TRYOUT_HEAVY_SLOTS") or 0)),
+                    want_fuzz=a.fuzz, want_screenshots=a.screenshots,
+                    gc_hours=a.gc_hours, runner_label=a.runner_label,
+                    fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
+                    slot_wait_secs=env_wait, budget_secs=env_budget,
+                    gate_secs_override=env_gate_secs,
                 )
-    except (ValueError, RuntimeError, TimeoutError, OSError) as e:
+        else:
+            gates_ov = _parse_gates_override(a.gates)
+            res = run_tryout(
+                cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
+                want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
+                do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
+                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
+            )
+    except (ValueError, RuntimeError, TimeoutError, OSError, subprocess.SubprocessError) as e:
         if isinstance(e, SlotTimeout) and isinstance(e.partial, dict):
             res = {
                 **e.partial,

@@ -1067,12 +1067,18 @@ def prebake_tryout(r):
         if TICK_LOCK_FD is None and budget < 30:
             return None
         target = mr.get("target_branch") or ""
-        remote = greenlight.ade_common.base_remote_name(path)
         if target:
             target_cands = [*greenlight.ade_common.target_refs(path, target), target]
-            base = next((ref for ref in target_cands if ref and (local_gates._git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip()), f"{remote}/{target}")
+            base = next(
+                (ref for ref in target_cands
+                 if ref and not ref.startswith("-")
+                 and (local_gates._git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip()),
+                None,
+            )
         else:
-            base = local_gates.base_ref(path) or f"{remote}/main"
+            base = local_gates.base_ref(path)
+        if not base:
+            return None
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
