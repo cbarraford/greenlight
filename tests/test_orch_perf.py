@@ -374,10 +374,13 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     target = wts[1]
     sibling = wts[2]
 
-    # Unregistered nested git repo inside target (live pane + deleted-subdir pane must NOT be hijacked by target)
+    # Unregistered nested git repo inside target (live pane must NOT be hijacked by target)
     nested_other = _init_repo(target / "vendor" / "nested-other").resolve()
     nested_sub = nested_other / "src"
     nested_sub.mkdir()
+
+    # Second unregistered nested git repo whose ONLY pane has a deleted subdir (no live pane, not in saved())
+    nested_deleted_only = _init_repo(target / "vendor" / "nested-deleted-only").resolve()
 
     # Registered nested git repo inside target with NO tmux pane, only an external agent
     nested_saved = _init_repo(target / "vendor" / "nested-saved").resolve()
@@ -400,8 +403,6 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     pane_list.extend([
         {"handle": "%90", "session": "mc-10000090", "cwd": str(nested_sub), "at": now,
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "590"},
-        {"handle": "%94", "session": "mc-10000094", "cwd": f"{nested_other / 'gone-sub'} (deleted)", "at": now,
-         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "594"},
         {"handle": "%91", "session": "mc-10000091", "cwd": str(other_wt), "at": now,
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "591"},
         {"handle": "%92", "session": "mc-10000092", "cwd": f"{other_wt / 'gone-sub'} (deleted)", "at": now,
@@ -535,13 +536,28 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     for drop_key in (left_wt_key, gone_key):
         assert drop_key not in starts and drop_key not in runs
 
-    # 5. Symlink alias resolves identically without fleet scan
+    # 5. Symlink alias and pathlib.Path targets resolve identically without fleet scan
     git_info_calls.clear()
     sub_calls.clear()
-    alias_wts, alias_terms = ab.scan_worktrees(str(alias))
-    assert alias_wts == expected_wts
-    assert alias_terms == expected_terms
-    assert len(git_info_calls) <= 2
+    for alt_target in (str(alias), Path(target)):
+        git_info_calls.clear()
+        alt_wts, alt_terms = ab.scan_worktrees(alt_target)
+        assert alt_wts == expected_wts
+        assert alt_terms == expected_terms
+        assert len(git_info_calls) <= 2
+
+    # 5b. Unregistered nested repo whose ONLY pane has a deleted subdir is still excluded from target
+    pane_list_with_del_only = [
+        *pane_list,
+        {"handle": "%94", "session": "mc-10000094", "cwd": f"{nested_deleted_only / 'gone-sub'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "594"},
+    ]
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in pane_list_with_del_only])
+    del_wts, del_terms = ab.scan_worktrees(str(target))
+    del_target_row = next(w for w in del_wts if w["path"] == str(target))
+    assert [a["handle"] for a in del_target_row["agents"]] == ["%2"]
+    assert [t["handle"] for t in del_terms] == ["%2"]
+    monkeypatch.setattr(ab, "panes", track_panes)
 
     # 6. Missing / non-git / empty / bare-name targets and None fall back cleanly to full fleet scan (never resolve against CWD)
     plain_dir = tmp_path / "plain-dir"
@@ -650,6 +666,90 @@ def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypat
             assert starts[k] == run["start"] and runs[k] == run
     finally:
         real_run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+
+def test_scan_worktrees_clock_pruning_git_markers_ceilings_and_env_overrides(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    target = (tmp_path / "wt-1").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(target))
+
+    # Invalid .git markers: empty .git dir, dangling gitdir: file, and a FIFO at .git (must never hang!)
+    empty_git = (tmp_path / "empty-git").resolve()
+    (empty_git / ".git").mkdir(parents=True)
+    dangling_git = (tmp_path / "dangling-git").resolve()
+    dangling_git.mkdir()
+    (dangling_git / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n")
+    fifo_git = (tmp_path / "fifo-git").resolve()
+    fifo_git.mkdir()
+    os.mkfifo(fifo_git / ".git")
+
+    # Ceiling boundary placed BETWEEN an enclosing repo and a nested subdir (both existing & deleted)
+    outer_repo = _init_repo(tmp_path / "outer-repo").resolve()
+    ceiling_dir = (outer_repo / "sandbox").resolve()
+    under_ceiling = ceiling_dir / "work"
+    under_ceiling.mkdir(parents=True)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(ceiling_dir))
+
+    now = int(time.time())
+    panes_bad = [
+        {"handle": "%1", "session": "mc-40000001", "cwd": str(target), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "601"},
+        {"handle": "%2", "session": "mc-40000002", "cwd": str(empty_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "602"},
+        {"handle": "%3", "session": "mc-40000003", "cwd": str(dangling_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "603"},
+        {"handle": "%4", "session": "mc-40000004", "cwd": str(fifo_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "604"},
+        {"handle": "%5", "session": "mc-40000005", "cwd": str(under_ceiling), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "605"},
+        {"handle": "%6", "session": "mc-40000006", "cwd": f"{under_ceiling / 'gone'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "606"},
+    ]
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in panes_bad])
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
+
+    run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
+    bad_keys = [f"mc-4000000{i}:%{i}" for i in range(2, 7)]
+    ab._save_starts(dict.fromkeys(bad_keys, run["start"]))
+    ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(bad_keys, run))
+
+    ab.scan_worktrees(str(target))
+    starts, runs = ab._load_starts(), ab._load_run_starts()
+    for k in bad_keys:
+        assert k not in starts and k not in runs, f"expected stale clock {k} to be pruned"
+
+    # Explicit GIT_DIR / GIT_WORK_TREE override preserves clock for a pane inside that worktree
+    ext_git = (tmp_path / "ext-meta.git").resolve()
+    ext_wt = (tmp_path / "ext-wt").resolve()
+    ext_wt.mkdir()
+    _git(ext_wt, "init", "--separate-git-dir", str(ext_git))
+    (ext_wt / ".git").unlink()  # only discoverable via GIT_DIR + GIT_WORK_TREE
+    monkeypatch.setenv("GIT_DIR", str(ext_git))
+    monkeypatch.setenv("GIT_WORK_TREE", str(ext_wt))
+    override_key = "mc-40000007:%7"
+    panes_override = [
+        panes_bad[0],
+        {"handle": "%7", "session": "mc-40000007", "cwd": str(ext_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "607"},
+    ]
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in panes_override])
+    ab._save_starts({override_key: run["start"]})
+    ab._save_json_0600(ab.RUN_STARTS, {override_key: run})
+    # Call _partition_panes directly so GIT_DIR doesn't hijack target's own git_info
+    pm = ab._path_map([str(repo), str(target)])
+    _, _, skipped = ab._partition_panes(panes_override, pm, {str(repo), str(target)}, {override_key}, scoped=True)
+    assert override_key in skipped
 
 
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):

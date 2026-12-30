@@ -1014,17 +1014,27 @@ def _git_ceilings() -> set[str]:
     return out
 
 
+def _is_git_dir(gitdir: Path) -> bool:
+    return (gitdir / "HEAD").is_file() and ((gitdir / "objects").is_dir() or (gitdir / "commondir").is_file())
+
+
 def _is_git_worktree_root(path: str) -> bool:
-    dotgit = os.path.join(path, ".git")
-    if os.path.isdir(dotgit):
-        return True
-    if not os.path.isfile(dotgit):
-        return False
+    dotgit = Path(path) / ".git"
     try:
-        with open(dotgit, "rb") as fh:
-            return fh.read(7) == b"gitdir:"
+        if dotgit.is_dir() and not dotgit.is_symlink():
+            return _is_git_dir(dotgit)
+        line = _git_pointer(dotgit)
     except OSError:
         return False
+    if not line.startswith("gitdir:"):
+        return False
+    raw_target = line[7:].strip()
+    if not raw_target:
+        return False
+    target_dir = Path(raw_target)
+    if not target_dir.is_absolute():
+        target_dir = Path(path) / target_dir
+    return _is_git_dir(target_dir)
 
 
 def _nearest_existing_dir(path: str, ceilings: set[str] | None = None) -> str:
@@ -1083,7 +1093,9 @@ def _nested_pane_paths(repo_paths, scope, ps, root):
 
 def _scoped_repo_paths(target, ps):
     """Resolve a single target worktree without scanning the fleet; None falls back to `_collect_repo_paths`."""
-    if not target or (target != "." and os.sep not in target and not (os.altsep and os.altsep in target)):
+    if isinstance(target, os.PathLike):
+        target = os.fspath(target)
+    if not isinstance(target, str) or not target or (target != "." and os.sep not in target and not (os.altsep and os.altsep in target)):
         return None
     if not os.path.isdir(target):
         return None
@@ -1112,7 +1124,7 @@ def _cwd_in_other_worktree(cwd, cache, ceilings):
         return cache[clean]
     ok = False
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
-        probe = _nearest_existing_dir(clean, ceilings)
+        probe = _nearest_existing_dir(clean)
         if probe:
             top = git(probe, "rev-parse", "--show-toplevel")
             ok = bool(top) and not agent_worktree(top)
