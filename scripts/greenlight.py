@@ -188,10 +188,10 @@ def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT
         return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds, limit_tries=limit_tries)
 
 
-def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
+def _cmd_error(msg, tool="", msg_class=None, rc=None, err="", host=None):
     """RuntimeError carrying the tool name and stderr class so callers never re-parse argv (keeps type name RuntimeError).
     `_gl_err` is the tool's own stderr (no argv), `_gl_rc` its exit code."""
-    return _proc.cmd_error(msg, tool=tool, msg_class=msg_class, rc=rc, err=err)
+    return _proc.cmd_error(msg, tool=tool, msg_class=msg_class, rc=rc, err=err, host=host)
 
 
 def retry_wait(i, err="", rate_limited=False):
@@ -255,6 +255,7 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_T
         slot_cm=forge_slot,
         retry_wait_fn=retry_wait,
         classify_exc=diag.classify,
+        host_fn=lambda c, t: _forge.cmd_host(c, t, config=CONFIG, use_env=True),
         limit_tries=limit_tries,
     )
 
@@ -288,11 +289,15 @@ def whoami():
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
     limited = False
-    for cmd, key in ((["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")):
+    for cmd, key in _forge.whoami_cmds(CONFIG):
         try:
-            me = json.loads(run(cmd, timeout=20, limit_tries=1))[key]
+            data = json.loads(run(cmd, timeout=20, limit_tries=1))
+            val = data.get(key) if isinstance(data, dict) else None
+            if not isinstance(val, str) or not val.strip():
+                continue
+            me = val.strip()
         except Exception as e:  # noqa: BLE001 - not installed or not logged in: try the next
-            limited = getattr(e, "_gl_class", "") == "rate_limit"
+            limited = limited or getattr(e, "_gl_class", "") == "rate_limit"
             continue
         _ensure_state_dir()
         from _gl import state_io  # noqa: PLC0415
@@ -2956,29 +2961,161 @@ def _retryable_forge_error(e):
     return False, None
 
 
-def _sync_open_outage(key, cls, open_pings):
-    """How a down forge is (re-)asked about for `cls`: "ask", "quiet" (an open expired-login question whose login fix no longer
-    helps is replaced without a banner) or None (what was asked stands)."""
+def _outage_hosts(forge, fpairs, failed, cls):
+    """Sorted unique normalized hostnames for projects on `forge` failing with `cls`."""
+    default_host = "gitlab.com" if forge == "gitlab" else "github.com"
+    return sorted({
+        _forge.clean_host(gitlab_host(proj) if forge == "gitlab" else forge_host(proj)) or default_host
+        for _, proj in fpairs if failed.get((forge, proj)) == cls
+    })
+
+
+def _stored_host_list(rec, field="outage_hosts"):
+    """Normalized host list stored under `field` on an outage decision record, or None when absent/invalid."""
+    raw = rec.get(field)
+    if not isinstance(raw, list):
+        return None
+    norm = sorted({h for item in raw if (h := _forge.clean_host(item))})
+    return norm or None
+
+
+_OUTAGE_RESCAN_OPT = "Fixed it — rescan"
+_OUTAGE_IGNORE_OPT = "Ignore for now"
+
+
+def _user_ignored_outage(dmod, rec):
+    """Whether the user dismissed or explicitly ignored an outage decision (not 'Fixed it — rescan', superseded, or resolved)."""
+    if dmod.is_open(rec):
+        return False
+    ans = rec.get("answer")
+    if ans is not None:
+        return " ".join(str(ans).lower().split()) == _OUTAGE_IGNORE_OPT.lower()
+    closed = str(rec.get("closed") or "")
+    return bool(closed) and closed != "superseded" and not closed.startswith("resolved:")
+
+
+def _ignored_auth_hosts(dmod, rec):
+    """Sorted auth hostnames ignored so far during the current continuous outage."""
+    ignored = set(_stored_host_list(rec, "outage_ignored") or ())
+    if rec.get("outage_class") == "auth" and _user_ignored_outage(dmod, rec):
+        ignored.update(_stored_host_list(rec, "outage_hosts") or ())
+    return sorted(ignored)
+
+
+def _outage_question(label, why, cls, tool, hosts):
+    """Question sentence for a forge outage ping covering `hosts`."""
+    host = hosts[0] if len(hosts) == 1 else None
+    fix = _forge.auth_fix(tool, hosts=hosts) if cls == "auth" else _class_fix(cls, tool, host) or "check your connection, then ↻"
+    return f"{label} {why}: {fix}."
+
+
+def _sync_open_auth_outage(dmod, last, hosts, question_for):
+    """(how, ask_hosts, ignored) for an active outage whose current class is `auth`."""
+    was = last.get("outage_class")
+    ignored = _ignored_auth_hosts(dmod, last)
+    was_hosts = _stored_host_list(last, "outage_hosts")
+    if was == "auth" and _user_ignored_outage(dmod, last) and was_hosts is None:
+        return None, [], ignored  # legacy closed auth record (no outage_hosts): respect its dismissal
+    ask_hosts = [h for h in hosts if h not in ignored]
+    if not ask_hosts:
+        return ("resolve" if dmod.is_open(last) else None), [], ignored
+    if was != "auth" or not dmod.is_open(last):
+        return "ask", ask_hosts, ignored
+    if was_hosts is not None:
+        return ("ask" if was_hosts != ask_hosts else None), ask_hosts, ignored
+    if question_for and last.get("question") == question_for(ask_hosts):
+        with dmod.book() as live:
+            for r in reversed(live):
+                if r.get("id") == last.get("id") and dmod.is_open(r):
+                    r["outage_hosts"] = ask_hosts
+                    break
+        return None, ask_hosts, ignored
+    return "ask", ask_hosts, ignored
+
+
+def _sync_open_outage(key, cls, open_pings, hosts=(), question_for=None, recs=None):
+    """(how, ask_hosts, ignored) for a down forge: how is "ask", "quiet" (open expired-login question downgraded
+    without a banner), "resolve" (close open card while keeping key in pinged.json), or None (what was asked stands)."""
     if key not in open_pings:
-        return "ask"
+        return "ask", list(hosts), []
     with contextlib.suppress(Exception):
         dmod = _mod("decisions")
-        recs = dmod.load()
-        last = next((r for r in reversed(recs) if r.get("key") == key), None)
+        live_recs = dmod.load() if recs is None else recs
+        last = next((r for r in reversed(live_recs) if r.get("key") == key), None)
         if last is None:
-            return None
-        was = last.get("outage_class")
+            return None, [], []
         if cls == "auth":
-            return "ask" if was != "auth" else None
+            return _sync_open_auth_outage(dmod, last, list(hosts), question_for)
+        was = last.get("outage_class")
+        ignored = _ignored_auth_hosts(dmod, last)
         if was == "auth":  # a new record, not new words on this one: an answer names its question by its words
-            return "quiet" if dmod.is_open(last) else None
+            return ("quiet" if dmod.is_open(last) else None), list(hosts), ignored
         if was != cls and dmod.is_open(last):
             with dmod.book() as live:
                 for r in reversed(live):
                     if r.get("id") == last.get("id") and dmod.is_open(r):
                         r["outage_class"] = cls
                         break
-    return None
+    return None, [], []
+
+
+def _outage_rec_sig(rec):
+    """Outage-relevant fields of a decision record whose change invalidates an uncommitted refresh."""
+    if rec is None:
+        return None
+    return (
+        rec.get("id"),
+        rec.get("answer"),
+        rec.get("closed"),
+        rec.get("outage_class"),
+        rec.get("outage_hosts"),
+        rec.get("outage_ignored"),
+    )
+
+
+def _sync_one_forge_outage(forge, fpairs, failed):
+    """Sync `@<forge>-down` for one forge, retrying if an inbox answer or dismissal lands before replacement."""
+    tool = FORGE_TOOL_OF.get(forge, "")
+    label = SCAN_TOOLS.get(tool, forge.capitalize())
+    key = f"@{forge}-down"
+    classes = [failed[p] for p in fpairs if p in failed]
+    answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
+    if not forge_down(classes, len(fpairs)):
+        if key in pinged() and answered:  # busy slots, a missing glab or a local crash alone prove nothing
+            with contextlib.suppress(Exception):
+                resolve(key, f"{label} is responding again")
+        return
+    cls = _outage_class(classes)
+    hosts = _outage_hosts(forge, fpairs, failed, cls)
+    why = SCAN_WHY.get(cls, "unreachable")
+    qfor = functools.partial(_outage_question, label, why, cls, tool)
+    for _ in range(3):
+        open_pings = pinged()
+        recs = None
+        with contextlib.suppress(Exception):
+            recs = _mod("decisions").load()
+        last = next((r for r in reversed(recs) if r.get("key") == key), None) if recs is not None else None
+        how, ask_hosts, ignored = _sync_open_outage(key, cls, open_pings, hosts=hosts, question_for=qfor, recs=recs)
+        if how == "resolve":
+            with contextlib.suppress(Exception):
+                resolve(key, f"{label} auth outage narrowed to ignored servers", only=last, keep_pinged=True)
+            return
+        if not how:
+            return
+        text = f"{qfor(ask_hosts)}\nOptions: {_OUTAGE_RESCAN_OPT} | {_OUTAGE_IGNORE_OPT}"
+        meta = ({"outage_class": cls}
+                | ({"outage_hosts": ask_hosts} if cls == "auth" else {})
+                | ({"outage_ignored": ignored} if ignored else {}))
+        expected = _outage_rec_sig(last)
+        guard = (None if recs is None else
+                 lambda live, k=key, exp=expected: _outage_rec_sig(
+                     next((r for r in reversed(live) if r.get("key") == k), None),
+                 ) == exp)
+        res = None
+        with contextlib.suppress(Exception):
+            res = ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta=meta, quiet=how == "quiet", guard=guard)
+        if not (isinstance(res, dict) and res.get("stale")):
+            return
 
 
 def _sync_forge_outage_pings(pairs, failed):
@@ -2988,24 +3125,8 @@ def _sync_forge_outage_pings(pairs, failed):
     by_forge: dict = {}
     for forge, proj in pairs:
         by_forge.setdefault(forge, []).append((forge, proj))
-    open_pings = pinged()
     for forge, fpairs in sorted(by_forge.items()):
-        tool = FORGE_TOOL_OF.get(forge, "")
-        label = SCAN_TOOLS.get(tool, forge.capitalize())
-        key = f"@{forge}-down"
-        classes = [failed[p] for p in fpairs if p in failed]
-        answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
-        if forge_down(classes, len(fpairs)):
-            cls = _outage_class(classes)
-            if how := _sync_open_outage(key, cls, open_pings):
-                why = SCAN_WHY.get(cls, "unreachable")
-                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
-                text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
-                with contextlib.suppress(Exception):
-                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls}, quiet=how == "quiet")
-        elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
-            with contextlib.suppress(Exception):
-                resolve(key, f"{label} is responding again")
+        _sync_one_forge_outage(forge, fpairs, failed)
 
 
 def forge_down(classes, total):
@@ -3105,7 +3226,14 @@ def list_projects(pairs, notify=False, strict=False, own=None):
         # the forge is down (or the login is), or a strict one-workspace scan (the push gate) couldn't read its repo:
         # fail loudly; a full scan where every repo 404s shows per-row errors instead
         cls = _outage_class(down) if down else None
-        raise next(e for k, e in errors.items() if cls is None or failed[k] == cls)
+        pair, err = next((k, e) for k, e in errors.items() if cls is None or failed[k] == cls)
+        if cls == "auth":
+            forge = pair[0]
+            hosts = _outage_hosts(forge, [p for p in pairs if p[0] == forge], failed, cls)
+            if len(hosts) > 1:
+                with contextlib.suppress(AttributeError, TypeError):
+                    err._gl_hosts = hosts
+        raise err
     return open_by_branch, closes, milestones, listed, failed
 
 
@@ -3129,8 +3257,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         action = reason or f"greenlight couldn't list this repo's {what}" + (
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         if cls == "sso" and not reason:
-            host, org = forge_host(r["project"]) or "github.com", r["project"].split("/")[0]
-            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run gh auth login"
+            host = _forge.clean_host(forge_host(r["project"])) or "github.com"
+            org = r["project"].split("/")[0]
+            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run {_forge.auth_login_cmd('gh', host)}"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         ls = _mod("lifestage")
         out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
@@ -3485,8 +3614,12 @@ def _scan_inputs(only=None):
     if scoped:
         wts, term_list = ade_basement.scan_worktrees(os.path.realpath(target))
     else:
-        wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
-        term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
+        listing = orca("worktree", "ps", "--limit", "10000", "--with-terminals")
+        wts = listing["worktrees"]
+        if isinstance(listing.get("terminals"), list):
+            term_list = listing["terminals"]
+        else:
+            term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
     if all("id" in w and "projectId" in w for w in wts):
         full = {w["id"]: w for w in wts}
     else:
@@ -4479,7 +4612,37 @@ def _proactive_held_early(proactive, kind, text):
         return False
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True, quiet=False):
+def _compose_ping_q(text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta, *, is_trust_ping=False):
+    """Build a composed or reused question before acquiring `ping.lock`, returning `(q, key, ws, publication, meta)`."""
+    if reuse and reuse.get("acts"):
+        q = ({f: reuse[f] for f in ("options", "shown", "acts")}
+             | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
+                "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
+        if reuse.get("loop_breaker"):
+            q["loop_breaker"] = True
+            q["loop_snapshot"] = reuse.get("loop_snapshot", {})
+        if reuse.get("fs_generation") and (key or "").startswith("@undo:") and ":publish@" in (reuse.get("key") or ""):
+            # A corrected publication answer belongs to the original commit and assignment, even during a rescan.
+            key, ws = reuse["key"], [reuse["worktree_id"]]
+            publication = {f: reuse.get(f) for f in (*_mod("decisions").FIELDS, "fs_generation")} | {"undo_of": reuse["id"]}
+        return q, key, ws, publication, meta
+    if not is_trust_ping and not (key or "").startswith("@undo:") and not _proactive_held_early(proactive, kind, text):
+        ws_targets = [*([key] if key and not key.startswith("@") else []), *ws]
+        is_fs = bool(_full_send_of(ws_targets))
+        try:  # before the lock: compose full context (model writer for non-verbatim, plain structured context for verbatim/fallback)
+            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok if is_fs and not proactive else False,
+                                     never_auto=never_auto or proactive or verbatim,
+                                     verbatim=verbatim, full_send=is_fs)
+            if q is None and is_fs and not verbatim and not proactive and not (meta or {}).get("asked_why"):
+                meta = {**(meta or {}), "asked_why": {"reason": "uncomposed", "bar": None, "tree": ""}}
+            return q, key, ws, publication, meta
+        except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
+            diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
+            meta = {**(meta or {}), "asked_why": {"reason": "never_auto" if never_auto else "compose_error", "bar": None, "tree": ""}}
+    return None, key, ws, publication, meta
+
+
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True, quiet=False, guard=None):
     """Serialize the decision, audit and outbox path across concurrent scans. Every single-workspace question (Full send or not)
     goes through asks.compose so it carries full context; only Full send workspaces may ever be auto-answered there.
     auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
@@ -4500,29 +4663,11 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
         reuse, ask, never_auto, verbatim = None, False, False, False
-    elif reuse and reuse.get("acts"):
-        q = ({f: reuse[f] for f in ("options", "shown", "acts")}
-             | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
-                "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
-        if reuse.get("loop_breaker"):
-            q["loop_breaker"] = True
-            q["loop_snapshot"] = reuse.get("loop_snapshot", {})
-        if reuse.get("fs_generation") and (key or "").startswith("@undo:") and ":publish@" in (reuse.get("key") or ""):
-            # A corrected publication answer belongs to the original commit and assignment, even during a rescan.
-            key, ws = reuse["key"], [reuse["worktree_id"]]
-            publication = {f: reuse.get(f) for f in (*_mod("decisions").FIELDS, "fs_generation")} | {"undo_of": reuse["id"]}
-    elif not is_trust_ping and not (key or "").startswith("@undo:") and not _proactive_held_early(proactive, kind, text):
-        ws_targets = [*([key] if key and not key.startswith("@") else []), *ws]
-        is_fs = bool(_full_send_of(ws_targets))
-        try:  # before the lock: compose full context (model writer for non-verbatim, plain structured context for verbatim/fallback)
-            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok if is_fs and not proactive else False,
-                                     never_auto=never_auto or proactive or verbatim,
-                                     verbatim=verbatim, full_send=is_fs)
-            if q is None and is_fs and not verbatim and not proactive and not (meta or {}).get("asked_why"):
-                meta = {**(meta or {}), "asked_why": {"reason": "uncomposed", "bar": None, "tree": ""}}
-        except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
-            diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
-            meta = {**(meta or {}), "asked_why": {"reason": "never_auto" if never_auto else "compose_error", "bar": None, "tree": ""}}
+    else:
+        q, key, ws, publication, meta = _compose_ping_q(
+            text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta,
+            is_trust_ping=is_trust_ping,
+        )
     if q:
         q["text"] = named(q["text"])
         block_auto = never_auto or proactive or verbatim or q.get("full_send") is False
@@ -4537,7 +4682,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname, quiet=quiet)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname, quiet=quiet, guard=guard)
 
 
 def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
@@ -4830,11 +4975,13 @@ def _already_sent(rid, ev, ask):
     return last.get("ts", 0) > time.time() - FLAP and all(last.get(f) == ev.get(f) for f in ("text", "kind", "ping_kind", "deadline"))
 
 
-def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
+def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True, guard=None):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta)
+    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta, guard=guard)
+    if guard is not None and rid is None:
+        return {"stale": True}
     if not _already_sent(rid, ev, ask):
         outbox({"record": rid} | ev)
     if key:
@@ -4953,7 +5100,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, deadline=None, extra_meta=None, infer_ws=True):
+                          decisions_mod, delivery_meta, trail, publication=None, deadline=None, extra_meta=None, infer_ws=True, guard=None):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     auto_valid_while = None
     key_s = str(key or "")
@@ -4986,13 +5133,13 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     else:
         if prop and prop["tier"] == 2:
             ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
-        res = _deliver(ev, decision_ws, kind, prop, ask, meta=meta, infer_ws=infer_ws)
+        res = _deliver(ev, decision_ws, kind, prop, ask, meta=meta, infer_ws=infer_ws, guard=guard)
     if deadline and isinstance(res, dict) and res.get("asked"):
         _schedule_deadline_wake(decision_ws, deadline)
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text, quiet=False):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text, quiet=False, guard=None):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5045,7 +5192,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
+                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline, extra_meta=meta, infer_ws=infer_ws, guard=guard)
 
 
 FLAP = 24 * 3600
@@ -5110,7 +5257,7 @@ def ping_cli(args):
     ping(" ".join(args), key, ws, kind, proactive)
 
 
-def resolve(key, why, only=None):
+def resolve(key, why, only=None, *, keep_pinged=False):
     """Close the open question under key. only: its decision record as the caller read it; one asked
     under the key since then stays open (asking again can reopen the same record, so its id alone doesn't tell)."""
     _ensure_state_dir()
@@ -5120,7 +5267,8 @@ def resolve(key, why, only=None):
         if only and not any(_mod("decisions").is_open(r) and all(r.get(k) == only.get(k) for k in ask) for r in _mod("decisions").load()):
             return
         keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
-        pinged({k: t for k, t in pinged().items() if k not in keys})
+        if not keep_pinged:
+            pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
 def release_closed_key(key):
@@ -5423,10 +5571,8 @@ SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "
             "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
             "ssh_mux": "shared SSH connection failed"}
-SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
-SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
-                  "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻",
                   "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
@@ -5436,6 +5582,8 @@ def _class_fix(cls, tool, host=None):
     """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
     if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held(host or forge_limit.HOST)):
         return f"its hourly limit resets at {forge_limit.clock(hold['reset'])}, and Greenlight tries again then"
+    if cls == "sso":
+        return _forge.sso_fix(host)
     return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
 
@@ -5456,6 +5604,9 @@ def _scan_error_newer(f, started_ns):
 
 def scan_failure(e):
     """A failure as scan_error.json holds it: {class, tool, msg, fix}, never the message (it has argv: project paths)."""
+    host = getattr(e, "_gl_host", None)
+    raw_hosts = getattr(e, "_gl_hosts", None)
+    hosts = raw_hosts if isinstance(raw_hosts, (list, tuple)) else ()
     if isinstance(e, subprocess.TimeoutExpired):
         cmd0 = getattr(e, "_gl_tool", None) or (e.cmd[0] if isinstance(e.cmd, (list, tuple)) and e.cmd else str(e.cmd or "").split(" ", 1)[0])
         cand = str(cmd0).rsplit("/", 1)[-1]
@@ -5471,13 +5622,15 @@ def scan_failure(e):
         tool = cand if cand in SCAN_TOOLS else ""
         # classify stderr only when the message carries argv (same rule as _run): a repo named "token-*" isn't auth
         cls = diag.classify(err if tool and sep else text)
+        if not host and tool in FORGE_TOOLS and sep:
+            host = _forge.cmd_host(head.split(), tool, config=CONFIG)
     why = SCAN_WHY.get(cls, "failed")
     if cls == "auth":
-        fix = SCAN_FIX_AUTH.get(tool, "")
+        fix = _forge.auth_fix(tool, host, hosts=hosts)
     elif tool in ("orca", "orca-ide") and cls in ("network", "timeout", "not_found", "other"):
         fix = "check Orca is running, then ↻"
     else:
-        fix = _class_fix(cls, tool, getattr(e, "_gl_host", None))
+        fix = _class_fix(cls, tool, host)
     msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
     return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
 
