@@ -1811,18 +1811,26 @@ function parseFileTarget(raw, fromText = false){
   if (!raw || typeof raw !== "string") return null;
   let path = raw, line = null, col = null;
   if (/^file:\/\//i.test(path)) {
-    if (fromText) path = path.replace(/[.,;!?]+$/, "");
     if (path.includes("\\")) return null;
-    const fm = path.match(/^file:\/\/([^/?#]*)(\/[^?#]*)(?:[?#].*)?$/i);
+    const fm = path.match(/^file:\/\/([^/?#]*)(\/[^?#]*)(?:([?#].*))?$/i);
     if (!fm) return null;
     const host = fm[1];
     let rawPath = fm[2];
+    const tail = fm[3] || "";
     if (rawPath.startsWith("//")) return null;
     if (host) {
       const h = host.endsWith(".") ? host.slice(0, -1) : host;
       if (!FILE_HOST_RE.test(h) || h.includes("..")) return null;
     }
     try { new URL(path) } catch { return null }
+    if (fromText && (!tail || /^[.,;!?]+$/.test(tail))) {
+      const slash = rawPath.lastIndexOf("/"), last = rawPath.slice(slash + 1);
+      const base = last.replace(/[.,;!?]+$/, ""), punct = last.slice(base.length);
+      let dec;
+      try { dec = decodeURIComponent(base) } catch { return null }
+      if (dec === ".." || (dec === "." && punct.startsWith(".")) || (!dec && punct.startsWith(".."))) return null;
+      rawPath = rawPath.slice(0, slash + 1) + base;
+    }
     const lm = rawPath.match(/^(\/.+?):(\d+)(?::(\d+))?$/);
     if (lm) { rawPath = lm[1]; line = +lm[2]; col = lm[3] ? +lm[3] : null }
     const parts = [];

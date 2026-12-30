@@ -5998,12 +5998,19 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
     encodedColon: parseFileTarget("file://devbox/srv/report%3A42"),
     encodedParen: parseFileTarget("file://devbox/srv/report%29"),
     proseDot: parseFileTarget("file://workbox.local/srv/gl/README.md.", true),
+    proseLineDot: parseFileTarget("file://workbox.local/srv/gl/foo.py:42:5.", true),
     fragment: parseFileTarget("file://workbox.local/srv/gl/README.md#L10"),
     trailingDotHost: parseFileTarget("file://workbox.local./srv/gl/README.md"),
     rejected: [
       parseFileTarget("file://workbox.local/srv/gl/../etc/passwd"),
       parseFileTarget("file://workbox.local/srv/gl/%2e%2e/etc/passwd"),
       parseFileTarget("file://workbox.local/srv/gl/..:10"),
+      parseFileTarget("file://localhost/srv/gl/..", true),
+      parseFileTarget("file://localhost/srv/gl/..;", true),
+      parseFileTarget("file://localhost/srv/gl/..?", true),
+      parseFileTarget("file://localhost/srv/gl/...", true),
+      parseFileTarget("file://localhost/srv/gl/%2e.", true),
+      parseFileTarget("file://localhost/srv/gl/..:10.", true),
       parseFileTarget("file://workbox.local/srv/gl/foo%00bar"),
       parseFileTarget("file://workbox.local/srv/gl/foo%0abar"),
       parseFileTarget("file://workbox.local/srv/gl/a%2fb"),
@@ -6030,6 +6037,7 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
   assert.deepEqual(parsed.encodedColon, {path: "/srv/report:42", line: null, col: null, uri: "file://devbox/srv/report%3A42"});
   assert.deepEqual(parsed.encodedParen, {path: "/srv/report)", line: null, col: null, uri: "file://devbox/srv/report)"});
   assert.deepEqual(parsed.proseDot, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.proseLineDot, {path: "/srv/gl/foo.py", line: 42, col: 5, uri: "file://workbox.local/srv/gl/foo.py"});
   assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
   assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local./srv/gl/README.md"});
   assert.equal(parsed.rejected.every(v => v === null), true, "all malformed/unsafe file URIs rejected");
@@ -6042,6 +6050,7 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
     `\x1b]8;;file://other.example/srv/gl/config.json\x07foreign\x1b]8;;\x07`,
     `\x1b]8;;file://workbox.local/srv/gl/%2e%2e/etc/passwd\x07badlink\x1b]8;;\x07`,
     `\x1b]8;;file:////server/share/secret.txt\x07unclink\x1b]8;;\x07`,
+    `file://localhost/srv/gl/..`,
   ].join("\r\n") + "\r\n";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, seq]);
   await page.waitForTimeout(100);
@@ -6078,17 +6087,20 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
   await page.keyboard.up("Meta");
   opened = (await posts(page, "openFile")).pop();
   assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://other.example/srv/gl/config.json", line: undefined, col: undefined});
-  // Row 5 & Row 6: unsafe OSC 8 file URIs must NOT register as links
+  // Row 5, Row 6, Row 7: unsafe OSC 8 and plain-text traversal file URIs must NOT register as links
   const openCountBefore = (await posts(page, "openFile")).length;
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 5.5); await page.waitForTimeout(80);
   assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 6.5); await page.waitForTimeout(80);
   assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("secret.txt")), true, "UNC OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 7.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("/srv/gl/..")), true, "plain-text terminal .. ignored");
   await page.keyboard.down("Meta");
   await page.mouse.click(r.x + 2 * cw, r.y + ch * 5.5);
   await page.mouse.click(r.x + 2 * cw, r.y + ch * 6.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 7.5);
   await page.keyboard.up("Meta");
-  assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 links never emit openFile");
+  assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 and plain-text traversal links never emit openFile");
 }, "?editor=Zed");
 
 test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {
