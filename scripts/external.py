@@ -47,10 +47,28 @@ _TMUX_SNAP: dict = {"at": 0.0, "sock": None, "roots": None}
 _SCOPE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("external_snap_scope", default=None)
 
 
+def replay_ps_error(exc: Exception) -> Exception:
+    """Return a fresh copy of a cached process-lookup exception so concurrent callers never share one traceback."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return subprocess.TimeoutExpired(exc.cmd, exc.timeout)
+    if isinstance(exc, subprocess.CalledProcessError):
+        return subprocess.CalledProcessError(exc.returncode, exc.cmd)
+    if isinstance(exc, subprocess.SubprocessError):
+        return subprocess.SubprocessError(str(exc))
+    if isinstance(exc, OSError):
+        return OSError(exc.errno, exc.strerror) if exc.errno is not None else OSError(str(exc))
+    if isinstance(exc, ValueError):
+        return ValueError(str(exc))
+    return OSError(str(exc))
+
+
 @contextlib.contextmanager
 def snapshot_scope():
     """Share one fresh ps + tmux snapshot across concurrent calls (e.g. tree_info's ports() + outside_agent())."""
-    box: dict = {"ps_lock": threading.Lock(), "ps": None, "tmux_lock": threading.Lock(), "tmux": None}
+    if (existing := _SCOPE.get()) is not None:
+        yield existing
+        return
+    box: dict = {"ps_lock": threading.Lock(), "ps": None, "ps_err": None, "tmux_lock": threading.Lock(), "tmux": None}
     tok = _SCOPE.set(box)
     try:
         yield box
@@ -488,8 +506,14 @@ def ps_snapshot(fresh=False):
     mac = platform.system() == "Darwin"
     if (scope := _SCOPE.get()) is not None:
         with scope["ps_lock"]:
+            if scope.get("ps_err") is not None:
+                raise replay_ps_error(scope["ps_err"])
             if scope["ps"] is None:
-                scope["ps"] = _read_ps_snapshot(mac)
+                try:
+                    scope["ps"] = _read_ps_snapshot(mac)
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    scope["ps_err"] = exc
+                    raise
             return scope["ps"]
     use_cache = not fresh and TTL > 0
     with _PS_LOCK:
