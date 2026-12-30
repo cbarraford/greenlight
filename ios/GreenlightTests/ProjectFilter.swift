@@ -575,6 +575,122 @@ import Testing
         #expect(reloaded.availableProjects == ["acme/docs", "Commerce"])
         #expect(reloaded.filteredAsked.map(\.q.id) == ["q1", "q2"])
     }
+
+    @Test @MainActor func unchangedQuestionsPollPreservesEnrichedBoardGroups() async throws {
+        final class Mode: @unchecked Sendable { var poll = 0; var renamed = false }
+        let mode = Mode()
+        let srv = try LocalHTTP(loft: { _ in
+            .json(200, #"""
+            {"goals":[{"id":"g1","title":"Checkout","project":"acme/shop","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":10,"asks":[]}],
+             "shipped":[],"decided":[],"confidence":"auto",
+             "projects":[
+               {"id":"p1","name":"Commerce","repos":["shop-local","acme/shop"]},
+               {"id":"pchecked","name":"CheckedIn","repos":["acme/extra"]}
+             ]}
+            """#)
+        }) { req in
+            if req.path == "/v1/questions" {
+                mode.poll += 1
+                if !mode.renamed && mode.poll >= 2 {
+                    return LocalHTTP.Resp(status: 304, headers: [("ETag", "\"v1\"")], body: Data())
+                }
+                let name = mode.renamed ? "Storefront" : "Commerce"
+                let tag = mode.renamed ? "\"v2\"" : "\"v1\""
+                return .json(200, #"""
+                {"questions":[{"id":"q1","seen":"s1","question":"Shop?","asked":10,"options":[],"project":"acme/shop"}],
+                 "projects":[{"id":"p1","name":"\#(name)","repos":["shop-local"]}]}
+                """#, headers: [("ETag", tag)])
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "box", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let store = makeStore([h], known: known)
+        await store.refresh()
+        #expect(store.availableProjects == ["CheckedIn", "Commerce"])
+
+        // Subsequent 304 poll on /v1/questions must not drop snapshot-enriched forge alias or CheckedIn.
+        await store.refreshQuestions()
+        #expect(store.availableProjects == ["CheckedIn", "Commerce"])
+        store.toggleProject("Commerce")
+        #expect(store.filteredAsked.map(\.q.id) == ["q1"])
+
+        // When /v1/questions actually changes (rename p1 -> Storefront), the new name applies while preserving board-enriched acme/shop.
+        mode.renamed = true
+        await store.refreshQuestions()
+        #expect(store.availableProjects == ["Storefront"])
+        store.clearProjectFilter()
+        store.toggleProject("Storefront")
+        #expect(store.filteredAsked.map(\.q.id) == ["q1"])
+    }
+
+    @Test @MainActor func explicitEmptyProjectsDoesNotInheritOfflineHostMappings() async throws {
+        let hOff = Host(url: URL(string: "http://127.0.0.1:9")!, name: "offline-mac", token: "t", device: "d1")
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/questions" {
+                return .json(200, #"{"questions":[{"id":"q-live","seen":"s1","question":"Shop?","asked":10,"options":[],"project":"acme/shop"}],"projects":[]}"#)
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let hLive = Host(url: srv.url, name: "live-box", token: "t", device: "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        known.keep([ProjectGroup(id: "p1", name: "Commerce", repos: ["shop"])], "qprojects", hOff)
+        known.keep(try questions(["acme/other"]), "questions", hOff)
+
+        let store = makeStore([hOff, hLive], known: known)
+        await store.refreshQuestions()
+        #expect(store.availableProjects.contains("acme/shop"), "live host with projects: [] keeps its repo unassigned")
+        store.toggleProject("Commerce")
+        #expect(store.filteredAsked.isEmpty, "offline host's Commerce mapping must not claim live host's acme/shop")
+    }
+
+    @Test @MainActor func multiHostProvenanceAppliesToGoalsShippedDecidedAndRunwayMerged() throws {
+        let hA = host("box-a", "da"), hB = host("box-b", "db")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        known.keep(try decode(LoftPage.self, #"""
+        {"goals":[{"id":"g-a","title":"A goal","project":"acme/shop","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":10,"asks":[]}],
+         "shipped":[{"id":"s-a","title":"A ship","project":"acme/shop","at":10}],
+         "decided":[{"what":"A dec","why":"w","goal":"g-a","workspace":"w1","project":"acme/shop","at":10}],
+         "confidence":"auto","projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}
+        """#), "loft", hA)
+        known.keep(try decode(LoftPage.self, #"""
+        {"goals":[{"id":"g-b","title":"B goal","project":"acme/shop","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":20,"asks":[]}],
+         "shipped":[{"id":"s-b","title":"B ship","project":"acme/shop","at":20}],
+         "decided":[{"what":"B dec","why":"w","goal":"g-b","workspace":"w2","project":"acme/shop","at":20}],
+         "confidence":"auto","projects":[{"id":"p2","name":"Retail","repos":["shop"]}]}
+        """#), "loft", hB)
+        known.keep(try decode(RunwayPage.self, #"""
+        {"stages":["Build"],"tracks":[],"merged":[{"id":"m-a","project":"acme/shop","pr":1,"ref":"#1","title":"A merge","at":10,"checked":1,"part":0,"of":1,"summary":"ok"}],
+         "projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}
+        """#), "runway", hA)
+        known.keep(try decode(RunwayPage.self, #"""
+        {"stages":["Build"],"tracks":[],"merged":[{"id":"m-b","project":"acme/shop","pr":2,"ref":"#2","title":"B merge","at":20,"checked":1,"part":0,"of":1,"summary":"ok"}],
+         "projects":[{"id":"p2","name":"Retail","repos":["shop"]}]}
+        """#), "runway", hB)
+
+        let store = makeStore([hA, hB], known: known)
+        #expect(store.availableProjects == ["Commerce", "Retail"])
+        #expect(store.projectNote(for: "Retail").text == "1 goal")
+
+        store.toggleProject("Retail")
+        #expect(store.filteredGoals.map(\.id) == ["g-b"])
+        #expect(store.filteredShipped.map(\.id) == ["s-b"])
+        #expect(store.filteredDecided.map(\.what.what) == ["B dec"])
+        #expect(store.filteredRunwayMerged.map(\.id) == ["m-b"])
+
+        let resolver = store.makeProjectResolver()
+        let hosts = store.runwayMergedHosts
+        let mergedB = try #require(store.runwayMerged.first { $0.id == "m-b" })
+        #expect(Runway.matchesMerged(mergedB, query: "retail", projects: resolver.searchTerms(for: [mergedB.project], onAny: hosts[mergedB.id] ?? [])))
+    }
 }
 
 private struct StubHostVault: HostVault {

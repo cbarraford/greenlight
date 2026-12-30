@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -234,3 +235,35 @@ def test_main_cli_in_process_branches(home, capsys):
     assert projects.main(["--help"]) == 0
     assert projects.main(["bogus"]) == 2
     assert projects.main(["set", "{bad"]) == 2
+
+    # Invalid UTF-8 bytes in projects.json must not crash load()
+    projects.projects_file().write_bytes(b"\xff\xfe\x00\x80")
+    assert projects.load() == []
+
+    # Unreadable existing projects.json (PermissionError) must abort save() instead of bypassing stale-write protection
+    projects.save([{"id": "p1", "name": "Keep", "repos": ["shop"], "dirs": []}], at=500.0, now=600.0)
+    orig_read = projects.Path.read_text
+
+    def _deny(self: Path, *args: object, **kwargs: object) -> str:
+        if self == projects.projects_file():
+            raise PermissionError("denied")
+        return orig_read(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with mock.patch.object(projects.Path, "read_text", _deny):
+        try:
+            projects.save([{"id": "p1", "name": "Stale", "repos": ["shop"], "dirs": []}], at=100.0, now=600.0)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("expected PermissionError to abort save()")
+    assert projects.load()[0]["name"] == "Keep"
+
+    # Grapheme-aware phone_groups preserves multi-codepoint emoji names (and flags/keycaps) intact
+    family20 = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466" * 20
+    flags41 = "\U0001f1fa\U0001f1f8" * 41
+    projects.save([
+        {"id": "p1", "name": family20, "repos": ["shop"], "dirs": []},
+        {"id": "p2", "name": flags41, "repos": ["docs"], "dirs": []},
+    ], at=700.0, now=800.0)
+    groups = projects.phone_groups()
+    assert [g["name"] for g in groups] == [family20, flags41]

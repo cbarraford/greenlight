@@ -51,18 +51,66 @@ def _grapheme_len(s: str) -> int:
     """Approximate extended grapheme cluster count (matching Swift String.count for emoji/combining marks)."""
     count = 0
     after_zwj = False
+    in_ri = False
     for ch in s:
         if ch == "\u200d":
             after_zwj = True
+            in_ri = False
             continue
         code = ord(ch)
-        if unicodedata.category(ch) in ("Mn", "Mc") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
+        if unicodedata.category(ch) in ("Mn", "Mc", "Me") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
             continue
         if after_zwj:
             after_zwj = False
+            in_ri = False
             continue
+        if 0x1F1E6 <= code <= 0x1F1FF:
+            if in_ri:
+                in_ri = False
+                continue
+            in_ri = True
+            count += 1
+            continue
+        in_ri = False
         count += 1
     return count
+
+
+def _truncate_graphemes(s: str, limit: int = MAX_NAME) -> str:
+    """Truncate `s` to at most `limit` grapheme clusters (and MAX_NAME_CODEPOINTS) without splitting clusters."""
+    if len(s) <= limit:
+        return s
+    out: list[str] = []
+    count = 0
+    after_zwj = False
+    in_ri = False
+    for ch in s:
+        if len(out) >= MAX_NAME_CODEPOINTS:
+            break
+        if ch == "\u200d":
+            after_zwj = True
+            in_ri = False
+            out.append(ch)
+            continue
+        code = ord(ch)
+        if unicodedata.category(ch) in ("Mn", "Mc", "Me") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
+            out.append(ch)
+            continue
+        if after_zwj:
+            after_zwj = False
+            in_ri = False
+            out.append(ch)
+            continue
+        if 0x1F1E6 <= code <= 0x1F1FF and in_ri:
+            in_ri = False
+            out.append(ch)
+            continue
+        if count >= limit:
+            break
+        in_ri = 0x1F1E6 <= code <= 0x1F1FF
+        count += 1
+        out.append(ch)
+    return "".join(out)
 
 
 def _clean_entry(raw: Any) -> dict[str, Any]:
@@ -173,21 +221,28 @@ def load() -> list[dict[str, Any]]:
             if _CACHE[0] is not None and _CACHE[0][0] == str(f):
                 return _copy_projects(_CACHE[1])
         return []
-    try:
-        parsed = _parse_lenient(json.loads(text))
-    except (ValueError, RecursionError):
+    except UnicodeDecodeError:
         parsed = []
+    else:
+        try:
+            parsed = _parse_lenient(json.loads(text))
+        except (ValueError, RecursionError):
+            parsed = []
     with _CACHE_LOCK:
         _CACHE = (key, parsed)
     return _copy_projects(parsed)
 
 
 def _read_existing_locked(f: Path) -> tuple[float, list[dict[str, Any]]]:
-    if not f.is_file():
+    try:
+        text = f.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return 0.0, []
+    except UnicodeDecodeError:
         return 0.0, []
     try:
-        raw = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = json.loads(text)
+    except (ValueError, RecursionError):
         return 0.0, []
     ts, _ = _unwrap_doc(raw)
     return ts, _parse_lenient(raw)
@@ -268,7 +323,7 @@ def _main_trees(snap: dict[str, Any]) -> list[dict[str, Any]]:
 def _seed_groups(saved: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: list[dict[str, Any]] = []
     for p in saved:
-        name = str(p.get("name") or "").strip()[:MAX_NAME] or "Project"
+        name = _truncate_graphemes(str(p.get("name") or "").strip()) or "Project"
         repos = [r.strip() for r in (p.get("repos") or []) if isinstance(r, str) and r.strip()]
         dirs = [_norm_dir(d) for d in (p.get("dirs") or []) if isinstance(d, str) and d.strip()]
         groups.append({"id": str(p["id"]), "name": name, "repos": list(dict.fromkeys(repos)), "dirs": dirs})

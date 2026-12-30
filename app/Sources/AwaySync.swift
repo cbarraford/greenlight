@@ -103,9 +103,12 @@ extension Core {
         guard force || (!unittest && !uitest) else { return }
         let url = file ?? support.appendingPathComponent("projects.json")
         let readAndSend = { [weak self] in
-            guard FileManager.default.fileExists(atPath: url.path), let data = try? Data(contentsOf: url) else { return }
-            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
-            let at = mtime ?? Date().timeIntervalSince1970
+            guard let fh = try? FileHandle(forReadingFrom: url) else { return }
+            defer { try? fh.close() }
+            var st = stat()
+            guard fstat(fh.fileDescriptor, &st) == 0, let data = try? fh.readToEnd() else { return }
+            let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            let at = mtime > 0 ? mtime : Date().timeIntervalSince1970
             let dispatch: () -> Void = { self?.sendProjects(data, at: at, to: h) }
             if Thread.isMainThread { dispatch() } else { DispatchQueue.main.async(execute: dispatch) }
         }
@@ -121,6 +124,7 @@ extension Core {
         guard let body = String(data: data, encoding: .utf8) else { return }
         let key = hostNorm(h)
         if projectsSync.inFlight.contains(key) {
+            if let cur = projectsSync.pending[key], at < cur.at { return }
             projectsSync.pending[key] = (data, at, h)
             return
         }
@@ -128,7 +132,7 @@ extension Core {
         let stamp = String(format: "%.3f", at)
         _ = executor.run("\(pyCmd(on: h))/projects.py set --at \(stamp)", on: h, stdin: body) { [weak self] r in
             guard let self else { return }
-            if !r.succeeded && r.exitCode != 127 {
+            if !r.succeeded && r.exitCode != 127 && !r.stderrTail.contains("No such file") {
                 Diag.event("action", ["cmd": "projects_sync_err"])
             }
             self.projectsSync.inFlight.remove(key)

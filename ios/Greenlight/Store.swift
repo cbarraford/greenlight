@@ -22,6 +22,7 @@ struct Draft {
         let host: Host
         var questions: [Question] = []
         var questionProjects: [ProjectGroup]?
+        var questionProjectsUpdated: Date?
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
@@ -39,21 +40,40 @@ struct Draft {
         /// When all that Runway shows of it (including goals that inform its heading) was last known to be right.
         var runwaySince: Date? { [updated, runwayPage.updated, loftPage.updated].compactMap(\.self).min() }
 
-        /// Desktop Project groups this host most recently reported, comparing timestamps across board pages and `/v1/questions`
-        /// (preferring snapshot-enriched board pages on ties, ignoring failed pages when a fresher non-failed source exists).
-        var projectGroups: [ProjectGroup] {
-            var live: [(Date, Bool, [ProjectGroup])] = []
-            if !loftPage.failed, let p = loftPage.page?.projects { live.append((loftPage.updated ?? .distantPast, true, p)) }
-            if !runwayPage.failed, let p = runwayPage.page?.projects { live.append((runwayPage.updated ?? .distantPast, true, p)) }
-            if !boardPage.failed, let p = boardPage.page?.projects { live.append((boardPage.updated ?? .distantPast, true, p)) }
-            if let qp = questionProjects { live.append((updated ?? .distantPast, false, qp)) }
-            if let best = live.max(by: { a, b in a.0 != b.0 ? a.0 < b.0 : (!a.1 && b.1) }) { return best.2 }
+        var hasFreshBoardProjects: Bool {
+            (!loftPage.failed && loftPage.fresh && loftPage.page?.projects != nil)
+                || (!runwayPage.failed && runwayPage.fresh && runwayPage.page?.projects != nil)
+                || (!boardPage.failed && boardPage.fresh && boardPage.page?.projects != nil)
+        }
+
+        /// Desktop Project groups this host most recently reported, or `nil` for a legacy host that never sends `projects`.
+        /// Snapshot-enriched board pages win over unchanged `/v1/questions` polls so dir-derived/checked-in/forge aliases never flap;
+        /// when `/v1/questions` changes more recently (rename/delete), its groups take effect immediately while retaining matching board repos.
+        var projectGroups: [ProjectGroup]? {
+            var liveBoards: [(Date, [ProjectGroup])] = []
+            if !loftPage.failed, let p = loftPage.page?.projects { liveBoards.append((loftPage.updated ?? .distantPast, p)) }
+            if !runwayPage.failed, let p = runwayPage.page?.projects { liveBoards.append((runwayPage.updated ?? .distantPast, p)) }
+            if !boardPage.failed, let p = boardPage.page?.projects { liveBoards.append((boardPage.updated ?? .distantPast, p)) }
+            let bestBoard = liveBoards.max(by: { $0.0 < $1.0 })
+            if let qp = questionProjects {
+                guard let board = bestBoard else { return qp }
+                let qpAt = questionProjectsUpdated ?? .distantPast
+                if qpAt <= board.0 { return board.1 }
+                return qp.map { g in
+                    guard let match = board.1.first(where: { $0.id == g.id || $0.name.lowercased() == g.name.lowercased() }) else { return g }
+                    var seen = Set(g.repos.map { $0.lowercased() })
+                    var repos = g.repos
+                    for r in match.repos where seen.insert(r.lowercased()).inserted { repos.append(r) }
+                    return ProjectGroup(id: g.id, name: g.name, repos: repos)
+                }
+            }
+            if let board = bestBoard { return board.1 }
             let stale: [(Date, [ProjectGroup])] = [
                 loftPage.page?.projects.map { (loftPage.updated ?? .distantPast, $0) },
                 runwayPage.page?.projects.map { (runwayPage.updated ?? .distantPast, $0) },
                 boardPage.page?.projects.map { (boardPage.updated ?? .distantPast, $0) },
             ].compactMap(\.self)
-            return stale.max(by: { $0.0 < $1.0 })?.1 ?? []
+            return stale.max(by: { $0.0 < $1.0 })?.1
         }
 
         /// As this phone last knew it.
@@ -61,7 +81,7 @@ struct Draft {
             self.host = host
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
-            if let was = known.last([ProjectGroup].self, "qprojects", host) { questionProjects = was.page }
+            if let was = known.last([ProjectGroup].self, "qprojects", host) { (questionProjects, questionProjectsUpdated) = (was.page, was.at) }
             if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(RunwayPage.self, "runway", host) { runwayPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, updated: was.at) }
@@ -273,8 +293,11 @@ struct Draft {
         func resolve(_ raw: String?, on host: URL? = nil) -> String? {
             guard let s = Store.cleanProject(raw) else { return nil }
             let low = s.lowercased()
-            if let host, let hit = byHost[host]?.lookup(low) {
-                return merged.groupName[hit.lowercased()] ?? hit
+            if let host, let hostTable = byHost[host] {
+                if let hit = hostTable.lookup(low) {
+                    return merged.groupName[hit.lowercased()] ?? hit
+                }
+                return s
             }
             return merged.lookup(low) ?? s
         }
@@ -289,6 +312,20 @@ struct Draft {
             }
             return out
         }
+
+        func searchTerms(for rawProjects: [String?], onAny hosts: [URL]) -> [String] {
+            guard !hosts.isEmpty else { return searchTerms(for: rawProjects) }
+            var seen = Set<String>()
+            var out: [String] = []
+            for raw in rawProjects {
+                guard let clean = Store.cleanProject(raw) else { continue }
+                if seen.insert(clean.lowercased()).inserted { out.append(clean) }
+                for h in hosts {
+                    if let resolved = resolve(clean, on: h), seen.insert(resolved.lowercased()).inserted { out.append(resolved) }
+                }
+            }
+            return out
+        }
     }
 
     /// Hosts ordered with reachable/online hosts before offline caches so stale offline mappings never override live ones.
@@ -296,35 +333,44 @@ struct Draft {
         hosts.filter { $0.trouble == nil } + hosts.filter { $0.trouble != nil }
     }
 
-    /// Desktop Project groups merged across all paired hosts by case-insensitive display name (online hosts first).
-    var projectGroups: [ProjectGroup] {
+    private static func cleanedGroups(_ raw: [ProjectGroup]) -> [ProjectGroup] {
+        raw.compactMap { g -> ProjectGroup? in
+            guard let name = cleanProject(g.name) else { return nil }
+            return ProjectGroup(id: g.id, name: name, repos: g.repos.compactMap(cleanProject))
+        }
+    }
+
+    private static func mergeGroups(_ lists: [[ProjectGroup]]) -> [ProjectGroup] {
         var out: [ProjectGroup] = []
         var indexByName: [String: Int] = [:]
-        for h in hostsByFreshness {
-            for g in h.projectGroups {
-                guard let name = Self.cleanProject(g.name) else { continue }
-                let repos = g.repos.compactMap(Self.cleanProject)
-                let key = name.lowercased()
+        for groups in lists {
+            for g in groups {
+                let key = g.name.lowercased()
                 if let idx = indexByName[key] {
                     var seen = Set(out[idx].repos.map { $0.lowercased() })
                     var merged = out[idx].repos
-                    for r in repos where seen.insert(r.lowercased()).inserted { merged.append(r) }
+                    for r in g.repos where seen.insert(r.lowercased()).inserted { merged.append(r) }
                     out[idx] = ProjectGroup(id: out[idx].id, name: out[idx].name, repos: merged)
                 } else {
                     indexByName[key] = out.count
-                    out.append(ProjectGroup(id: g.id, name: name, repos: repos))
+                    out.append(g)
                 }
             }
         }
         return out
     }
 
+    /// Desktop Project groups merged across all paired hosts by case-insensitive display name (online hosts first).
+    var projectGroups: [ProjectGroup] {
+        Self.mergeGroups(hostsByFreshness.compactMap { $0.projectGroups.map(Self.cleanedGroups) })
+    }
+
     func makeProjectResolver() -> ProjectResolver {
-        let hostGroups = hosts.map { ($0.id, $0.projectGroups.compactMap { g -> ProjectGroup? in
-            guard let name = Self.cleanProject(g.name) else { return nil }
-            return ProjectGroup(id: g.id, name: name, repos: g.repos.compactMap(Self.cleanProject))
-        }) }
-        return ProjectResolver(mergedGroups: projectGroups, hostGroups: hostGroups)
+        let perHost: [(URL, [ProjectGroup])] = hostsByFreshness.compactMap { h in
+            guard let groups = h.projectGroups else { return nil }
+            return (h.id, Self.cleanedGroups(groups))
+        }
+        return ProjectResolver(mergedGroups: Self.mergeGroups(perHost.map(\.1)), hostGroups: perHost)
     }
 
     /// Distinct search terms covering both raw repo names and their resolved desktop Project names.
@@ -336,7 +382,7 @@ struct Draft {
     private func projects(of h: HostState, resolver: ProjectResolver) -> Set<String> {
         var found: Set<String> = []
         func add(_ raw: String?) { if let name = resolver.resolve(raw, on: h.id) { found.insert(name) } }
-        for g in h.projectGroups { if let name = resolver.canonicalGroupName(g.name) { found.insert(name) } }
+        for g in h.projectGroups ?? [] { if let name = resolver.canonicalGroupName(g.name) { found.insert(name) } }
         for q in h.questions { for p in q.allProjects { add(p) } }
         for g in h.loft?.goals ?? [] { for p in g.allProjects { add(p) } }
         for s in h.loft?.shipped ?? [] { add(s.project) }
@@ -419,11 +465,13 @@ struct Draft {
         let resolver = makeProjectResolver(), key = project.lowercased()
         return asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver) } }
     }
-    func projectNote(for project: String) -> (text: String, urgent: Bool) {
-        let resolver = makeProjectResolver(), key = project.lowercased()
+    func projectNote(for project: String, resolver precomputed: ProjectResolver? = nil) -> (text: String, urgent: Bool) {
+        let resolver = precomputed ?? makeProjectResolver(), key = project.lowercased()
         let q = asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver) } }
         if q > 0 { return (q == 1 ? "1 answer needed" : "\(q) answers needed", true) }
-        let g = goals.count { $0.allProjects.contains { belongs($0, to: key, resolver: resolver) } }
+        let g = goalsWithCopies.count { entry in
+            entry.copies.contains { c in c.goal.allProjects.contains { belongs($0, on: c.host.id, to: key, resolver: resolver) } }
+        }
         if g > 0 { return (g == 1 ? "1 goal" : "\(g) goals", false) }
         let w = spots.count { belongs($0.space.project, on: $0.host.id, to: key, resolver: resolver) }
         if w > 0 { return (w == 1 ? "1 workspace" : "\(w) workspaces", false) }
@@ -432,17 +480,26 @@ struct Draft {
     var filteredGoals: [Goal] {
         guard isProjectFiltered else { return goals }
         let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return goals.filter { matchesRawList($0.allProjects, resolver: resolver, keys: keys) }
+        return goalsWithCopies.compactMap { entry in
+            if entry.goal.allProjects.isEmpty { return entry.goal }
+            let hit = entry.copies.contains { c in
+                c.goal.allProjects.contains { matchesRaw($0, on: c.host.id, resolver: resolver, keys: keys) }
+            }
+            return hit ? entry.goal : nil
+        }
     }
     var filteredShipped: [LoftPage.Shipped] {
         guard isProjectFiltered else { return shipped }
         let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return shipped.filter { matchesRaw($0.project, resolver: resolver, keys: keys) }
+        return shippedWithHosts.compactMap { entry in
+            guard Self.cleanProject(entry.item.project) != nil else { return entry.item }
+            return entry.hosts.contains { matchesRaw(entry.item.project, on: $0, resolver: resolver, keys: keys) } ? entry.item : nil
+        }
     }
     var filteredDecided: [Decided] {
         guard isProjectFiltered else { return decided }
         let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return decided.filter { matchesRaw($0.what.project, resolver: resolver, keys: keys) }
+        return decided.filter { matchesRaw($0.what.project, on: $0.host, resolver: resolver, keys: keys) }
     }
     var filteredRunwayTracks: [RunwayItem] {
         guard isProjectFiltered else { return runwayTracks }
@@ -452,7 +509,14 @@ struct Draft {
     var filteredRunwayMerged: [RunwayPage.Merged] {
         guard isProjectFiltered else { return runwayMerged }
         let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return runwayMerged.filter { matchesRaw($0.project, resolver: resolver, keys: keys) }
+        return runwayMergedWithHosts.compactMap { entry in
+            guard Self.cleanProject(entry.item.project) != nil else { return entry.item }
+            return entry.hosts.contains { matchesRaw(entry.item.project, on: $0, resolver: resolver, keys: keys) } ? entry.item : nil
+        }
+    }
+    /// Host URLs that reported each merged Runway item, so search resolves project names with host provenance.
+    var runwayMergedHosts: [String: [URL]] {
+        Dictionary(uniqueKeysWithValues: runwayMergedWithHosts.map { ($0.item.id, $0.hosts) })
     }
     var filteredSpots: [Spot] {
         guard isProjectFiltered else { return spots }
@@ -518,9 +582,12 @@ struct Draft {
         return g
     }
 
-    var goals: [Goal] {
-        joined.compactMap { Self.goal($0.copies.map(\.goal)) }.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    private var goalsWithCopies: [(goal: Goal, copies: [(host: Host, goal: Goal)])] {
+        joined.compactMap { j in Self.goal(j.copies.map(\.goal)).map { ($0, j.copies) } }
+            .sorted { ($0.goal.kind.rank, -$0.goal.moved, $0.goal.id) < ($1.goal.kind.rank, -$1.goal.moved, $1.goal.id) }
     }
+
+    var goals: [Goal] { goalsWithCopies.map(\.goal) }
 
     private func copies(_ goal: String) -> [(host: Host, goal: Goal)] { joined.first { $0.copies.contains { $0.goal.id == goal } }?.copies ?? [] }
 
@@ -552,23 +619,27 @@ struct Draft {
         return Place(host: c.host.id, id: id)
     }
 
-    var shipped: [LoftPage.Shipped] {
-        var byID: [String: LoftPage.Shipped] = [:]
+    private var shippedWithHosts: [(item: LoftPage.Shipped, hosts: [URL])] {
+        var byID: [String: (item: LoftPage.Shipped, hosts: [URL])] = [:]
         for h in hosts {
             for s in h.loft?.shipped ?? [] {
                 if let prev = byID[s.id] {
-                    let newer = s.at >= prev.at ? s : prev
-                    let older = s.at >= prev.at ? prev : s
+                    let newer = s.at >= prev.item.at ? s : prev.item
+                    let older = s.at >= prev.item.at ? prev.item : s
                     var merged = newer
                     if Self.cleanProject(merged.project) == nil { merged.project = Self.cleanProject(older.project) }
-                    byID[s.id] = merged
+                    var hostList = prev.hosts
+                    if !hostList.contains(h.id) { hostList.append(h.id) }
+                    byID[s.id] = (merged, hostList)
                 } else {
-                    byID[s.id] = s
+                    byID[s.id] = (s, [h.id])
                 }
             }
         }
-        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
+        return byID.values.sorted { ($0.item.at, $1.item.id) > ($1.item.at, $0.item.id) }
     }
+
+    var shipped: [LoftPage.Shipped] { shippedWithHosts.map(\.item) }
 
     /// What Chief decided, and the host it did that on.
     struct Decided: Identifiable, Hashable {
@@ -652,27 +723,31 @@ struct Draft {
         }
     }
 
-    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
-    var runwayMerged: [RunwayPage.Merged] {
+    private var runwayMergedWithHosts: [(item: RunwayPage.Merged, hosts: [URL])] {
         func proofRank(_ m: RunwayPage.Merged) -> (Int, Int, Int) { (m.checked, m.part, m.proof?.count ?? 0) }
-        var byID: [String: RunwayPage.Merged] = [:]
+        var byID: [String: (item: RunwayPage.Merged, hosts: [URL])] = [:]
         for h in hosts {
             for m in h.runway?.merged ?? [] {
-                guard let prev = byID[m.id] else { byID[m.id] = m; continue }
-                let newer = m.at >= prev.at ? m : prev
-                let older = m.at >= prev.at ? prev : m
+                guard let prev = byID[m.id] else { byID[m.id] = (m, [h.id]); continue }
+                let newer = m.at >= prev.item.at ? m : prev.item
+                let older = m.at >= prev.item.at ? prev.item : m
                 let bestProof = proofRank(newer) >= proofRank(older) ? newer : older
-                byID[m.id] = RunwayPage.Merged(
+                var hostList = prev.hosts
+                if !hostList.contains(h.id) { hostList.append(h.id) }
+                byID[m.id] = (RunwayPage.Merged(
                     id: newer.id, pr: newer.pr ?? older.pr, ref: newer.ref.isEmpty ? older.ref : newer.ref,
-                    title: newer.title, at: max(m.at, prev.at),
+                    title: newer.title, at: max(m.at, prev.item.at),
                     checked: bestProof.checked, part: bestProof.part, of: bestProof.of,
                     summary: bestProof.summary, proof: bestProof.proof,
                     project: Self.cleanProject(newer.project) ?? Self.cleanProject(older.project)
-                )
+                ), hostList)
             }
         }
-        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
+        return byID.values.sorted { ($0.item.at, $1.item.id) > ($1.item.at, $0.item.id) }
     }
+
+    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
+    var runwayMerged: [RunwayPage.Merged] { runwayMergedWithHosts.map(\.item) }
 
     // ---- the Center, across hosts
 
@@ -883,7 +958,13 @@ struct Draft {
         case .success(let new):
             if let new {
                 hosts[i].questions = new.questions
-                if let gp = new.projects { hosts[i].questionProjects = gp }
+                let hadPrev = hosts[i].questionProjects != nil
+                if let gp = new.projects, hosts[i].questionProjects != gp {
+                    hosts[i].questionProjects = gp
+                    if hadPrev || !hosts[i].hasFreshBoardProjects {
+                        hosts[i].questionProjectsUpdated = .now
+                    }
+                }
                 hosts[i].etag = new.etag
             }
             known.keep(new?.questions, "questions", was.host)

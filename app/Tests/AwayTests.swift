@@ -97,15 +97,31 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         projCore.sendProjects(p1, at: 100.0, to: "devbox")
         projCore.sendProjects(p2, at: 101.0, to: "devbox")  // coalesced while p1 is in flight
         projCore.sendProjects(p3, at: 102.0, to: "devbox")  // replaces p2
+        projCore.sendProjects(p2, at: 101.5, to: "devbox")  // older delayed reconnect must not overwrite newer pending p3
         let coalescedWhileInFlight = projExec.calls.count == 1
         projExec.finishNext()
         projExec.finishNext()
-        check("projects sharing: sendProjects serializes per host, coalesces intermediate edits, and passes --at",
+        check("projects sharing: sendProjects serializes per host, coalesces intermediate edits, keeps newest pending --at",
               coalescedWhileInFlight && projExec.calls.count == 2
               && projExec.calls[0].remote.contains("/projects.py set --at 100.000")
               && projExec.calls[0].stdin == String(decoding: p1, as: UTF8.self)
               && projExec.calls[1].remote.contains("/projects.py set --at 102.000")
               && projExec.calls[1].stdin == String(decoding: p3, as: UTF8.self))
+
+        // shareProjects debounces rapid edits, cancels earlier timers, and bumps --at monotonically
+        let debMock = MockExecutor { _, _, _ in RPCResult(stdout: "[]", exitCode: 0) }
+        let debCore = Core(session: -9054, executor: debMock)
+        debCore.shareProjects(p1, debounce: 0.04, now: 600.0, force: true)
+        debCore.shareProjects(p3, debounce: 0.04, now: 600.0, force: true)
+        let beforeFire = debMock.calls.isEmpty
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        check("projects sharing: shareProjects debounces rapid edits and bumps --at monotonically",
+              beforeFire && !debMock.calls.isEmpty
+              && debMock.calls.allSatisfy {
+                  $0.remote.contains("/projects.py set --at 600.001") && $0.stdin == String(decoding: p3, as: UTF8.self)
+              })
+        try? FileManager.default.removeItem(at: debCore.transcriptFile)
+        try? FileManager.default.removeItem(at: debCore.questionsURL)
 
         // shareProjects routes to awayHosts with monotonic --at; syncProjects reads projects.json + mtime
         let syncMock = MockExecutor { _, _, _ in RPCResult(stdout: "[]", exitCode: 0) }

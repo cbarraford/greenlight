@@ -69,9 +69,10 @@ struct Runway: View {
         let allGoals = store.filteredGoals
         let since = lookedSince > 0 ? lookedSince : now.timeIntervalSince1970 - 86400
         let resolver = searching ? store.makeProjectResolver() : nil
+        let mergedHosts = searching ? store.runwayMergedHosts : [:]
         let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery, projects: resolver?.searchTerms(for: $0.q.allProjects, on: $0.host.id) ?? []) } : allAsked
         let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery, projects: resolver?.searchTerms(for: [$0.track.project], on: $0.host.id) ?? []) } : allTracks
-        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery, projects: resolver?.searchTerms(for: [$0.project]) ?? []) } : allMerged
+        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery, projects: resolver?.searchTerms(for: [$0.project], onAny: mergedHosts[$0.id] ?? []) ?? []) } : allMerged
         let hasAny = !allAsked.isEmpty || !allTracks.isEmpty || !allMerged.isEmpty
         let loading = allTracks.isEmpty && allMerged.isEmpty && store.awaitingRunway
 
