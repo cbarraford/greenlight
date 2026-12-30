@@ -5,6 +5,29 @@ import UserNotifications
 import WidgetKit
 @testable import Greenlight
 
+private extension Glance.Box {
+    /// Files in a test's own folder, in place of the Keychain.
+    static func files(known: URL, reply: URL) -> Glance.Box {
+        Glance.Box(
+            loadKnown: {
+                (try? Data(contentsOf: known)).flatMap { try? JSONDecoder().decode([String: Glance.Known].self, from: $0) } ?? [:]
+            },
+            saveKnown: { val in
+                try? JSONEncoder().encode(val).write(to: known, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            },
+            loadReply: {
+                (try? Data(contentsOf: reply)).flatMap { try? JSONDecoder().decode(Glance.Reply.self, from: $0) }
+            },
+            saveReply: { val in
+                try? JSONEncoder().encode(val).write(to: reply, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            },
+            clearReply: {
+                try? FileManager.default.removeItem(at: reply)
+            }
+        )
+    }
+}
+
 @MainActor @Suite struct WidgetFace {
     private func host(_ id: String, url: URL? = nil, name: String? = nil) throws -> Host {
         let addr = url?.absoluteString ?? "https://\(id).example.ts.net"
@@ -726,42 +749,27 @@ import WidgetKit
         #expect(box8.loadKnown()?["a"]?.oldest?.id == "q2")
     }
 
-    @Test func legacyKnownFileMigratesOnceAndTransientReadFailureDoesNotClobber() async throws {
-        let dir = URL.temporaryDirectory.appending(path: "widget-legacy-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let legacyFile = dir.appending(path: "known.json")
+    @Test func aFailedKeychainReadNeverClobbersWhatWasKnown() async throws {
         let a = try host("a")
         let q1 = try question("Export", asked: 10, id: "q1")
         let q2 = try question("Sign-in", asked: 20, id: "q2")
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
-        let legacyKnown = Glance.look([(a, [q1])], was: [:], at: t0).known
-        try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
+        let known = Glance.look([(a, [q1])], was: [:], at: t0).known
 
-        // 1. Keychain .notFound falls back to legacyKnownFile; failed write keeps legacyFile, successful write retires it.
-        let prefix = "widget-legacy-test-\(UUID().uuidString)-"
+        // 1. Nothing saved yet is an empty cache; what is saved comes back.
+        let prefix = "widget-read-test-\(UUID().uuidString)-"
         defer { Glance.Box.clearKeychain(prefix: prefix) }
-        let writeFailBox = Glance.Box.keychain(prefix: prefix, legacyKnownFile: legacyFile, read: { _, _ in .notFound }, write: { _, _, _ in false }, delete: { _, _ in })
-        writeFailBox.saveKnown(legacyKnown)
-        #expect(FileManager.default.fileExists(atPath: legacyFile.path))
-
-        let box = Glance.Box.keychain(prefix: prefix, legacyKnownFile: legacyFile)
-        #expect(box.loadKnown()?["a"]?.oldest?.id == "q1")
-        #expect(FileManager.default.fileExists(atPath: legacyFile.path))
-
-        let updatedKnown = Glance.look([(a, [q2])], was: [:], at: t0 + 60).known
-        box.saveKnown(updatedKnown)
-        #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
-        #expect(box.loadKnown()?["a"]?.oldest?.id == "q2")
+        let box = Glance.Box.keychain(prefix: prefix)
+        #expect(box.loadKnown() == [:])
+        box.saveKnown(known)
+        #expect(box.loadKnown() == known)
 
         // 2. Transient Keychain .failed read skips partial saves in both timeline & answer, but saves when all hosts answer.
-        try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
         let writeLock = NSLock()
         nonisolated(unsafe) var writtenAccounts: [String] = []
         let failingBox = Glance.Box.keychain(
             prefix: prefix,
-            legacyKnownFile: legacyFile,
             read: { _, _ in .failed },
             write: { _, _, acct in writeLock.withLock { writtenAccounts.append(acct) }; return true },
             delete: { _, _ in }
@@ -786,7 +794,7 @@ import WidgetKit
         let seqLock = NSLock()
         nonisolated(unsafe) var knownReads = 0
         nonisolated(unsafe) var seqWrites = 0
-        let seqData = try JSONEncoder().encode(legacyKnown)
+        let seqData = try JSONEncoder().encode(known)
         let seqBox = Glance.Box.keychain(
             prefix: prefix,
             read: { _, acct in

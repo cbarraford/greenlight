@@ -112,9 +112,8 @@ struct Root: View {
             }
         }
         .onOpenURL { url in
-            if let link = PairLink(url) {
-                if !store.pairing { pairing = PairRequest(link: link) }  // never pairs by itself: any web page can open a link
-            } else if let link = AppLink(url) {
+            if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) }  // never pairs by itself: any web page can open a link
+            else if let link = AppLink(url) {
                 if let host = store.open(link) { Task { await store.refreshQuestions(host) } }
             }
         }

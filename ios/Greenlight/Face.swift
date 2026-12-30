@@ -91,13 +91,12 @@ struct Glance: Codable, Hashable, Sendable {
         let saveReply: @Sendable (Reply) -> Void
         let clearReply: @Sendable () -> Void
 
-        /// Shared Keychain storage (same access group as `Vault`), with one-time migration from legacy `known.json`.
-        static let shared = Box.keychain(service: "greenlight", prefix: "widget-", legacyKnownFile: defaultKnownFile)
+        /// Shared Keychain storage (same access group as `Vault`).
+        static let shared = Box.keychain()
 
         static func keychain(
             service: String = "greenlight",
             prefix: String = "widget-",
-            legacyKnownFile: URL? = nil,
             read: @escaping @Sendable (String, String) -> KeychainRead = { readKeychain(service: $0, account: $1) },
             write: @escaping @Sendable (Data, String, String) -> Bool = { writeKeychain($0, service: $1, account: $2) },
             delete: @escaping @Sendable (String, String) -> Void = { deleteKeychain(service: $0, account: $1) }
@@ -110,19 +109,14 @@ struct Glance: Codable, Hashable, Sendable {
                     case .data(let data):
                         return (try? JSONDecoder().decode([String: Known].self, from: data)) ?? [:]
                     case .notFound:
-                        guard let legacyKnownFile,
-                              let data = try? Data(contentsOf: legacyKnownFile),
-                              let decoded = try? JSONDecoder().decode([String: Known].self, from: data) else { return [:] }
-                        return decoded
+                        return [:]
                     case .failed:
                         return nil
                     }
                 },
                 saveKnown: { known in
                     guard let data = try? JSONEncoder().encode(known) else { return }
-                    if write(data, service, knownAccount), let legacyKnownFile {
-                        try? FileManager.default.removeItem(at: legacyKnownFile)
-                    }
+                    _ = write(data, service, knownAccount)
                 },
                 loadReply: {
                     guard case .data(let data) = read(service, replyAccount) else { return nil }
@@ -134,26 +128,6 @@ struct Glance: Codable, Hashable, Sendable {
                 },
                 clearReply: {
                     delete(service, replyAccount)
-                }
-            )
-        }
-
-        static func files(known: URL, reply: URL) -> Box {
-            Box(
-                loadKnown: {
-                    (try? Data(contentsOf: known)).flatMap { try? JSONDecoder().decode([String: Known].self, from: $0) } ?? [:]
-                },
-                saveKnown: { val in
-                    try? JSONEncoder().encode(val).write(to: known, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                },
-                loadReply: {
-                    (try? Data(contentsOf: reply)).flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
-                },
-                saveReply: { val in
-                    try? JSONEncoder().encode(val).write(to: reply, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                },
-                clearReply: {
-                    try? FileManager.default.removeItem(at: reply)
                 }
             )
         }
@@ -207,8 +181,6 @@ struct Glance: Codable, Hashable, Sendable {
             SecItemDelete(query as CFDictionary)
         }
     }
-
-    static let defaultKnownFile = URL.cachesDirectory.appending(path: "known.json")
 
     var paired = true
     var count: Int?     // nil: no host has ever answered
