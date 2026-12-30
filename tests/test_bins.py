@@ -255,3 +255,36 @@ def test_on_base_normalizes_refs_and_uses_origin_head(tmp_path):
     assert real_bases == {str(main_wt): "main"}
     assert greenlight.on_base({"repoId": str(main_wt), "branch": "refs/heads/main"}, real_bases)
     assert not greenlight.on_base({"repoId": str(main_wt), "branch": "refs/heads/feat-in-main"}, real_bases)
+
+
+def test_bins_python_prefers_stable_matching_symlink_and_config_override(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(gl_home))
+    cellar = tmp_path / "cellar" / "python3.15"
+    cellar.parent.mkdir()
+    cellar.write_text("#!/bin/sh\n")
+    cellar.chmod(0o755)
+    brew_bin = tmp_path / "brew"
+    brew_bin.mkdir()
+    stable = brew_bin / "python3"
+    stable.symlink_to(cellar)
+    old_bin = tmp_path / "sys"
+    old_bin.mkdir()
+    old_py = old_bin / "python3"
+    old_py.write_text("#!/bin/sh\n")
+    old_py.chmod(0o755)
+
+    monkeypatch.setattr(bins.sys, "executable", str(cellar))
+    monkeypatch.setattr(bins, "_dirs", lambda: [str(brew_bin)])
+    # Bare PATH with a different python3 still resolves the stable symlink matching sys.executable.
+    monkeypatch.setenv("PATH", str(old_bin))
+    assert bins.python() == str(stable)
+    # PATH containing the matching symlink returns it directly.
+    monkeypatch.setenv("PATH", f"{brew_bin}{os.pathsep}{old_bin}")
+    assert bins.python() == str(stable)
+    # Unmatched sys.executable (e.g. uv) falls back to sys.executable itself.
+    monkeypatch.setattr(bins, "_dirs", list)
+    monkeypatch.setenv("PATH", str(old_bin))
+    assert bins.python() == str(cellar)
+    # Explicit config.json bins.python3 override wins.
+    (gl_home / "config.json").write_text(json.dumps({"bins": {"python3": str(old_py)}}))
+    assert bins.python() == str(old_py)

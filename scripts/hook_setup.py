@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bins
 import diag
 from update import stable_script
 
@@ -43,15 +44,25 @@ def agy_path() -> Path:
     return Path.home() / ".gemini" / "config" / "hooks.json"
 
 
+def _hook_shell(tail: str) -> str:
+    """Wrap an `agent_hook.py` invocation so a missing checkout skips silently and a saved Python falls back to `python3`."""
+    script = str(stable_script("agent_hook.py", __file__))
+    py = bins.python() or ""
+    return MARK + shlex.join([
+        "sh", "-c",
+        f'if [ -f "$1" ]; then py=python3; if [ -x "$2" ]; then py="$2"; fi; exec "$py" "$1" {tail}; fi',
+        "_", script, py,
+    ])
+
+
 def command(event: str) -> str:
     # fail open: these files outlive the checkout, and python exits 2 on a missing script, which stops the agent's tool call
-    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event]) + " || true"
+    return _hook_shell(f"--relay {shlex.quote(event)}") + " || true"
 
 
 def guard_command(flag: str) -> str:
     """Destructive-rm guard hook: skips silently if the checkout was removed, but preserves exit 2 denials when present."""
-    script = str(stable_script("agent_hook.py", __file__))
-    return MARK + shlex.join(["sh", "-c", f'if [ -f "$1" ]; then exec python3 "$1" {flag}; fi', "_", script])
+    return _hook_shell(shlex.quote(flag))
 
 
 def _read(path: Path) -> dict[str, Any]:
