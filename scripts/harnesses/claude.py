@@ -28,7 +28,7 @@ _SETUP_RE = re.compile(r"\s*(?:Choose the text style that looks best|Select logi
                        r"|Use Claude Code's terminal setup\?|\W*(?:Login successful\.\s*)?Press Enter to continue)", re.I)
 # In 30-37 row panes Claude draws its tall mascot and scrolls the banner off the top of the theme picker; short/narrow panes do too.
 _THEME_HEAD_RE = re.compile(r" {0,2}(?:Choose the text style that looks best\b|To change this later, run /theme$)", re.I)
-_THEME_OPT_RE = re.compile(r" {1,2}❯\s+(?:✔\s+)?\S")
+_THEME_OPT_RE = re.compile(r" {1,2}❯\s+\S")
 _THEME_FOOT_RE = re.compile(
     r" {0,2}(?:↑/↓ to navigate · )?enter to continue · ctrl\+t to (?:disable|enable) highlighting$",
     re.I,
@@ -76,7 +76,7 @@ def _theme_setup(rows: Sequence[str]) -> bool:
     if not under or not any(_THEME_OPT_RE.match(x) for x in under):
         return False
     return any(
-        _THEME_FOOT_RE.match(" ".join([under[-k], *(r.lstrip() for r in under[len(under) - k + 1 :])]))
+        _THEME_FOOT_RE.match(" ".join(r if i == 0 else r.lstrip() for i, r in enumerate(under[-k:])))
         for k in range(1, min(3, len(under)) + 1)
     )
 
@@ -89,7 +89,7 @@ def claude_setup(lines: Sequence[object]) -> bool:
     top = max((i for i, x in enumerate(rows) if _SETUP_BANNER_RE.match(x)), default=-1)
     if top >= 0:
         under = rows[top + 1 :]
-        return any(_SETUP_RE.match(x) for x in under) and not any(x[0] in "❯›>⏺●─╭" for x in under)
+        return any(_SETUP_RE.match(x) for x in under) and not any(x[0] in _SESSION_EDGE for x in under)
     return _theme_setup(rows)
 
 

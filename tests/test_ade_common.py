@@ -1402,7 +1402,7 @@ def test_claude_theme_setup_without_top_banner_waits_on_the_user():
     ade_basement.state reported done instead of waiting."""
     ask = {"agent": "claude", "kind": "trust", "text": ade_common.SETUP_TEXT, "cmd": ""}
     dark_picked = [
-        x.replace(" ❯ ✔ Auto", "   ✔ Auto").replace("     Dark mode", " ❯   Dark mode")
+        " ❯   Dark mode" if x == "     Dark mode" else x.replace(" ❯ ✔ Auto", "   ✔ Auto")
         for x in CLAUDE_THEME_NO_BANNER_100X30
     ]
     ctrl_t_off = [x.replace("disable highlighting", "enable highlighting") for x in CLAUDE_THEME_NO_BANNER_100X30]
@@ -1426,6 +1426,15 @@ def test_claude_theme_setup_without_top_banner_waits_on_the_user():
         assert ade_common.draft(screen) == ""
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
         assert ade_basement.state("host.local", screen, "claude") == "waiting"
+    # On ANSI-only themes, Claude wraps the subtitle and footer in SGR dim (\x1b[2m); ade_basement.read() strips dim
+    # via plain(x, ghost=False) and passes the raw -e lines as capture=. first_run() must read capture so draft stays empty.
+    for base in (CLAUDE_THEME_NO_BANNER_100X30, CLAUDE_THEME_NO_BANNER_80X12):
+        dim_raw = [
+            f" \x1b[2m\x1b[37m{x.lstrip()}\x1b[0m" if ("/theme" in x or "enter to continue" in x) else x
+            for x in base
+        ]
+        no_ghost = [ade_common.plain(x, ghost=False) for x in dim_raw]
+        assert ade_common.draft(no_ghost, capture=dim_raw) == ""
 
 
 # Codex 0.180.0 with nobody signed in, captured live
@@ -1705,9 +1714,12 @@ def test_claude_setup_words_in_a_session_are_not_the_setup():
     assert not ade_common.claude_setup(draft_with_prose)
     assert ade_common.draft(draft_with_prose) == "✔ Auto (match terminal)"
     assert ade_common.screen_state(draft_with_prose)["state"] == "unsent_draft"
-    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:10])  # mascot + heading only, no picker/footer
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:12])  # mascot + heading only, no picker/footer
+    assert not ade_common.claude_setup([x for x in CLAUDE_THEME_NO_BANNER_100X30 if "❯" not in x])  # heading + footer, no picker row
     assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:-1])  # missing theme footer
     assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[-2:])  # footer alone
+    assert not ade_common.claude_setup([*CLAUDE_SETUP_SCREENS[0], "• Done."])
+    assert not ade_common.claude_setup([*CLAUDE_SETUP_SCREENS[0], "✦ Quoted setup."])
 
 
 # Claude Code 2.1.341's one-time warning for `--permission-mode bypassPermissions` (until settings.json has
