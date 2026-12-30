@@ -426,7 +426,7 @@ def test_bughunt_review_and_grade_patch_preserves_u2028_app_path(tmp_path: Path,
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "add app file")
 
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
     # Missing ux_craft must demote because app/a\u2028b.html was preserved as a single app/*.html path.
     res = bughunt_quality.review_and_grade_patch(
@@ -537,7 +537,7 @@ def test_check_diff_quality_cli_handles_alternate_git_diff_prefixes(tmp_path: Pa
 def test_bughunt_review_and_grade_patch_handles_alternate_git_diff_prefixes(tmp_path: Path, monkeypatch, gl_home, prefix_key: str):
     import harness
 
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     repo = _init_src_repo(tmp_path / f"bq-{prefix_key}")
@@ -576,7 +576,7 @@ def test_bughunt_review_and_grade_patch_handles_alternate_git_diff_prefixes(tmp_
 def test_diff_producers_ignore_external_diff_and_color_without_expanding_binaries(tmp_path: Path, monkeypatch, gl_home):
     import harness
 
-    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(harness, "unavailable", lambda eng, **kw: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     repo = _init_src_repo(tmp_path / "hostile-diff-cfg")
