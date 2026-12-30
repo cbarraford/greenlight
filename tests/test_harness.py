@@ -96,7 +96,8 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     flags = harness.ask_hook("claude")
     assert flags[0] == "--settings" and harness.ask_hook("codex") == [] and harness.ask_hook("agy") == []
     cmd = json.loads(flags[1])["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert cmd.endswith("agent_hook.py --claude-stop-ask || true") and Path(shlex.split(cmd)[1]).is_file(), cmd
+    stop_script = next(w for w in shlex.split(cmd) if w.endswith("agent_hook.py"))
+    assert "--claude-stop-ask" in cmd and cmd.endswith(" || true") and Path(stop_script).is_file(), cmd
     hooks = json.loads(flags[1])["hooks"]
     assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
     assert hooks["PreToolUse"][1]["matcher"] == "^Bash$"
@@ -1244,6 +1245,95 @@ def test_claude_rm_guard_fails_open_when_script_deleted(harness_env, tmp_path, m
         assert res.returncode == 0, res.stderr
 
 
+def test_claude_hooks_work_with_minimal_system_path_and_fallback(harness_env, tmp_path, monkeypatch):
+    """Headless and interactive Claude hooks (guard, stop-ask, relay) work under minimal PATH and missing/directory saved Python."""
+    import tempfile
+
+    import hook_relay
+
+    sys_py_ok = (
+        os.path.isfile("/usr/bin/python3") and os.access("/usr/bin/python3", os.X_OK)
+        and subprocess.run(["/usr/bin/python3", "-c", "pass"], capture_output=True, check=False).returncode == 0
+    )
+    if sys_py_ok:
+        minimal_path = "/usr/bin:/bin"
+    else:
+        fallback_bin = tmp_path / "sysbin"
+        fallback_bin.mkdir()
+        (fallback_bin / "python3").symlink_to(sys.executable)
+        minimal_path = f"{fallback_bin}{os.pathsep}/usr/bin:/bin"
+
+    bare_env = {"PATH": minimal_path, "HOME": str(tmp_path)}
+    with tempfile.TemporaryDirectory(prefix="gl-har39-", dir="/tmp") as home:
+        monkeypatch.setenv("GREENLIGHT_HOME", home)
+        Path(home, "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+        for saved_py in (None, "/nonexistent/greenlight-python3", str(tmp_path)):
+            with monkeypatch.context() as mp:
+                if saved_py is not None:
+                    mp.setattr(harness.bins, "python", lambda p=saved_py: p)
+                harness._hook_settings.cache_clear()
+                try:
+                    headless_cmd, _ = harness.argv("claude", "hi")
+                    headless_s = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
+                    interactive_s = json.loads(harness.ask_hook("claude")[1])
+                finally:
+                    harness._hook_settings.cache_clear()
+            for settings in (headless_s, interactive_s):
+                bash_hook = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")["hooks"][0]["command"]
+                denied = subprocess.run(
+                    ["/bin/sh", "-c", bash_hook],
+                    input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $FOO/bar"}}),
+                    capture_output=True, text=True, env=bare_env, check=False,
+                )
+                assert denied.returncode == 2 and "Blocked:" in denied.stderr, (saved_py, denied.returncode, denied.stderr)
+
+            stop_cmd = interactive_s["hooks"]["Stop"][0]["hooks"][0]["command"]
+            stop_res = subprocess.run(
+                ["/bin/sh", "-c", stop_cmd],
+                input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
+                capture_output=True, text=True, env={**bare_env, "GREENLIGHT_HOME": home}, check=False,
+            )
+            assert stop_res.returncode == 0 and json.loads(stop_res.stdout)["decision"] == "block", (saved_py, stop_res.stdout, stop_res.stderr)
+
+            relay_cmd = interactive_s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            sock = hook_relay.listen()
+            assert sock is not None
+            try:
+                relay_env = {**bare_env, "GREENLIGHT_HOME": home, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"}
+                relay_res = subprocess.run(["/bin/sh", "-c", relay_cmd], input="", capture_output=True, text=True, env=relay_env, check=False)
+                assert relay_res.returncode == 0 and relay_res.stdout == "{}\n", (saved_py, relay_res.returncode, relay_res.stderr)
+                assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+            finally:
+                hook_relay.close(sock)
+
+        # Even with /bin absent from PATH (e.g. PATH=/opt/homebrew/bin), Stop and relay still work via /bin/sh.
+        no_bin_env = {"PATH": str(tmp_path), "HOME": str(tmp_path), "GREENLIGHT_HOME": home}
+        harness._hook_settings.cache_clear()
+        try:
+            interactive_s = json.loads(harness.ask_hook("claude")[1])
+        finally:
+            harness._hook_settings.cache_clear()
+        stop_no_bin = subprocess.run(
+            ["/bin/sh", "-c", interactive_s["hooks"]["Stop"][0]["hooks"][0]["command"]],
+            input=json.dumps({"last_assistant_message": "Should I push?", "cwd": str(tmp_path)}),
+            capture_output=True, text=True, env=no_bin_env, check=False,
+        )
+        assert stop_no_bin.returncode == 0 and json.loads(stop_no_bin.stdout)["decision"] == "block", (stop_no_bin.stdout, stop_no_bin.stderr)
+        sock = hook_relay.listen()
+        assert sock is not None
+        try:
+            relay_no_bin = subprocess.run(
+                ["/bin/sh", "-c", interactive_s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]],
+                input="", capture_output=True, text=True,
+                env={**no_bin_env, "GREENLIGHT_WORKSPACE": str(tmp_path), "GREENLIGHT_SESSION": "mc-1234abcd"},
+                check=False,
+            )
+            assert relay_no_bin.returncode == 0 and relay_no_bin.stdout == "{}\n", (relay_no_bin.returncode, relay_no_bin.stderr)
+            assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+        finally:
+            hook_relay.close(sock)
+
+
 def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):
     import bughunt
 
@@ -1544,6 +1634,7 @@ def test_subscription_eligible_checks_each_login_in_its_own_directory(harness_en
         {"id": "b", "home": str(gl_home / "codex-b")},
     ]}
     harness_env["claude"] = {"subscriptions": [{"id": "work", "config_dir": str(gl_home / "claude-work")}]}
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -1578,6 +1669,7 @@ def test_sign_in_check_of_a_login_at_the_default_codex_directory_ignores_an_inhe
     (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "elsewhere"))  # signed out there
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     harness_env["codex"] = {"subscriptions": [{"id": "own", "home": "~/.codex"}]}
     monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
@@ -1710,6 +1802,146 @@ def test_ask_falls_back_when_older_claude_fails_before_model(gl_home, tmp_path, 
     assert run_case("echo 'API Error: 500'; exit 1") == "" and reasons == []
     assert run_case("kill -TERM $$") == "" and reasons == []
     assert run_case("exit 0") == "" and reasons == []
+
+
+def test_codex_unavailable_checks_codex_api_key_not_openai_api_key(harness_env, gl_home, monkeypatch):
+    codex_home = gl_home / "codex-empty"
+    codex_home.mkdir()
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    probes = []
+
+    def fake_probe(cmd, **kw):
+        probes.append(cmd)
+        return harness.subprocess.CompletedProcess(cmd, 1, "", "Not logged in\n")
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_probe)
+
+    # OPENAI_API_KEY authenticates neither interactive codex nor headless codex exec
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    assert harness.unavailable("codex") == "auth"
+    assert harness.unavailable("codex", headless=True) == "auth"
+    assert len(probes) == 2
+
+    # Blank CODEX_API_KEY does not count as authenticated in either mode
+    monkeypatch.setenv("CODEX_API_KEY", "   ")
+    assert harness.unavailable("codex") == "auth"
+    assert harness.unavailable("codex", headless=True) == "auth"
+
+    # CODEX_API_KEY authenticates headless codex exec without auth.json/probe,
+    # but interactive codex TUI ignores CODEX_API_KEY and must still return "auth"
+    probes.clear()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("CODEX_API_KEY", "sk-codex-key")
+    assert harness.unavailable("codex", headless=True) is None
+    assert probes == []
+    assert harness.unavailable("codex") == "auth"
+    assert len(probes) == 1
+    chain = [("codex", None, None)]
+    assert harness.eligible(chain)[0] == []
+    assert harness.eligible(chain, headless=True)[0] == chain
+    assert harness.subscription_eligible(chain)[0] == []
+    assert harness.subscription_eligible(chain, headless=True)[0] == chain
+
+    # Saved auth.json OPENAI_API_KEY (written by `codex login --with-api-key`) authenticates both modes
+    probes.clear()
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    (codex_home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-saved"}))
+    assert harness.unavailable("codex") is None
+    assert harness.unavailable("codex", headless=True) is None
+    assert probes == []
+
+
+def test_interactive_protects_dash_prefixed_and_quoted_prompts(harness_env):
+    dash_prompts = (
+        "- Fix bug",
+        "--help",
+        "-h",
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-v",
+        "--version",
+        "- item 1\n- a=b",
+        '-"foo"',
+        "-'foo'",
+    )
+    for prompt in dash_prompts:
+        assert harness.interactive("opencode", prompt)[-1] == f"--prompt={prompt}"
+        assert harness.interactive("gemini", prompt)[-1] == f"--prompt-interactive={prompt}"
+        assert harness.interactive("agy", prompt)[-1] == f"--prompt-interactive= {prompt}"
+        assert harness.interactive("antigravity", prompt)[-1] == f"--prompt-interactive= {prompt}"
+        for name in ("opencode", "gemini", "agy", "antigravity"):
+            cmd = harness.interactive(name, prompt)
+            assert prompt not in cmd, (name, cmd)
+        for name in ("claude", "codex", "pi"):
+            assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+    # Non-dash prompts stay separate tokens so yargs-based CLIs (opencode, gemini) preserve matching outer quotes
+    for prompt in ('"go"', "'go'", '""', "''", '"-foo"', "'--help'", '"a" "b"', " --model", " -i"):
+        assert harness.interactive("opencode", prompt)[-2:] == ["--prompt", prompt]
+        assert harness.interactive("gemini", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("agy", prompt)[-2:] == ["-i", prompt]
+        assert harness.interactive("antigravity", prompt)[-2:] == ["-i", prompt]
+        for name in ("claude", "codex", "pi"):
+            assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+
+def test_interactive_agy_real_parser_accepts_recognized_flags(gl_home, tmp_path):
+    """Exercise harness.interactive('agy', ...) through the real agy parser when installed."""
+    import shutil
+
+    agy_bin = harness.binary("agy")
+    resolved = agy_bin if os.path.isabs(agy_bin) else shutil.which(agy_bin)
+    if not resolved or not os.access(resolved, os.X_OK):
+        return
+    iso = tmp_path / "agy-iso"
+    iso.mkdir()
+    env = {**os.environ, "HOME": str(iso), "XDG_CONFIG_HOME": str(iso), "XDG_DATA_HOME": str(iso), "AGY_HOME": str(iso)}
+
+    # Control: bare --prompt-interactive=<recognized flag> still triggers agy's exit-2 guard
+    control = subprocess.run(
+        [resolved, "--mode", "accept-edits", "--prompt-interactive=--dangerously-skip-permissions"],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        start_new_session=True, check=False,
+    )
+    assert control.returncode == 2 and "took" in (control.stderr or ""), (control.returncode, control.stderr)
+
+    # Every recognized flag name, =form, single-dash Go flag, help flag, and non-dash variant must pass CLI parsing
+    # and reach interactive TUI startup (bubbletea opening /dev/tty, which fails fast in a detached session).
+    prompts = (
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-c",
+        "-r",
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "- Fix bug",
+        " --model",
+    )
+    for prompt in prompts:
+        cmd = harness.interactive("agy", prompt)
+        assert cmd[0] == resolved
+        res = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            start_new_session=True, check=False,
+        )
+        assert res.returncode == 0, (prompt, cmd, res.returncode, res.stdout, res.stderr)
+        assert "Usage of agy" not in (res.stderr or "") and "Error:" not in (res.stderr or ""), (
+            prompt, cmd, res.stdout, res.stderr,
+        )
+        assert "TTY" in (res.stdout or "") or "tty" in (res.stdout or ""), (prompt, cmd, res.stdout, res.stderr)
 
 
 def test_ask_keyed_exclude_sets_quota_wait_and_skips_excluded_in_fallback_event(gl_home, tmp_path, monkeypatch):

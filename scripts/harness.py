@@ -30,7 +30,6 @@ import functools
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -349,11 +348,11 @@ def _claude_rm_guard_hook(hook: str | None = None) -> dict[str, Any]:
     """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths.
 
     Fails open only if the script file was removed (a missing checkout must not wedge every Bash call with exit 2);
-    a live script's exit 2 denial is preserved via `exec`.
+    a live script's exit 2 denial is preserved via `exec`. Prefers Greenlight's resolved Python (3.12+) when present
+    and falls back to `python3` on PATH.
     """
     path = hook or str(update.stable_script("agent_hook.py", __file__))
-    cmd = shlex.join(["sh", "-c", 'if [ -f "$1" ]; then exec python3 "$1" --claude-guard-rm; fi', "_", path])
-    return {"type": "command", "command": cmd}
+    return {"type": "command", "command": bins.python_script_cmd(path, "--claude-guard-rm")}
 
 
 def _with_claude_rm_guard(settings: Mapping[str, Any] | None, *, hook: str | None = None) -> dict[str, Any]:
@@ -377,10 +376,9 @@ def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
     hook = str(update.stable_script("agent_hook.py", __file__))  # through `current`: this version's folder goes a day after a swap
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
-    cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
+    cmd = bins.python_script_cmd(hook, "--claude-stop-ask") + " || true"
     def relay(event: str) -> dict[str, Any]:
-        command = shlex.join(["python3", hook, "--relay", event])
-        return {"type": "command", "command": command + " || true", "timeout": 2}
+        return {"type": "command", "command": bins.python_script_cmd(hook, "--relay", event) + " || true", "timeout": 2}
 
     settings: dict[str, Any] = _with_claude_rm_guard({"hooks": {
         "SessionStart": [{"hooks": [relay("start")]}],
@@ -422,7 +420,9 @@ def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
 
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
-    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
+    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt;
+    dash-prefixed prompts attach with =form to avoid option parsing while other prompts stay separate so yargs preserves outer quotes,
+    and agy gets a leading space because its post-parse guard rejects any dash-prefixed value matching a flag name even with =).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
@@ -430,9 +430,12 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
     base = [binary(name), *flags]
     if not prompt:
         return base
-    flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
+    flag = {"opencode": ("--prompt", "--prompt"), "gemini": ("-i", "--prompt-interactive"), "agy": ("-i", "--prompt-interactive")}.get(name)
     if flag:
-        return [*base, *flag, prompt]
+        plain_flag, eq_flag = flag
+        if prompt.startswith("-"):
+            return [*base, f"{eq_flag}={' ' if name == 'agy' else ''}{prompt}"]
+        return [*base, plain_flag, prompt]
     return [*base, "--", prompt]
 
 
@@ -621,9 +624,10 @@ def agy_home(env=None) -> Path:
 LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
-def unavailable(name: str, sub: str = "default") -> str | None:
+def unavailable(name: str, sub: str = "default", *, headless: bool = False) -> str | None:
     """Local preflight, independent of model quota. Never start a paid turn to probe login.
-    `sub`: a configured subscription, checked in its own credential directory."""
+    `sub`: a configured subscription, checked in its own credential directory.
+    `headless`: True for `codex exec`, which accepts `CODEX_API_KEY` (interactive Codex TUI ignores it)."""
     name = canonical(name)
     if name not in H or not installed(name):
         return "missing"
@@ -634,7 +638,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     if name == "claude":
         if not (claude_enterprise_auth() or _probe_login(name, env)):
             return "auth"
-    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+    elif name == "codex" and not (headless and os.environ.get("CODEX_API_KEY", "").strip()):
         # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
         home = (os.environ if env is None else env).get("CODEX_HOME")
         auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")
@@ -933,13 +937,13 @@ def order_by_availability(
 
 
 def eligible(
-    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
+    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True, headless: bool = False,
 ) -> tuple[list[Candidate], list[str]]:
     """Filter a launch plan without losing model pins or probing a harness twice.
     `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
     `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    checks = {h: _local_check(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
+    checks = {h: _local_check(h, headless=headless) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
         h, model, _ = entry
@@ -953,19 +957,21 @@ def eligible(
     return launch, reasons
 
 
-def _local_check(keyed: str) -> str | None:
+def _local_check(keyed: str, *, headless: bool = False) -> str | None:
     """unavailable() for a plain harness name or a `harness#subscription` key."""
     name, sub = subscriptions.split(keyed)
+    if headless:
+        return unavailable(name, headless=True) if sub == "default" else unavailable(name, sub, headless=True)
     return unavailable(name) if sub == "default" else unavailable(name, sub)
 
 
 def subscription_eligible(
-    chain: Sequence[Candidate], *, record: bool = False, local: bool = True,
+    chain: Sequence[Candidate], *, record: bool = False, local: bool = True, headless: bool = False,
 ) -> tuple[list[Candidate], list[str]]:
     """eligible() over each provider's subscriptions, in order, before the next routed provider."""
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
-    return eligible(expanded, record=record, local=local)
+    return eligible(expanded, record=record, local=local, headless=headless)
 
 
 def none_ready(skips: Sequence[str]) -> str:

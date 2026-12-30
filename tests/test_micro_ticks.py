@@ -991,6 +991,13 @@ def test_ready_only_fuses_current_audited_merge(gl_home, tmp_path, monkeypatch):
         with mock.patch.dict(nxt, {"owner": "ci"}):
             assert not orchestrate._merge_after_ready(row, "gen", [])
         act.assert_not_called()
+        # A merge command that queued (did not set _merged_now) must not mark the parent row merged.
+        assert orchestrate._merge_after_ready(row, "gen", []) == ["ran merge"]
+        assert act.call_count == 1 and not row.get("_merged_now")
+    def _merged_act(r_arg, *_a, **_kw):
+        r_arg["_merged_now"] = True
+        return ["ran merge"]
+    with mock.patch.object(orchestrate, "act_one", side_effect=_merged_act) as act:
         assert orchestrate._merge_after_ready(row, "gen", []) == ["ran merge"]
         assert act.call_count == 1 and row["_merged_now"]
 
