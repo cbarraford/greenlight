@@ -1929,3 +1929,483 @@ def test_branch_listing_spares_only_live_open_detail(gl_home, monkeypatch):
     assert len(calls) == 3 and calls[1].endswith("/1") and calls[2].endswith("/2/approvals")
     world.approvals[2] = [cleanup.ME]
     assert _repo().mrs("b", [2])[0]["state"] == "approved by me"
+
+
+def test_stacked_workspace_not_deleted_when_parent_pr_merges(gl_home, tmp_path, monkeypatch):
+    """A stacked branch cut from origin/<parent> (git autoSetupMerge sets branch.<child>.merge=refs/heads/<parent>)
+    must never be deleted when the parent PR merges, while a legitimately renamed branch still cleans up."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
+        "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def g(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    origin, main_wt, backup = tmp_path / "origin.git", tmp_path / "main", tmp_path / "backup.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, env=env)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(backup)], check=True, env=env)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main_wt)], check=True, env=env, capture_output=True)
+    (main_wt / "base.txt").write_text("base\n")
+    g(main_wt, "add", "base.txt")
+    g(main_wt, "commit", "-q", "-m", "base")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "remote", "set-head", "origin", "main")
+    g(main_wt, "remote", "add", "backup", str(backup))
+
+    # Parent branch pushed to origin/parent-feat (PR #400)
+    parent_wt = tmp_path / "parent-feat"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-feat", str(parent_wt), "origin/main")
+    (parent_wt / "parent.txt").write_text("parent\n")
+    g(parent_wt, "add", "parent.txt")
+    g(parent_wt, "commit", "-q", "-m", "parent commit")
+    parent_sha = g(parent_wt, "rev-parse", "HEAD")
+    g(parent_wt, "push", "-q", "-u", "origin", "parent-feat")
+
+    # 1. Exact repro: stacked child worktree cut from origin/parent-feat, committed, pushed without -u
+    child_wt = tmp_path / "child-feat"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-feat", str(child_wt), "origin/parent-feat")
+    assert g(child_wt, "config", "branch.child-feat.merge") == "refs/heads/parent-feat"
+    (child_wt / "child.txt").write_text("child\n")
+    g(child_wt, "add", "child.txt")
+    g(child_wt, "commit", "-q", "-m", "child commit")
+    child_sha = g(child_wt, "rev-parse", "HEAD")
+    g(child_wt, "push", "-q", "origin", "child-feat")  # no -u: branch.child-feat.merge stays refs/heads/parent-feat
+    assert g(child_wt, "config", "branch.child-feat.merge") == "refs/heads/parent-feat"
+
+    # 2. Stacked child with commits NOT pushed to origin (only local or pushed to a separate backup remote)
+    child_local = tmp_path / "child-local"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-local", str(child_local), "origin/parent-feat")
+    (child_local / "local.txt").write_text("local\n")
+    g(child_local, "add", "local.txt")
+    g(child_local, "commit", "-q", "-m", "child local commit")
+
+    # 3. Fresh stacked child with 0 commits of its own yet, created before parent merges
+    child_fresh = tmp_path / "child-fresh"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-fresh", str(child_fresh), "origin/parent-feat")
+
+    # 4. Legitimate renamed local branch tracking its own remote PR branch
+    renamed_wt = tmp_path / "renamed-wt"
+    g(main_wt, "worktree", "add", "-q", "-b", "pushed-name", str(renamed_wt), "origin/main")
+    (renamed_wt / "renamed.txt").write_text("renamed\n")
+    g(renamed_wt, "add", "renamed.txt")
+    g(renamed_wt, "commit", "-q", "-m", "renamed work")
+    renamed_sha = g(renamed_wt, "rev-parse", "HEAD")
+    g(renamed_wt, "push", "-q", "-u", "origin", "pushed-name")
+    g(renamed_wt, "branch", "-m", "pushed-name", "local-name")
+    assert g(renamed_wt, "config", "branch.local-name.merge") == "refs/heads/pushed-name"
+
+    # Simulate parent-feat PR #400 merging onto main
+    g(main_wt, "merge", "-q", "--no-ff", "parent-feat", "-m", "Merge PR #400")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    # 5. Child cut from origin/parent-feat AFTER parent-feat PR #400 already merged
+    child_after = tmp_path / "child-after"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-after", str(child_after), "origin/parent-feat")
+
+    rp = _gh_repo()
+    rp.path = str(main_wt)
+    rp.remote = "origin"
+    rp.base = "origin/main"
+    rp.default = "main"
+
+    future_ms = int((time.time() + 3600) * 1000)
+    past_ms = 1_000  # 1970: guaranteed before branch creation
+    pr_by_branch: dict[str, list[dict]] = {}
+
+    def fake_mrs(branch, iids=()):
+        return list(pr_by_branch.get(branch, []))
+
+    rp.mrs = fake_mrs
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    parent_merged = {
+        "label": "#400", "iid": 400, "state": "merged", "sha": parent_sha, "source_branch": "parent-feat",
+        "title": "Parent PR", "web_url": "https://github.com/octo/app/pull/400",
+        "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
+    }
+    child_open = {
+        "label": "#500", "iid": 500, "state": "open", "sha": child_sha, "source_branch": "child-feat",
+        "title": "Child PR", "web_url": "https://github.com/octo/app/pull/500",
+        "merged_at": None, "ended_at": None, "target": "main", "strangers": False,
+    }
+    renamed_merged = {
+        "label": "#600", "iid": 600, "state": "merged", "sha": renamed_sha, "source_branch": "pushed-name",
+        "title": "Renamed PR", "web_url": "https://github.com/octo/app/pull/600",
+        "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
+    }
+
+    # Case 1a: parent merged, child has open PR #500 -> MUST keep as MR #500 is open
+    pr_by_branch.clear()
+    pr_by_branch.update({"parent-feat": [parent_merged], "child-feat": [child_open]})
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "keep", "MR #500 is open",
+    )
+
+    # Case 1b: parent merged, child pushed to origin/child-feat with NO PR yet -> MUST keep (not candidate!)
+    pr_by_branch.pop("child-feat")
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 2a: child with unpushed local commit (no origin/child-local, no PR) -> MUST keep (not skip/candidate for #400!)
+    assert cleanup.evaluate({"id": "c2", "path": str(child_local), "branch": "refs/heads/child-local"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 2b: child-local pushed to another remote (backup) so --not --remotes is empty, still no origin/child-local -> MUST keep!
+    g(child_local, "push", "-q", "backup", "child-local")
+    assert cleanup.evaluate({"id": "c2", "path": str(child_local), "branch": "refs/heads/child-local"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 3: fresh child with 0 commits of its own yet -> MUST keep when parent is merged (fresh) or approved-by-me
+    v_fresh = cleanup.evaluate({"id": "c3", "path": str(child_fresh), "branch": "refs/heads/child-fresh"}, rp, set())
+    assert v_fresh[0] == "keep" and "#400" not in v_fresh[1], v_fresh
+    pr_by_branch["parent-feat"] = [{**parent_merged, "state": "approved by me", "merged_at": None, "ended_at": None}]
+    v_appr = cleanup.evaluate({"id": "c3", "path": str(child_fresh), "branch": "refs/heads/child-fresh"}, rp, set())
+    assert v_appr[0] == "keep" and "#400" not in v_appr[1], v_appr
+
+    # Case 4: child created AFTER parent PR #400 ended (e.g. cut from release/parent branch) -> born_after rejects #400
+    pr_by_branch["parent-feat"] = [{**parent_merged, "merged_at": past_ms, "ended_at": past_ms}]
+    v_after = cleanup.evaluate({"id": "c5", "path": str(child_after), "branch": "refs/heads/child-after"}, rp, set())
+    assert v_after[0] == "keep" and "#400" not in v_after[1], v_after
+
+    # Case 5: child's OWN PR #500 later merges and origin/child-feat is pruned while branch.child-feat.merge still points to parent-feat
+    g(main_wt, "push", "-q", "origin", ":child-feat")
+    g(main_wt, "fetch", "-q", "--prune", "origin")
+    child_merged = {**child_open, "state": "merged", "merged_at": future_ms, "ended_at": future_ms}
+    pr_by_branch.update({"parent-feat": [parent_merged], "child-feat": [child_merged]})
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "candidate", "MR #500 merged",
+    )
+
+    # Case 6: legitimate renamed local branch tracking its own remote PR branch still cleans up when merged and keeps when open
+    pr_by_branch["pushed-name"] = [renamed_merged]
+    assert cleanup.evaluate({"id": "r1", "path": str(renamed_wt), "branch": "refs/heads/local-name"}, rp, set()) == (
+        "candidate", "MR #600 merged",
+    )
+    pr_by_branch["pushed-name"] = [{**renamed_merged, "state": "open", "merged_at": None, "ended_at": None}]
+    assert cleanup.evaluate({"id": "r1", "path": str(renamed_wt), "branch": "refs/heads/local-name"}, rp, set()) == (
+        "keep", "MR #600 is open",
+    )
+
+
+def test_stacked_review_regressions_and_fork_clones(gl_home, tmp_path, monkeypatch):
+    """Covers review regressions: fresh pushed child, rebased 0-commit children (squash-merge & force-push),
+    missing reflogs, local-only remote='.', explicit iids alongside open upstream PR, squash-merged &
+    rebased-before-merge renamed branches, fork clones, mr_cache seeding, and prefetch of both branch names."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
+        "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def g(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    origin, upstream, main_wt = tmp_path / "origin.git", tmp_path / "upstream.git", tmp_path / "main"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, env=env)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(upstream)], check=True, env=env)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main_wt)], check=True, env=env, capture_output=True)
+    (main_wt / "base.txt").write_text("base\n")
+    g(main_wt, "add", "base.txt")
+    g(main_wt, "commit", "-q", "-m", "base")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "remote", "set-head", "origin", "main")
+    g(main_wt, "remote", "add", "upstream", str(upstream))
+    g(main_wt, "push", "-q", "upstream", "main")
+
+    # Parent A (merge-commit merged) and Parent B (squash-merged) and Parent C (amended before merge)
+    parent_a = tmp_path / "parent-a"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-a", str(parent_a), "origin/main")
+    (parent_a / "a.txt").write_text("a\n")
+    g(parent_a, "add", "a.txt")
+    g(parent_a, "commit", "-q", "-m", "parent a")
+    parent_a_sha = g(parent_a, "rev-parse", "HEAD")
+    g(parent_a, "push", "-q", "-u", "origin", "parent-a")
+
+    parent_b = tmp_path / "parent-b"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-b", str(parent_b), "origin/main")
+    (parent_b / "b.txt").write_text("b\n")
+    g(parent_b, "add", "b.txt")
+    g(parent_b, "commit", "-q", "-m", "parent b")
+    parent_b_sha = g(parent_b, "rev-parse", "HEAD")
+    g(parent_b, "push", "-q", "-u", "origin", "parent-b")
+
+    parent_c = tmp_path / "parent-c"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-c", str(parent_c), "origin/main")
+    (parent_c / "c.txt").write_text("c1\n")
+    g(parent_c, "add", "c.txt")
+    g(parent_c, "commit", "-q", "-m", "parent c1")
+    g(parent_c, "push", "-q", "-u", "origin", "parent-c")
+
+    # 1. Fresh 0-commit stacked child pushed without -u before making its first commit
+    child_fp = tmp_path / "child-fresh-pushed"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-fresh-pushed", str(child_fp), "origin/parent-a")
+    g(child_fp, "push", "-q", "origin", "child-fresh-pushed")
+
+    # 2. Fresh 0-commit stacked child that will rebase onto origin/main after parent-b squash-merges
+    child_reb_main = tmp_path / "child-reb-main"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reb-main", str(child_reb_main), "origin/parent-b")
+
+    # 3. Fresh 0-commit stacked child that will rebase onto force-pushed origin/parent-c
+    child_reb_parent = tmp_path / "child-reb-parent"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reb-parent", str(child_reb_parent), "origin/parent-c")
+
+    # 4. Fresh 0-commit stacked child with missing/deleted reflog
+    child_noreflog = tmp_path / "child-noreflog"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-noreflog", str(child_noreflog), "origin/parent-a")
+    reflog_file = main_wt / ".git" / "logs" / "refs" / "heads" / "child-noreflog"
+    if reflog_file.exists():
+        reflog_file.unlink()
+
+    # 5. Local-only upstream tracking (branch.<local>.remote == ".")
+    child_dot = tmp_path / "child-dot"
+    g(main_wt, "worktree", "add", "-q", "--track", "-b", "child-dot", str(child_dot), "parent-a")
+    assert g(child_dot, "config", "branch.child-dot.remote") == "."
+    assert g(child_dot, "config", "branch.child-dot.merge") == "refs/heads/parent-a"
+
+    # 6. Legitimately renamed branch (squash-merged, and also tested with explicit closed iid + open upstream PR, and pushed_with)
+    ren_sq = tmp_path / "ren-sq"
+    g(main_wt, "worktree", "add", "-q", "-b", "pushed-sq", str(ren_sq), "origin/main")
+    (ren_sq / "sq.txt").write_text("sq\n")
+    g(ren_sq, "add", "sq.txt")
+    g(ren_sq, "commit", "-q", "-m", "squash work")
+    g(ren_sq, "push", "-q", "-u", "origin", "pushed-sq")
+    g(ren_sq, "branch", "-m", "pushed-sq", "local-sq")
+
+    # 7. Upstream-only org branch for fork-clone test (exists on refs/remotes/upstream/org-feat, NOT origin/org-feat)
+    org_wt = tmp_path / "org-wt"
+    g(main_wt, "worktree", "add", "-q", "-b", "org-feat", str(org_wt), "origin/parent-a")
+    g(org_wt, "push", "-q", "upstream", "org-feat")
+    g(main_wt, "fetch", "-q", "upstream")
+
+    # Merge parent-a (merge commit), squash-merge parent-b and pushed-sq, amend+force-push parent-c
+    g(main_wt, "merge", "-q", "--no-ff", "parent-a", "-m", "Merge parent-a")
+    g(main_wt, "merge", "-q", "--squash", "parent-b")
+    g(main_wt, "commit", "-q", "-m", "Squash parent-b")
+    g(main_wt, "merge", "-q", "--squash", "local-sq")
+    g(main_wt, "commit", "-q", "-m", "Squash local-sq")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    g(child_reb_main, "rebase", "-q", "origin/main")
+
+    g(parent_c, "commit", "-q", "--amend", "-m", "parent c2")
+    parent_c_sha = g(parent_c, "rev-parse", "HEAD")
+    g(parent_c, "push", "-q", "--force", "origin", "parent-c")
+    g(main_wt, "fetch", "-q", "origin")
+    g(child_reb_parent, "rebase", "-q", "origin/parent-c")
+
+    rp = _gh_repo()
+    rp.path, rp.remote, rp.base, rp.default, rp.head_repo = str(main_wt), "origin", "origin/main", "main", ""
+    future_ms = int((time.time() + 3600) * 1000)
+    pr_by_branch: dict[str, list[dict]] = {}
+    pr_by_iid: dict[int, dict] = {}
+
+    def fake_mrs(branch, iids=()):
+        out = {m["iid"]: m for m in pr_by_branch.get(branch, [])}
+        for iid in iids:
+            if iid in pr_by_iid:
+                out.setdefault(iid, pr_by_iid[iid])
+        return sorted(out.values(), key=lambda m: -m["iid"])
+
+    rp.mrs = fake_mrs
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    def _mk_pr(iid, branch, state, sha):
+        return {
+            "label": f"#{iid}", "iid": iid, "state": state, "sha": sha, "source_branch": branch,
+            "title": f"PR {iid}", "web_url": f"https://github.com/octo/app/pull/{iid}",
+            "merged_at": future_ms if state == "merged" else None,
+            "ended_at": future_ms if state in ("merged", "closed") else None,
+            "target": "main", "strangers": False,
+        }
+
+    pr_by_branch["parent-a"] = [_mk_pr(401, "parent-a", "merged", parent_a_sha)]
+    pr_by_branch["parent-b"] = [_mk_pr(402, "parent-b", "merged", parent_b_sha)]
+    pr_by_branch["parent-c"] = [_mk_pr(403, "parent-c", "merged", parent_c_sha)]
+
+    # 1. Fresh pushed stacked child (0 commits, pushed without -u): MUST stay kept by FRESH_HOURS (pushed_as_self=False)
+    assert cleanup._lookup_branch(str(child_fp), "child-fresh-pushed", rp) == ("child-fresh-pushed", False)
+    v_fp = cleanup.evaluate({"id": "fp", "path": str(child_fp), "branch": "refs/heads/child-fresh-pushed",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_fp[0] == "keep" and "fresh branch" in v_fp[1], v_fp
+
+    # 2. Fresh stacked child rebased onto origin/main after parent-b squash-merged: MUST NOT delete as MR #402 merged
+    v_rm = cleanup.evaluate({"id": "rm", "path": str(child_reb_main), "branch": "refs/heads/child-reb-main",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_rm[0] == "keep" and "#402" not in v_rm[1], v_rm
+
+    # 3. Fresh stacked child rebased onto force-pushed parent-c before parent-c merged: MUST NOT delete as MR #403 merged
+    v_rp = cleanup.evaluate({"id": "rp", "path": str(child_reb_parent), "branch": "refs/heads/child-reb-parent",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_rp[0] == "keep" and "#403" not in v_rp[1], v_rp
+
+    # 4. Missing reflog on fresh stacked child: fails closed -> MUST NOT delete as MR #401 merged
+    v_nr = cleanup.evaluate({"id": "nr", "path": str(child_noreflog), "branch": "refs/heads/child-noreflog",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_nr[0] == "keep" and "#401" not in v_nr[1], v_nr
+
+    # 5. Local-only upstream (remote="."): looked up by own branch name with pushed_as_self=False -> kept as fresh
+    assert cleanup._lookup_branch(str(child_dot), "child-dot", rp) == ("child-dot", False)
+    v_dot = cleanup.evaluate({"id": "dot", "path": str(child_dot), "branch": "refs/heads/child-dot",
+                              "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_dot[0] == "keep" and "#401" not in v_dot[1], v_dot
+
+    # 6a. Explicit closed linkedPR iid on renamed branch MUST NOT hide an open PR on its upstream branch!
+    pr_by_iid[100] = _mk_pr(100, "old-branch", "closed", "0" * 40)
+    pr_by_branch["pushed-sq"] = [_mk_pr(200, "pushed-sq", "open", "a" * 40)]
+    assert cleanup.evaluate(
+        {"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq", "linkedPR": 100}, rp, set(),
+    ) == ("keep", "MR #200 is open")
+
+    # 6b. Squash-merged renamed branch exercises _tip_in_finished_mrs's squash_landed path (strict_mr=True)
+    pr_by_branch["pushed-sq"] = [_mk_pr(601, "pushed-sq", "merged", "1" * 40)]
+    assert cleanup.evaluate({"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq"}, rp, set()) == (
+        "candidate", "MR #601 merged",
+    )
+
+    # 6c. Approved-by-me renamed branch exercises _pushed_head_safe path (strict_mr=True, bypassing squash_landed)
+    pr_by_branch["pushed-sq"] = [_mk_pr(602, "pushed-sq", "approved by me", "2" * 40)]
+    rp.pushed_with = lambda m, tip: m["iid"] == 602
+    rp.commit_recoverable = lambda sha: True
+    assert cleanup.evaluate({"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq"}, rp, set()) == (
+        "candidate", "MR #602 approved by me",
+    )
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    # 7. Fork clone: refs/remotes/upstream/org-feat MUST NOT be treated as user's own remote ref on origin
+    fork_rp = _gh_repo()
+    fork_rp.path, fork_rp.remote, fork_rp.base, fork_rp.default, fork_rp.head_repo = (
+        str(main_wt), "upstream", "upstream/main", "main", "octo/app",
+    )
+    assert cleanup._lookup_branch(str(org_wt), "org-feat", fork_rp) == ("parent-a", False)
+
+    # 8. _seed_from_mr_cache: matches open PR when source_branch == branch != lookup, and doesn't hide branch on lookup-only miss
+    now = time.time()
+    tip_sq = g(ren_sq, "rev-parse", "HEAD")
+    cache_path = cleanup.greenlight.STATE / cleanup.greenlight.MR_CACHE
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({
+        "mrs": {
+            "github:octo/app#700": {
+                "at": now,
+                "mr": {"state": "opened", "source_branch": "local-sq", "sha": tip_sq,
+                       "target_branch": "main", "author": {"username": "octo"}},
+            },
+        },
+        "branches": {
+            "github:octo/app:pushed-sq": {"at": now, "iid": None, "sha": tip_sq},
+        },
+    }))
+    cleanup.clear_caches()
+    seeded_open = cleanup._seed_from_mr_cache(rp, str(ren_sq), "local-sq", "pushed-sq", [700], tip_sq, now)
+    assert seeded_open and seeded_open[0]["iid"] == 700
+    assert cleanup._seed_from_mr_cache(rp, str(ren_sq), "local-sq", "pushed-sq", [], tip_sq, now) is None
+
+    # 9. _prefetch sends both lookup and branch when lookup != branch
+    prefetched: list[str] = []
+    rp.prefetch = lambda names: prefetched.extend(names)
+    cleanup._prefetch([{"id": "rsq", "repoId": "r1", "path": str(ren_sq), "branch": "refs/heads/local-sq"}], {"r1": rp})
+    assert "pushed-sq" in prefetched and "local-sq" in prefetched
+
+    # 10. Stacked child cut from origin/parent at S1, parent pushes S2, main advances, child runs `git merge origin/main`
+    # (recording `Merge made`), then parent squash-merges onto main -> stacked_cut skips squash_landed -> MUST keep!
+    p_merge = tmp_path / "parent-merge"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-merge", str(p_merge), "origin/main")
+    (p_merge / "pm1.txt").write_text("s1\n")
+    g(p_merge, "add", "pm1.txt")
+    g(p_merge, "commit", "-q", "-m", "s1")
+    g(p_merge, "push", "-q", "-u", "origin", "parent-merge")
+
+    child_merge = tmp_path / "child-merge-main"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-merge-main", str(child_merge), "origin/parent-merge")
+
+    (p_merge / "pm2.txt").write_text("s2\n")
+    g(p_merge, "add", "pm2.txt")
+    g(p_merge, "commit", "-q", "-m", "s2")
+    p_merge_s2 = g(p_merge, "rev-parse", "HEAD")
+    g(p_merge, "push", "-q", "origin", "parent-merge")
+
+    (main_wt / "other.txt").write_text("other\n")
+    g(main_wt, "add", "other.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    g(child_merge, "merge", "-q", "--no-edit", "origin/main")  # reflog records "Merge made"
+
+    g(main_wt, "merge", "-q", "--squash", "parent-merge")
+    g(main_wt, "commit", "-q", "-m", "Squash parent-merge")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    pr_by_branch["parent-merge"] = [_mk_pr(404, "parent-merge", "merged", p_merge_s2)]
+    v_cm = cleanup.evaluate({"id": "cm", "path": str(child_merge), "branch": "refs/heads/child-merge-main",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_cm[0] == "keep" and "#404" not in v_cm[1], v_cm
+
+    # 11. Stacked child commits WIP then runs `git reset --hard origin/parent` (0 commits after reset):
+    # pre-reset commit must NOT count as ownership -> MUST keep when parent merges!
+    child_reset0 = tmp_path / "child-reset-zero"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reset-zero", str(child_reset0), "origin/parent-a")
+    (child_reset0 / "wip.txt").write_text("wip\n")
+    g(child_reset0, "add", "wip.txt")
+    g(child_reset0, "commit", "-q", "-m", "wip")
+    g(child_reset0, "reset", "-q", "--hard", "origin/parent-a")
+    v_r0 = cleanup.evaluate({"id": "r0", "path": str(child_reset0), "branch": "refs/heads/child-reset-zero",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_r0[0] == "keep" and "#401" not in v_r0[1], v_r0
+
+    # 12. Slash-named parent ending in a BASE_NAMES segment (`alice/dev`): child merges `origin/main` before parent
+    # squash-merges -> must still be treated as stacked_cut=True (NOT base!) -> MUST keep!
+    p_slash = tmp_path / "parent-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "alice/dev", str(p_slash), "origin/main")
+    (p_slash / "ad1.txt").write_text("ad1\n")
+    g(p_slash, "add", "ad1.txt")
+    g(p_slash, "commit", "-q", "-m", "ad1")
+    g(p_slash, "push", "-q", "-u", "origin", "alice/dev")
+    child_slash = tmp_path / "child-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-alice-dev", str(child_slash), "origin/alice/dev")
+    (p_slash / "ad2.txt").write_text("ad2\n")
+    g(p_slash, "add", "ad2.txt")
+    g(p_slash, "commit", "-q", "-m", "ad2")
+    p_slash_s2 = g(p_slash, "rev-parse", "HEAD")
+    g(p_slash, "push", "-q", "origin", "alice/dev")
+    (main_wt / "other2.txt").write_text("other2\n")
+    g(main_wt, "add", "other2.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances 2")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    g(child_slash, "merge", "-q", "--no-edit", "origin/main")
+    g(main_wt, "merge", "-q", "--squash", "alice/dev")
+    g(main_wt, "commit", "-q", "-m", "Squash alice/dev")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    pr_by_branch["alice/dev"] = [_mk_pr(405, "alice/dev", "merged", p_slash_s2)]
+    v_sl = cleanup.evaluate({"id": "sl", "path": str(child_slash), "branch": "refs/heads/child-alice-dev",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_sl[0] == "keep" and "#405" not in v_sl[1], v_sl
+
+
+def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypatch):
+    """On GitLab, when local `feat-2` tracks `origin/feat` and names an open teammate MR `!55` where
+    `user_can_approve=False`, `repo.mrs(lookup)`'s `open` state must beat `repo.mrs(branch, iids)`'s
+    `not mine to approve` state so the active workspace is never deleted."""
+    monkeypatch.setattr(cleanup.blocking, "cached", lambda: set())
+    world = World([_mr(55, "opened", "feat", sha="h55", author="teammate")])
+    world.cant.add(55)
+    world.tree("/w/feat-2", tip="h55", merge="feat")
+    wt = {"path": "/w/feat-2", "branch": "refs/heads/feat-2", "linkedGitLabMR": 55}
+    assert _evaluate(world, wt) == ("keep", "MR !55 is open")
