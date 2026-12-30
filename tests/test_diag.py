@@ -1684,32 +1684,40 @@ def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, 
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
     assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}
 
-    # 3. `auto.py watch` (including flags like `-u`, `--interval 60`, or paths with spaces) satisfies tick_driver
+    # 3. `auto.py watch` (including flags like `-u`, `--interval 60`, apostrophes, or interpreter paths with spaces) satisfies tick_driver
     for line in (
         "  9 01:00 python3 /h/scripts/auto.py watch --interval 60\n",
         " 10 01:00 /usr/bin/python3 -u scripts/auto.py watch\n",
         " 11 01:00 /Volumes/Work Drive/venv/bin/python3 -u scripts/auto.py watch\n",
-        " 12 01:00 python3 /opt/Work Dir/scripts/auto.py watch\n",
+        " 12 01:00 python3 /opt/O'Brien/scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=line, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
         diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
         assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": True, "state": "watch"}, line
 
-    # 4. Non-watcher processes mentioning auto.py watch (pgrep/grep or similarly named scripts) do not falsely match
+    # 4. Non-watcher processes mentioning auto.py watch (pgrep/grep, wrapper scripts, or similarly named scripts) do not falsely match
     for fake in (
         " 11 01:00 pgrep -fl auto.py watch\n",
         " 12 01:00 python3 scripts/auto.py watchtower\n",
         " 13 01:00 python3 /tmp/notauto.py watch\n",
-        " 14 01:00 grep python3 scripts/auto.py watch\n",
-        " 15 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
-        " 16 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
-        " 17 01:00 python3\n 18 01:00 -u scripts/auto.py watch\n",
+        " 14 01:00 python3 /tmp/worker.py scripts/auto.py watch\n",
+        " 15 01:00 grep python3 scripts/auto.py watch\n",
+        " 16 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
+        " 17 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
+        " 18 01:00 /usr/bin/grep foo/bar/python3 scripts/auto.py watch\n",
+        " 19 01:00 python3\n 20 01:00 -u scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
         diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
         assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}, fake
+
+    # 5. Linear-time check on long adversarial command lines (no quadratic backtracking)
+    t0 = time.monotonic()
+    assert not diag._is_watch_cmd("/bin/x" + " ./x/python3" * 4000 + " no")
+    assert not diag._is_watch_cmd("/opt/x" + " ./x/python3" * 4000 + " auto.py watch")
+    assert time.monotonic() - t0 < 0.2
 
 
 def test_doctor_with_fixes_covers_all_failing_checks(diag_env, monkeypatch):

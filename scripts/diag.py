@@ -1123,11 +1123,39 @@ def _etime_secs(t):
     return secs + int(days or 0) * 86400
 
 
-_WATCH_DIR = r"(?:(?:/|\.{1,2}/|~/)[^ \t\n'\"]*(?:[ \t]+(?![/-])[^ \t\n'\"]+)*|[^ \t\n'\"]*)/"
-_WATCH_RE = re.compile(
-    rf"^(?:{_WATCH_DIR})?python[\w.]*[ \t]+(?:-\S+[ \t]+)*(?:{_WATCH_DIR})?(?:microtick|auto)\.py[ \t]+watch(?:[ \t]|$)",
-    re.I,
-)
+_PY_BIN_RE = re.compile(r"(?:\S*/)?python[\w.]*", re.I)
+
+
+def _is_watch_cmd(cmd):
+    """True when `ps` command string `cmd` is a Python process running `auto.py watch` or `microtick.py watch`."""
+    low = cmd.lower()
+    if "auto.py" not in low and "microtick.py" not in low:
+        return False
+    toks = cmd.split()
+    if len(toks) < 3:
+        return False
+    if _PY_BIN_RE.fullmatch(toks[0]):
+        k = 0
+    elif (
+        toks[0].startswith(("/", "./", "../", "~/"))
+        and toks[0].rsplit("/", 2)[-2] not in ("bin", "sbin")
+        and not os.path.isfile(os.path.expanduser(toks[0]))
+    ):
+        k = -1
+        for j in range(1, len(toks) - 2):
+            if toks[j].startswith(("-", "/", "./", "../", "~/")):
+                return False
+            if "/" in toks[j] and _PY_BIN_RE.fullmatch(toks[j]):
+                k = j
+                break
+        if k < 0:
+            return False
+    else:
+        return False
+    i = k + 1
+    while i < len(toks) - 2 and toks[i].startswith("-") and toks[i] not in ("-c", "-m"):
+        i += 1
+    return toks[i].rsplit("/", 1)[-1].lower() in ("auto.py", "microtick.py") and toks[i + 1].lower() == "watch"
 
 
 def _doctor_driver(add, autos, now=None, quick=False):
@@ -1143,7 +1171,7 @@ def _doctor_driver(add, autos, now=None, quick=False):
     for ln in ps.splitlines():
         with contextlib.suppress(ValueError):
             _pid, etime, cmd = ln.split(None, 2)
-            watch = watch or bool(_WATCH_RE.match(cmd))
+            watch = watch or _is_watch_cmd(cmd)
             stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
     timed = any(automation_on(a) for a in autos.values())  # ponytail: any automation
     late, pending = 0, 0
