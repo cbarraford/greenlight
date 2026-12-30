@@ -893,3 +893,178 @@ def test_parse_quality():
     for bad in ("speed=part", "speed=good:x", "taste=full:x", "speed"):
         with pytest.raises(ValueError):
             verify_store.parse_quality([bad])
+
+
+def _rules_gl_fake(state: Path, run_fn):
+    gl_fake = SimpleNamespace(
+        STATE=state,
+        CONFIG={},
+        PROJECT_HOST={},
+        _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True),
+        forge_host=lambda _p: "",
+        repo_main=lambda _p: "",
+        run=run_fn,
+    )
+    gl_fake.gh = lambda *a: forge.gh_api(*a, gl=gl_fake)
+    gl_fake.gh_branch_rules = lambda p, b: forge.gh_branch_rules(p, b, gl=gl_fake)
+    return gl_fake
+
+
+def test_gh_required_approvals_single_flight_dedupes_same_key(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    calls = 0
+    calls_lock = threading.Lock()
+    start_barrier = threading.Barrier(8, timeout=5.0)
+    payload = json.dumps([[{"type": "pull_request", "parameters": {"required_approving_review_count": 2}}]])
+
+    def fake_run(cmd, **_kw):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.05)
+        return payload
+
+    gl_fake = _rules_gl_fake(tmp_path, fake_run)
+
+    def worker(_i):
+        start_barrier.wait()
+        return forge.gh_required_approvals("acme/app", "main", gl=gl_fake)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(worker, range(8)))
+
+    assert results == [2] * 8
+    assert calls == 1
+    assert forge.gh_required_approvals("acme/app", "main", gl=gl_fake) == 2
+    assert calls == 1
+
+
+def test_gh_branch_rules_single_flight_dedupes_same_key(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    calls = 0
+    calls_lock = threading.Lock()
+    start_barrier = threading.Barrier(8, timeout=5.0)
+    payload = json.dumps([[{"type": "pull_request", "parameters": {"required_approving_review_count": 3}}]])
+
+    def fake_run(cmd, **_kw):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.05)
+        return payload
+
+    gl_fake = _rules_gl_fake(tmp_path, fake_run)
+
+    def worker(_i):
+        start_barrier.wait()
+        return forge.gh_branch_rules("acme/app", "main", gl=gl_fake)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(worker, range(8)))
+
+    assert calls == 1
+    assert all(r == [{"type": "pull_request", "parameters": {"required_approving_review_count": 3}}] for r in results)
+    assert results[0] is not results[1]  # callers do not share a mutable list
+
+
+def test_gh_rules_distinct_keys_proceed_concurrently(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    # A 2-party barrier inside fake_run proves two distinct keys execute simultaneously
+    # rather than serializing on a global lock.
+    in_flight_barrier = threading.Barrier(2, timeout=2.0)
+    payload = json.dumps([[{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}]])
+
+    def fake_run(cmd, **_kw):
+        in_flight_barrier.wait()
+        return payload
+
+    gl_fake = _rules_gl_fake(tmp_path, fake_run)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(forge.gh_branch_rules, "acme/one", "main", gl=gl_fake)
+        f2 = ex.submit(forge.gh_branch_rules, "acme/two", "main", gl=gl_fake)
+        assert len(f1.result(timeout=5.0) or []) == 1
+        assert len(f2.result(timeout=5.0) or []) == 1
+
+    in_flight_barrier.reset()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(forge.gh_required_approvals, "acme/same", "main", gl=gl_fake)
+        f2 = ex.submit(forge.gh_required_approvals, "acme/same", "release", gl=gl_fake)
+        assert f1.result(timeout=5.0) == 1
+        assert f2.result(timeout=5.0) == 1
+
+
+def test_gh_rules_single_flight_cleans_up_on_error(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    # 1. gh_required_approvals: leader raises RuntimeError -> waiter wakes (no hang), subsequent call succeeds.
+    entered = threading.Event()
+    release = threading.Event()
+    attempt = 0
+
+    def flaky_branch_rules(_p, _b):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            entered.set()
+            release.wait(timeout=2.0)
+            raise RuntimeError("transient boom")
+        return [{"type": "pull_request", "parameters": {"required_approving_review_count": 2}}]
+
+    gl_req = _rules_gl_fake(tmp_path / "req", lambda *_a, **_kw: "[]")
+    gl_req.gh_branch_rules = flaky_branch_rules
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(forge.gh_required_approvals, "acme/err", "main", gl=gl_req)
+        assert entered.wait(timeout=2.0)
+        f2 = ex.submit(forge.gh_required_approvals, "acme/err", "main", gl=gl_req)
+        time.sleep(0.02)
+        release.set()
+        with pytest.raises(RuntimeError, match="transient boom"):
+            f1.result(timeout=5.0)
+        with pytest.raises(RuntimeError, match="transient boom"):
+            f2.result(timeout=5.0)
+
+    assert forge.gh_required_approvals("acme/err", "main", gl=gl_req) == 2
+    assert attempt == 2
+
+    # 2. gh_branch_rules: leader raises BaseException -> waiter wakes (no hang), subsequent call succeeds.
+    class _Abort(BaseException):
+        pass
+
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    gh_calls = 0
+
+    def flaky_run(cmd, **_kw):
+        nonlocal gh_calls
+        gh_calls += 1
+        if gh_calls == 1:
+            entered2.set()
+            release2.wait(timeout=2.0)
+            raise _Abort("cancelled")
+        return json.dumps([[{"type": "pull_request", "parameters": {"required_approving_review_count": 4}}]])
+
+    gl_br = _rules_gl_fake(tmp_path / "br", flaky_run)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(forge.gh_branch_rules, "acme/err", "main", gl=gl_br)
+        assert entered2.wait(timeout=2.0)
+        f2 = ex.submit(forge.gh_branch_rules, "acme/err", "main", gl=gl_br)
+        time.sleep(0.02)
+        release2.set()
+        with pytest.raises(_Abort):
+            f1.result(timeout=5.0)
+        with pytest.raises(_Abort):
+            f2.result(timeout=5.0)
+
+    assert forge.gh_branch_rules("acme/err", "main", gl=gl_br) == [
+        {"type": "pull_request", "parameters": {"required_approving_review_count": 4}}
+    ]
+    assert gh_calls == 2

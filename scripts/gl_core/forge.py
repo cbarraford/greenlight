@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,23 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
+
+
+class _InFlight[T]:
+    """Single-flight coordination cell shared by concurrent callers for the same key."""
+
+    __slots__ = ("done", "value", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: T
+        self.error: BaseException | None = None
+
+
+_APPROVAL_RULES_INFLIGHT_LOCK = threading.Lock()
+_APPROVAL_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[int | None]] = {}
+_BRANCH_RULES_INFLIGHT_LOCK = threading.Lock()
+_BRANCH_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[list[Any] | None]] = {}
 GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
@@ -783,33 +801,84 @@ def save_approval_rules(f: Path, key: str, entry: dict[str, Any], *, state_dir_f
             os.replace(tmp, f)
 
 
+def _single_flight[T](
+    table: dict[Any, _InFlight[T]],
+    guard: threading.Lock,
+    key: Any,
+    fn: Callable[[], T],
+) -> T:
+    """Run `fn` once per concurrent `key`, sharing the outcome with waiters and cleaning up on any exit."""
+    with guard:
+        existing = table.get(key)
+        if existing is None:
+            flight: _InFlight[T] = _InFlight()
+            table[key] = flight
+        else:
+            flight = existing
+    if existing is not None:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+    try:
+        res = fn()
+        flight.value = res
+        return res
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with guard:
+            if table.get(key) is flight:
+                table.pop(key, None)
+        flight.done.set()
+
+
+def _cached_approval_rules(f: Path, key: str) -> tuple[bool, int | None]:
+    hit = load_approval_rules(f).get(key) or {}
+    age = time.time() - (hit.get("at") or 0)
+    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
+        return True, hit["n"]
+    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
+        return True, None
+    return False, None
+
+
 def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
-    with contextlib.suppress(Exception):
-        pages = gl.gh(
-            "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
-            f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
-        )
-        if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
-            return [r for pg in pages for r in pg]
-    return None
+    def _fetch() -> list[Any] | None:
+        with contextlib.suppress(Exception):
+            pages = gl.gh(
+                "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
+                f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
+            )
+            if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
+                return [r for pg in pages for r in pg]
+        return None
+
+    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (project, branch), _fetch)
+    return list(res) if isinstance(res, list) else None
 
 
 def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
     """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
-    hit = load_approval_rules(f).get(key) or {}
-    age = time.time() - (hit.get("at") or 0)
-    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
-        return hit["n"]
-    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
-        return None
-    rules = gl.gh_branch_rules(project, branch)
-    n = None if not isinstance(rules, list) else max(
-        [(r.get("parameters") or {}).get("required_approving_review_count") or 0
-         for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
-    )
-    save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
-    return n
+    found, cached = _cached_approval_rules(f, key)
+    if found:
+        return cached
+
+    def _fetch() -> int | None:
+        hit_now, val = _cached_approval_rules(f, key)
+        if hit_now:
+            return val
+        rules = gl.gh_branch_rules(project, branch)
+        n = None if not isinstance(rules, list) else max(
+            [(r.get("parameters") or {}).get("required_approving_review_count") or 0
+             for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
+        )
+        save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
+        return n
+
+    return _single_flight(_APPROVAL_RULES_INFLIGHT, _APPROVAL_RULES_INFLIGHT_LOCK, (str(f), key), _fetch)
 
 
 def approvals_needed(mr: dict[str, Any]) -> bool:
