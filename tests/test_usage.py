@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -1562,3 +1563,187 @@ def test_current_stale_while_revalidate_nonblocking_deduplicated(gl_home, monkey
     finally:
         release.set()
         usage.wait_background(timeout=3.0)
+
+
+def test_nonblocking_does_not_stall_process_exit(tmp_path):
+    """usage.nonblocking() background refresh must not stall interpreter exit via ThreadPoolExecutor atexit."""
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    gl_home = tmp_path / "gl"
+    gl_home.mkdir()
+    stale = int(time.time()) - 600
+    (gl_home / "usage.json").write_text(json.dumps({"p": {
+        "claude": {"id": "claude", "name": "Claude", "state": "ok", "tried": stale, "at": stale,
+                   "next": stale + 300, "windows": [{"label": "5h", "pct": 10.0, "resets": None}]},
+        "codex": {"id": "codex", "name": "Codex", "state": "ok", "tried": stale, "at": stale,
+                  "next": stale + 300, "windows": [{"label": "5h", "pct": 20.0, "resets": None}]},
+    }}))
+    code = (
+        f"import sys, time; sys.path.insert(0, {str(scripts_dir)!r}); "
+        "import usage; "
+        "usage.harness.installed = lambda n: True; "
+        "usage.fetch = lambda name: (time.sleep(1.5), {'id': name, 'state': 'ok', 'tried': int(time.time()), 'next': int(time.time()) + 300, 'windows': []})[1]; "
+        "t0 = time.monotonic(); "
+        "ctx = usage.nonblocking(); "
+        "ctx.__enter__(); "
+        "res = usage.current(['claude', 'codex']); "
+        "ctx.__exit__(None, None, None); "
+        "time.sleep(0.1); "
+        "print(f'DONE:{len(res)}:{time.monotonic() - t0:.3f}', flush=True)"
+    )
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    env.pop("GREENLIGHT_USAGE", None)
+    t0 = time.monotonic()
+    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10, check=True)
+    wall = time.monotonic() - t0
+    assert p.stdout.strip().startswith("DONE:2:"), p.stdout
+    assert wall < 0.9, f"interpreter exit stalled waiting for background usage refresh ({wall:.2f}s)"
+
+
+def test_nonblocking_detached_exits_fast_and_refreshes_usage_json(tmp_path):
+    """usage.nonblocking(detached=True) exits immediately without leaking pipes, and refreshes usage.json asynchronously."""
+    import hashlib
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    fake_home = tmp_path / "home"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    gl_home = tmp_path / "gl"
+    gl_home.mkdir()
+
+    token = "detached-test-token-1"
+    tok_dir = fake_home / ".gemini" / "antigravity-cli"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "antigravity-oauth-token").write_text(json.dumps({
+        "token": {"access_token": token, "expiry": "2099-01-01T00:00:00Z"},
+    }))
+    cli_payload = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Models within this group: Gemini 4 Neon",
+                        "buckets": [
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.65, "reset_time": "2099-01-01T05:00:00Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "description": "Models within this group: Claude Opus 5.5",
+                        "buckets": [
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.80, "reset_time": "2099-01-01T05:00:00Z"},
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+    fake_agy = fake_bin / "agy"
+    fake_agy.write_text(f"#!{sys.executable}\nimport json, time\ntime.sleep(0.6)\nprint(json.dumps({cli_payload!r}))\n")
+    fake_agy.chmod(0o755)
+
+    now = int(time.time())
+    stale = now - 600
+    fp = hashlib.sha256(token.encode()).hexdigest()[:12]
+    (gl_home / "config.json").write_text(json.dumps({"agents": ["agy"]}))
+    (gl_home / "usage.json").write_text(json.dumps({"p": {
+        "agy": {
+            "id": "agy", "name": "Antigravity", "state": "ok", "tried": stale, "at": stale,
+            "next": stale + 300, "wait": 300, "plan": "Pro", "plan_at": now, "plan_fp": fp,
+            "windows": [{"label": "5h", "pct": 10.0, "resets": None}],
+        },
+    }}))
+
+    code = (
+        f"import json, sys; sys.path.insert(0, {str(scripts_dir)!r}); "
+        "import usage; "
+        "ctx = usage.nonblocking(detached=True); "
+        "ctx.__enter__(); "
+        "res = usage.current(); "
+        "ctx.__exit__(None, None, None); "
+        "print(json.dumps(res), flush=True)"
+    )
+    env = {
+        **os.environ,
+        "GREENLIGHT_HOME": str(gl_home),
+        "HOME": str(fake_home),
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+    }
+    env.pop("GREENLIGHT_USAGE", None)
+
+    t0 = time.monotonic()
+    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10, check=True)
+    wall = time.monotonic() - t0
+    cards = json.loads(p.stdout)
+    assert cards and cards[0]["windows"][0]["pct"] == 10.0
+    assert wall < 0.55, f"detached nonblocking caller stalled for {wall:.2f}s"
+
+    # Wait for the detached worker to finish updating usage.json
+    deadline = time.monotonic() + 5.0
+    updated_pct = None
+    while time.monotonic() < deadline:
+        try:
+            saved = json.loads((gl_home / "usage.json").read_text())
+            pct = saved["p"]["agy"]["windows"][0]["pct"]
+            if pct == 35.0:
+                updated_pct = pct
+                break
+        except (OSError, ValueError, KeyError, IndexError):
+            pass
+        time.sleep(0.05)
+    assert updated_pct == 35.0, "detached background worker should finish and persist refreshed usage.json"
+
+
+def test_refresh_runs_providers_concurrently_without_thread_pool(gl_home, monkeypatch):
+    """usage.refresh() still fetches multiple providers in parallel without concurrent.futures.ThreadPoolExecutor."""
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setattr(usage.harness, "installed", lambda n: True)
+    now = int(time.time())
+
+    def slow(name):
+        time.sleep(0.25)
+        return {"id": name, "name": name.title(), "state": "ok", "tried": now, "at": now,
+                "next": now + 300, "windows": [{"label": "5h", "pct": 12.0, "resets": None}]}
+
+    monkeypatch.setattr(usage, "fetch", slow)
+    entries = {}
+    t0 = time.monotonic()
+    assert usage.refresh(entries, ["claude", "codex"], force=True) is True
+    elapsed = time.monotonic() - t0
+    assert set(entries) == {"claude", "codex"}
+    assert elapsed < 0.45, f"providers should fetch concurrently, took {elapsed:.2f}s"
+
+
+def test_detached_refresh_skips_spawn_when_lock_busy_and_nested_mode_preserved(gl_home, monkeypatch):
+    """Detached refresh skips spawning a second process when usage.lock is already held,
+    and inner usage.nonblocking() preserves an outer detached=True scope."""
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setattr(usage, "_BG_PROC", None)
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(usage.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd))
+
+    with usage._lock() as mine:
+        assert mine is True
+        assert usage._trigger_detached_refresh(0, False) is False
+    assert spawned == [], "must not spawn detached refresh while usage.lock is held"
+
+    with usage.nonblocking(detached=True):
+        assert usage._NONBLOCKING.get() == "detached"
+        with usage.nonblocking():
+            assert usage._NONBLOCKING.get() == "detached"
+        with usage.nonblocking(detached=False):
+            assert usage._NONBLOCKING.get() == "thread"
+        assert usage._NONBLOCKING.get() == "detached"
+
+
+def test_parallel_run_propagates_worker_exception():
+    """_parallel_run surfaces worker exceptions to the caller."""
+    def boom():
+        raise RuntimeError("fetch failed")
+
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        usage._parallel_run([lambda: 1, boom])
+
+
