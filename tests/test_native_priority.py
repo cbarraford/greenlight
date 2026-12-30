@@ -15,10 +15,11 @@ def test_native_ui_runs_on_hosted_xcode27():
     assert "runs-on: xcode-27" in job
     assert "*mac-xcode" in job
     assert "matrix: ${{ fromJSON(needs.changes.outputs.desktop) }}" in job
-    job += " ".join(ci_matrix.NATIVE.values())
-    assert "tests/test_uitest.py" in job
-    assert "tests/test_uitest_l1.py" in job
-    assert "tests/test_uitest_palette.py" in job
+    assert "SUITES: ${{ matrix.suites }}" in job
+    suites = {item.split(":")[0] for row in ci_matrix.matrices([], set())["desktop"] for item in row["suites"].split()}
+    assert "tests/test_uitest.py" in suites
+    assert "tests/test_uitest_l1.py" in suites
+    assert "tests/test_uitest_palette.py" in suites
     assert "matrix.name" in job
     assert "NATIVE_UI: ${{ needs.macos-native-ui.result }}" in NATIVE
 
