@@ -114,7 +114,7 @@ def load_macos_config(ws_path: str | Path, *, warn_untrusted: bool = False) -> d
     merged = trust.repo_section(
         "macos", root, ios._git_main_checkout(root), also=("ios",),
         warn_untrusted=warn_untrusted and not bridged,
-        fallback_repo=ios._bridge_repo_config(root) if bridged else None,
+        repo_override=ios._bridge_repo_config(root) if bridged else None,
     )
     if env_host := (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip():
         merged["mac_host"] = env_host
@@ -283,6 +283,7 @@ def _desktop_host_setting(ws_path: str | Path, *, warn_untrusted: bool = False) 
     return str(trust.repo_section(
         "macos", root, ios._git_main_checkout(root),
         warn_untrusted=warn_untrusted and not bridged,
+        repo_override={} if bridged else None,
     ).get("mac_host") or "").strip()
 
 

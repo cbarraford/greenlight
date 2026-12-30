@@ -189,17 +189,8 @@ def _is_bridged_mirror(root: Path) -> bool:
     return "GREENLIGHT_BRIDGE_REPO_CONFIG" in os.environ and not trust._has_git_marker(root)
 
 
-def _bridge_repo_config(root: Path) -> dict[str, dict[str, str]]:
-    """Allowlisted build/run keys forwarded from the originating host's approved repo config for a `.git`-less mirror."""
-    if not _is_bridged_mirror(root):
-        return {}
-    raw = os.environ.get("GREENLIGHT_BRIDGE_REPO_CONFIG", "").strip()
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return {}
+def _filter_bridge_config(data: Any) -> dict[str, dict[str, str]]:
+    """Keep only allowlisted non-empty string keys from the `ios` and `macos` sections of a config mapping."""
     if not isinstance(data, dict):
         return {}
     out: dict[str, dict[str, str]] = {}
@@ -210,6 +201,20 @@ def _bridge_repo_config(root: Path) -> dict[str, dict[str, str]]:
             if clean:
                 out[sec] = clean
     return out
+
+
+def _bridge_repo_config(root: Path) -> dict[str, dict[str, str]]:
+    """Allowlisted build/run keys forwarded from the originating host's approved repo config for a `.git`-less mirror."""
+    if not _is_bridged_mirror(root):
+        return {}
+    raw = os.environ.get("GREENLIGHT_BRIDGE_REPO_CONFIG", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return _filter_bridge_config(data)
 
 
 def _read_greenlight_json(root: Path, main: Path | None = None) -> dict[str, Any]:
@@ -227,7 +232,7 @@ def _load_ios_config(root: Path, main: Path | None, *, warn_untrusted: bool = Fa
     merged = trust.repo_section(
         "ios", root, main,
         warn_untrusted=warn_untrusted and not bridged,
-        fallback_repo=_bridge_repo_config(root) if bridged else None,
+        repo_override=_bridge_repo_config(root) if bridged else None,
     )
     if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
         merged["mac_host"] = env_host

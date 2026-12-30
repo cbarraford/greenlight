@@ -1429,6 +1429,14 @@ def test_health_url_templates_control_chars_and_explicit_external_snap(repo, tmp
     assert web_env.is_loopback_health_url("http://127.0.0.1:{port}/health") is True
     assert web_env.is_loopback_health_url("http://[::1]:{api_port}/") is True
 
+    # Already-running server also rejects an unrendered/invalid health_url before waiting
+    write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "health_url": "http://127.0.0.1:{unknown_port}/"}})
+    trust.allow(str(repo))
+    monkeypatch.setattr(web_env, "_server_alive", lambda *_a: True)
+    already_bad = web_env.start(repo, wait=False)
+    assert already_bad["ok"] is False and "loopback" in already_bad["error"].lower()
+    monkeypatch.undo()
+
     # Default probe() stays loopback-only, while explicit base_url in snap() probes external http(s) URLs
     assert web_env.probe("https://staging.example.com/")["ok"] is False
     assert web_env.probe("file:///etc/passwd", loopback_only=False)["ok"] is False
@@ -1527,6 +1535,26 @@ def test_remote_mac_bridge_forwards_approved_safe_config_and_ignores_worktree(re
     monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", "{}")
     assert ios.load_ios_config(mirror, warn_untrusted=True) == {"device": "iPhone 16 Pro Max"}
     assert warnings == []
+
+    # Independently approving the mirror on the Mac must NEVER override forwarded config or originating revocation
+    trust.allow(str(mirror))
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps(forwarded))
+    assert ios.load_ios_config(mirror) == {"scheme": "MainIOS", "bundle_id": "com.acme.ios", "device": "iPhone 16 Pro Max"}
+    assert macos_app.load_macos_config(mirror) == {"scheme": "MainMac", "bundle_id": "dev.acme.mac", "device": "iPhone 16 Pro Max"}
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", "{}")
+    assert ios.load_ios_config(mirror) == {"device": "iPhone 16 Pro Max"}
+    assert macos_app.load_macos_config(mirror) == {"device": "iPhone 16 Pro Max"}
+    assert macos_app._desktop_host_setting(mirror) == ""
+
+    # Receiver-side _bridge_repo_config rejects malformed/nested/non-dict JSON, forbidden keys, and invalid value types
+    for bad_env in ("", "{not-json", "[]", '"str"', "[" * 1500 + "]" * 1500):
+        monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", bad_env)
+        assert ios._bridge_repo_config(mirror) == {}
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps({
+        "ios": {"scheme": "  KeepMe ", "mac_host": "evil", "mac_code": "~/evil", "copy_files": ["x"], "device": 123, "bundle_id": "   "},
+        "web": {"start": "evil"},
+    }))
+    assert ios._bridge_repo_config(mirror) == {"ios": {"scheme": "KeepMe"}}
 
     # GREENLIGHT_BRIDGE_REPO_CONFIG cannot override trust on a real git repo
     trust.revoke(str(repo))

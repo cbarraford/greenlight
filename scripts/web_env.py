@@ -516,9 +516,6 @@ def is_loopback_health_url(url: str) -> bool:
     return is_loopback_http_url(_PORT_PLACEHOLDER_RE.sub("39999", url))
 
 
-_is_loopback_http_url = is_loopback_http_url
-
-
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - urllib's signature
         return None  # a 3xx answer is itself healthy: never follow it off the dev server

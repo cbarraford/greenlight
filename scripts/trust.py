@@ -371,17 +371,23 @@ def repo_section(
     *,
     also: tuple[str, ...] = (),
     warn_untrusted: bool = False,
-    fallback_repo: dict[str, Any] | None = None,
+    repo_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One trust-gated object section (web, ios, macos) for `root`: approved main-checkout repo config (never a
-    linked worktree's branch), then ~/.greenlight/config.json, then your per-repo override."""
+    linked worktree's branch), then ~/.greenlight/config.json, then your per-repo override.
+
+    When `repo_override` is supplied (e.g. an originating host's bridge payload, including `{}`), it is authoritative
+    for the repo layer and bypasses mirror disk trust checks.
+    """
     root_p = Path(root).resolve()
+    if repo_override is not None:
+        return repo_config.section(name, root_p, None, project, also=also, repo=repo_override)
     trust_root = section_trust_root(root_p, main)
     snap, ok = trusted(trust_root) if trust_root is not None else (None, False)
     names = (*also, name)
-    if warn_untrusted and not fallback_repo and snap and not ok and any(n in snap["config"] for n in names):
+    if warn_untrusted and snap and not ok and any(n in snap["config"] for n in names):
         warn(snap, name)
-    repo_cfg = snap["config"] if (snap and ok) else (fallback_repo or {})
+    repo_cfg = snap["config"] if (snap and ok) else {}
     return repo_config.section(name, root_p, trust_root, project, also=also, repo=repo_cfg)
 
 

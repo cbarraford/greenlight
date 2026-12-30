@@ -108,14 +108,7 @@ def _approved_bridge_config(ws_path: Path) -> dict[str, dict[str, str]]:
     snap, ok = trust.trusted(trust_root)
     if not (snap and ok):
         return {}
-    out: dict[str, dict[str, str]] = {}
-    for sec in ("ios", "macos"):
-        raw = snap["config"].get(sec)
-        if isinstance(raw, dict):
-            clean = {k: v.strip() for k, v in raw.items() if k in ios._BRIDGE_SAFE_KEYS and isinstance(v, str) and v.strip()}
-            if clean:
-                out[sec] = clean
-    return out
+    return ios._filter_bridge_config(snap["config"])
 
 
 def mirror_path_expr(ws_path: str | Path) -> str:
