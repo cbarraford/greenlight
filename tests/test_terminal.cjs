@@ -5346,6 +5346,33 @@ test("show() debounces focusWs hints and avoids standby thrash on synchronous ba
   await page.waitForFunction(() => window.__posts.filter(m => m.cmd === "focusWs").pop()?.ws === "/w/sidebar", null, {timeout: 2000});
 });
 
+test("narrow pane controls fit beside the sidebar and App Preview", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 801, height: 520});
+  await page.evaluate(() => window.__rz);
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#pvbtn");
+  assert.ok(await page.isVisible("#side") && await page.isVisible("#preview"));
+  const panes = page.locator(".root:not([hidden]) .pane");
+  assert.equal(await panes.count(), 3);
+  for (const pane of await panes.all()) {
+    await pane.hover();
+    const box = await pane.boundingBox();
+    for (const name of ["Split right", "Split down", "Close pane"]) {
+      const button = pane.getByRole("button", {name, exact: true});
+      const b = await button.boundingBox();
+      assert.ok(b && b.x >= box.x && b.x + b.width <= box.x + box.width, name + " clipped in " + box.width + "px");
+      await button.click({trial: true, timeout: 2000});
+    }
+  }
+  await panes.nth(1).hover();
+  await panes.nth(1).getByRole("button", {name: "Split down"}).click();
+  assert.equal(await panes.count(), 4);
+  await panes.nth(2).getByRole("button", {name: "Close pane"}).click();
+  assert.equal(await panes.count(), 3);
+});
+
 test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs actions, and renders screenshots", async page => {
   await page.evaluate(() => { newTab("/w/fix-login") });
   await page.click("#pvbtn");
