@@ -494,14 +494,14 @@ def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = N
     )
 
 
-def steward_op(op: str, arg: str) -> dict[str, Any]:
+def steward_op(op: str, arg: str, *, path: str | None = None) -> dict[str, Any]:
     """Toggle steward mode, confirm head/target drift, or read per-MR activity on a workspace card."""
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
     if op in ("on", "confirm") and phone_origin.here():
         return {"error": phone_origin.WHY}
-    key, row = ws_state.resolve_card_key(arg)
+    key, row = ws_state.resolve_card_key(arg, ws_path=path)
     ping_key = None
     if op in ("on", "off"):
         c, ping_key = ws_state.set_steward(key, op == "on", row=row)
@@ -511,18 +511,22 @@ def steward_op(op: str, arg: str) -> dict[str, Any]:
         c = ws_state.load(key)
     else:
         return {"error": f"unknown steward op: {op}"}
-    if ping_key or op == "off":
+    if ping_key or op in ("off", "confirm"):
         with contextlib.suppress(Exception):
             open_pings = greenlight.pinged()
-            to_close = ([ping_key] if ping_key and ping_key in open_pings else []) + (
-                [k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else []
+            to_close = (
+                ([ping_key] if ping_key and ping_key in open_pings else [])
+                + ([k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else [])
+                + ([k for k in open_pings if k.startswith(f"@drift:{key}:")] if op == "confirm" else [])
             )
             for pk in dict.fromkeys(to_close):
                 greenlight.resolve(pk, f"steward {op}")
+    resolved_path = (row or {}).get("path") or path
     return {
         "ok": True,
         "name": (row or {}).get("name") or arg,
         "card": key,
+        **({"path": resolved_path} if resolved_path else {}),
         "steward": bool(c.get("steward")),
         "steward_drift": c.get("steward_drift"),
         "activity": ws_state.activity_of(c, limit=40),
@@ -596,19 +600,19 @@ def _leave_gone(arg: str) -> dict[str, Any] | None:
         }
 
 
-def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def fullsend_op(op: str, arg: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     """Hand a workspace to Chief (on) or give it back (off)."""
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
     if op == "on" and phone_origin.here():
         return {"ok": False, "error": phone_origin.WHY}
-    if op == "off" and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
+    if op == "off" and not path and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
         return out  # a path first here too: another workspace may have the MR of that number
     try:
-        key, row = ws_state.resolve_card_key(arg)
+        key, row = ws_state.resolve_card_key(arg, ws_path=path)
     except LookupError:
-        if op != "off" or (out := _leave_gone(arg)) is None:
+        if op != "off" or (out := _leave_gone(path or arg)) is None:
             raise
         return out
     with fullsend._lock("fullsend-toggle.lock"):
@@ -664,6 +668,7 @@ def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source
         "ok": True,
         "name": name,
         "card": key,
+        **({"path": path} if path else {}),
         "full_send": bool(m),
         "full_send_since": (m or {}).get("since"),
         "steward": bool(c.get("steward")),

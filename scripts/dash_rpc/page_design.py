@@ -25,6 +25,7 @@ from dash_rpc.source import (
     dash_dir,
     resolve,
     safe,
+    same_path,
 )
 
 # Puck states, most urgent first. Size in the overview follows this order.
@@ -365,6 +366,7 @@ def _fast_cached_suggest(
     name: str,
     cached: dict[str, Any],
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any] | None:
     """Validate a cached suggestion directly against last.json before running a live worktree/ps/tmux snapshot."""
@@ -387,7 +389,9 @@ def _fast_cached_suggest(
     raw_rows = snap.get("rows") if isinstance(snap, dict) else None
     if not isinstance(raw_rows, list):
         return None
-    matches = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name]
+    matches = [
+        r for r in raw_rows if isinstance(r, dict) and r.get("name") == name and (not path or same_path(r.get("path"), path))
+    ]
     if len(matches) != 1:
         return None
     r = dict(matches[0])
@@ -420,6 +424,7 @@ def suggest(
     effort: str = "low",
     fallbacks: Any = None,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """The console drawer's ghost prompt: greenlight's next step, written as a task for an agent."""
@@ -433,12 +438,12 @@ def suggest(
         ask_fn = resolve("ask", ask, source=source)
         t = time.monotonic()
         cached = cached_fn(name)
-        if (fast := _fast_cached_suggest(name, cached, source=source)) is not None:
+        if (fast := _fast_cached_suggest(name, cached, path=path, source=source)) is not None:
             sp["snap_secs"] = time.monotonic() - t
             sp["op"] = "hit"
             return fast
         detail = snap_fn(full=True, only_name=name)
-        p = next((p for p in detail["pucks"] if p["name"] == name), None)
+        p = next((p for p in detail["pucks"] if p["name"] == name and (not path or same_path(p.get("path"), path))), None)
         sp["snap_secs"] = time.monotonic() - t
         if not p:
             sp["op"] = "gone"

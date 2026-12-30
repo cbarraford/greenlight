@@ -984,3 +984,135 @@ def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
     git("add", ".")
     d = trees_mod.tree_diff(str(tmp_path), "head")
     assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]
+
+
+def test_steward_confirm_cleared_drift_is_idempotent_via_cli(monkeypatch, tmp_path, capsys):
+    import greenlight
+    import ws_state
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    ws_path = tmp_path / "repoA" / "fix-ci"
+    ws_path.mkdir(parents=True)
+    (home / "last.json").write_text(json.dumps({
+        "ts": 1,
+        "rows": [{"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(ws_path), "mr": {"iid": 1, "state": "opened", "sha": "aaa", "target_branch": "main"}}],
+    }))
+    ws_state.set_steward("repoA:fix-ci", True)
+    errors: list[Exception] = []
+    monkeypatch.setattr(dash, "oops", lambda _a, e: errors.append(e))
+
+    dash.main(["steward", "confirm", "fix-ci", "--path", str(ws_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert "error" not in out
+    assert out["steward"] is True
+    assert out["steward_drift"] is None
+    assert out["path"] == str(ws_path)
+    assert errors == []
+
+
+def test_duplicate_name_cli_routes_by_path_across_park_fullsend_steward_and_logs(monkeypatch, tmp_path, capsys):
+    import fullsend
+    import greenlight
+    import io
+    import ws_state
+    from dash_rpc import page_design, run_ops, transcripts
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(fullsend, "FILE", home / "fullsend.json", raising=False)
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    rows = [
+        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a), "goal": "goal A", "branch": "fix-ci",
+         "mr": {"iid": 1, "state": "opened", "sha": "aaa", "target_branch": "main"}, "next": {"step": "ci_green", "owner": "agent"}},
+        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b), "goal": "goal B", "branch": "fix-ci",
+         "mr": {"iid": 2, "state": "opened", "sha": "bbb", "target_branch": "main"}, "next": {"step": "ci_green", "owner": "agent"}},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    live = {
+        "wt-a": ({"worktreeId": "wt-a", "displayName": "fix-ci", "path": str(p_a), "comment": "goal A"}, {}),
+        "wt-b": ({"worktreeId": "wt-b", "displayName": "fix-ci", "path": str(p_b), "comment": "goal B"}, {}),
+    }
+    orca_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(dash, "live_agents", lambda: live)
+    monkeypatch.setattr(greenlight, "orca", lambda *args: orca_calls.append(args))
+    monkeypatch.setattr(fullsend, "wake", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_kw: None)
+
+    # 1. park without --path refuses ambiguity instead of silently parking Repo A
+    ambig = run_ops.park("fix-ci", True)
+    assert "ambiguous" in (ambig.get("error") or "")
+    assert orca_calls == []
+
+    # 2. park with --path targets Repo B only
+    dash.main(["park", "fix-ci", "on", "--path", str(p_b)])
+    park_out = json.loads(capsys.readouterr().out)
+    assert park_out["ok"] is True
+    assert park_out["goal"] == "goal B (parked)"
+    assert park_out["path"] == str(p_b)
+    assert orca_calls == [("worktree", "set", "--worktree", "id:wt-b", "--comment", "goal B (parked)")]
+
+    # 3. fullsend with --path and with exact colon card key targets Repo B
+    dash.main(["fullsend", "on", "fix-ci", "--path", str(p_b)])
+    fs_out = json.loads(capsys.readouterr().out)
+    assert fs_out["ok"] is True and fs_out["card"] == "repoB:fix-ci" and fs_out["full_send"] is True
+    assert fs_out["path"] == str(p_b)
+    dash.main(["fullsend", "off", "repoB:fix-ci"])
+    fs_off = json.loads(capsys.readouterr().out)
+    assert fs_off["ok"] is True and fs_off["card"] == "repoB:fix-ci" and fs_off["full_send"] is False
+
+    # 4. steward with --path and with exact colon card key targets Repo B
+    dash.main(["steward", "on", "fix-ci", "--path", str(p_b)])
+    st_on = json.loads(capsys.readouterr().out)
+    assert st_on["ok"] is True and st_on["card"] == "repoB:fix-ci" and st_on["steward"] is True
+    assert st_on["path"] == str(p_b)
+    assert ws_state.load("repoA:fix-ci")["steward"] is False
+    dash.main(["steward", "off", "repoB:fix-ci"])
+    st_off = json.loads(capsys.readouterr().out)
+    assert st_off["ok"] is True and st_off["card"] == "repoB:fix-ci" and st_off["steward"] is False
+
+    # 5. transcript, logextras, logshare, and suggest accept --path and resolve Repo B
+    seen_paths: list[str] = []
+    monkeypatch.setattr(transcripts, "_pane_transcript", lambda path, **_kw: seen_paths.append(path) or {"entries": [], "source": "pane"})
+    dash.main(["transcript", "fix-ci", "--path", str(p_b)])
+    tr_out = json.loads(capsys.readouterr().out)
+    assert tr_out["path"] == str(p_b) and seen_paths == [str(p_b)]
+
+    monkeypatch.setattr(dash, "transcript_files", lambda path: [])
+    monkeypatch.setattr(dash, "tree_diff", lambda path, mode: {"files": [[f"from:{Path(path).parent.name}", "1", "0"]], "mode": mode})
+    dash.main(["logextras", "fix-ci", "--path", str(p_b), "--req", "7"])
+    ex_out = json.loads(capsys.readouterr().out)
+    assert ex_out["req"] == 7 and ex_out["path"] == str(p_b)
+    assert ex_out["files"]["files"][0][0] == "from:repoB"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"at {p_b} and {p_a}\n"))
+    dash.main(["logshare", "fix-ci", "--path", str(p_b), "--req", "9"])
+    sh_out = json.loads(capsys.readouterr().out)
+    assert sh_out["req"] == 9 and sh_out["path"] == str(p_b)
+    assert str(p_b) not in sh_out["text"]
+
+    snap_pucks = [
+        {"name": "fix-ci", "path": str(p_a), "sig": "sigA", "suggest_key": "keyA", "advice": ""},
+        {"name": "fix-ci", "path": str(p_b), "sig": "sigB", "suggest_key": "keyB", "advice": ""},
+    ]
+    monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": snap_pucks})
+    monkeypatch.setattr(dash, "cached_suggest", lambda _name: {})
+    monkeypatch.setattr(dash, "suggest_facts", lambda p, _d: {"path": p["path"]})
+    monkeypatch.setattr(dash, "ask", lambda prompt, *_a, **_kw: f"Fix B\nWork on {p_b}")
+    monkeypatch.setattr(page_design, "_fast_cached_suggest", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dash, "DASH", home / "dash")
+    dash.main(["suggest", "fix-ci", "--path", str(p_b)])
+    sg_out = json.loads(capsys.readouterr().out)
+    assert sg_out["sig"] == "sigB" and sg_out["key"] == "keyB" and sg_out["path"] == str(p_b)
+

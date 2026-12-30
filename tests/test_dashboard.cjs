@@ -4017,7 +4017,7 @@ test("full send: dropping a hex on the box hands it to Chief and takes it off th
   assert.equal(await page.textContent("#fsbox"), "Drop to hand plan-b to Chief");
   assert.match(await page.textContent(".ghost .gl"), /^Release to hand .* to Chief$/);
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.match(await page.textContent("#fsbox"), /1 driving/);
   assert.equal(await page.evaluate(() => document.body.classList.contains("fsdrag") || document.body.classList.contains("fshot")), false);
@@ -4044,12 +4044,12 @@ test("full send: a List row drops on the box too", async page => {
   assert.deepEqual(await posts(page, "fullsend"), []);
   await fsDrag(page, ".lrow[data-name='plan-a']");
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a", path: "/w/plan-a"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-a']").count(), 0);
 });
 test("full send: ⌘-click on a hex hands it to Chief without opening it, says so, and ⌘⌥ on a stack docks it whole (#419)", async page => {
   await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.equal(await page.evaluate(() => ui.page), null, "⌘-click opened the page");
   assert.deepEqual(await posts(page, "context"), [], "⌘-click docked it");
@@ -4117,7 +4117,7 @@ test("full send: ⌘-click on a List row hands it over, but its own button keeps
   assert.deepEqual(await posts(page, "fullsend"), [], "⌘-click on the row's Answer handed it to Chief");
   await page.keyboard.press("Escape");
   await page.click(".lrow[data-name='plan-b'] .lmain", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-b']").count(), 0);
 });
 test("full send: the row's return button gives it back; the app's answer keeps it on the board, and a failure puts it back", async page => {
@@ -4127,7 +4127,7 @@ test("full send: the row's return button gives it back; the app's answer keeps i
   await page.focus(".fsrow[data-fs='plan-c'] .fsret");
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".fsrow[data-fs='plan-c'] .fsret")).opacity), "1", "keyboard focus doesn't show the row action");
   await page.click("button[aria-label='Return plan-c to the board']");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", path: "/w/plan-c"}]);
   assert.match(await page.textContent("#main"), /Nothing in full send/);
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", full_send: false, full_send_since: null, activity: [{ts: 1, kind: "full_send", summary: "Left full send"}]}));
   await page.click("#bar .seg button:has-text('Overview')");
@@ -4164,7 +4164,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.equal(await fsBox(page), "1 driving, no asks", "the box counts the twin twice");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}]);
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 0, "a twin's row came back after Return");
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: false, full_send_since: null}));
   assert.deepEqual(await page.evaluate(() => arr(ui.raw.pucks).filter(p => p.name === "plan-c").map(p => [p._runHost, p.path, !!p.full_send])),
@@ -4178,7 +4178,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   await page.click(".fsrow[data-fs='plan-c'] >> nth=0");
   await page.click("#fs-pret");
-  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "Return reached another repo's workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "Return reached another repo's workspace");
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the hold hid another repo's same-named row too");
   await page.evaluate(s => mc.update(s), twins(false, false, "local"));
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
@@ -4205,7 +4205,7 @@ test("full send: two repos' workspaces of one name are two rows: each has its ow
   await row("web").locator("[id^=fsans-]").click();
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/web/plan-c"], "Answer opened another repo's workspace");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return gave back another repo's workspace");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/web/plan-c"}], "Return gave back another repo's workspace");
   assert.deepEqual(await page.locator(".fsrow").evaluateAll(rs => rs.map(r => r._p.project)), ["acme/api"]);
   await page.evaluate(s => { s.pucks.pop(); mc.update({...s, ts: 3, scanned: 3}) }, same(false));  // the name is one repo's again
   await row("api").click();
@@ -4229,7 +4229,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   // the bug: the Mac's copy parked, the server's working. A hand-over by name went to the Mac's (the app's name index is last-wins)
   await page.evaluate(s => mc.update(s), twins(false, false, "", parkedMac));
   await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox"}], "the ⌘-click didn't name the working twin's host");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the ⌘-click didn't name the working twin's host");
   assert.equal(await page.locator(".cell[data-name='plan-c']").count(), 0, "the working twin stayed on the board after its hand-over");
   // held on that host only: the parked Mac twin's own state stands, and a snapshot agreeing settles the hold
   assert.deepEqual(await page.evaluate(() => ui.fsTwinOf["plan-c"].at), {devbox: true});
@@ -4301,7 +4301,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   assert.deepEqual(await page.evaluate(() => shown().filter(p => p.name === "plan-c").map(p => p._runHost)), [], "in full send and on the board at once");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return missed the twin actually in full send");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}], "Return missed the twin actually in full send");
   // the server's copy outside full send asks you, the Mac's in it: one question, counted once
   let scan = 10;
   const count = async (mac) => { await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, (() => {
@@ -4437,7 +4437,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   assert.equal(await rows(), 2);
   await page.locator(".fsrow[data-fs='plan-c']").filter({hasNotText: "#441"}).locator(".fsret").click();  // acme/other's row
-  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "the second row's Return went to the first row's workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/other/plan-c"}], "the second row's Return went to the first row's workspace");
 
   assert.equal(await rows(), 1, "Return on one repo's row hid the other's");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row left is the wrong repo's");
@@ -4445,7 +4445,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.paths = ["/w/other/plan-c"]; mc.update(s); openPage("plan-c") }, twins(true, false, "local"));
   const atPage = (await posts(page, "fullsend")).length;
   await page.click("#wp-fullsend");
-  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "the page's toggle returned another repo's same-named workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the page's toggle returned another repo's same-named workspace");
   await page.evaluate(() => { ui.paths = null; closePage() });
   // another repo's plan-c on the same host as the row's twin: Return holds only the twin
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true, "devbox"));
@@ -6789,7 +6789,7 @@ test("full send: the workspace page's toggle hands it to Chief and back from the
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true");
   await page.focus("#wp-fullsend"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["on", "plan-b"], ["off", "plan-b"]]);
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b", path: "/w/plan-b"}]);
 });
 test("full send: a failed return puts the row back", async page => {
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
@@ -13403,6 +13403,82 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
     assert.equal(afterAsked.tipText, "Need approval on schema", "open row swimlane tip shows updated why immediately");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
+});
+
+test("duplicate-name cross-repo and dual-host twins post host and path on steward, park, fullsend, transcript, logextras, logshare, and suggest", async page => {
+  const repoA = {
+    ...puck("fix-ci", "Goal A", "done"),
+    path: "/srv/repoA/fix-ci", repo: "repoA", project: "acme/repoA", _runHost: "box",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigA", suggest_key: "keyA",
+    mr: {iid: 11, ref: "#11", title: "Fix CI in A", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+  };
+  const repoB = {
+    ...puck("fix-ci", "Goal B", "working"),
+    path: "/srv/repoB/fix-ci", repo: "repoB", project: "acme/repoB", _runHost: "box",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigB", suggest_key: "keyB",
+    mr: {iid: 22, ref: "#22", title: "Fix CI in B", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+    steward: true,
+    steward_drift: {kind: "head_changed", sha: "deadbeef1234", ts: 100},
+  };
+  const localTwin = {
+    ...puck("fix-ci", "Goal B local", "done"),
+    path: "/mac/repoB/fix-ci", repo: "repoB", project: "acme/repoB", _runHost: "local",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigL", suggest_key: "keyL",
+    mr: {iid: 22, ref: "#22", title: "Fix CI in B", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+  };
+  await page.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks: [repoA, repoB, localTwin]});
+
+  // 1. Desk drift Confirm posts host & path for repoB on box, and idempotent ok reply clears drift without trapping Desk
+  await page.evaluate(() => dqOpen());
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  const deskSteward = (await posts(page, "steward")).at(-1);
+  assert.deepEqual(deskSteward, {cmd: "steward", op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.evaluate(() => mc.steward({ok: true, op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: true, steward_drift: null}));
+  assert.equal(await page.evaluate(() => ui.raw.pucks.find(p => p.path === "/srv/repoB/fix-ci").steward_drift), undefined, "repoB drift cleared");
+  assert.equal(await page.locator(".toast").count(), 0, "no error toast on idempotent confirm");
+  await page.evaluate(() => dqClose());
+
+  // 2. Open Repo B's workspace page directly and click Steward, Full send, Park, and View log (transcript + logextras + logshare)
+  await page.evaluate(() => { window.__posts = []; openPage("fix-ci", {host: "box", path: "/srv/repoB/fix-ci"}) });
+  await page.click("#wp-steward");
+  const stPage = (await posts(page, "steward")).at(-1);
+  assert.deepEqual(stPage, {cmd: "steward", op: "off", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.evaluate(() => mc.steward({ok: true, op: "off", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: false}));
+  assert.equal(await page.evaluate(() => ui.raw.pucks.find(p => p.path === "/srv/repoA/fix-ci").steward), undefined, "repoA untouched");
+
+  await page.click("#wp-fullsend");
+  const fsPage = (await posts(page, "fullsend")).at(-1);
+  assert.deepEqual(fsPage, {cmd: "fullsend", op: "on", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+
+  await page.click("#wp-park");
+  const parkPosts = await posts(page, "park");
+  assert.ok(parkPosts.some(m => m.name === "fix-ci" && m.path === "/srv/repoB/fix-ci" && m.host === "box" && m.on === true), JSON.stringify(parkPosts));
+  assert.ok(!parkPosts.some(m => m.path === "/srv/repoA/fix-ci"), "repoA must not be parked when parking repoB");
+
+  // 3. View log from Repo B's workspace page sends host & path on transcript, logextras, and logshare
+  await page.click("#wp-viewlog");
+  const trPost = (await posts(page, "transcript")).at(-1);
+  const exPost = (await posts(page, "logextras")).at(-1);
+  assert.deepEqual(trPost, {cmd: "transcript", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  assert.deepEqual(exPost, {cmd: "logextras", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.click("#aout-share-btn");
+  const shPost = (await posts(page, "logshare")).at(-1);
+  assert.equal(shPost?.name, "fix-ci");
+  assert.equal(shPost?.path, "/srv/repoB/fix-ci");
+  assert.equal(shPost?.host, "box");
+  await page.keyboard.press("Escape");
+  await page.click("#aout-back");
+
+  // 4. Suggest on Repo A's workspace page sends host & path for Repo A
+  await page.evaluate(() => { window.__posts = []; openPage("fix-ci", {host: "box", path: "/srv/repoA/fix-ci"}) });
+  const sugPost = (await posts(page, "suggest")).at(-1);
+  assert.equal(sugPost?.name, "fix-ci");
+  assert.equal(sugPost?.path, "/srv/repoA/fix-ci");
+  assert.equal(sugPost?.host, "box");
 });
 
 (async () => {

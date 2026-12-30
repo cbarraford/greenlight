@@ -8,6 +8,7 @@ struct DashboardWork {
         let name: String
         let signature: String
         let path: String?
+        let host: String?
 
         init?(_ row: [String: Any]) {
             guard row["built"] as? Bool == false, row["state"] as? String != "done",
@@ -15,12 +16,25 @@ struct DashboardWork {
                   isValidWorkspaceName(name) else { return nil }
             self.name = name
             self.signature = signature
-            path = row["path"] as? String
+            path = (row["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            host = (row["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         }
     }
 
+    struct SuggestItem: Equatable {
+        let name: String
+        let key: String
+        let host: String?
+        let path: String?
+    }
+
+    static func suggestFlightKey(name: String, host: String?, path: String?) -> String {
+        guard host != nil || path != nil else { return name }
+        return "\(host ?? "")\0\(path ?? "")\0\(name)"
+    }
+
     private var pages = [Page]()
-    private var suggestions = [(name: String, key: String)]()
+    private var suggestions = [SuggestItem]()
     private var tried = [String: String]()
     private var suggestTried = [String: SuggestTry]()
     var building = Set<String>()
@@ -29,7 +43,12 @@ struct DashboardWork {
 
     mutating func replaceRows(_ rows: [[String: Any]]) {
         pages = rows.compactMap(Page.init)
-        suggestions = rows.compactMap(backgroundSuggest)
+        suggestions = rows.compactMap { row in
+            guard let pick = backgroundSuggest(row) else { return nil }
+            let path = (row["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let runHost = (row["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return SuggestItem(name: pick.name, key: pick.key, host: runHost, path: path)
+        }
     }
 
     mutating func startPages(limit: Int) -> [Page] {
@@ -43,18 +62,25 @@ struct DashboardWork {
         return starting
     }
 
-    mutating func dueSuggestions(now: Date, limit: Int = 3) -> [String] {
-        var names = [String]()
+    mutating func dueSuggestionItems(now: Date, limit: Int = 3, defaultHost: String? = nil) -> [SuggestItem] {
+        var picked = [SuggestItem]()
+        var pickedKeys = Set<String>()
         for pick in suggestions {
-            guard suggesting.count + names.count < limit else { break }
-            guard !suggesting.contains(pick.name), !names.contains(pick.name),
-                  suggestDue(suggestTried[pick.name], key: pick.key, now: now) else { continue }
-            let prev = suggestTried[pick.name]
+            guard suggesting.count + picked.count < limit else { break }
+            let fk = Self.suggestFlightKey(name: pick.name, host: pick.host ?? defaultHost, path: pick.path)
+            guard !suggesting.contains(fk), !suggesting.contains(pick.name), !pickedKeys.contains(fk),
+                  suggestDue(suggestTried[fk], key: pick.key, now: now) else { continue }
+            let prev = suggestTried[fk]
             let attempts = (prev?.key == pick.key ? (prev?.attempts ?? 0) : 0) + 1
-            suggestTried[pick.name] = SuggestTry(key: pick.key, at: now, attempts: attempts)
-            names.append(pick.name)
+            suggestTried[fk] = SuggestTry(key: pick.key, at: now, attempts: attempts)
+            pickedKeys.insert(fk)
+            picked.append(pick)
         }
-        return names
+        return picked
+    }
+
+    mutating func dueSuggestions(now: Date, limit: Int = 3) -> [String] {
+        dueSuggestionItems(now: now, limit: limit).map(\.name)
     }
 
     mutating func shouldPublish(parallel: Int, force: Bool) -> Bool {
@@ -84,7 +110,10 @@ extension App {
         guard shouldRunBackgroundWork else { return }
         for page in dashboardWork.startPages(limit: greenlight.designParallel) { buildPage(page) }
         pushBuilds(force: false)
-        for name in dashboardWork.dueSuggestions(now: Date()) { suggest(name) }
+        for item in dashboardWork.dueSuggestionItems(now: Date(), defaultHost: host) {
+            let h = item.host.flatMap { $0 == host || $0 == "local" ? $0 : nil }
+            suggest(item.name, host: h, path: item.path)
+        }
     }
 
     /// The stream still drives the watch, pending console continuations, voice and background
@@ -115,9 +144,11 @@ extension App {
     }
 
     private func buildPage(_ page: DashboardWork.Page) {
-        let h = workspaceHost(name: page.name, path: page.path, fallback: host)
+        let resolvedHost = page.host.flatMap { $0 == host || $0 == "local" ? $0 : nil }
+        let h = resolvedHost ?? workspaceHost(name: page.name, path: page.path, fallback: host)
+        let pathFlag = page.path.map { " --path \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-        let cmd = "\(pyCmd(on: h))/dash.py page \(shellQuote(page.name)) --model \(shellQuote(greenlight.designModel))"
+        let cmd = "\(pyCmd(on: h))/dash.py page \(shellQuote(page.name))\(pathFlag) --model \(shellQuote(greenlight.designModel))"
             + " --effort \(shellQuote(greenlight.designEffort))\(fbs) >/dev/null"
         ssh(cmd, on: h, onExit: { [weak self] _ in
             self?.dashboardWork.building.remove(page.name)
@@ -139,14 +170,18 @@ extension App {
     }
 
     /// dash.py suggest for one workspace; every visible page gets the answer (mc.suggest), so an open hover card relabels at once.
-    func suggest(_ name: String, retry: String = "") {
-        guard dashboardWork.suggesting.begin(name, retry: retry) else { return }
-        let h = workspaceHost(name: name)
+    func suggest(_ name: String, retry: String = "", host explicitHost: String? = nil, path: String? = nil) {
+        let h = explicitHost ?? workspaceHost(name: name, path: path)
+        let fk = DashboardWork.suggestFlightKey(name: name, host: h, path: path)
+        guard dashboardWork.suggesting.begin(fk, retry: retry) else { return }
+        let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
-        defaultExecutor.run("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onFinish: { [weak self] rpc in
+        defaultExecutor.run("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name))\(pathFlag) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onFinish: { [weak self] rpc in
             guard let self else { return }
-            let flight = self.dashboardWork.suggesting.finish(name)
-            let result = rpc.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: rpc)]
+            let flight = self.dashboardWork.suggesting.finish(fk)
+            var result = rpc.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: rpc)]
+            result["host"] = h
+            if let path { result["path"] = path }
             let explicit = !flight.ticket.isEmpty || !flight.displaced.isEmpty
             for w in self.webs where explicit || self.dashStream.isWebVisible(w) {
                 w.callJS("window.mc && mc.suggest", [result, flight.ticket, flight.displaced])

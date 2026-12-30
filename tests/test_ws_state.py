@@ -348,3 +348,30 @@ def test_a_folder_name_too_long_for_a_file_name_keeps_its_card(gl_home):
         assert len(ws_state.path(n).name) <= 241
     assert [ws_state.load(n)["goal_contract"] for n in (one, two)] == [f"Goal of {n}" for n in (one, two)]
     assert ws_state.safe("dark mode/é") == "dark%20mode%2F%C3%A9" and ws_state.safe("a" * 236) == "a" * 236  # no other card moves
+
+
+def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
+    ws_state.set_steward("ws-idle", True)
+    before = len(ws_state.load("ws-idle")["activity"])
+    card, ping_key = ws_state.confirm_drift("ws-idle")
+    assert card["steward"] is True
+    assert card["steward_drift"] is None
+    assert ping_key is None
+    assert len(card["activity"]) == before
+
+
+def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_path):
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    rows = [
+        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a)},
+        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b)},
+    ]
+    with pytest.raises(ValueError, match="ambiguous workspace"):
+        ws_state.resolve_card_key("fix-ci", rows=rows)
+    key, row = ws_state.resolve_card_key("fix-ci", rows=rows, ws_path=str(p_b))
+    assert key == "repoB:fix-ci"
+    assert row is not None and row["id"] == "wt-b"
+

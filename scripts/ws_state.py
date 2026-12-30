@@ -784,9 +784,13 @@ def _row_at(arg, rows):
     return hits[0] if hits else None
 
 
-def resolve_card_key(arg, project=None, rows=None):
+def resolve_card_key(arg, project=None, rows=None, *, ws_path=None):
     """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
+    if ws_path:
+        if row := _row_at(ws_path, rows):
+            return row["card"], row
+        raise LookupError(f"no scanned workspace found at {ws_path!r}")
     m = MR_REF_RE.match((arg or "").strip())
     if m:
         if not project and (row := _row_at(arg, rows)):  # a relative path can end in #N too: spaces/fix#12
@@ -858,12 +862,15 @@ def set_steward(name, enabled, *, row=None):
 
 
 def confirm_drift(name):
-    """Confirm a pending head-SHA or target-branch drift on a workspace card. Returns (card, ping_key_to_resolve)."""
+    """Confirm a pending head-SHA or target-branch drift on a workspace card. Returns (card, ping_key_to_resolve).
+
+    Idempotent when no drift is pending: returns the current card and ``None`` without mutating state.
+    """
     with lock():
         c = load(name)
         drift = c.get("steward_drift")
         if not drift:
-            raise ValueError(f"{name} has no pending head/target drift")
+            return c, None
         kind, ping_key, now = drift.get("kind"), drift.get("ping_key"), int(time.time())
         prev = dict(c.get("steward_confirmed_prev") or {})
         prev["ts"] = now

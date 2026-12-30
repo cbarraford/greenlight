@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import os
 import re
 import sys
 import threading
@@ -112,6 +113,18 @@ def sync_dash_attr(name: str, value: Any) -> None:
 
 def safe(name: str) -> str:
     return re.sub(r"[^\w.@+-]", "_", name)
+
+
+def same_path(a: str | None, b: str | None) -> bool:
+    """True when two non-empty paths refer to the same location (exact or realpath match)."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+    except (OSError, ValueError):
+        return False
 
 
 def dash_dir(*, source: DashDataSource | None = None) -> Path:

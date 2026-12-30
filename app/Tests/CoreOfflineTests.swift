@@ -1203,7 +1203,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           abs(Date().timeIntervalSince1970 - autoSince) < 60 && ud.double(forKey: "bugAutoSince") == 1)
     ["bugReports", "bugAutoSince"].forEach { ud.removeObject(forKey: $0) }
     func parkOf(_ b: [String: Any]) -> [String] {
-        guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
+        guard case .park(let name, let on, let h, _)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]
     }
     if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
@@ -1312,6 +1312,63 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
         check("bridge: the sidebar's merge passes its MR on stdin too",
               mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)
+
+        // Dual-host twin & duplicate-name routing for steward, park, fullsend, transcript, logextras, logshare, suggest
+        mock.reset()
+        // Simulate merged snapshot where the second twin overwrites wsHostByName["twin"] = "other-box",
+        // while the explicit target copy lives on "local" at "/mac/repoB/twin".
+        app.indexSnapshotHosts([
+            "pucks": [
+                ["name": "twin", "path": "/mac/repoB/twin", "_runHost": "local"],
+                ["name": "twin", "path": "/srv/repoB/twin", "_runHost": "other-box"],
+            ]
+        ], fallbackHost: "other-box")
+        var bridgeReplies = [(String, [String: Any])]()
+        callJSObserver = { w, fn, json in
+            guard w === web, let arg = firstArg(json) else { return }
+            bridgeReplies.append((fn, arg))
+        }
+        app.readyDash.insert(ObjectIdentifier(web))
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "park", "name": "twin", "on": true, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "logextras", "name": "twin", "req": 3, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "logshare", "name": "twin", "text": "hello", "req": 4, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "suggest", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        check("bridge: steward, park, fullsend, transcript, logextras, logshare, and suggest route to explicit host with --path despite clobbered wsHostByName",
+              mock.calls.count == 7
+              && mock.calls.allSatisfy { $0.host == "local" && $0.remote.contains("--path '/mac/repoB/twin'") }
+              && mock.calls[0].remote.contains("dash.py steward confirm 'twin'")
+              && mock.calls[1].remote.contains("dash.py park 'twin' on")
+              && mock.calls[2].remote.contains("dash.py fullsend on 'twin'")
+              && mock.calls[3].remote.contains("dash.py transcript 'twin'")
+              && mock.calls[4].remote.contains("dash.py logextras 'twin'")
+              && mock.calls[5].remote.contains("dash.py logshare 'twin'")
+              && mock.calls[6].remote.contains("dash.py suggest 'twin'")
+              && bridgeReplies.allSatisfy { $0.1["host"] as? String == "local" && $0.1["path"] as? String == "/mac/repoB/twin" })
+        mock.reset(); bridgeReplies = []
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "park", "name": "twin", "on": true, "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "suggest", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/mac/bad\0path"], from: web)
+        check("bridge: steward, park, fullsend, transcript, and suggest refuse removed host or NUL path without falling back",
+              mock.calls.isEmpty && bridgeReplies.count == 6
+              && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false })
+
+        // Background suggest queue keeps dual-host twins independent by (host, path)
+        var twinWork = DashboardWork()
+        twinWork.replaceRows([
+            ["name": "twin", "path": "/srv/twin", "_runHost": "box", "sig": "s1", "suggest_key": "k1", "built": true, "suggestion": NSNull()],
+            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "s2", "suggest_key": "k2", "built": true, "suggestion": NSNull()],
+        ])
+        let twinItems = twinWork.dueSuggestionItems(now: Date(timeIntervalSince1970: 1_000_000), limit: 3, defaultHost: "box")
+        check("bridge: DashboardWork background suggestions keep dual-host twins distinct by host and path",
+              twinItems.count == 2
+              && twinItems[0].host == "box" && twinItems[0].path == "/srv/twin"
+              && twinItems[1].host == "local" && twinItems[1].path == "/mac/twin")
     }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
