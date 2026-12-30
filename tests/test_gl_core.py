@@ -4,7 +4,11 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1640,7 +1644,8 @@ def test_gh_branch_policy_fresh_scope_and_outage_preservation(tmp_path: Path, mo
         release_first.set()
         old_pol = fut_old.result(timeout=5.0)
     assert ov_calls == 2 and fresh_pol is not None and fresh_pol["methods"] == ["rebase"]
-    assert old_pol is not None and old_pol["methods"] == ["merge", "squash", "rebase"]
+    # Superseded older fetch adopts the newer authoritative policy already on disk
+    assert old_pol is not None and old_pol["methods"] == ["rebase"]
     # Older in-flight request finishing late must NOT overwrite the newer fresh policy on disk,
     # and a subsequent outage must preserve the newer rebase-only restriction.
     ov_cache = tmp_path / "ov_state" / "approval_rules.json"
@@ -1914,3 +1919,491 @@ def test_scan_fresh_and_orchestrate_guard_revalidate_gh_branch_policy(gl_home: P
     ready_row = {**r4, "mr": {**r4["mr"], "draft": True, "_branch_rules_stale": True}}
     assert orchestrate._merge_after_ready(ready_row, "gen-1", []) == ["ran merge"]
     assert len(captured_cmds) == 1 and captured_cmds[0][2] == "checked-merge" and captured_cmds[0][-1] == "--rebase"
+
+
+def _make_fake_gh_race_rig(tmp_path: Path) -> SimpleNamespace:
+    home, bin_dir = tmp_path / "home", tmp_path / "bin"
+    home.mkdir()
+    bin_dir.mkdir()
+    origin, main, wt = tmp_path / "origin.git", tmp_path / "race", tmp_path / "wt-feat"
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env = {
+        **clean_env, "GIT_AUTHOR_NAME": "Alice", "GIT_AUTHOR_EMAIL": "alice@example.com",
+        "GIT_COMMITTER_NAME": "Alice", "GIT_COMMITTER_EMAIL": "alice@example.com",
+    }
+
+    def git(cwd: Path, *args: str) -> str:
+        p = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=True)
+        return p.stdout.strip()
+
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], env=git_env, check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main)], env=git_env, check=True)
+    git(main, "remote", "add", "origin", str(origin))
+    (main / "README.md").write_text("hi\n")
+    git(main, "add", "README.md")
+    git(main, "commit", "-q", "-m", "init")
+    git(main, "push", "-q", "-u", "origin", "main")
+    git(main, "worktree", "add", "-q", "-b", "feat", str(wt), "main")
+    (wt / "feat.txt").write_text("change\n")
+    git(wt, "add", "feat.txt")
+    git(wt, "commit", "-q", "-m", "feat")
+    git(wt, "push", "-q", "-u", "origin", "feat")
+    head_sha = git(wt, "rev-parse", "HEAD")
+    base_sha = git(main, "rev-parse", "HEAD")
+    git(main, "remote", "set-url", "origin", "https://github.com/acme/race.git")
+
+    spec_path = tmp_path / "gh_spec.json"
+    spec_path.write_text(json.dumps({"rules": [], "fail_rules": False, "head_sha": head_sha, "base_sha": base_sha}))
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "spec = json.loads(Path(os.environ['FAKE_GH_SPEC']).read_text())\n"
+        "if any('/rules/branches/' in a for a in args):\n"
+        "    enter = os.environ.get('FAKE_GH_HOLD_ENTER')\n"
+        "    release = os.environ.get('FAKE_GH_HOLD_RELEASE')\n"
+        "    if enter and release:\n"
+        "        captured = spec['rules']\n"
+        "        Path(enter).write_text('entered\\n')\n"
+        "        deadline = time.monotonic() + 45.0\n"
+        "        while not Path(release).exists() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.02)\n"
+        "        if not Path(release).exists():\n"
+        "            sys.stderr.write('hold barrier timed out waiting for release\\n')\n"
+        "            sys.exit(1)\n"
+        "        ack = os.environ.get('FAKE_GH_HOLD_ACK')\n"
+        "        if ack:\n"
+        "            Path(ack).write_text('acked\\n')\n"
+        "        print(json.dumps([captured]))\n"
+        "        sys.exit(0)\n"
+        "    if spec.get('fail_rules'):\n"
+        "        sys.stderr.write('HTTP 502 Bad Gateway\\n')\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps([spec['rules']]))\n"
+        "    sys.exit(0)\n"
+        "pr = {\n"
+        "    'number': 42, 'url': 'https://github.com/acme/race/pull/42', 'title': 'PR 42', 'body': '',\n"
+        "    'state': 'OPEN', 'isDraft': False, 'createdAt': '2026-01-01T00:00:00Z',\n"
+        "    'updatedAt': '2026-01-02T00:00:00Z', 'mergedAt': None, 'closedAt': None,\n"
+        "    'author': {'login': 'alice', 'avatarUrl': None},\n"
+        "    'headRefName': 'feat', 'headRefOid': spec['head_sha'], 'isCrossRepository': False,\n"
+        "    'headRepository': {'name': 'race', 'nameWithOwner': 'acme/race'},\n"
+        "    'headRepositoryOwner': {'login': 'alice'},\n"
+        "    'baseRefName': 'main',\n"
+        "    'baseRef': {'target': {'oid': spec['base_sha']},\n"
+        "                'branchProtectionRule': {'requiredApprovingReviewCount': 0, 'requiresLinearHistory': False}},\n"
+        "    'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN', 'isInMergeQueue': False, 'reviewDecision': 'APPROVED',\n"
+        "    'labels': {'nodes': []}, 'milestone': None, 'assignees': {'nodes': []},\n"
+        "    'reviewRequests': {'nodes': []}, 'latestOpinionatedReviews': {'nodes': []},\n"
+        "    'myReviews': {'totalCount': 0, 'nodes': []},\n"
+        "    'reviewThreads': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []},\n"
+        "    'commits': {'nodes': [{'commit': {'statusCheckRollup': {'state': 'SUCCESS', 'contexts': {'pageInfo': {'hasNextPage': False}, 'nodes': []}}}}]},\n"
+        "}\n"
+        "if 'graphql' in args:\n"
+        "    open_node = {\n"
+        "        'number': 42, 'headRefName': 'feat', 'baseRefName': 'main', 'updatedAt': '2026-01-02T00:00:00Z',\n"
+        "        'headRefOid': spec['head_sha'], 'isDraft': False, 'reviewDecision': 'APPROVED', 'isCrossRepository': False,\n"
+        "        'author': {'login': 'alice'}, 'headRepository': {'name': 'race', 'nameWithOwner': 'acme/race'},\n"
+        "        'headRepositoryOwner': {'login': 'alice'}, 'closingIssuesReferences': {'nodes': []},\n"
+        "    }\n"
+        "    print(json.dumps({'data': {'viewer': {'login': 'alice'}, 'repository': {\n"
+        "        'defaultBranchRef': {'name': 'main'}, 'viewerDefaultMergeMethod': 'MERGE',\n"
+        "        'mergeCommitAllowed': True, 'squashMergeAllowed': True, 'rebaseMergeAllowed': True,\n"
+        "        'openPrs': {'pageInfo': {'hasNextPage': False}, 'nodes': [open_node]},\n"
+        "        'pullRequest': pr, 'pr42': {**pr, 'reviews': {'totalCount': 0}},\n"
+        "    }}}))\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['pr', 'list']:\n"
+        "    print(json.dumps([{\n"
+        "        'number': 42, 'headRefName': 'feat', 'baseRefName': 'main', 'updatedAt': '2026-01-02T00:00:00Z',\n"
+        "        'headRefOid': spec['head_sha'], 'isDraft': False, 'reviewDecision': 'APPROVED', 'isCrossRepository': False,\n"
+        "        'author': {'login': 'alice'}, 'headRepository': {'name': 'race', 'nameWithOwner': 'acme/race'},\n"
+        "        'headRepositoryOwner': {'login': 'alice'}, 'closingIssuesReferences': [],\n"
+        "    }]))\n"
+        "    sys.exit(0)\n"
+        "print('[]')\n"
+    )
+    fake_gh.chmod(0o755)
+    (home / "config.json").write_text(json.dumps({"merge_method": "merge", "require_human_approval": False}))
+    (home / "repos.json").write_text(json.dumps([str(main)]))
+    (home / "goals.json").write_text(json.dumps({str(wt.resolve()): "Merge #42"}))
+    (home / "me.json").write_text(json.dumps({"me": "alice"}))
+    (home / "imported.json").write_text("{}")
+    (home / "lifecycles").mkdir()
+    (home / "lifecycles" / "race.md").write_text("1. `merge`\n")
+    return SimpleNamespace(home=home, bin_dir=bin_dir, wt=wt, spec=spec_path)
+
+
+def test_approval_rules_cross_process_ordering_and_mr_cache_regression(tmp_path: Path) -> None:
+    """Late older CLI scan must not overwrite a newer rebase-only policy or mr_cache across separate processes."""
+    rig = _make_fake_gh_race_rig(tmp_path)
+    tmux_dir = tempfile.mkdtemp(prefix="gl-race-tmux-")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "GREENLIGHT_HOME": str(rig.home),
+        "GREENLIGHT_ADE": "native",
+        "GREENLIGHT_ME": "alice",
+        "TMUX_TMPDIR": tmux_dir,
+        "FAKE_GH_SPEC": str(rig.spec),
+        "PATH": f"{rig.bin_dir}:{os.environ.get('PATH', '')}",
+    }
+    scan_cmd = [sys.executable, str(SCRIPTS / "greenlight.py"), "scan"]
+    ws_cmd = [*scan_cmd, "--fresh", "--workspace", str(rig.wt), "--json"]
+
+    def set_spec(**updates: Any) -> None:
+        rig.spec.write_text(json.dumps(json.loads(rig.spec.read_text()) | updates))
+
+    proc_a: subprocess.Popen[str] | None = None
+    try:
+        seed = subprocess.run([*scan_cmd, "--json"], env=base_env, cwd=ROOT, capture_output=True, text=True, timeout=45)
+        assert seed.returncode == 0, (seed.stdout, seed.stderr)
+        assert json.loads(seed.stdout)["rows"][0]["next"]["cmd"][-1] == "--merge"
+
+        # Process A starts first on unrestricted main and pauses inside fake gh after allocating its policy seq.
+        enter, release, ack = tmp_path / "hold.entered", tmp_path / "hold.release", tmp_path / "hold.ack"
+        env_a = {
+            **base_env,
+            "FAKE_GH_HOLD_ENTER": str(enter),
+            "FAKE_GH_HOLD_RELEASE": str(release),
+            "FAKE_GH_HOLD_ACK": str(ack),
+        }
+        proc_a = subprocess.Popen(ws_cmd, env=env_a, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 15.0
+        while not enter.exists() and time.monotonic() < deadline:
+            assert proc_a.poll() is None, proc_a.communicate()
+            time.sleep(0.02)
+        assert enter.exists(), "Process A never reached the rules endpoint"
+
+        # Process B runs in a separate interpreter with tightened rebase-only rules and finishes first.
+        set_spec(rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}])
+        res_b = subprocess.run(ws_cmd, env=base_env, cwd=ROOT, capture_output=True, text=True, timeout=45)
+        assert res_b.returncode == 0, (res_b.stdout, res_b.stderr)
+        assert json.loads(res_b.stdout)["rows"][0]["next"]["cmd"][-1] == "--rebase"
+        rules_after_b = json.loads((rig.home / "approval_rules.json").read_text())["acme/race@main"]
+        assert rules_after_b["methods"] == ["rebase"] and rules_after_b["seq"] >= 2
+
+        # Release Process A (older unrestricted response): assert A stayed blocked until B finished,
+        # observed release (ack), adopted B's authoritative --rebase, and kept disk caches intact.
+        assert proc_a.poll() is None, "Process A exited before barrier release"
+        release.write_text("go\n")
+        out_a, err_a = proc_a.communicate(timeout=45)
+        assert proc_a.returncode == 0, (out_a, err_a)
+        assert ack.exists(), "fake gh child did not observe release barrier"
+        nxt_a = json.loads(out_a)["rows"][0]["next"]
+        assert nxt_a["cmd"][-1] == "--rebase" and "cached rules" not in nxt_a["action"], nxt_a
+        proc_a = None
+
+        rules_after_a = json.loads((rig.home / "approval_rules.json").read_text())["acme/race@main"]
+        assert rules_after_a["methods"] == ["rebase"] and rules_after_a["seq"] == rules_after_b["seq"]
+        mr_cached = json.loads((rig.home / "mr_cache.json").read_text())["mrs"]["github:acme/race#42"]["mr"]
+        assert mr_cached["_merge_methods"] == ["rebase"]
+        assert json.loads((rig.home / "last.json").read_text())["rows"][0]["next"]["cmd"][-1] == "--rebase"
+
+        # Fail only rules on the next fresh scan: must keep --rebase with a cached-rules note (never --merge).
+        set_spec(fail_rules=True)
+        res_c = subprocess.run(ws_cmd, env=base_env, cwd=ROOT, capture_output=True, text=True, timeout=45)
+        assert res_c.returncode == 0, (res_c.stdout, res_c.stderr)
+        nxt_c = json.loads(res_c.stdout)["rows"][0]["next"]
+        assert nxt_c["cmd"][-1] == "--rebase" and "using cached rules" in nxt_c["action"], nxt_c
+
+        # Lock/seq file deletion recovery: next fresh scan seeds above disk seq and adopts new squash policy.
+        (rig.home / "approval_rules.lock").unlink(missing_ok=True)
+        (rig.home / "approval_rules.seq").unlink(missing_ok=True)
+        set_spec(fail_rules=False, rules=[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}])
+        res_d = subprocess.run(ws_cmd, env=base_env, cwd=ROOT, capture_output=True, text=True, timeout=45)
+        assert res_d.returncode == 0, (res_d.stdout, res_d.stderr)
+        nxt_d = json.loads(res_d.stdout)["rows"][0]["next"]
+        assert nxt_d["cmd"][-1] == "--squash" and "cached rules" not in nxt_d["action"], nxt_d
+        rules_after_d = json.loads((rig.home / "approval_rules.json").read_text())["acme/race@main"]
+        assert rules_after_d["methods"] == ["squash"] and rules_after_d["seq"] > rules_after_b["seq"]
+
+        # Non-fresh scan reusing mr_cache.json sees --squash cleanly.
+        res_e = subprocess.run([*scan_cmd, "--json"], env=base_env, cwd=ROOT, capture_output=True, text=True, timeout=45)
+        assert res_e.returncode == 0, (res_e.stdout, res_e.stderr)
+        assert json.loads(res_e.stdout)["rows"][0]["next"]["cmd"][-1] == "--squash"
+    finally:
+        if proc_a is not None and proc_a.poll() is None:
+            proc_a.kill()
+            proc_a.wait(timeout=5)
+        shutil.rmtree(tmux_dir, ignore_errors=True)
+
+
+def test_approval_rules_seq_and_mr_cache_stale_write_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persisted policy sequence preserves stale restrictions against late older writes and MrCache skips stale saves."""
+    cache_path = tmp_path / "state" / "approval_rules.json"
+    ensure = lambda: cache_path.parent.mkdir(parents=True, exist_ok=True)
+    key = "acme/edge@main"
+    now = int(time.time())
+
+    # seq_old starts first; seq_mid writes rebase; seq_fail fails (preserves rebase + seq_mid);
+    # seq_old finishing late MUST NOT overwrite stale rebase; seq_mid2 (between seq_mid and seq_fail) CAN recover.
+    seq_old = forge._next_policy_seq(cache_path, key, state_dir_fn=ensure)
+    seq_mid = forge._next_policy_seq(cache_path, key, state_dir_fn=ensure)
+    seq_mid2 = forge._next_policy_seq(cache_path, key, state_dir_fn=ensure)
+    seq_fail = forge._next_policy_seq(cache_path, key, state_dir_fn=ensure)
+
+    forge.save_approval_rules(cache_path, key, {"n": 0, "linear": False, "methods": ["rebase"], "at": now}, state_dir_fn=ensure, seq=seq_mid)
+    preserved = forge._save_failed_policy(cache_path, key, now + 1, state_dir_fn=ensure, seq=seq_fail)
+    assert preserved is not None and preserved["methods"] == ["rebase"] and preserved["stale"] is True
+    assert json.loads(cache_path.read_text())[key]["seq"] == seq_mid
+
+    # Late seq_old cannot overwrite stale rebase-only entry
+    forge.save_approval_rules(cache_path, key, {"n": 0, "linear": False, "methods": None, "at": now + 2}, state_dir_fn=ensure, seq=seq_old)
+    assert json.loads(cache_path.read_text())[key]["methods"] == ["rebase"]
+
+    # Late failed read (seq_old) cannot falsely mark a newer fresh entry stale on disk
+    forge.save_approval_rules(cache_path, key, {"n": 0, "linear": False, "methods": ["squash"], "at": now + 3}, state_dir_fn=ensure, seq=seq_mid2)
+    disk_fresh = json.loads(cache_path.read_text())[key]
+    assert disk_fresh["methods"] == ["squash"] and "stale" not in disk_fresh and disk_fresh["seq"] == seq_mid2
+    late_fail = forge._save_failed_policy(cache_path, key, now + 4, state_dir_fn=ensure, seq=seq_old)
+    assert late_fail is not None and late_fail["methods"] == ["squash"] and late_fail["stale"] is True
+    assert "stale" not in json.loads(cache_path.read_text())[key]
+
+    # Equal seq (e.g., duplicate reservation) is rejected by `<=` and adopts the authoritative disk entry
+    eff_dup = forge.save_approval_rules(
+        cache_path, key, {"n": 0, "linear": False, "methods": None, "at": now + 5}, state_dir_fn=ensure, seq=seq_mid2,
+    )
+    assert eff_dup["methods"] == ["squash"] and eff_dup["seq"] == seq_mid2
+    assert json.loads(cache_path.read_text())[key]["methods"] == ["squash"]
+
+    # Lock acquisition failure (symlinked .lock -> ELOOP) skips shared writes in BOTH approval_rules.json and mr_cache.json
+    other_key = "acme/sibling@main"
+    forge.save_approval_rules(cache_path, other_key, {"n": 1, "linear": True, "methods": ["rebase"], "at": now}, state_dir_fn=ensure)
+    snap_before = cache_path.read_text()
+    lock_path = cache_path.with_suffix(".lock")
+    lock_path.unlink(missing_ok=True)
+    lock_path.symlink_to(tmp_path / "nonexistent-target")
+    try:
+        assert forge._next_policy_seq(cache_path, key, state_dir_fn=ensure) == 0
+        eff_nolock = forge.save_approval_rules(
+            cache_path, key, {"n": 0, "linear": False, "methods": None, "at": now + 6}, state_dir_fn=ensure, seq=0,
+        )
+        assert eff_nolock["methods"] is None and eff_nolock.get("_unsequenced") is True
+        forge.save_approval_rules(
+            cache_path, key, {"n": 0, "linear": False, "methods": None, "at": now + 6}, state_dir_fn=ensure, seq=999,
+        )
+        fail_nolock = forge._save_failed_policy(cache_path, key, now + 7, state_dir_fn=ensure, seq=0)
+        assert fail_nolock is not None and fail_nolock["methods"] == ["squash"] and fail_nolock["stale"] is True
+        assert cache_path.read_text() == snap_before
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+    # Atomic .seq persistence failure preserves the existing reservation watermark across processes, and
+    # transient OSError reading .seq returns 0 instead of resetting to 0
+    seq_path = cache_path.with_suffix(".seq")
+    prev_seq_text = seq_path.read_text().strip()
+    orig_replace = os.replace
+    with monkeypatch.context() as mp:
+        def fail_seq_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == seq_path:
+                raise OSError("ENOSPC")
+            orig_replace(src, dst)
+
+        mp.setattr(os, "replace", fail_seq_replace)
+        assert forge._next_policy_seq(cache_path, key, state_dir_fn=ensure) == 0
+    assert seq_path.read_text().strip() == prev_seq_text
+    # Simulate a fresh process (empty in-memory _APPROVAL_RULES_SEQ): next seq must still be strictly above prev watermark
+    forge._APPROVAL_RULES_SEQ.pop(str(cache_path), None)
+    next_after_fail = forge._next_policy_seq(cache_path, key, state_dir_fn=ensure)
+    assert next_after_fail == int(prev_seq_text) + 1
+    orig_read = Path.read_text
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("EACCES")) if self == seq_path else orig_read(self, *a, **kw))
+        assert forge._next_policy_seq(cache_path, key, state_dir_fn=ensure) == 0
+    # Oversized 5000-digit .seq file and 4300-digit JSON seq recover cleanly as corrupt (never raise ValueError)
+    seq_path.write_text("9" * 5000 + "\n")
+    assert forge._read_seq_file(seq_path) == 0
+    forge._APPROVAL_RULES_SEQ.pop(str(cache_path), None)
+    assert forge._next_policy_seq(cache_path, key, state_dir_fn=ensure) == seq_mid2 + 1
+    huge_cache = tmp_path / "huge_state" / "approval_rules.json"
+    huge_cache.parent.mkdir()
+    huge_cache.write_text('{"acme/huge@main": {"n": 0, "linear": false, "methods": ["rebase"], "at": 1, "seq": ' + ("9" * 4300) + "}}")
+    assert forge._entry_seq(forge.load_approval_rules(huge_cache)["acme/huge@main"]) == 0
+    assert forge._next_policy_seq(huge_cache, "acme/huge@main", state_dir_fn=lambda: huge_cache.parent.mkdir(exist_ok=True)) == 1
+    assert json.loads(cache_path.read_text())[key]["methods"] == ["squash"]
+    assert json.loads(cache_path.read_text())[other_key]["methods"] == ["rebase"]
+
+    # MrCache: aligned ordering, inverted scan-start vs policy-seq ordering, watermark preservation,
+    # unsequenced lock-failed fetch, stale deletion, tombstones/pruning, and wall-clock rollback
+    mr_state = tmp_path / "mr_state"
+    fp = forge.mr_fingerprint({"updatedAt": "2026-01-02", "headRefOid": "sha1", "isDraft": False, "baseRefName": "main", "reviewDecision": "APPROVED"})
+    mr_old = {
+        "state": "opened", "target_branch": "main", "head_pipeline": {"status": "success"},
+        "detailed_merge_status": "mergeable", "_merge_methods": ["merge", "rebase"], "_policy_seq": 1,
+    }
+    mr_new = {
+        "state": "opened", "target_branch": "main", "head_pipeline": {"status": "success"},
+        "detailed_merge_status": "mergeable", "_merge_methods": ["rebase"], "_policy_seq": 2,
+    }
+    mr_unseq = {
+        "state": "opened", "target_branch": "main", "head_pipeline": {"status": "success"},
+        "detailed_merge_status": "mergeable", "_merge_methods": ["merge", "squash", "rebase"],
+        "_policy_seq": None, "_policy_unsequenced": True,
+    }
+    mr_no_seq = {
+        "state": "opened", "target_branch": "main", "head_pipeline": {"status": "success"},
+        "detailed_merge_status": "mergeable", "_merge_methods": ["merge", "squash", "rebase"], "_policy_seq": None,
+    }
+    # 1. Older scan (started_ns=100, seq=1) cannot overwrite or prune newer scan (started_ns=200, seq=2)
+    c_old = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=100, clock_id="boot-x")
+    c_new = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=200, clock_id="boot-x")
+    c_new.put("github", "acme/app", 1, fp, mr_new)
+    c_new.save(prune=False)
+    c_old.put("github", "acme/app", 1, fp, mr_old)
+    c_old.save(prune=False)
+    assert json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+    c_old_full = forge.MrCache(state=mr_state, config={}, full_scan=True, started_ns=150, clock_id="boot-x")
+    c_old_full.save(prune=True)
+    assert json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+
+    # 2. Unsequenced fetch (lock/seq failure) with a newer started_ns cannot overwrite sequenced rebase-only entry
+    c_unseq = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=220, clock_id="boot-x")
+    c_unseq.put("github", "acme/app", 1, fp, mr_unseq)
+    c_unseq.save(prune=False)
+    assert json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+    c_noseq = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=230, clock_id="boot-x")
+    c_noseq.put("github", "acme/app", 1, fp, mr_no_seq)
+    c_noseq.save(prune=False)
+    assert json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+
+    # 3. Inverted scan-start vs policy-seq: Scan A (started_ns=100, seq=2) replacing Scan B (started_ns=250, seq=1)
+    #    preserves max started_ns=250 so a delayed deletion or prune at started_ns=150 cannot drop the winner
+    inv_state = tmp_path / "mr_inv_state"
+    c_b0 = forge.MrCache(state=inv_state, config={}, full_scan=False, started_ns=250, clock_id="boot-x")
+    c_b0.put("github", "acme/app", 1, fp, mr_old)
+    c_b0.save(prune=False)
+    c_a = forge.MrCache(state=inv_state, config={}, full_scan=False, started_ns=100, clock_id="boot-x")
+    c_a.put("github", "acme/app", 1, fp, mr_new)  # seq=2 beats seq=1 and preserves started_ns=250
+    c_a.save(prune=False)
+    inv_entry = json.loads((inv_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]
+    assert inv_entry["mr"]["_merge_methods"] == ["rebase"] and inv_entry["started_ns"] == 250
+    c_mid_del = forge.MrCache(state=inv_state, config={}, full_scan=False, started_ns=150, clock_id="boot-x")
+    c_mid_del.put("github", "acme/app", 1, fp, {"state": "closed"})
+    c_mid_del.save(prune=False)
+    assert json.loads((inv_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+    c_mid_prune = forge.MrCache(state=inv_state, config={}, full_scan=True, started_ns=150, clock_id="boot-x")
+    c_mid_prune.save(prune=True)
+    assert json.loads((inv_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+    # Also in symmetric arrival order: (started_ns=100, seq=2) arrives FIRST, then (250, seq=1) loses ->
+    # must still preserve max started_ns=250 so a delayed deletion/prune at 150 cannot drop the winner
+    inv_sym_state = tmp_path / "mr_inv_sym_state"
+    c_s1 = forge.MrCache(state=inv_sym_state, config={}, full_scan=False, started_ns=100, clock_id="boot-x")
+    c_s1.put("github", "acme/app", 1, fp, mr_new)
+    c_s1.save(prune=False)
+    c_s2 = forge.MrCache(state=inv_sym_state, config={}, full_scan=False, started_ns=250, clock_id="boot-x")
+    c_s2.put("github", "acme/app", 1, fp, mr_old)
+    c_s2.save(prune=False)
+    sym_entry = json.loads((inv_sym_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]
+    assert sym_entry["mr"]["_merge_methods"] == ["rebase"] and sym_entry["started_ns"] == 250
+    c_s_del = forge.MrCache(state=inv_sym_state, config={}, full_scan=False, started_ns=150, clock_id="boot-x")
+    c_s_del.put("github", "acme/app", 1, fp, {"state": "closed"})
+    c_s_del.save(prune=False)
+    assert json.loads((inv_sym_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["rebase"]
+    # Also in prune=True mode when (260, seq=1) loses to (100, seq=2)
+    c_b_full = forge.MrCache(state=inv_state, config={}, full_scan=True, started_ns=260, clock_id="boot-x")
+    c_b_full.put("github", "acme/app", 1, fp, mr_old)
+    c_b_full.save(prune=True)
+    inv_p_entry = json.loads((inv_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]
+    assert inv_p_entry["mr"]["_merge_methods"] == ["rebase"] and inv_p_entry["started_ns"] == 260
+
+    # 4. Stale deletion guard: older scan deleting key cannot remove a newer scan's entry
+    c_old_del = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=120, clock_id="boot-x")
+    c_old_del.put("github", "acme/app", 1, fp, {"state": "closed"})
+    c_old_del.save(prune=False)
+    assert "github:acme/app#1" in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+
+    # 5. Newer deletion leaves monotonic tombstone (immune to wall-clock rollback): older scan (prune=False/True)
+    #    cannot resurrect deleted key even if wall clock steps backward, while an even newer scan can write it again
+    c_del = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=300, clock_id="boot-x")
+    c_del.put("github", "acme/app", 1, fp, {"state": "closed"})
+    c_del.save(prune=False)
+    assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+    with monkeypatch.context() as mp:
+        mp.setattr(forge.time, "time", lambda: now - 3600)
+        c_res_m = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=250, clock_id="boot-x")
+        c_res_m.put("github", "acme/app", 1, fp, mr_new)
+        c_res_m.save(prune=False)
+        assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+        c_res_p = forge.MrCache(state=mr_state, config={}, full_scan=True, started_ns=250, clock_id="boot-x")
+        c_res_p.put("github", "acme/app", 1, fp, mr_new)
+        c_res_p.save(prune=True)
+        assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+    c_fresh_after_del = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=350, clock_id="boot-x")
+    c_fresh_after_del.put("github", "acme/app", 1, fp, mr_new)
+    c_fresh_after_del.save(prune=False)
+    assert "github:acme/app#1" in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+
+    # 6. Newer full-scan prune records watermark: older scan (prune=False and prune=True) cannot resurrect pruned key
+    c_prune = forge.MrCache(state=mr_state, config={}, full_scan=True, started_ns=400, clock_id="boot-x")
+    c_prune.save(prune=True)
+    assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+    c_late_m = forge.MrCache(state=mr_state, config={}, full_scan=False, started_ns=360, clock_id="boot-x")
+    c_late_m.put("github", "acme/app", 1, fp, mr_new)
+    c_late_m.save(prune=False)
+    assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+    c_late_p = forge.MrCache(state=mr_state, config={}, full_scan=True, started_ns=360, clock_id="boot-x")
+    c_late_p.put("github", "acme/app", 1, fp, mr_new)
+    c_late_p.save(prune=True)
+    assert "github:acme/app#1" not in json.loads((mr_state / forge.MR_CACHE).read_text())["mrs"]
+
+    # 7. Unsequenced live renewal via _gh_renew_one serves renewed rebase-only MR in memory via get()
+    #    without overwriting disk's sequenced cache entry in either prune=False or prune=True
+    ren_state = tmp_path / "mr_ren_state"
+    c_seed = forge.MrCache(state=ren_state, config={}, full_scan=False, started_ns=100, clock_id="boot-x")
+    mr_seed = {
+        "state": "opened", "target_branch": "main", "updated_at": "2026-01-02", "sha": "sha1",
+        "head_pipeline": {"status": "success"}, "detailed_merge_status": "mergeable",
+        "_discussions": [], "_seen": [0, []], "_merge_methods": ["merge", "squash", "rebase"], "_policy_seq": 2,
+    }
+    c_seed.put("github", "acme/app", 1, fp, mr_seed)
+    c_seed.save(prune=False)
+    live_p = {
+        "state": "OPEN", "updatedAt": "2026-01-02", "headRefOid": "sha1", "isDraft": False,
+        "url": "https://github.com/acme/app/pull/1", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        "isInMergeQueue": False, "reviewDecision": "APPROVED", "baseRefName": "main",
+        "baseRef": {"target": {"oid": "b1"}, "branchProtectionRule": {"requiredApprovingReviewCount": 0, "requiresLinearHistory": False}},
+        "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
+        "reviews": {"totalCount": 0}, "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+        "_repo": {"defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "MERGE",
+                  "mergeCommitAllowed": True, "squashMergeAllowed": True, "rebaseMergeAllowed": True},
+        "_me": "alice",
+    }
+    gl_unseq = SimpleNamespace(
+        _me=lambda: "alice",
+        gh_branch_policy=lambda _p, _b: {"n": 0, "linear": False, "methods": ["rebase"], "at": now, "_unsequenced": True},
+    )
+    c_ren = forge.MrCache(state=ren_state, config={}, full_scan=False, started_ns=200, clock_id="boot-x")
+    forge._gh_renew_one(c_ren, "acme/app", 1, fp, mr_seed, live_p, gl=gl_unseq)
+    got_ren = c_ren.get("github", "acme/app", 1, fp)
+    assert got_ren is not None and got_ren["_merge_methods"] == ["rebase"]
+    c_ren.save(prune=False)
+    assert json.loads((ren_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["merge", "squash", "rebase"]
+    c_ren.save(prune=True)
+    assert json.loads((ren_state / forge.MR_CACHE).read_text())["mrs"]["github:acme/app#1"]["mr"]["_merge_methods"] == ["merge", "squash", "rebase"]
+
+    # 8. Transient OSError reading mr_cache.json aborts persistence in BOTH prune=False and prune=True
+    #    across both forge.MrCache and greenlight.MrCache
+    import greenlight
+
+    mr_file = ren_state / forge.MR_CACHE
+    before_mr = mr_file.read_text()
+    c_err = forge.MrCache(state=ren_state, config={}, full_scan=True, started_ns=500, clock_id="boot-x")
+    c_err.put("github", "acme/app", 1, fp, mr_new)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "STATE", ren_state)
+        gl_err = greenlight.MrCache(full_scan=True, started_ns=500, clock_id="boot-x")
+        gl_err.put("github", "acme/app", 1, fp, mr_new)
+        mp.setattr(Path, "read_text", lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("EACCES")) if self == mr_file else orig_read(self, *a, **kw))
+        c_err.save(prune=False)
+        c_err.save(prune=True)
+        gl_err.save(prune=False)
+        gl_err.save(prune=True)
+    assert mr_file.read_text() == before_mr
+
+    # 9. Tombstone TTL expiry drops stale same-boot tombstones once ref_ns advances past _TOMBSTONE_TTL_NS
+    exp_disk = {"tombstones": {"github:acme/app#1": {"clock_id": "boot-x", "started_ns": 100}}}
+    assert "github:acme/app#1" in forge._load_tombstones(exp_disk, "boot-x", 100 + forge._TOMBSTONE_TTL_NS)
+    assert forge._load_tombstones(exp_disk, "boot-x", 100 + forge._TOMBSTONE_TTL_NS + 1) == {}

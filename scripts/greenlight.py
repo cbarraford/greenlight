@@ -1082,8 +1082,14 @@ NOT_FOUND_CACHE_TTL = 6 * 3600  # seconds to avoid repeating expected 404 lookup
 
 
 class MrCache(_forge.MrCache):
-    def __init__(self, full_scan=True, ttl=None, every=None, force_refresh=False, branch_ttl=None):
-        super().__init__(state=STATE, config=CONFIG, full_scan=full_scan, ttl=ttl, every=every, force_refresh=force_refresh)
+    def __init__(
+        self, full_scan=True, ttl=None, every=None, force_refresh=False, branch_ttl=None,
+        started_ns=None, clock_id="",
+    ):
+        super().__init__(
+            state=STATE, config=CONFIG, full_scan=full_scan, ttl=ttl, every=every,
+            force_refresh=force_refresh, started_ns=started_ns, clock_id=clock_id,
+        )
         self.branch_ttl = float(CONFIG.get("by_branch_cache_ttl", BY_BRANCH_CACHE_TTL) if branch_ttl is None else branch_ttl)
         try:
             raw = json.loads(self.file.read_text())
@@ -1205,13 +1211,11 @@ class MrCache(_forge.MrCache):
             self.state.mkdir(parents=True, exist_ok=True)
             with (self.state / "mr_cache.lock").open("a+") as lf:
                 fcntl.flock(lf, fcntl.LOCK_EX)
-                try:
-                    disk = json.loads(self.file.read_text())
-                except (OSError, ValueError):
-                    disk = {}
+                disk = self._read_disk()
+                if disk is None:
+                    return
                 if prune:
-                    kept = tuple(self.key(f, p, "") for f, p in spare)
-                    keep_mrs = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
+                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
                     kept_b = tuple(f"{f}:{p}:" for f, p in spare)
                     now = time.time()
                     keep_b = {
@@ -1224,11 +1228,11 @@ class MrCache(_forge.MrCache):
                         if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
                         and 0 <= now - v <= NOT_FOUND_CACHE_TTL
                     }
-                    out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
+                    out["branches"] = keep_b
                     if keep_nf:
                         out["not_found"] = keep_nf
                 else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans)
+                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
                     out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
                     merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
                     if merged_nf:
@@ -4291,7 +4295,10 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
                 open_by_branch, closes, milestones, listed, failed = list_projects(
                     pairs, notify=only is None, strict=only is not None, own=_own_open_pr(rows) if only is not None else None)
                 scanned_pairs = pairs
-        mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
+        mr_cache = MrCache(
+            full_scan=only is None, force_refresh=fresh or only is not None,
+            started_ns=scan_started_ns, clock_id=clock_id,
+        )
         with diag.span("scan_phase", name="renew", one=only is not None):
             _forge.gh_renew(mr_cache, listed, gl=_SELF)
             _forge.gl_renew(mr_cache, listed, gl=_SELF)

@@ -121,8 +121,7 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
-_APPROVAL_RULES_SEQ: dict[tuple[str, str], int] = {}
-_APPROVAL_RULES_WRITTEN_SEQ: dict[tuple[str, str], int] = {}
+_APPROVAL_RULES_SEQ: dict[str, int] = {}
 
 
 class _InFlight[T]:
@@ -662,6 +661,95 @@ def _count(v: Any) -> int:
     return v if isinstance(v, int) else 0  # a damaged cache counts from zero
 
 
+_TOMBSTONE_TTL_NS = APPROVAL_RULES_TTL * 1_000_000_000
+
+
+class _TrackedMr(dict[str, Any]):
+    """MR dict carrying out-of-band policy ordering metadata without altering dict keys or equality."""
+
+    __slots__ = ("_policy_seq", "_policy_unsequenced")
+
+    def __init__(self, data: Mapping[str, Any], *, policy_seq: int = 0, unsequenced: bool = False) -> None:
+        super().__init__(data)
+        self._policy_seq = policy_seq
+        self._policy_unsequenced = unsequenced
+
+
+def _mr_policy_meta(mr: Mapping[str, Any]) -> tuple[int, bool]:
+    pseq = getattr(mr, "_policy_seq", 0)
+    if not (type(pseq) is int and 0 < pseq <= _MAX_POLICY_SEQ):
+        pseq = _entry_seq({"seq": mr.get("_policy_seq")})
+    unseq = getattr(mr, "_policy_unsequenced", False) is True or mr.get("_policy_unsequenced") is True
+    return pseq, unseq
+
+
+def _same_clock_older(in_ns: int | None, in_clock: str, existing: Any) -> bool:
+    """True when `existing` carries a strictly newer monotonic timestamp on the same boot clock."""
+    if in_ns is None or not in_clock or not isinstance(existing, dict):
+        return False
+    ex_clock, ex_ns = existing.get("clock_id"), existing.get("started_ns")
+    return isinstance(ex_clock, str) and ex_clock == in_clock and type(ex_ns) is int and in_ns < ex_ns
+
+
+def _mr_entry_older(incoming: dict[str, Any], existing: Any) -> bool:
+    """True when `existing` on disk came from a strictly newer policy (same target branch) or scan."""
+    if not isinstance(existing, dict):
+        return False
+    in_pseq, ex_pseq = _entry_seq(incoming), _entry_seq(existing)
+    in_br, ex_br = incoming.get("policy_branch"), existing.get("policy_branch")
+    if isinstance(in_br, str) and in_br and in_br == ex_br:
+        if ex_pseq and not in_pseq:
+            return True
+        if in_pseq and not ex_pseq:
+            return False
+        if in_pseq and ex_pseq and in_pseq != ex_pseq:
+            return in_pseq < ex_pseq
+    in_ns = incoming.get("started_ns")
+    in_clk = incoming.get("clock_id")
+    return _same_clock_older(in_ns if type(in_ns) is int else None, in_clk if isinstance(in_clk, str) else "", existing)
+
+
+def _merge_mr_winner(incoming: dict[str, Any], existing: Any) -> dict[str, Any]:
+    """Return `incoming`, preserving `existing`'s higher same-boot `started_ns` watermark."""
+    if not isinstance(existing, dict):
+        return incoming
+    in_clk, ex_clk = incoming.get("clock_id"), existing.get("clock_id")
+    in_ns, ex_ns = incoming.get("started_ns"), existing.get("started_ns")
+    if isinstance(in_clk, str) and in_clk and in_clk == ex_clk and type(in_ns) is int and type(ex_ns) is int and ex_ns > in_ns:
+        return {**incoming, "started_ns": ex_ns}
+    return incoming
+
+
+def _load_tombstones(disk: dict[str, Any], clock_id: str, ref_ns: int | None) -> dict[str, dict[str, Any]]:
+    raw = disk.get("tombstones")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if not (isinstance(k, str) and isinstance(v, dict)):
+            continue
+        clk, ns = v.get("clock_id"), v.get("started_ns")
+        if not (isinstance(clk, str) and clk and type(ns) is int and ns > 0):
+            continue
+        if clock_id and clk != clock_id:
+            continue
+        if ref_ns is not None and ref_ns - ns > _TOMBSTONE_TTL_NS:
+            continue
+        out[k] = {"clock_id": clk, "started_ns": ns}
+    return out
+
+
+def _pruned_mark(disk: dict[str, Any]) -> dict[str, Any] | None:
+    raw = disk.get("pruned")
+    if (
+        isinstance(raw, dict)
+        and isinstance(raw.get("clock_id"), str) and raw["clock_id"]
+        and type(raw.get("started_ns")) is int and raw["started_ns"] > 0
+    ):
+        return {"clock_id": raw["clock_id"], "started_ns": raw["started_ns"]}
+    return None
+
+
 class MrCache:
     """Per-MR forge details cache keyed by `(forge, project, iid)` and listing fingerprint."""
 
@@ -674,11 +762,15 @@ class MrCache:
         ttl: float | None = None,
         every: int | None = None,
         force_refresh: bool = False,
+        started_ns: int | None = None,
+        clock_id: str = "",
     ) -> None:
         self.state = state
         self.ttl = float(config.get("mr_cache_ttl", 600) if ttl is None else ttl)
         every_n = int(config.get("mr_cache_full_every", 6) if every is None else every)
         self.full_scan = bool(full_scan)
+        self.started_ns: int | None = started_ns if type(started_ns) is int and started_ns > 0 else None
+        self.clock_id: str = clock_id if isinstance(clock_id, str) and clock_id and clock_id != "unknown" else ""
         self.lock = threading.Lock()
         self.hits = self.misses = 0
         self.file = state / MR_CACHE
@@ -748,6 +840,7 @@ class MrCache:
         k = self.key(forge, project, iid)
         with self.lock:
             self.seen.add(k)
+            pseq, unsequenced = _mr_policy_meta(mr)
             if live:
                 self.live.add(k)
             reusable = mr_reusable(mr, forge) or fp == MERGED_FP
@@ -756,28 +849,151 @@ class MrCache:
                 now = int(time.time())
                 prev = self.entries.get(k)
                 read = (prev.get("read") if isinstance(prev, dict) else None) if live else now  # a renewal isn't a full read
-                entry = {"fp": fp, "at": now if reusable else 0, "read": read, "mr": json.loads(json.dumps(mr))}
+                stored_mr = json.loads(json.dumps(mr))
+                stored_mr.pop("_policy_seq", None)
+                stored_mr.pop("_policy_unsequenced", None)
+                entry: dict[str, Any] = {"fp": fp, "at": now if reusable else 0, "read": read, "mr": stored_mr}
+                if self.started_ns is not None and self.clock_id:
+                    entry["started_ns"] = self.started_ns
+                    entry["clock_id"] = self.clock_id
+                if forge == "github" and isinstance(tb := stored_mr.get("target_branch"), str) and tb:
+                    entry["policy_branch"] = tb
+                    if pseq:
+                        entry["seq"] = pseq
                 self.entries[k] = entry
-                self.written[k] = entry
-                self.deleted.discard(k)
-            else:
+                if unsequenced:
+                    self.written.pop(k, None)
+                else:
+                    self.written[k] = entry
+                    self.deleted.discard(k)
+            elif not unsequenced:
                 self.entries.pop(k, None)
                 self.written.pop(k, None)
                 self.deleted.add(k)
 
-    def _merge_disk(self, snap_written: dict[str, Any], snap_deleted: set[str], scans: int) -> dict[str, Any]:
-        try:
-            disk = json.loads(self.file.read_text())
-        except (OSError, ValueError):
-            disk = {}
-        disk = disk if isinstance(disk, dict) else {}
-        disk_mrs = disk.get("mrs")
-        merged = dict(disk_mrs) if isinstance(disk_mrs, dict) else {}
+    def _apply_deletions(
+        self,
+        target: dict[str, Any],
+        snap_deleted: set[str],
+        tombstones: dict[str, dict[str, Any]],
+    ) -> None:
         for k in snap_deleted:
-            merged.pop(k, None)
-        merged.update(snap_written)
-        disk_scans = _count(disk.get("scans"))
-        return {"scans": max(disk_scans, scans) if self.full_scan else disk_scans, "mrs": merged}
+            if _same_clock_older(self.started_ns, self.clock_id, target.get(k)):
+                continue
+            if _same_clock_older(self.started_ns, self.clock_id, tombstones.get(k)):
+                continue
+            target.pop(k, None)
+            if self.started_ns is not None and self.clock_id:
+                tombstones[k] = {"clock_id": self.clock_id, "started_ns": self.started_ns}
+
+    @staticmethod
+    def _pack_disk(
+        scans: int, mrs: dict[str, Any], tombstones: dict[str, dict[str, Any]], pruned: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {"scans": scans, "mrs": mrs}
+        if tombstones:
+            out["tombstones"] = tombstones
+        if pruned is not None:
+            out["pruned"] = pruned
+        return out
+
+    def _merge_disk(
+        self,
+        snap_written: dict[str, Any],
+        snap_deleted: set[str],
+        scans: int,
+        disk: Any,
+    ) -> dict[str, Any]:
+        disk_obj = disk if isinstance(disk, dict) else {}
+        disk_mrs = disk_obj.get("mrs")
+        merged = dict(disk_mrs) if isinstance(disk_mrs, dict) else {}
+        tombstones = _load_tombstones(disk_obj, self.clock_id, self.started_ns)
+        pruned = _pruned_mark(disk_obj)
+        self._apply_deletions(merged, snap_deleted, tombstones)
+        older_pruned = _same_clock_older(self.started_ns, self.clock_id, pruned)
+        for k, entry in snap_written.items():
+            if k in merged:
+                if _mr_entry_older(entry, merged[k]):
+                    merged[k] = _merge_mr_winner(merged[k], entry)
+                    continue
+                merged[k] = _merge_mr_winner(entry, merged[k])
+            elif older_pruned or _same_clock_older(self.started_ns, self.clock_id, tombstones.get(k)):
+                continue
+            else:
+                merged[k] = entry
+            if not _same_clock_older(self.started_ns, self.clock_id, tombstones.get(k)):
+                tombstones.pop(k, None)
+        disk_scans = _count(disk_obj.get("scans"))
+        return self._pack_disk(max(disk_scans, scans) if self.full_scan else disk_scans, merged, tombstones, pruned)
+
+    def _keep_pruned_entry(
+        self,
+        k: str,
+        snap_written: dict[str, Any],
+        disk_mrs: dict[str, Any],
+        tombstones: dict[str, dict[str, Any]],
+        older_pruned: bool,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        if k not in snap_written:
+            return (disk_mrs[k], False) if k in disk_mrs else (None, False)
+        entry = snap_written[k]
+        if k in disk_mrs:
+            if _mr_entry_older(entry, disk_mrs[k]):
+                return _merge_mr_winner(disk_mrs[k], entry), False
+            return _merge_mr_winner(entry, disk_mrs[k]), True
+        if older_pruned or _same_clock_older(self.started_ns, self.clock_id, tombstones.get(k)):
+            return None, False
+        return entry, True
+
+    def _prune_disk(
+        self,
+        snap_entries: dict[str, Any],
+        snap_seen: set[str],
+        snap_written: dict[str, Any],
+        snap_deleted: set[str],
+        scans: int,
+        spare: Any,
+        disk: Any,
+    ) -> dict[str, Any]:
+        disk_obj = disk if isinstance(disk, dict) else {}
+        raw_mrs = disk_obj.get("mrs")
+        disk_mrs: dict[str, Any] = raw_mrs if isinstance(raw_mrs, dict) else {}
+        tombstones = _load_tombstones(disk_obj, self.clock_id, self.started_ns)
+        pruned = _pruned_mark(disk_obj)
+        older_pruned = _same_clock_older(self.started_ns, self.clock_id, pruned)
+        kept_prefix = tuple(self.key(f, p, "") for f, p in spare)
+        keep: dict[str, Any] = {}
+        won_keys: set[str] = set()
+        for k in snap_entries:
+            if k not in snap_seen and not k.startswith(kept_prefix):
+                continue
+            chosen, won = self._keep_pruned_entry(k, snap_written, disk_mrs, tombstones, older_pruned)
+            if chosen is not None:
+                keep[k] = chosen
+                if won:
+                    won_keys.add(k)
+        keep |= {k: e for k, e in disk_mrs.items() if k not in keep and _same_clock_older(self.started_ns, self.clock_id, e)}
+        self._apply_deletions(keep, snap_deleted, tombstones)
+        for k in won_keys:
+            if k in keep and not _same_clock_older(self.started_ns, self.clock_id, tombstones.get(k)):
+                tombstones.pop(k, None)
+        if self.started_ns is not None and self.clock_id and not older_pruned:
+            pruned = {"clock_id": self.clock_id, "started_ns": self.started_ns}
+        return self._pack_disk(max(_count(disk_obj.get("scans")), scans), keep, tombstones, pruned)
+
+    def _read_disk(self) -> dict[str, Any] | None:
+        """Read `mr_cache.json`: `{}` when absent or corrupt, or `None` on transient I/O read failure."""
+        try:
+            raw = self.file.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return {}
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
 
     def save(self, prune: bool = True, spare: Any = ()) -> None:
         with self.lock:
@@ -790,17 +1006,23 @@ class MrCache:
             self.state.mkdir(parents=True, exist_ok=True)
             with (self.state / "mr_cache.lock").open("a+") as lf:
                 fcntl.flock(lf, fcntl.LOCK_EX)
+                disk = self._read_disk()
+                if disk is None:
+                    return
                 if prune:
-                    kept = tuple(self.key(f, p, "") for f, p in spare)
-                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
-                    out: dict[str, Any] = {"scans": scans, "mrs": keep}
+                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
                 else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans)
+                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(json.dumps(out))
-                os.replace(tmp, self.file)
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(json.dumps(out))
+                    os.replace(tmp, self.file)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    raise
 
 
 def cached_mr_details(
@@ -1006,35 +1228,148 @@ def load_approval_rules(f: Path) -> dict[str, Any]:
     return data if data is not None else {}
 
 
-def _write_approval_rules(f: Path, cache: dict[str, Any], *, state_dir_fn: Any) -> None:
-    with contextlib.suppress(OSError):
-        state_dir_fn()
-        tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(cache))
-        os.replace(tmp, f)
+_MAX_POLICY_SEQ = 10**18
 
 
-def _next_policy_seq(f: Path, key: str) -> int:
-    seq_key = (str(f), key)
+def _entry_seq(entry: Any) -> int:
+    raw = entry.get("seq") if isinstance(entry, dict) else None
+    return raw if type(raw) is int and 0 < raw <= _MAX_POLICY_SEQ else 0
+
+
+def _read_seq_file(seq_path: Path) -> int | None:
+    """Read persisted monotonic policy sequence: 0 if absent/corrupt, or None on transient I/O failure."""
+    try:
+        raw = seq_path.read_text(encoding="utf-8").strip()
+    except (FileNotFoundError, UnicodeDecodeError):
+        return 0
+    except OSError:
+        return None
+    if not raw or len(raw) > 32 or not (raw.isascii() and raw.isdigit()):
+        return 0
+    val = int(raw)
+    return val if 0 < val <= _MAX_POLICY_SEQ else 0
+
+
+def _write_text_atomic(dest: Path, text: str, *, state_dir_fn: Any = None) -> bool:
+    tmp: Path | None = None
+    try:
+        if state_dir_fn is not None:
+            state_dir_fn()
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        candidate = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(candidate, flags, 0o600)
+        tmp = candidate
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(text)
+        os.replace(tmp, dest)
+        tmp = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+@contextlib.contextmanager
+def _approval_rules_lock(f: Path, *, state_dir_fn: Any = None) -> Iterator[Any]:
+    """Serialize `approval_rules.json` sequence/read/write across threads and processes."""
     with _APPROVAL_RULES_LOCK:
-        seq = _APPROVAL_RULES_SEQ.get(seq_key, 0) + 1
-        _APPROVAL_RULES_SEQ[seq_key] = seq
+        fh: Any = None
+        try:
+            if state_dir_fn is not None:
+                state_dir_fn()
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = f.with_suffix(".lock")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                fh = os.fdopen(fd, "r+", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        except OSError:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fh.close()
+                fh = None
+        try:
+            yield fh
+        finally:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    fh.close()
+
+
+def _write_approval_rules(f: Path, cache: dict[str, Any], *, state_dir_fn: Any) -> bool:
+    return _write_text_atomic(f, json.dumps(cache), state_dir_fn=state_dir_fn)
+
+
+def _next_policy_seq(f: Path, key: str, *, state_dir_fn: Any = None) -> int:
+    """Allocate a strictly increasing cross-process policy sequence, or 0 if ordering cannot be persisted."""
+    del key
+    file_key = str(f)
+    seq_path = f.with_suffix(".seq")
+    with _approval_rules_lock(f, state_dir_fn=state_dir_fn) as fh:
+        if fh is None:
+            return 0
+        lock_seq = _read_seq_file(seq_path)
+        if lock_seq is None:
+            return 0
+        cache = _read_approval_rules(f)
+        if cache is None:
+            return 0
+        disk_seq = max((_entry_seq(v) for v in cache.values()), default=0)
+        seq = max(lock_seq, disk_seq, _APPROVAL_RULES_SEQ.get(file_key, 0)) + 1
+        if not _write_text_atomic(seq_path, f"{seq}\n", state_dir_fn=state_dir_fn):
+            return 0
+        _APPROVAL_RULES_SEQ[file_key] = seq
         return seq
+
+
+def _authoritative_disk_entry(prev: Any) -> dict[str, Any] | None:
+    """Return a copy of a valid or fail-closed cached policy entry on disk (keeping its `seq`), else None."""
+    if isinstance(prev, dict) and (_valid_policy_hit(prev) or prev.get("valid") is False):
+        return copy.deepcopy(prev)
+    return None
 
 
 def save_approval_rules(
     f: Path, key: str, entry: dict[str, Any], *, state_dir_fn: Any, seq: int | None = None,
-) -> None:
-    seq_key = (str(f), key)
-    with _APPROVAL_RULES_LOCK:
-        if seq is not None and seq < _APPROVAL_RULES_WRITTEN_SEQ.get(seq_key, 0):
-            return
+) -> dict[str, Any]:
+    """Persist `entry` when `seq` is strictly newer than disk; returns the effective entry (newer disk entry if superseded)."""
+    if seq is not None and seq <= 0:
+        return copy.deepcopy(entry) | {"_unsequenced": True}
+    with _approval_rules_lock(f, state_dir_fn=state_dir_fn) as fh:
+        if fh is None:
+            return copy.deepcopy(entry) | {"_unsequenced": True}
         cache = _read_approval_rules(f)
         if cache is None:
-            return
-        _write_approval_rules(f, cache | {key: entry}, state_dir_fn=state_dir_fn)
+            return copy.deepcopy(entry) | {"_unsequenced": True}
+        prev = cache.get(key)
+        disk_seq = _entry_seq(prev)
+        if seq is not None and seq <= disk_seq:
+            return _authoritative_disk_entry(prev) or (copy.deepcopy(entry) | {"_unsequenced": True})
+        stored = dict(entry)
         if seq is not None:
-            _APPROVAL_RULES_WRITTEN_SEQ[seq_key] = seq
+            stored["seq"] = seq
+        elif disk_seq:
+            stored["seq"] = disk_seq
+        if not _write_approval_rules(f, cache | {key: stored}, state_dir_fn=state_dir_fn):
+            return copy.deepcopy(entry) | {"_unsequenced": True}
+        return copy.deepcopy(stored)
 
 
 def _preserved_on_failure(prev: Any, now: int) -> dict[str, Any] | None:
@@ -1053,15 +1388,18 @@ def _save_failed_policy(
     f: Path, key: str, now: int, *, state_dir_fn: Any, seq: int | None = None,
 ) -> dict[str, Any] | None:
     """Record a failed rules read without discarding prior known restrictions on disk."""
-    seq_key = (str(f), key)
-    with _APPROVAL_RULES_LOCK:
+    with _approval_rules_lock(f, state_dir_fn=state_dir_fn) as fh:
         cache = _read_approval_rules(f)
         if cache is None:
             return None
-        preserved = _preserved_on_failure(cache.get(key), now)
-        if seq is not None and seq < _APPROVAL_RULES_WRITTEN_SEQ.get(seq_key, 0):
+        prev = cache.get(key)
+        disk_seq = _entry_seq(prev)
+        preserved = _preserved_on_failure(prev, now)
+        if preserved is not None and disk_seq:
+            preserved["seq"] = disk_seq
+        if fh is None or (seq is not None and (seq <= 0 or seq <= disk_seq)):
             return preserved
-        entry: dict[str, Any] = preserved if preserved is not None else {"n": None, "at": now}
+        entry: dict[str, Any] = dict(preserved) if preserved is not None else {"n": None, "at": now}
         _write_approval_rules(f, cache | {key: entry}, state_dir_fn=state_dir_fn)
         return preserved
 
@@ -1174,7 +1512,7 @@ def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | 
         hit_now, val = _policy_cache_hit(f, key, project, branch, scope=scope)
         if hit_now:
             return val
-        seq = _next_policy_seq(f, key)
+        seq = _next_policy_seq(f, key, state_dir_fn=gl._ensure_state_dir)
         rules = gl.gh_branch_rules(project, branch)
         now = int(time.time())
         if not isinstance(rules, list):
@@ -1185,7 +1523,7 @@ def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | 
                 res = {"n": None, "valid": False, "at": now}
             else:
                 res = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": now}
-            save_approval_rules(f, key, res, state_dir_fn=gl._ensure_state_dir, seq=seq)
+            res = save_approval_rules(f, key, res, state_dir_fn=gl._ensure_state_dir, seq=seq)
         if scope is not None:
             scope.record(project, branch, res)
         return res
@@ -1307,7 +1645,9 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
     rule_approvals = rule_policy["n"] if isinstance(rule_policy, dict) and type(rule_policy.get("n")) is int else 0
     methods, methods_blocked = _gh_policy_methods(repo, protection, rule_policy)
     rules_stale = isinstance(rule_policy, dict) and rule_policy.get("stale") is True
-    return {
+    policy_seq = _entry_seq(rule_policy)
+    policy_unseq = isinstance(rule_policy, dict) and rule_policy.get("_unsequenced") is True
+    return _TrackedMr({
         "has_conflicts": conflicts, "detailed_merge_status": status,
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
@@ -1324,7 +1664,7 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
         "_branch_rules_stale": rules_stale,
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
         "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
-    }
+    }, policy_seq=policy_seq, unsequenced=policy_unseq)
 
 
 def _gh_pr_ask(project: str, number: Any, query: str, *extra: str, gl: Any) -> Any:
@@ -1377,7 +1717,9 @@ def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any
         for t in all_threads
         for f in [(t["first"]["nodes"] or [{}])[0]]
     ]
-    return {
+    live = _gh_live_shape(project, p, repo, user, gl=gl)
+    pseq, unseq = _mr_policy_meta(live)
+    return _TrackedMr({
         "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
         "author": user(p["author"]),
         "assignees": [user(a) for a in p["assignees"]["nodes"]],
@@ -1395,7 +1737,7 @@ def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any
         ),
         "_forge": "github",
         "_seen": _gh_seen(p | {"reviewThreads": {"nodes": all_threads}}, "myReviews", "last"),
-    } | _gh_live_shape(project, p, repo, user, gl=gl)
+    } | live, policy_seq=pseq, unsequenced=unseq)
 
 
 def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]:
@@ -1523,9 +1865,11 @@ def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, A
     if not same or threads["pageInfo"]["hasNextPage"] or seen is None or seen != mr.get("_seen"):
         return
     resolved = [t["isResolved"] for t in threads["nodes"]]
-    cache.put("github", project, n, fp, mr | _gh_live_shape(project, p, p["_repo"], _gh_user(p["_me"], gl._me()), gl=gl) | {
+    live = _gh_live_shape(project, p, p["_repo"], _gh_user(p["_me"], gl._me()), gl=gl)
+    pseq, unseq = _mr_policy_meta(live)
+    cache.put("github", project, n, fp, _TrackedMr(mr | live | {
         "_discussions": [{"notes": [d["notes"][0] | {"resolved": done}, *d["notes"][1:]]} for d, done in zip(old, resolved, strict=True)],
-        "blocking_discussions_resolved": all(resolved)}, live=True)
+        "blocking_discussions_resolved": all(resolved)}, policy_seq=pseq, unsequenced=unseq), live=True)
 
 
 def gh_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> None:
