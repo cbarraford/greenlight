@@ -864,13 +864,14 @@ def trees(
 def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
     """A branch worktree no scan will put on the board: no GitHub or GitLab remote, and no goal to track it by."""
     import greenlight  # noqa: PLC0415
+    from gl_core.forge import decode_project  # noqa: PLC0415
 
     return bool(
         w.get("branch")
         and not w.get("isMainWorktree")
         and not (w.get("comment") or "").strip()
         and not greenlight.on_base(w, bases)
-        and not greenlight.forge_project(w.get("projectId"))
+        and not decode_project(w.get("projectId"), gl=greenlight)
     )
 
 
