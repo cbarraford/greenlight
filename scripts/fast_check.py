@@ -185,6 +185,7 @@ def plan_lint_steps(
     skip_mypy: bool = False,
 ) -> list[CheckStep]:
     """Return the minimal list of static check steps relevant to `files`."""
+    files = affected_tests.normalize_paths(files, root)
     if not files:
         return []
     steps: list[CheckStep] = []

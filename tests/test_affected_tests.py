@@ -785,3 +785,132 @@ def test_mypy_ratchet_changed_checks_changed_and_direct_importers_and_falls_back
     with contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err_s):
         rc_plain = mypy_ratchet.main(["--changed"], root=plain)
     assert rc_plain == 0 and "falling back to full mypy check" in err_s.getvalue()
+
+
+def test_normalize_paths_collapses_embedded_dots_parent_and_repeated_slashes(sample_repo: Path, tmp_path: Path) -> None:
+    repo_name = sample_repo.name
+    # Symlink to a repo file and symlinked parent directory with `..` traversal
+    link_file = sample_repo / "scripts" / "runner_alias.py"
+    link_file.symlink_to(sample_repo / "scripts" / "run_py_tests.py")
+    dir_link = tmp_path / "repo_dir_link"
+    dir_link.symlink_to(sample_repo / "scripts")
+    raw = [
+        "tests/./test_d.py",
+        "tests/../tests/test_d.py",
+        "tests//test_d.py",
+        "././tests/./test_d.py",
+        "tests/../scripts/a.py",
+        r"tests\..\scripts\b.py",
+        "tests/../pyproject.toml",
+        f"{sample_repo}/tests/./test_stage.cjs",
+        f"//{sample_repo.as_posix().lstrip('/')}/scripts//c.py",
+        f"../{repo_name}/scripts/./d.py",
+        str(link_file),
+        f"{dir_link}/../pyproject.toml",
+        "../repo_dir_link/../pyproject.toml",
+        "../outside/other.py",
+        ".",
+        "./",
+        "tests/..",
+        "",
+    ]
+    assert affected_tests.normalize_paths(raw, sample_repo) == [
+        "tests/test_d.py",
+        "scripts/a.py",
+        "scripts/b.py",
+        "pyproject.toml",
+        "tests/test_stage.cjs",
+        "scripts/c.py",
+        "scripts/d.py",
+        "scripts/run_py_tests.py",
+        "../outside/other.py",
+    ]
+    # Symlinked absolute fallback trigger still fires full-suite fallback
+    sel_link = affected_tests.select_affected_tests(sample_repo, changed=[str(link_file)], use_cache=False)
+    assert sel_link.fallback and "scripts/run_py_tests.py" in sel_link.fallback_reason
+    sel_dir_link = affected_tests.select_affected_tests(
+        sample_repo, changed=[f"{dir_link}/../pyproject.toml"], use_cache=False
+    )
+    assert sel_dir_link.fallback and "pyproject.toml" in sel_dir_link.fallback_reason
+    sel_rel_link = affected_tests.select_affected_tests(
+        sample_repo, changed=["../repo_dir_link/../pyproject.toml"], use_cache=False
+    )
+    assert sel_rel_link.fallback and "pyproject.toml" in sel_rel_link.fallback_reason
+
+    # Relative `..` traversal onto a symlinked fallback file preserves the final filename
+    _write(sample_repo, "config.toml", "[tool.mypy]\npython_version = '3.12'\n")
+    (sample_repo / "pyproject.toml").unlink()
+    (sample_repo / "pyproject.toml").symlink_to("config.toml")
+    assert affected_tests.normalize_paths(["tests/../pyproject.toml"], sample_repo) == ["pyproject.toml"]
+    sel_sym_fb = affected_tests.select_affected_tests(sample_repo, changed=["tests/../pyproject.toml"], use_cache=False)
+    assert sel_sym_fb.fallback and "pyproject.toml" in sel_sym_fb.fallback_reason
+
+    # Relative `..` traversal preserves symlinked directories AFTER the last `..` and survives symlink loops
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.mkdir()
+    (sym_repo / "tests").mkdir()
+    (sym_repo / "tools").mkdir()
+    _write(sym_repo, "tools/run_py_tests.py", "")
+    (sym_repo / "scripts").symlink_to("tools")
+    (sym_repo / "loop").symlink_to("loop")
+    assert affected_tests.normalize_paths(["tests/../scripts/run_py_tests.py"], sym_repo) == ["scripts/run_py_tests.py"]
+    sel_dir_after = affected_tests.select_affected_tests(
+        sym_repo, changed=["tests/../scripts/run_py_tests.py"], use_cache=False
+    )
+    assert sel_dir_after.fallback and "scripts/run_py_tests.py" in sel_dir_after.fallback_reason
+    assert affected_tests.normalize_paths(["loop/../pyproject.toml"], sym_repo) == ["pyproject.toml"]
+
+
+def test_cli_path_aliases_in_affected_runners_and_mypy_ratchet(
+    sample_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _write(sample_repo, "tests/test_probeadded.py", "def test_probe():\n    assert False\n")
+    tests_dir = str(sample_repo / "tests")
+    monkeypatch.setattr(run_py_tests, "ROOT", sample_repo)
+    monkeypatch.setattr(run_js_tests, "ROOT", sample_repo)
+    monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+
+    # run_py_tests.py --affected must execute and fail on all equivalent spellings of a failing test
+    for alias in (
+        "tests/test_probeadded.py",
+        "tests/./test_probeadded.py",
+        "tests/../tests/test_probeadded.py",
+        "tests//test_probeadded.py",
+    ):
+        assert run_py_tests.main(["--affected", "--files", alias, "--jobs", "1", "--tests-dir", tests_dir]) == 1
+        err = capsys.readouterr().err
+        assert "FAILED 1 test suite(s)" in err
+
+    # Fallback triggers must still fire under alias spellings for Python tests
+    for fb_alias in ("tests/../pyproject.toml", "scripts/./run_py_tests.py", "tests/../scripts//affected_tests.py"):
+        assert run_py_tests.main(["--affected", "--list", "--files", fb_alias, "--tests-dir", tests_dir]) == 0
+        out = capsys.readouterr().out
+        assert "fallback to full suite" in out
+
+    # run_js_tests.py --affected --list must match JS test files and fallback triggers under alias spellings
+    for js_alias in ("tests/test_stage.cjs", "tests/./test_stage.cjs", "tests/../tests/test_stage.cjs", "tests//test_stage.cjs"):
+        assert run_js_tests.main(["--affected", "--list", "--files", js_alias, "--tests-dir", tests_dir]) == 0
+        out = capsys.readouterr().out
+        assert "affected: 1 page test file(s) selected" in out and "tests/test_stage.cjs" in out
+
+    for js_fb in ("scripts/./run_js_tests.py", "tests/../scripts/run_js_tests.py"):
+        assert run_js_tests.main(["--affected", "--list", "--files", js_fb, "--tests-dir", tests_dir]) == 0
+        out = capsys.readouterr().out
+        assert "fallback to full page suite" in out
+
+    # mypy_ratchet.select_changed_targets must normalize alias paths for both target selection and fallback triggers
+    targets_canon, note_canon = mypy_ratchet.select_changed_targets(sample_repo, files=["scripts/a.py"])
+    for py_alias in ("scripts/./a.py", "tests/../scripts/a.py", "scripts//a.py"):
+        targets_alias, note_alias = mypy_ratchet.select_changed_targets(sample_repo, files=[py_alias])
+        assert targets_alias == targets_canon == ("scripts/a.py", "scripts/b.py")
+        assert note_alias is None and note_canon is None
+
+    fb_targets, fb_note = mypy_ratchet.select_changed_targets(sample_repo, files=["tests/../pyproject.toml"])
+    assert fb_targets == mypy_ratchet.TARGETS and fb_note is not None and "pyproject.toml" in fb_note
+
+    # Real mypy_ratchet.py --changed CLI check against the real repo when mypy is installed
+    if check_diff_quality._mypy_cmd(ROOT, ["scripts/icons.py"]) is not None:
+        out_m, err_m = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_m), contextlib.redirect_stderr(err_m):
+            rc_m = mypy_ratchet.main(["--changed", "--files", "tests/../scripts/icons.py"], root=ROOT)
+        assert rc_m == 0 and "mypy --changed passed (0 errors in" in out_m.getvalue() and err_m.getvalue() == ""

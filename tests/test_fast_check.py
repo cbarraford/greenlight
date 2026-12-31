@@ -193,32 +193,33 @@ def test_fast_check_fails_fast_on_safety_violation_and_runs_js_when_html_changes
     assert fast_check.main(["--root", str(fast_repo), "--files", "app/stage.html"]) == 1
 
 
-def test_fast_check_diag_span_records_failure_on_lint_and_test_errors(fast_repo: Path, gl_home: Path) -> None:
-    def _fc_events() -> list[dict[str, object]]:
-        p = gl_home / "diag" / "events.jsonl"
-        return [
-            ev
-            for line in p.read_text(encoding="utf-8").splitlines()
-            if line.strip() and (ev := json.loads(line)).get("kind") == "fast_check"
-        ]
+def _fc_events(gl_home: Path) -> list[dict[str, object]]:
+    p = gl_home / "diag" / "events.jsonl"
+    return [
+        ev
+        for line in p.read_text(encoding="utf-8").splitlines()
+        if line.strip() and (ev := json.loads(line)).get("kind") == "fast_check"
+    ]
 
+
+def test_fast_check_diag_span_records_failure_on_lint_and_test_errors(fast_repo: Path, gl_home: Path) -> None:
     # Lint/safety failure records ok=False and rc=1
     _write(fast_repo, "scripts/mod.py", "import subprocess\nsubprocess.run('ls', shell=True)\n")
     assert fast_check.main(["--root", str(fast_repo)]) == 1
-    evs = _fc_events()
+    evs = _fc_events(gl_home)
     assert len(evs) == 1 and evs[-1]["ok"] is False and evs[-1]["rc"] == 1
 
     # Test phase failure records ok=False and the exact non-zero rc
     _write(fast_repo, "scripts/mod.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
     _write(fast_repo, "scripts/run_py_tests.py", "import sys\nsys.exit(7)\n")
     assert fast_check.main(["--root", str(fast_repo), "--files", "scripts/mod.py"]) == 7
-    evs = _fc_events()
+    evs = _fc_events(gl_home)
     assert len(evs) == 2 and evs[-1]["ok"] is False and evs[-1]["rc"] == 7
 
     # Passing run records ok=True
     _write(fast_repo, "scripts/run_py_tests.py", "import sys\nsys.exit(0)\n")
     assert fast_check.main(["--root", str(fast_repo), "--files", "scripts/mod.py"]) == 0
-    evs = _fc_events()
+    evs = _fc_events(gl_home)
     assert len(evs) == 3 and evs[-1]["ok"] is True
 
 
@@ -231,6 +232,43 @@ def test_fast_check_real_delegated_scripts_smoke(capsys) -> None:
     assert fast_check.main(["--root", str(ROOT), "--lint-only", "--files", "app/stage.html"]) == 0
     html_out = capsys.readouterr().out
     assert "ok  js-lint" in html_out and "ok  tokens" in html_out and "ok  icons" in html_out and "ok  safety" in html_out
+
+
+def test_fast_check_path_aliases_catch_failing_tests_and_fallbacks(tmp_path: Path, gl_home: Path, capfd) -> None:
+    """Equivalent --files path spellings must never silently skip failing tests or record ok=true."""
+    repo = tmp_path / "alias_repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    for name in ("affected_tests.py", "diag.py", "fast_check.py", "run_py_tests.py", "web_build.py"):
+        shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
+    shutil.copytree(ROOT / "scripts/_gl", repo / "scripts/_gl")
+    _write(repo, "tests/test_probeadded.py", "def test_probe():\n    assert False\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    for idx, alias in enumerate(
+        (
+            "tests/test_probeadded.py",
+            "tests/./test_probeadded.py",
+            "tests/../tests/test_probeadded.py",
+            "tests//test_probeadded.py",
+        ),
+        start=1,
+    ):
+        rc = fast_check.main(["--root", str(repo), "--no-mypy", "--no-js", "--jobs", "1", "--files", alias])
+        assert rc == 1, f"expected failure for {alias}"
+        cap = capfd.readouterr()
+        assert "tests/test_probeadded.py" in (cap.out + cap.err) and "AssertionError" in (cap.out + cap.err)
+        evs = _fc_events(gl_home)
+        assert len(evs) == idx and evs[-1]["ok"] is False and evs[-1]["rc"] == 1
+
+    # Fallback trigger via alias spelling is surfaced in --json plan
+    assert fast_check.main(["--root", str(repo), "--files", "tests/../pyproject.toml", "--json"]) == 0
+    plan = json.loads(capfd.readouterr().out)
+    assert plan["changed"] == ["pyproject.toml"]
+    assert plan["py_tests"]["fallback"] is True and "pyproject.toml" in plan["py_tests"]["fallback_reason"]
 
 
 def test_makefile_fast_inner_loop_targets_and_base_forwarding(tmp_path: Path) -> None:

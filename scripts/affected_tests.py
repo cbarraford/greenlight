@@ -27,6 +27,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -233,17 +234,31 @@ def normalize_paths(files: Iterable[str], root: Path = ROOT) -> list[str]:
         s = raw.strip().replace("\\", "/")
         if not s:
             continue
+        if s.startswith("//") and not s.startswith("///"):
+            # POSIX preserves a leading `//` as implementation-defined; collapse it to `/`.
+            s = "/" + s.lstrip("/")
         p = Path(s)
         if p.is_absolute():
             try:
-                s = p.resolve().relative_to(root_resolved).as_posix()
-            except ValueError:
-                s = p.as_posix()
-        while s.startswith("./"):
-            s = s[2:]
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
+                norm = p.resolve().relative_to(root_resolved).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                norm = posixpath.normpath(p.as_posix())
+        elif ".." in p.parts:
+            try:
+                parts = p.parts
+                last_up = max(i for i, part in enumerate(parts) if part == "..")
+                base_res = root_resolved.joinpath(*parts[: last_up + 1]).resolve()
+                resolved = base_res.joinpath(*parts[last_up + 1 :])
+                norm = posixpath.normpath(resolved.relative_to(root_resolved).as_posix())
+            except (OSError, RuntimeError, ValueError):
+                norm = posixpath.normpath(s)
+        else:
+            norm = posixpath.normpath(s)
+        if norm in ("", "."):
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
     return out
 
 
@@ -609,7 +624,7 @@ def build_reverse_graph(
 
 def direct_importers(root: Path, changed_py: Iterable[str], *, use_cache: bool = True) -> set[str]:
     """Return direct importers inside `scripts/` and `app/*.py` for `changed_py` (including lazy imports)."""
-    changed_list = normalize_paths([p for p in changed_py if p.endswith(".py")], root)
+    changed_list = [p for p in normalize_paths(changed_py, root) if p.endswith(".py")]
     if not changed_list:
         return set()
     rev_imports, _, _, _ = build_reverse_graph(
