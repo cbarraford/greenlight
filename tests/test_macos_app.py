@@ -14,6 +14,7 @@ import greenlight
 import ios
 import ios_bridge
 import macos_app
+import trust
 
 
 def _cp(argv, rc=0, stdout="", stderr=""):
@@ -132,6 +133,7 @@ def test_swiftpm_and_xcode_build_test_run_snap_stop_cleanup(gl_home, tmp_path, m
     ws.mkdir()
     (ws / "DeskApp.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"macos": {"scheme": "DeskApp", "bundle_id": "dev.acme.desk"}}))
+    trust.allow(str(ws))  # approve fixture repo config (macos is now trust-gated)
     dd = macos_app.derived_dir(ws)
     iso_bid = macos_app.isolated_bundle_id("dev.acme.desk", ws)
     app_bundle = dd / "Build" / "Products" / "Debug" / "DeskApp.app"

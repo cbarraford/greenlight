@@ -28,6 +28,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -44,7 +45,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
-from _gl import repo_config, state_io  # noqa: E402
+import trust  # noqa: E402
+import _gl.state_io as state_io  # noqa: E402
 import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -74,6 +76,7 @@ ENV_FILE = ".env.greenlight"
 DEFAULT_IGNORE = (r"/favicon\.ico(\?|$)",)
 _PORT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+_PORT_PLACEHOLDER_RE = re.compile(r"\{(?:[a-z][a-z0-9_]*_)?port\}")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
 
@@ -133,11 +136,11 @@ def drop_record(ws_path: str | Path) -> dict[str, Any] | None:
 
 
 def load_web_config(ws_path: str | Path) -> dict[str, Any]:
-    """The `web` section as it applies (_gl/repo_config.py section): the main checkout's files, the worktree's, your
-    config.json `web` (only what you set), then your per-repo override."""
+    """The `web` section as it applies (trust.repo_section): the main checkout's approved files (never a linked
+    worktree's branch), your config.json `web` (only what you set), then your per-repo override."""
     root = Path(ws_path).resolve()
     main = ios._git_main_checkout(root) if root.is_dir() else None
-    return repo_config.section("web", root, main)
+    return trust.repo_section("web", root, main)
 
 
 def _read_package_json(root: Path) -> dict[str, Any]:
@@ -225,24 +228,24 @@ def _start_argv(cfg: dict[str, Any], default: list[str] | None) -> tuple[list[st
     return default, ""
 
 
-def _repo_has_web_config(root: Path) -> bool:
-    if isinstance(ios._read_greenlight_json(root).get("web"), dict):
-        return True
-    main = ios._git_main_checkout(root)
-    return bool(main and main.resolve() != root.resolve() and isinstance(ios._read_greenlight_json(main).get("web"), dict))
+def _repo_has_web_config(root: Path, main: Path | None = None) -> bool:
+    return isinstance(ios._read_greenlight_json(root, main).get("web"), dict)
 
 
-def is_web_project(ws_path: str | Path) -> bool:
-    root = Path(ws_path)
+def _is_web_project(root: Path, main: Path | None = None) -> bool:
     if not root.is_dir():
         return False
-    if _repo_has_web_config(root) or _compose_file(root):
+    if _repo_has_web_config(root, main) or _compose_file(root):
         return True
     pkg = _read_package_json(root)
     if _frameworks(root, pkg):
         return True
     scripts = _scripts(pkg)
     return any(k in scripts for k in ("dev", "start", "serve"))
+
+
+def is_web_project(ws_path: str | Path) -> bool:
+    return _is_web_project(Path(ws_path))
 
 
 def _valid_routes(raw: Any) -> list[str]:
@@ -260,7 +263,8 @@ def compose_project(ws_path: str | Path) -> str:
 def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
     """What kind of web / API / full-stack repo this is, how it starts, and its isolation state."""
     root = Path(ios.canonical_ws_path(ws_path))
-    cfg = load_web_config(root)
+    main = ios._git_main_checkout(root) if root.is_dir() else None
+    cfg = trust.repo_section("web", root, main)
     pkg = _read_package_json(root)
     frameworks = _frameworks(root, pkg)
     compose = _compose_file(root)
@@ -276,7 +280,7 @@ def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
     return {
         "path": str(root),
         "slug": ios.workspace_slug(root),
-        "is_web": is_web_project(root),
+        "is_web": _is_web_project(root, main),
         "kinds": kinds,
         "frameworks": frameworks,
         "package_manager": _package_manager(root) if pkg else "",
@@ -452,11 +456,11 @@ def _server_env(cfg: dict[str, Any], rec: dict[str, Any], extra: dict[str, str] 
     return env
 
 
-def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None) -> dict[str, Any]:
+def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None, *, _cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write <worktree>/.env.greenlight: the isolation vars plus the config's `env` (templated). Never touches `.env`;
     never overwrites a .env.greenlight the user wrote (no marker line)."""
     root = Path(ios.canonical_ws_path(ws_path))
-    cfg = load_web_config(root)
+    cfg = _cfg if _cfg is not None else load_web_config(root)
     rec = allocate(root, port_names(cfg))
     target = root / ENV_FILE
     if target.is_symlink() or (target.exists() and not _is_generated(target)):
@@ -478,15 +482,49 @@ def _is_generated(f: Path) -> bool:
 # ---- Healthcheck
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_ERR = "health_url must be a loopback http(s) URL (127.0.0.1, localhost, or [::1])"
+
+
+def _is_http_url(url: str, *, loopback_only: bool) -> bool:
+    if not isinstance(url, str) or not url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return False
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    if loopback_only and (p.username is not None or p.password is not None or p.hostname.lower() not in _LOOPBACK_HOSTS):
+        return False
+    try:
+        _ = p.port
+    except ValueError:
+        return False
+    return True
+
+
+def is_loopback_http_url(url: str) -> bool:
+    """True only for http(s) URLs targeting loopback (127.0.0.1, localhost, [::1]) with no embedded credentials."""
+    return _is_http_url(url, loopback_only=True)
+
+
+def is_loopback_health_url(url: str) -> bool:
+    """True when a `health_url` template (substituting port placeholders) resolves to a loopback http(s) URL."""
+    if not isinstance(url, str):
+        return False
+    return is_loopback_http_url(_PORT_PLACEHOLDER_RE.sub("39999", url))
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - urllib's signature
         return None  # a 3xx answer is itself healthy: never follow it off the dev server
 
 
-def probe(url: str, timeout: float = 3.0) -> dict[str, Any]:
-    """One GET: ok on HTTP 2xx/3xx."""
-    if not re.match(r"^https?://", url):
-        return {"ok": False, "status": 0, "error": "health_url must be http(s)"}
+def probe(url: str, timeout: float = 3.0, *, loopback_only: bool = True) -> dict[str, Any]:
+    """One GET to an http(s) URL (loopback-only by default): ok on HTTP 2xx/3xx."""
+    if not _is_http_url(url, loopback_only=loopback_only):
+        return {"ok": False, "status": 0, "error": _LOOPBACK_ERR if loopback_only else "url must be a valid http(s) URL"}
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(urllib.request.Request(url, method="GET"), timeout=timeout) as r:  # noqa: S310 - scheme checked above
@@ -655,6 +693,28 @@ def _service_lock(path: str | Path):
         yield
 
 
+def _untrusted_web_snap(root: Path) -> dict[str, Any] | None:
+    """Return main's trust snapshot when its committed `web` config is present but not approved."""
+    trust_root = trust.section_trust_root(root, ios._git_main_checkout(root))
+    if trust_root is None:
+        return None
+    snap, ok = trust.trusted(trust_root)
+    return snap if (snap and not ok and "web" in snap["config"]) else None
+
+
+def _check_start_prereqs(info: dict[str, Any], root: str, profile: dict | None) -> dict[str, Any] | None:
+    """Warn on held repo web config, require a start command, and reject non-loopback health_url templates."""
+    if not profile and (snap := _untrusted_web_snap(Path(root))):
+        trust.warn(snap, "web")
+        if not info["start"]:
+            return {"ok": False, "error": f"repo web config is not approved yet: run trust.py allow {shlex.quote(snap['repo'])}"}
+    if not info["start"]:
+        return {"ok": False, "error": "no start command: add a package.json dev/start script, a compose file, or approve web.start in .greenlight/config.json"}
+    if not is_loopback_health_url(str(info["health_url"])):
+        return {"ok": False, "error": _LOOPBACK_ERR}
+    return None
+
+
 def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True, *, claim: bool = False,
           profile: dict | None = None) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
@@ -666,8 +726,8 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if profile:
             info.update(start=profile["start"], health_url=profile["health_url"], start_source="profile",
                         config={"health_url": profile["health_url"]}, port_names=port_names({}), ready_timeout=DEFAULT_TIMEOUT)
-        if not info["start"]:
-            return {"ok": False, "error": "no start command: add a package.json dev/start script, a compose file, or .greenlight.json web.start"}
+        if err := _check_start_prereqs(info, root, profile):
+            return err
         wait_secs = float(info["ready_timeout"]) if timeout is None else float(timeout)
         old = load_envs().get(root) or {}
         launch = {k: profile[k] for k in ("profile", "start", "health_url")} if profile else None
@@ -677,6 +737,8 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
                 raise ValueError("another server is using this folder; stop it before changing profiles")
             rec = allocate(root, info["port_names"])
             url = _health_url(info, rec)
+            if not is_loopback_http_url(url):
+                return {"ok": False, "error": _LOOPBACK_ERR}
             sp["already"] = True
             health = wait_healthy(url, wait_secs, alive=lambda: _server_alive(old_pane, old_rc)) if wait else None
             if claim and health and health["ok"]:
@@ -687,7 +749,10 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if old.get("session") and _pane_alive(old_pane):
             _kill_session(str(old["session"]))
         rec = allocate(root, info["port_names"], verify_free=True)
-        envf = {} if profile else write_env_file(root)
+        url = _health_url(info, rec)
+        if not is_loopback_http_url(url):
+            return {"ok": False, "error": _LOOPBACK_ERR}
+        envf = {} if profile else write_env_file(root, _cfg=info["config"])
         env = isolation_env(rec, str(info["config"].get("health_url") or ""))
         env["PORT"] = str(rec["ports"]["web"])
         env.update({k: v for k, v in _config_env(info["config"], rec).items() if k not in env})
@@ -920,7 +985,7 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
         url = base_url or _health_url(info, rec)
         owned = not base_url and _managed_listener(info["path"], rec, url)
         revision = _web_revision(info["path"])
-        health = probe(url) if not managed or owned else {"ok": False, "error": "workspace does not own the managed listener"}
+        health = probe(url, loopback_only=not base_url) if not managed or owned else {"ok": False, "error": "workspace does not own the managed listener"}
         cfg = info["config"]
         chosen_routes = _valid_routes(routes if routes is not None else info["routes"])
         info["routes"] = chosen_routes

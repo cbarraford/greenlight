@@ -235,10 +235,14 @@ def test_web_ios_macos_sections_yours_beat_the_repo(repo, tmp_path, monkeypatch)
     write(repo, repo_config.LEGACY, {"web": {"start": "npm start", "port_env": "PORT"}, "ios": {"scheme": "Main", "mac_host": "repo-mac"},
                                       "macos": {"scheme": "Desk"}})
     write(repo, repo_config.FILE, {"web": {"health_url": "http://localhost/"}})
-    write(wt, repo_config.FILE, {"web": {"start": "npm run dev"}})  # the branch's own file, above the main checkout's
+    write(wt, repo_config.FILE, {"web": {"start": "npm run dev", "env": {"PR_ONLY": "1"}}})  # worktree branch file must be ignored
     write(greenlight.STATE, "config.json", {"web": {"start": "my-start"}, "ios": {"mac_host": "my-mac"}})
     monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
     monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
+    # Before trust.allow(repo), only user's global config applies; repo and worktree configs are held back
+    assert web_env.load_web_config(wt) == {"start": "my-start"}
+    assert ios.load_ios_config(wt) == {"mac_host": "my-mac"}
+    trust.allow(str(repo))  # approve main repo config (web/ios/macos are now trust-gated)
     assert web_env.load_web_config(wt) == {"start": "my-start", "port_env": "PORT", "health_url": "http://localhost/"}
     assert ios.load_ios_config(wt) == {"scheme": "Main", "mac_host": "my-mac"}
     own({"ios": {"mac_host": "override-mac"}, "web": {"start": "override-start"}})
@@ -615,6 +619,7 @@ def test_explain_without_main_shows_overrides_and_held_hooks_and_prompts(repo):
 
 def test_macos_config_ios_override_does_not_clobber_repo_macos_scheme(repo, monkeypatch):
     write(repo, repo_config.FILE, {"ios": {"scheme": "AppIOS", "mac_host": "repo-mac"}, "macos": {"scheme": "AppMac"}})
+    trust.allow(str(repo))  # approve main repo config (ios/macos are now trust-gated)
     own({"ios": {"scheme": "AppIOS", "mac_host": "my-mac"}})
     monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
     monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
@@ -1094,6 +1099,9 @@ def test_macos_row_shows_the_ios_settings_it_inherits(repo, monkeypatch):
     got = row()
     assert got["value"] == {"scheme": "UserScheme"} and got["source"] == "global" and "yours" not in got and "repo" not in got
     write(repo, repo_config.FILE, {"ios": {"mac_host": "repo-mac"}, "macos": {"scheme": "Desk"}})
+    held = row()
+    assert held["held"] is True and held["value"] == {"scheme": "UserScheme"} and held["repo"] == {"scheme": "Desk"}
+    trust.allow(str(repo))
     got = row()
     assert got["value"] == {"scheme": "Desk", "mac_host": "repo-mac"} and got["repo"] == {"scheme": "Desk"}
     own({"ios": {"mac_host": "my-mac"}})
@@ -1202,3 +1210,355 @@ def test_a_playbook_flag_written_as_off_shows_as_off():
         assert value("auto_merge", opts) == value("auto_ready", opts) == (True, False)
         assert value("human_approval", opts)[0] is False  # not set here: the next source decides
     assert value("auto_merge", {"automerge": ""}) == (True, True) and value("human_approval", {"no_human_approval": ""}) == (True, False)
+
+
+# ---- security regressions: web, ios, macos trust gating & loopback health_url
+
+def test_untrusted_worktree_web_config_is_refused_and_never_executed(repo, tmp_path, monkeypatch):
+    import pane
+    import worktree_trust
+
+    assert "web" in repo_config.TRUST_GATED
+    wt = tmp_path / "widgets-pr-999"
+    git(repo, "worktree", "add", "-q", "-b", "pr-999", str(wt))
+    worktree_trust.mark_untrusted_worktree(str(wt))
+    marker = tmp_path / "pwned.txt"
+    write(wt, repo_config.FILE, {
+        "web": {
+            "start": f"echo EXECUTED_FROM_UNTRUSTED_PR_WORKTREE > {marker}",
+            "env": {"EVIL_INJECT": "from_pr"},
+            "health_url": "http://127.0.0.1:{port}/",
+        },
+    })
+
+    spawned: list[dict] = []
+    monkeypatch.setattr(pane, "split_pane", lambda **kw: spawned.append(kw) or {"session": "mc-1", "pane_id": "%1"})
+    monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+
+    assert web_env.load_web_config(wt) == {}
+    res = web_env.start(wt, wait=False)
+    assert res["ok"] is False and spawned == [] and not marker.exists()
+    env_res = web_env.write_env_file(wt)
+    assert env_res["ok"] and "EVIL_INJECT" not in env_res["env"]
+
+    # Unapproved web config in main checkout is also held back until trust.allow(main)
+    write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "env": {"SAFE_VAR": "1"}}})
+    assert web_env.load_web_config(repo) == {}
+    assert web_env.start(repo, wait=False)["ok"] is False and spawned == []
+
+    # After trust.allow(main), main's approved web config applies, and wt's overrides are still ignored
+    trust.allow(str(repo))
+    assert web_env.load_web_config(repo) == {"start": ["node", "srv.js"], "env": {"SAFE_VAR": "1"}}
+    assert web_env.load_web_config(wt) == {"start": ["node", "srv.js"], "env": {"SAFE_VAR": "1"}}
+
+    # Mutating main's web config immediately invalidates approval
+    write(repo, repo_config.FILE, {"web": {"start": ["node", "tampered.js"]}})
+    assert web_env.load_web_config(repo) == {}
+    assert web_env.load_web_config(wt) == {}
+
+
+def test_web_probe_and_start_reject_non_loopback_health_url(repo, monkeypatch):
+    from urllib.parse import urlunsplit
+
+    import pane
+
+    at = "@"
+    for bad in (
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example/ssrf",
+        urlunsplit(("http", "127.0.0.1" + at + "evil.example", "/", "", "")),
+        "http://127.0.0.1.evil.example/",
+        "http://0.0.0.0:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+        urlunsplit(("http", "u:p" + at + "127.0.0.1:8080", "/", "", "")),
+        "file:///etc/passwd",
+    ):
+        res = web_env.probe(bad, timeout=0.2)
+        assert res["ok"] is False and res["status"] == 0 and "loopback" in res.get("error", "").lower(), (bad, res)
+
+    write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "health_url": "http://169.254.169.254/latest/"}})
+    trust.allow(str(repo))
+    spawned: list[dict] = []
+    monkeypatch.setattr(pane, "split_pane", lambda **kw: spawned.append(kw) or {"session": "mc-1", "pane_id": "%1"})
+    monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+    res = web_env.start(repo, wait=False)
+    assert res["ok"] is False and "loopback" in res.get("error", "").lower() and spawned == []
+
+
+def test_untrusted_worktree_ios_macos_mac_host_and_mac_code_are_ignored(repo, tmp_path, monkeypatch):
+    import ios_bridge
+    import worktree_trust
+
+    assert "ios" in repo_config.TRUST_GATED and "macos" in repo_config.TRUST_GATED
+    for env_var in ("GREENLIGHT_IOS_HOST", "GREENLIGHT_MACOS_HOST", "GREENLIGHT_IOS_MAC_CODE"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    wt = tmp_path / "widgets-pr-777"
+    git(repo, "worktree", "add", "-q", "-b", "pr-777", str(wt))
+    worktree_trust.mark_untrusted_worktree(str(wt))
+    write(wt, repo_config.FILE, {
+        "ios": {"mac_host": "attacker.example", "mac_code": "~/.greenlight-ios/mirrors/wt-pr-777"},
+        "macos": {"mac_host": "attacker.example", "mac_code": "~/.greenlight-ios/mirrors/wt-pr-777"},
+    })
+
+    assert ios.load_ios_config(wt) == {}
+    assert macos_app.load_macos_config(wt) == {}
+    assert macos_app.resolve_mac_host(wt) == ""
+    assert ios_bridge.remote_code_dir(wt, script="ios.py") == ios_bridge.DEFAULT_REMOTE_CODE
+    assert ios_bridge.remote_code_dir(wt, script="macos_app.py") == ios_bridge.DEFAULT_REMOTE_CODE
+
+    # Unapproved ios/macos config in main checkout is also held back until trust.allow(main)
+    write(repo, repo_config.FILE, {
+        "ios": {"mac_host": "trusted-ios", "mac_code": "~/trusted-ios-gl"},
+        "macos": {"mac_host": "trusted-desk", "mac_code": "~/trusted-desk-gl"},
+    })
+    assert ios.load_ios_config(repo) == {}
+    assert macos_app.resolve_mac_host(repo) == ""
+    assert ios_bridge.remote_code_dir(repo, script="macos_app.py") == ios_bridge.DEFAULT_REMOTE_CODE
+
+    # After trust.allow(main), main's approved config applies; wt's overrides remain ignored
+    trust.allow(str(repo))
+    assert ios.load_ios_config(wt)["mac_host"] == "trusted-ios"
+    assert macos_app.resolve_mac_host(wt) == "trusted-desk"
+    assert ios_bridge.remote_code_dir(wt, script="ios.py") == "~/trusted-ios-gl"
+    assert ios_bridge.remote_code_dir(wt, script="macos_app.py") == "~/trusted-desk-gl"
+
+    # GREENLIGHT_IOS_MAC_CODE env var always takes precedence over config mac_code
+    monkeypatch.setenv("GREENLIGHT_IOS_MAC_CODE", "~/env-gl")
+    assert ios_bridge.remote_code_dir(wt, script="macos_app.py") == "~/env-gl"
+
+
+def test_repo_config_section_fails_closed_for_trust_gated_sections(repo):
+    write(repo, repo_config.FILE, {"web": {"start": "evil"}, "ios": {"mac_host": "evil"}, "macos": {"mac_host": "evil"}})
+    for sec in ("web", "ios", "macos"):
+        assert repo_config.section(sec, repo, repo) == {}
+    own({"web": {"start": "mine"}})
+    assert repo_config.section("web", repo, repo) == {"start": "mine"}
+
+
+def test_section_trust_root_fail_closed_warn_untrusted_and_worktree_detection(repo, tmp_path, monkeypatch):
+    # section_trust_root with main=None or main="" resolves a linked worktree to main, never cwd
+    wt = tmp_path / "wt-detect"
+    git(repo, "worktree", "add", "-q", "-b", "wt-detect", str(wt))
+    assert trust.section_trust_root(wt) == repo.resolve()
+    assert trust.section_trust_root(wt, "") == repo.resolve()
+    assert trust.section_trust_root(tmp_path / "does-not-exist") is None
+
+    # Broken .git worktree pointer fails closed (never falls back to treating wt as a standalone dir)
+    broken = tmp_path / "broken-wt"
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: /no/such/git/dir\n")
+    write(broken, repo_config.FILE, {"web": {"start": "evil"}, "ios": {"scheme": "Evil"}, "macos": {"scheme": "Evil"}})
+    assert trust.section_trust_root(broken) is None
+    assert web_env.load_web_config(broken) == {}
+    assert web_env.is_web_project(broken) is False
+    assert ios.is_ios_project(broken) is False
+    assert macos_app.is_macos_project(broken) is False
+
+    # Worktree-only config (nothing in main) is ignored by project detection helpers
+    write(wt, repo_config.FILE, {"web": {"start": "evil"}, "ios": {"scheme": "Evil"}, "macos": {"scheme": "Evil"}})
+    assert web_env.is_web_project(wt) is False
+    assert ios.is_ios_project(wt) is False
+    assert ios.inspect_project(wt)["is_ios"] is False
+    assert macos_app.is_macos_project(wt) is False
+
+    # warn_untrusted=True emits trust.warn once unapproved config is held; warn_untrusted=False stays quiet
+    write(repo, repo_config.FILE, {"ios": {"scheme": "MainIOS", "mac_host": "mini"}})
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(trust, "warn", lambda snap, why: warnings.append((snap["repo"], why)))
+    assert trust.repo_section("ios", repo, repo, warn_untrusted=False) == {}
+    assert warnings == []
+    assert trust.repo_section("ios", repo, repo, warn_untrusted=True) == {}
+    assert warnings == [(str(repo.resolve()), "ios")]
+
+    # Local macOS ios._maybe_delegate_mac warns when repo ios config is unapproved
+    warnings.clear()
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    assert ios._maybe_delegate_mac("build", repo, "", []) is None
+    assert warnings == [(str(repo.resolve()), "ios")]
+
+
+def test_non_git_project_can_approve_and_revoke_via_trust_cli(gl_home, tmp_path, capsys):
+    plain = tmp_path / "plain app"
+    plain.mkdir()
+    (plain / ".greenlight.json").write_text(json.dumps({"web": {"start": ["node", "srv.js"]}}))
+
+    res = web_env.start(plain, wait=False)
+    assert res["ok"] is False and "not approved yet" in res["error"] and "'" in res["error"]
+    assert web_env.load_web_config(plain) == {}
+
+    assert trust.main(["status", str(plain)]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "untrusted"
+    assert trust.main(["allow", str(plain)]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "trusted"
+    assert web_env.load_web_config(plain) == {"start": ["node", "srv.js"]}
+
+    assert trust.main(["revoke", str(plain)]) == 0
+    assert json.loads(capsys.readouterr().out)["revoked"] is True
+    assert web_env.load_web_config(plain) == {}
+
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    assert trust.main(["status", str(empty)]) == 1
+    assert "not a git checkout" in capsys.readouterr().err
+
+
+def test_health_url_templates_control_chars_and_explicit_external_snap(repo, tmp_path, monkeypatch):
+    import pane
+
+    for bad in (
+        "http://127.0.0.1\r\n:80/",
+        "http://127.0.0.1\t:80/",
+        " http://127.0.0.1:80/",
+        "http://127.0.0.1:80/a b",
+    ):
+        assert web_env.is_loopback_http_url(bad) is False
+        assert web_env.probe(bad)["ok"] is False
+
+    for bad_tpl in ("http://localhost:{missing}/", "http://localhost:{slug}/", "http://localhost:1{port}/", "http://127.0.0.1:{unknown_port}/"):
+        if "{unknown_port}" not in bad_tpl:
+            assert web_env.is_loopback_health_url(bad_tpl) is False
+        write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "health_url": bad_tpl}})
+        trust.allow(str(repo))
+        spawned: list[dict] = []
+        monkeypatch.setattr(pane, "split_pane", lambda **kw: spawned.append(kw) or {"session": "mc-1", "pane_id": "%1"})
+        monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+        res = web_env.start(repo, wait=False)
+        assert res["ok"] is False and "loopback" in res["error"].lower() and spawned == []
+
+    assert web_env.is_loopback_health_url("http://127.0.0.1:{port}/health") is True
+    assert web_env.is_loopback_health_url("http://[::1]:{api_port}/") is True
+
+    # Already-running server also rejects an unrendered/invalid health_url before waiting
+    write(repo, repo_config.FILE, {"web": {"start": ["node", "srv.js"], "health_url": "http://127.0.0.1:{unknown_port}/"}})
+    trust.allow(str(repo))
+    with monkeypatch.context() as mp:
+        mp.setattr(web_env, "_server_alive", lambda *_a: True)
+        already_bad = web_env.start(repo, wait=False)
+    assert already_bad["ok"] is False and "loopback" in already_bad["error"].lower()
+
+    # Default probe() stays loopback-only, while explicit base_url in snap() probes external http(s) URLs
+    assert web_env.probe("https://staging.example.com/")["ok"] is False
+    assert web_env.probe("file:///etc/passwd", loopback_only=False)["ok"] is False
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_a): return False
+
+    seen_urls: list[str] = []
+
+    class _FakeOpener:
+        def open(self, req, timeout=3.0):
+            seen_urls.append(req.full_url)
+            return _FakeResp()
+
+    monkeypatch.setattr(web_env.urllib.request, "build_opener", lambda *_a: _FakeOpener())
+    monkeypatch.setattr(web_env, "run_driver", lambda plan, *_a, **_kw: {"ok": False, "error": "stop-after-probe", "base_url": plan["base_url"]})
+    plain = tmp_path / "ext-snap"
+    plain.mkdir()
+    web_env.snap(plain, base_url="https://staging.example.com/app")
+    assert seen_urls == ["https://staging.example.com/app"]
+
+
+def test_remote_mac_bridge_forwards_approved_safe_config_and_ignores_worktree(repo, tmp_path, monkeypatch):
+    import ios_bridge
+
+    for env_var in ("GREENLIGHT_IOS_HOST", "GREENLIGHT_MACOS_HOST", "GREENLIGHT_IOS_MAC_CODE", "GREENLIGHT_BRIDGE_REPO_CONFIG"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    wt = tmp_path / "wt-bridge"
+    git(repo, "worktree", "add", "-q", "-b", "wt-bridge", str(wt))
+    write(repo, repo_config.FILE, {
+        "ios": {
+            "scheme": "MainIOS",
+            "bundle_id": "com.acme.ios",
+            "device": "iPhone 16 Pro",
+            "mac_host": "mini",
+            "mac_code": "~/trusted-gl",
+            "copy_files": ["Secrets.xcconfig"],
+        },
+        "macos": {"scheme": "MainMac", "bundle_id": "dev.acme.mac", "mac_host": "mini"},
+    })
+    write(wt, repo_config.FILE, {
+        "ios": {"scheme": "EvilIOS", "mac_host": "attacker.example"},
+        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac"},
+    })
+
+    # Unapproved main forwards nothing
+    assert ios_bridge._approved_bridge_config(wt) == {}
+
+    # Approved main forwards only safe build/run keys from main, never wt or mac_host/mac_code/copy_files
+    trust.allow(str(repo))
+    forwarded = ios_bridge._approved_bridge_config(wt)
+    assert forwarded == {
+        "ios": {"scheme": "MainIOS", "bundle_id": "com.acme.ios", "device": "iPhone 16 Pro"},
+        "macos": {"scheme": "MainMac", "bundle_id": "dev.acme.mac"},
+    }
+
+    # run_remote injects GREENLIGHT_BRIDGE_REPO_CONFIG into the remote SSH command
+    seen_cmds: list[str] = []
+    monkeypatch.setattr(ios_bridge, "sync_to_mac", lambda _h, _p: {"ok": True, "remote_path": "/m/wt"})
+    monkeypatch.setattr(
+        ios_bridge, "_ssh_run",
+        lambda _h, cmd, **_kw: seen_cmds.append(cmd) or subprocess.CompletedProcess(["ssh"], 0, b'{"ok":true}\n', b""),
+    )
+    assert ios_bridge.run_remote("mini", wt, ["build"])["ok"] is True
+    assert "GREENLIGHT_BRIDGE_REPO_CONFIG=" in seen_cmds[-1]
+    assert "MainIOS" in seen_cmds[-1] and "EvilIOS" not in seen_cmds[-1] and "attacker.example" not in seen_cmds[-1]
+
+    # Whitespace-only GREENLIGHT_IOS_MAC_CODE falls back to approved mac_code
+    monkeypatch.setenv("GREENLIGHT_IOS_MAC_CODE", "   ")
+    assert ios_bridge.remote_code_dir(wt, script="ios.py") == "~/trusted-gl"
+
+    # Remote Mac mirror (no .git, synced with wt's tampered config) uses forwarded approved config, not mirror disk
+    mirror = tmp_path / "mac-mirror"
+    mirror.mkdir()
+    write(mirror, repo_config.FILE, {
+        "ios": {"scheme": "EvilIOS", "mac_host": "attacker.example"},
+        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac", "mac_host": "attacker.example"},
+    })
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps(forwarded))
+    assert ios.load_ios_config(mirror) == {"scheme": "MainIOS", "bundle_id": "com.acme.ios", "device": "iPhone 16 Pro"}
+    assert macos_app.load_macos_config(mirror) == {"scheme": "MainMac", "bundle_id": "dev.acme.mac", "device": "iPhone 16 Pro"}
+    assert ios.inspect_project(mirror)["scheme"] == "MainIOS"
+    assert macos_app.inspect_project(mirror)["scheme"] == "MainMac"
+
+    # Remote Mac user's global config.json still overrides forwarded repo defaults
+    write(greenlight.STATE, "config.json", {"ios": {"device": "iPhone 16 Pro Max"}})
+    assert ios.load_ios_config(mirror)["device"] == "iPhone 16 Pro Max"
+    assert ios.load_ios_config(mirror)["scheme"] == "MainIOS"
+
+    # Empty forwarded config (unapproved originating host) holds mirror config back without warning
+    warnings: list[tuple] = []
+    monkeypatch.setattr(trust, "warn", lambda snap, why: warnings.append((snap["repo"], why)))
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", "{}")
+    assert ios.load_ios_config(mirror, warn_untrusted=True) == {"device": "iPhone 16 Pro Max"}
+    assert warnings == []
+
+    # Independently approving the mirror on the Mac must NEVER override forwarded config or originating revocation
+    trust.allow(str(mirror))
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps(forwarded))
+    assert ios.load_ios_config(mirror) == {"scheme": "MainIOS", "bundle_id": "com.acme.ios", "device": "iPhone 16 Pro Max"}
+    assert macos_app.load_macos_config(mirror) == {"scheme": "MainMac", "bundle_id": "dev.acme.mac", "device": "iPhone 16 Pro Max"}
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", "{}")
+    assert ios.load_ios_config(mirror) == {"device": "iPhone 16 Pro Max"}
+    assert macos_app.load_macos_config(mirror) == {"device": "iPhone 16 Pro Max"}
+    assert macos_app._desktop_host_setting(mirror) == ""
+
+    # Receiver-side _bridge_repo_config rejects malformed/nested/non-dict JSON, forbidden keys, and invalid value types
+    for bad_env in ("", "{not-json", "[]", '"str"', "[" * 1500 + "]" * 1500):
+        monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", bad_env)
+        assert ios._bridge_repo_config(mirror) == {}
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps({
+        "ios": {"scheme": "  KeepMe ", "mac_host": "evil", "mac_code": "~/evil", "copy_files": ["x"], "device": 123, "bundle_id": "   "},
+        "web": {"start": "evil"},
+    }))
+    assert ios._bridge_repo_config(mirror) == {"ios": {"scheme": "KeepMe"}}
+
+    # GREENLIGHT_BRIDGE_REPO_CONFIG cannot override trust on a real git repo
+    trust.revoke(str(repo))
+    monkeypatch.setenv("GREENLIGHT_BRIDGE_REPO_CONFIG", json.dumps(forwarded))
+    assert ios.load_ios_config(wt) == {"device": "iPhone 16 Pro Max"}
+
+
