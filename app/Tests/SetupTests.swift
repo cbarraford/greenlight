@@ -175,6 +175,28 @@ func checkSetup(check: (String, Bool) -> Void) {
     let apple = "/usr/bin/python3"
     check("setup: Apple's stand-in python3 is never this Mac's Python",
           localPython(exists: [apple].contains) == nil && localPython(exists: [apple, "/var/db/xcode_select_link"].contains) == apple)
+    check("setup: localPython checks SetupFacts.dirs (uv, MacPorts, Nix, ~/bin) before /usr/bin/python3",
+          localPython(home: "/h", exists: ["/h/.local/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.local/bin/python3"
+          && localPython(home: "/h", exists: ["/opt/local/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/opt/local/bin/python3"
+          && localPython(home: "/h", exists: ["/h/.nix-profile/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.nix-profile/bin/python3"
+          && localPython(home: "/h", exists: ["/nix/var/nix/profiles/default/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/nix/var/nix/profiles/default/bin/python3"
+          && localPython(home: "/h", exists: ["/h/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/bin/python3"
+          && localPython(home: "/h", exists: ["/h/.local/bin/python3", "/opt/homebrew/bin/python3", "/opt/local/bin/python3"].contains) == "/h/.local/bin/python3")
+    let pyHome = dir + "/py-home"
+    tool("\(pyHome)/.local/bin/python3", "exit 0")
+    let fakePorts = dir + "/fake-macports/bin", fakeNix = dir + "/fake-nix/bin", fakeNonExec = dir + "/fake-nonexec/bin"
+    try? fm.createDirectory(atPath: fakeNonExec, withIntermediateDirectories: true)
+    fm.createFile(atPath: "\(fakeNonExec)/python3", contents: Data("#!/bin/sh\nexit 0\n".utf8), attributes: [.posixPermissions: 0o644])
+    tool("\(fakePorts)/python3", "exit 0")
+    tool("\(fakeNix)/python3", "exit 0")
+    setPythonDir(fakeNix, on: "local")
+    let savedDirWins = localPython(home: pyHome, dirs: [fakeNonExec, fakePorts, fakeNix])
+    setPythonDir("", on: "local")
+    check("setup: localPython finds real executables across uv, MacPorts, and Nix dirs, skips non-executables, and prefers configured pythonDir",
+          localPython(home: pyHome) == "\(pyHome)/.local/bin/python3"
+          && localPython(home: pyHome, dirs: [fakeNonExec, fakePorts, fakeNix]) == "\(fakePorts)/python3"
+          && localPython(home: pyHome, dirs: [fakeNonExec, fakeNix]) == "\(fakeNix)/python3"
+          && savedDirWins == "\(fakeNix)/python3")
     // A bare local Python outside Homebrew/SetupFacts.dirs is persisted for localPython() and waitsForSetup()
     let nonExec = dir + "/nonexec-python3"
     fm.createFile(atPath: nonExec, contents: Data("not executable".utf8), attributes: [.posixPermissions: 0o644])
