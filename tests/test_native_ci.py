@@ -7,7 +7,7 @@ from textwrap import dedent
 from test_ci_parity import _fake_github_api, _superseded_routes
 
 WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
-FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
+FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n      - id: route", 1)[0])
 GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 1)[1].split("run: |\n", 1)[1])
 
 
@@ -74,11 +74,12 @@ def test_native_ci(tmp_path):
                 passed = subprocess.run(["bash", "-ec", GATE], env={**env, job: result}, cwd=tmp_path).returncode == 0
                 assert passed == (result == ran), (name, job, result)
 
-    # Each job, and the gate, reads its own flag: an older main push may skip its Mac jobs but never the page tests.
+    # Each job's `if:` (and the gate) reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
     for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
-        assert f"needs.changes.outputs.{flag} == 'true'" in section and section.count("needs.changes.outputs.") == 1, name
+        if_block = section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
+        assert f"needs.changes.outputs.{flag} == 'true'" in if_block and if_block.count("needs.changes.outputs.") == 1, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
