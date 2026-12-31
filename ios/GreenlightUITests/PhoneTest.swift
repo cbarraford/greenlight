@@ -138,7 +138,9 @@ extension XCUIElement {
 
     func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         try openPairLink(target, open: open)
-        app.buttons["pair"].tap()
+        let button = app.buttons["pair"]
+        try until("pairing button ready", Self.showSecs) { button.isEnabled && button.isHittable }
+        button.tap()
         XCTAssertTrue(app.buttons["pair"].goes(Self.showSecs), "the pairing sheet stayed open")  // it covers the tabs
     }
 
