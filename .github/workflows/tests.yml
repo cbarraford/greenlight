@@ -68,7 +68,7 @@ jobs:
           set -f  # Pass wildcards to Git so they match deleted files too.
           # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
           # Scheduled main runs cover integrations missed by the PR path filter.
-          app_paths=(scripts/ci_matrix.py .github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
+          app_paths=(scripts/ci_mac_route.py scripts/ci_matrix.py .github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
             tests/ssh_loopback.py tests/test_uitest*.py
             scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage}.py)
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.

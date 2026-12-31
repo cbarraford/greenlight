@@ -91,12 +91,14 @@ def test_native_ci(tmp_path):
         if_block = section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
         assert f"needs.changes.outputs.{flag} == 'true'" in if_block and if_block.count("needs.changes.outputs.") == 1, name
         # Mac selectors check mac_routes for an empty value before decoding it.
-        expected = 3 if name in ("macos-swift", "macos-native-ui", "iphone") else 1
+        expected = 3 if name in ("macos-swift", "macos-native-ui") else 1
         assert section.count("needs.changes.outputs.") == expected, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    steps:\n", 1)[0]
-    assert "needs.changes.outputs.iphone == 'true'" in iphone_section
+    iphone_if = iphone_section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
+    assert "needs.changes.outputs.iphone == 'true'" in iphone_if and iphone_if.count("needs.changes.outputs.") == 1
     assert "fromJSON(needs.changes.outputs.iphone_matrix)" in iphone_section
+    assert iphone_section.count("needs.changes.outputs.") == 4
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
             one = {**env, **dict.fromkeys(flags, "success"), **dict.fromkeys(flags.values(), "true"), flag: "false", job: result}

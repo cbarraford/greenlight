@@ -467,6 +467,11 @@ def test_workflow_fork_isolation_and_shard_parity():
     workflow_native = re.findall(r"^\s+-\s+name:\s+(\S+)\n\s+suites:", native_section, re.M)
     assert set(workflow_native) == set(ci_mac_route.NATIVE_SHARDS)
 
+    # 4. Editing scripts/ci_mac_route.py must trigger both Mac app/native and iPhone CI jobs
+    app_paths_block = WORKFLOW.split("app_paths=(", 1)[1].split(")", 1)[0]
+    assert "scripts/ci_mac_route.py" in app_paths_block.split()
+    assert iphone_ci.select_shards(["scripts/ci_mac_route.py"]) == list(iphone_ci.ALL_UI_SHARDS)
+
 
 def test_workflow_xcode_selection_branches(tmp_path: Path):
     # Extract the real Xcode selection branch from &mac-xcode and test both environments + missing dir
