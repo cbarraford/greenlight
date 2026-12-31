@@ -46,8 +46,11 @@ def test_emit(tmp_path, monkeypatch, event, rc):
 
 
 def test_shadow_names_match_workflow():
+    import iphone_ci
+
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
-    assert set(re.findall(r"- shard: ([\w-]+)", workflow)) == {*ci_matrix.PHONE, "remaining"}
+    assert "python3 scripts/iphone_ci.py" in workflow
+    assert set(iphone_ci.ALL_UI_SHARDS) == {*ci_matrix.PHONE, "remaining"}
     assert set(re.findall(r"- name: (\w+)\n +suites:", workflow)) == ci_matrix.NATIVE
 
 

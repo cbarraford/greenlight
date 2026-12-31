@@ -568,6 +568,41 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="workers"):
         ios.test_app(ws, workers=0)
 
+    # build_for_testing uses generic simulator destination and discovers the generated .xctestrun.
+    bft_dd = tmp_path / "bft-dd"
+    bft_seen: list[list[str]] = []
+
+    def fake_bft(argv, **_kw):
+        bft_seen.append(argv)
+        if argv[0] == "xcodebuild" and "build-for-testing" in argv:
+            products = bft_dd / "Build" / "Products"
+            products.mkdir(parents=True, exist_ok=True)
+            (products / "Demo_iphonesimulator.xctestrun").write_text("<plist/>")
+            return _cp(argv, 0, "** TEST BUILD SUCCEEDED **\n")
+        return fake_run(argv, **_kw)
+
+    monkeypatch.setattr(ios, "_run", fake_bft)
+    bft = ios.build_for_testing(ws, derived_data=str(bft_dd))
+    assert bft["ok"] is True and bft["xctestrun"].endswith("Demo_iphonesimulator.xctestrun")
+    assert "-destination" in bft_seen[-1] and "generic/platform=iOS Simulator" in bft_seen[-1]
+    assert bft_seen[-1][-1] == "build-for-testing"
+
+    # test_app with xctestrun skips compilation and runs test-without-building.
+    twb_seen: list[list[str]] = []
+    monkeypatch.setattr(
+        ios,
+        "_run",
+        lambda argv, **_kw: twb_seen.append(argv) or _cp(argv, 0, "Executed 1 test, with 0 failures (0 unexpected) in 0.10 (0.12) seconds\n** TEST SUCCEEDED **\n")
+        if argv[0] == "xcodebuild" and "test-without-building" in argv
+        else fake_run(argv, **_kw),
+    )
+    twb = ios.test_app(ws, only="DemoTests/testA", xctestrun=bft["xctestrun"])
+    assert twb["ok"] is True and twb_seen[-1][-1] == "test-without-building"
+    assert "-xctestrun" in twb_seen[-1] and "-only-testing:DemoTests/testA" in twb_seen[-1]
+    with pytest.raises(ValueError, match="xctestrun file not found"):
+        ios.test_app(ws, xctestrun=str(tmp_path / "missing.xctestrun"))
+    monkeypatch.setattr(ios, "_run", fake_run)
+
     r = ios.run_app(ws, launch_args=["-uitest"])
     assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"
     assert len(r["crashes"]) == 1 and r["crashes"][0]["signal"] == "SIGABRT"

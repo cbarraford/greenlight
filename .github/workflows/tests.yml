@@ -33,7 +33,8 @@ jobs:
       native: ${{ steps.filter.outputs.native }}
       page: ${{ steps.filter.outputs.page }}
       perf: ${{ steps.filter.outputs.perf }}
-      iphone: ${{ steps.filter.outputs.iphone }}
+      iphone: ${{ steps.iphone.outputs.iphone }}
+      iphone_matrix: ${{ steps.iphone.outputs.iphone_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -49,6 +50,10 @@ jobs:
         env:
           SHADOW: ${{ steps.matrix.outputs.shadow }}
         run: echo "Proposed desktop/iPhone shards $SHADOW" >> "$GITHUB_STEP_SUMMARY"
+      - id: iphone
+        env:
+          CRON: ${{ github.event.schedule }}
+        run: python3 scripts/iphone_ci.py
       - id: filter
         env:
           CRON: ${{ github.event.schedule }}
@@ -68,14 +73,11 @@ jobs:
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
           perf_paths=(.github/workflows/tests.yml scripts/ app/*.html app/vendor/
             tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
-          app=true native=true page=true perf=true iphone=false
+          app=true native=true page=true perf=true
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             app=$(changed "${app_paths[@]}")
             native=$app page=$app
             perf=$(changed "${perf_paths[@]}")
-            if [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then
-              iphone=$(changed scripts/ci_matrix.py ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
-            fi
           fi
           # Late pushes yield only to newer jobs. Periodic sweeps reuse only a complete pass on the same SHA.
           if [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] && {
@@ -131,8 +133,6 @@ jobs:
           fi
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             page=false perf=false
-            # The 05:17 UTC sweep includes every simulator shard.
-            if [ "$CRON" = "17 5 * * *" ] && [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then iphone=true; fi
           elif [ "$GITHUB_EVENT_NAME" = push ] && [ "${SCHEDULE_MAC:-}" = true ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
             app=false native=false
           fi
@@ -140,7 +140,6 @@ jobs:
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "page=$page" >> "$GITHUB_OUTPUT"
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
-          echo "iphone=$iphone" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
     if: github.event_name != 'schedule'
@@ -241,45 +240,80 @@ jobs:
       - name: Key make perf benchmarks against their baseline
         run: python3 scripts/perf_gate.py
 
+  # Build the iOS app + test bundles once (or restore from cache on Python/fixture-only PRs) before fanning out to test shards.
+  # Waiting on python-and-lint avoids spending hosted Mac slots on PRs that fail fast Linux checks.
+  iphone-build:
+    name: iphone (build)
+    needs: [changes, python-and-lint]
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Select Xcode 27.2
+        run: |
+          set -euo pipefail
+          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$developer"
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcode_ver="$(xcodebuild -version)"
+          echo "$xcode_ver"
+          echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"
+      - name: Restore built iPhone test products
+        id: ios-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: ios-build-v1-${{ env.MAC_IMAGE }}-${{ hashFiles('ios/**', 'app/Sources/Tokens.swift', 'app/Sources/LiveWebSocket.swift', 'app/Sources/GeminiLive.swift') }}
+          path: ${{ runner.temp }}/ios-products.tar
+      - name: Build iPhone app and tests once
+        if: steps.ios-build.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          (cd ios && xcodegen generate --quiet)
+          python3 scripts/ios.py build-for-testing --cwd ios --derived-data "$RUNNER_TEMP/ios-build"
+          tar -cf "$RUNNER_TEMP/ios-products.tar" -C "$RUNNER_TEMP/ios-build/Build" Products
+      - name: Save built iPhone test products
+        if: steps.ios-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: ${{ steps.ios-build.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/ios-products.tar
+      - name: Upload built iPhone test products for shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-products-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          path: ${{ runner.temp }}/ios-products.tar
+
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
+  # scripts/iphone_ci.py picks the affected shards (or the full 5-shard matrix on shared/unrecognized diffs).
   iphone:
     name: iphone (${{ matrix.shard }})
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        include:
-          - shard: pair-and-answer
-            flag: --only
-            tests: GreenlightUITests/PairAndAnswer
-          - shard: remaining
-            flag: --skip
-            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
-          - shard: board
-            flag: --only
-            tests: GreenlightUITests/CenterBoard
-          - shard: chief
-            flag: --only
-            tests: GreenlightUITests/ChiefChat
-            show_secs: 30
-          - shard: live
-            flag: --only
-            tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
-            show_secs: 30
-    needs: [changes, python-and-lint]
-    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+        include: ${{ fromJSON(needs.changes.outputs.iphone_matrix) }}
+    needs: [changes, iphone-build]
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success'
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Select Xcode 27.2 and get XcodeGen
+      - name: Select Xcode 27.2
         run: |
           set -euo pipefail
           developer="/Applications/Xcode_27.2.app/Contents/Developer"
           test -d "$developer"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
-          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Download built iPhone test products
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ios-products-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios-artifact
       - name: Run the tests
         env:
           FLAG: ${{ matrix.flag }}
@@ -287,10 +321,14 @@ jobs:
           SHOW_SECS: ${{ matrix.show_secs || 15 }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios-build/Build"
+          tar -xf "$RUNNER_TEMP/ios-artifact/ios-products.tar" -C "$RUNNER_TEMP/ios-build/Build"
+          xctestrun="$(find "$RUNNER_TEMP/ios-build/Build/Products" -maxdepth 1 -name '*.xctestrun' | head -n 1)"
+          test -f "$xctestrun"
           # A cold simulator can take over two minutes. Retry startup once, before running any tests.
           boot=(python3 scripts/ios.py sim boot --cold --cwd ios --device "iPhone 18 Pro")
           "${boot[@]}" || "${boot[@]}"
-          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" "$FLAG" "$TESTS" --show-secs "$SHOW_SECS"
+          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --xctestrun "$xctestrun" "$FLAG" "$TESTS" --show-secs "$SHOW_SECS"
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -428,7 +466,7 @@ jobs:
             /tmp/gl-uitest-*/shots
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone]
+    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone-build, iphone]
     if: always() && !cancelled() && (github.event_name != 'schedule' || needs.changes.result != 'skipped')
     permissions:
       contents: read
@@ -447,6 +485,7 @@ jobs:
           PERF: ${{ needs.changes.outputs.perf }}
           PERF_GATE: ${{ needs.perf-gate.result }}
           IPHONE: ${{ needs.changes.outputs.iphone }}
+          IPHONE_BUILD: ${{ needs.iphone-build.result }}
           IPHONE_UI: ${{ needs.iphone.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
@@ -466,8 +505,9 @@ jobs:
           fi
           case "$PAGE:$JS" in true:success | false:skipped) ;; *) exit 1 ;; esac
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
+          echo "iphone-build:    $IPHONE_BUILD (required=$IPHONE)"
           echo "iphone:          $IPHONE_UI (required=$IPHONE)"
-          case "$IPHONE:$IPHONE_UI" in true:success | false:skipped) ;; *) exit 1 ;; esac
+          case "$IPHONE:$IPHONE_BUILD:$IPHONE_UI" in true:success:success | false:skipped:skipped) ;; *) exit 1 ;; esac
           check_mac() {
             local result="$1" label="$2" job_prefix="$3" needed="$4"
             if [ "$needed" = "true" ]; then
