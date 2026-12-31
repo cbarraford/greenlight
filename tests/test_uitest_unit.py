@@ -2018,3 +2018,80 @@ def test_run_py_tests_alive_delegates_to_state_io_pid_alive() -> None:
     with mock.patch.object(state_io.os, "kill", side_effect=ProcessLookupError("gone")):
         assert state_io.pid_alive(12345) is False
         assert run_py_tests._alive(12345) is False
+
+
+def test_prewarm_macos_ptmx(tmp_path, monkeypatch) -> None:
+    """_prewarm_macos_ptmx pre-grows /dev/ptmx once on Darwin, tolerates transient ENXIO, and runs on start()."""
+    import errno as errno_mod
+
+    monkeypatch.setattr(uitest, "_PTMX_PREWARMED", False)
+    opened_flags: list[int] = []
+    closed_fds: list[int] = []
+    next_fd = iter(range(100, 200))
+
+    def fake_open(path: str, flags: int) -> int:
+        assert path == "/dev/ptmx"
+        opened_flags.append(flags)
+        return next(next_fd)
+
+    # Non-Darwin is a no-op.
+    monkeypatch.setattr(uitest.sys, "platform", "linux")
+    with mock.patch.object(uitest.os, "open", side_effect=fake_open), mock.patch.object(uitest.os, "close", side_effect=closed_fds.append):
+        assert uitest._prewarm_macos_ptmx(slots=4) == 0
+    assert opened_flags == [] and closed_fds == [] and not uitest._PTMX_PREWARMED
+
+    # Darwin opens requested slots with O_CLOEXEC, closes all of them, and runs once per process.
+    monkeypatch.setattr(uitest.sys, "platform", "darwin")
+    with mock.patch.object(uitest.os, "open", side_effect=fake_open), mock.patch.object(uitest.os, "close", side_effect=closed_fds.append):
+        assert uitest._prewarm_macos_ptmx(slots=4) == 4
+        assert uitest._prewarm_macos_ptmx(slots=4) == 0
+    expected_flags = os.O_RDWR | os.O_NOCTTY | getattr(os, "O_CLOEXEC", 0)
+    assert opened_flags == [expected_flags] * 4 and closed_fds == [100, 101, 102, 103] and uitest._PTMX_PREWARMED
+
+    # Transient ENXIO retries without shortchanging slots; EMFILE stops early, closes fds, and leaves prewarm retryable.
+    monkeypatch.setattr(uitest, "_PTMX_PREWARMED", False)
+    closed_fds.clear()
+    seq = iter([OSError(errno_mod.ENXIO, "Device not configured"), 201, 202, OSError(errno_mod.EMFILE, "Too many open files")])
+    def seq_open(_path: str, _flags: int) -> int:
+        nxt = next(seq)
+        if isinstance(nxt, OSError):
+            raise nxt
+        return nxt
+    with mock.patch.object(uitest.os, "open", side_effect=seq_open), mock.patch.object(uitest.os, "close", side_effect=closed_fds.append):
+        assert uitest._prewarm_macos_ptmx(slots=4) == 2
+    assert closed_fds == [201, 202] and not uitest._PTMX_PREWARMED
+    # Subsequent call retries and marks prewarmed once full capacity is reached (even after a transient ENXIO).
+    closed_fds.clear()
+    retry_seq = iter([OSError(errno_mod.ENXIO, "Device not configured"), 301, 302, 303, 304])
+    def retry_open(_path: str, _flags: int) -> int:
+        nxt = next(retry_seq)
+        if isinstance(nxt, OSError):
+            raise nxt
+        return nxt
+    with mock.patch.object(uitest.os, "open", side_effect=retry_open), mock.patch.object(uitest.os, "close", side_effect=closed_fds.append):
+        assert uitest._prewarm_macos_ptmx(slots=4) == 4
+    assert closed_fds == [301, 302, 303, 304] and uitest._PTMX_PREWARMED
+
+    # Persistent ENXIO stops after bounded retries and leaves _PTMX_PREWARMED False.
+    monkeypatch.setattr(uitest, "_PTMX_PREWARMED", False)
+    calls = 0
+    def always_enxio(_path: str, _flags: int) -> int:
+        nonlocal calls
+        calls += 1
+        raise OSError(errno_mod.ENXIO, "Device not configured")
+    with mock.patch.object(uitest.os, "open", side_effect=always_enxio):
+        assert uitest._prewarm_macos_ptmx(slots=10) == 0
+    assert calls == 3 and not uitest._PTMX_PREWARMED
+
+    # UITestSession.start() calls _prewarm_macos_ptmx().
+    fake_bin = tmp_path / "Greenlight-fake"
+    fake_bin.write_text("#!/bin/sh\nsleep 1\n")
+    fake_bin.chmod(0o755)
+    sess = uitest.UITestSession(fixture="empty", binary=fake_bin)
+    with (
+        mock.patch.object(uitest, "_prewarm_macos_ptmx", return_value=0) as prewarm,
+        mock.patch.object(sess, "_launch", side_effect=RuntimeError("stop-early")),
+        pytest.raises(RuntimeError, match="stop-early"),
+    ):
+        sess.start()
+    prewarm.assert_called_once_with()
