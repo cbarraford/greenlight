@@ -7344,7 +7344,8 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.type || "", a.session_id || a.sid || "", a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || ""]) : "" };
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -7352,7 +7353,7 @@ function askState(p){
   if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && !(Date.now() - st.sentAt < ANS_HOLD)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && (!(Date.now() - st.sentAt < ANS_HOLD) || (st.asker && st.asker !== agentAsker(p)))) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -7380,7 +7381,7 @@ function focusAnswer(next){
 }
 function askNow(p){
   const k = wsKey(p), st = ui.ask[k], rs = st?.resp || {}, live = ui.puckByKey?.get(k);
-  return JSON.stringify([live?.agent && askKey(live), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
+  return JSON.stringify([live?.agent && askKey(live), agentAsker(live), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
 }  // a prompt's options are only suggestions, which can come late
 function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
   const was = asks(); takeOwed(); if (asks() === was) return true;
@@ -7425,7 +7426,7 @@ function answerNoteEl(){
     icon(NOTE_ICON[n.state] || "done", 16, "ic" + (n.state === "sending" ? " wk" : "")),
     h("span", {class: "anm"}, bad ? `${n.name} didn't get ${n.what}: ${short(String(n.err || ""), 160).replace(/\.$/, "")}.` : n.state === "sending" ? `Sending ${n.what} to ${n.name}…` : `Sent ${n.what} to ${n.name}.`),
     bad ? h("button", {type: "button", class: "btn sm", onclick: () => { const st = ui.ask[n.wsKey], p = ui.puckByKey?.get(n.wsKey);
-      if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p) || askKey(p) !== n.key) { ui.answerNote = null; return render() }  // it moved on or left: nothing to retry
+      if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p) || askKey(p) !== n.key || (st.asker && agentAsker(ui.rawPuckByKey?.get(n.wsKey) || p) !== st.asker)) { ui.answerNote = null; return render() }  // it moved on or left: nothing to retry
       ui.answerNote = {...n, state: "sending", err: null}; if (!sendAnswer(p, st.sentText, null, st.batch, null, st.pick)) { ui.answerNote = null; render() } document.getElementById("ahead")?.focus() }}, "Retry") : null);
 }
 /* Several questions in one picker (Claude Code's AskUserQuestion, agy's ask_question; or one multi-select): a tab each, then
@@ -10359,12 +10360,12 @@ function land(ps, from, wasUp, keys){  // the motion alone: transform and opacit
 const finished = p => ["merged", "closed"].includes(p.mr?.state) || p.step === "done";
 /* what's open on one copy, off the live frame: its agent's question, and each of Greenlight's. [{p, tok, trust, id, ts, out}]: tok: which question; trust: only its terminal
    can answer; id, ts: Greenlight's question; out: its answer is on its way, so nothing to ask, but it can still fail */
-const agentTold = p => { const st = askOf(p); return !!st?.sent && !st.chat && !st.err && !st.sending && st.told === askKey(p) && Date.now() - st.sentAt < ANS_HOLD };  // answered: it reads as asking until a scan. Longer than that, it still asks (askState)
+const agentTold = p => { const st = askOf(p); return !!st?.sent && !st.chat && !st.err && !st.sending && st.told === askKey(p) && (!st.asker || st.asker === agentAsker(p)) && Date.now() - st.sentAt < ANS_HOLD };  // answered: it reads as asking until a scan. Longer than that, it still asks (askState)
 function opens(p){
   const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];  // raw: off Chief's hands, an answer to Greenlight's question doesn't answer its agent's, only hides it
   if (trustSheet(r)) return [{p: up, trust: true}];
   const st = ui.ask[k];
-  if ((asking(r) || chatOn(r) || st?.sending) && !agentTold(r)) out.push({p: up, tok: `agent\n${st?.sending ? st.told : askKey(r)}`, out: !!st?.sending});  // a scan can show it at work before word of your answer, or while it replies in a chat about its question
+  if ((asking(r) || chatOn(r) || st?.sending) && !agentTold(r)) out.push({p: up, tok: `agent\n${st?.sending ? st.told : askKey(r)}\n${st?.sending ? st.asker || "" : agentAsker(r)}`, out: !!st?.sending});  // a scan can show it at work before word of your answer, or while it replies in a chat about its question
   return [...out, ...pingsOf(p)];
 }
 function pingsOf(p){
@@ -10461,7 +10462,6 @@ const nextDown = (p, seen) => { const ks = copiesOf(p).map(wsKey); return [...se
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
-const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || ""]) : "" };
 const agentReplaced = (r, s) => { const a = agentAsker(r); return !!s.asker && !!a && a !== s.asker };
 const nextReplaced = (tw, seen) => [...seen.values()].some(s => s.tw === tw && !s.id && (s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)));
 function nextSaw(xs, seen){
@@ -11898,7 +11898,7 @@ window.mc = {
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
-      else { st.sent = true; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
+      else { st.sent = true; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && (askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told || (st.asker && agentAsker(ui.rawPuckByKey?.get(k) || cur) !== st.asker))) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
     for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !!r.error; x.told = !r.error }
     NEXT.busy = false; nextHeard();

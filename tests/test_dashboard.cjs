@@ -5228,6 +5228,25 @@ test("landing strip: a replacement session cancels a deferred send and refuses a
   await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
   await page.waitForTimeout(150);
   assert.deepEqual(await posts(page, "fullsend"), [], "in-flight answer ack must not release replacement session B after agent disappeared");
+  // 7. Answering session A within ANS_HOLD must not treat session B asking the same question as already answered or lock its sheet
+  await fresh();
+  await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.fill(".sheet .abox textarea", "Go");
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => { mc.answered({name: "plan-a", ok: true}); closeAnswer() });
+  const waitB2 = {...waitA(), sig: "plan-a-b2", agent: {...waitA().agent, session_id: sidB}};
+  await upTo(page, 3, [waitB2, puck("plan-b", "Beta", "working")]);
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  assert.equal(await page.locator(".sheet .abox textarea").isDisabled(), false, "session B's composer must be enabled, not locked by session A's Sent state");
+  assert.deepEqual(await posts(page, "fullsend"), [], "session A answer within ANS_HOLD must not bypass session B's question");
+  await page.fill(".sheet .abox textarea", "Go B");
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on plan-a"], "answering session B must land plan-a on the Runway");
 });
 test("landing strip: one question about two workspaces sends both once it's answered", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
