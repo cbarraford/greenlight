@@ -784,9 +784,35 @@ def _row_at(arg, rows):
     return hits[0] if hits else None
 
 
-def resolve_card_key(arg, project=None, rows=None):
+def _arg_matches_row(arg, row, project=None):
+    """Whether `arg` (workspace name, card key, path, or #N/!N MR ref) identifies `row`."""
+    if not arg:
+        return True
+    if arg in (row.get("name"), row.get("card")):
+        return True
+    arg_real = _real_path(arg)
+    if arg_real and arg_real == _real_path(row.get("path")):
+        return True
+    if m := MR_REF_RE.match(arg.strip()):
+        forge = "github" if m.group("sigil") == "#" else "gitlab"
+        iid, proj = int(m.group("iid")), (project or m.group("proj") or "").strip()
+        return (
+            (row.get("mr") or {}).get("iid") == iid
+            and row.get("forge") == forge
+            and (not proj or row.get("project") == proj or str(row.get("project") or "").endswith("/" + proj))
+        )
+    return False
+
+
+def resolve_card_key(arg, project=None, rows=None, *, ws_path=None):
     """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
+    if ws_path:
+        if row := _row_at(ws_path, rows):
+            if not _arg_matches_row(arg, row, project):
+                raise LookupError(f"workspace {arg!r} not found at {ws_path!r}")
+            return row["card"], row
+        raise LookupError(f"no scanned workspace found at {ws_path!r}")
     m = MR_REF_RE.match((arg or "").strip())
     if m:
         if not project and (row := _row_at(arg, rows)):  # a relative path can end in #N too: spaces/fix#12
@@ -857,16 +883,30 @@ def set_steward(name, enabled, *, row=None):
         return c, resolve_key
 
 
-def confirm_drift(name):
-    """Confirm a pending head-SHA or target-branch drift on a workspace card. Returns (card, ping_key_to_resolve)."""
+def confirm_drift(name, *, expected=None):
+    """Confirm a pending head-SHA or target-branch drift on a workspace card. Returns (card, ping_key_to_resolve).
+
+    Idempotent when no drift is pending: returns the current card and ``None`` without mutating state.
+    When ``expected`` is given, confirms only if the pending drift still matches its full identity
+    ``(kind, sha, target, old_value, ping_key, ts)``.
+    """
+    def _drift_sig(d):
+        return (d.get("kind"), d.get("sha") or "", d.get("target") or "", d.get("old_value") or "", d.get("ping_key") or "", d.get("ts") or 0)
+
     with lock():
         c = load(name)
         drift = c.get("steward_drift")
         if not drift:
-            raise ValueError(f"{name} has no pending head/target drift")
+            return c, None
+        if expected is not None and _drift_sig(drift) != _drift_sig(expected):
+            return c, None
         kind, ping_key, now = drift.get("kind"), drift.get("ping_key"), int(time.time())
         prev = dict(c.get("steward_confirmed_prev") or {})
         prev["ts"] = now
+        if ping_key:
+            prev["ping_key"] = ping_key
+        else:
+            prev.pop("ping_key", None)
         if kind == "target_changed":
             new_target = drift.get("target") or c.get("steward_target") or ""
             if c.get("steward"):
@@ -891,7 +931,7 @@ def confirm_drift(name):
         c["steward_drift"] = None
         append_activity(c, msg, kind="confirm", sha=drift.get("sha") or "", target=drift.get("target") or "")
         save(c)
-        return c, ping_key
+        return c, ping_key or ""
 
 
 def _clear_steward_state(c, *, reset_activity=False):
@@ -2377,6 +2417,77 @@ def _print_steward_log(key, c, as_json):
         print("(no activity)")
 
 
+def _ping_for_card(ping_key, prefix, card_key):
+    """Exact card match for `@<prefix>:<card_key>:<suffix>` (no prefix collision with `card_key:sub`)."""
+    return ping_key.startswith(f"@{prefix}:") and ping_key.rpartition(":")[0] == f"@{prefix}:{card_key}"
+
+
+def _ping_ts(raw):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, dict):
+        ts = raw.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            return float(ts)
+    return None
+
+
+def _all_older_than(raw_values, started):
+    """True only when at least one valid positive timestamp is present and none is malformed or >= started."""
+    saw_valid = False
+    for raw in raw_values:
+        if raw is None:
+            continue
+        ts = _ping_ts(raw)
+        if ts is None or ts <= 0 or ts >= started:
+            return False
+        saw_valid = True
+    return saw_valid
+
+
+def _resolve_orphan_drift_pings(op, key, card, open_pings, started, greenlight):
+    import decisions
+
+    last_pk = (card.get("steward_confirmed_prev") or {}).get("ping_key")
+    if last_pk:
+        candidates = [last_pk] if last_pk in open_pings else []
+    else:
+        candidates = [k for k in open_pings if _ping_for_card(k, "drift", key)]
+    if not candidates:
+        return
+    candidate_set = set(candidates)
+    open_by_key = {
+        r.get("key"): r
+        for r in decisions.load()
+        if decisions.is_open(r) and r.get("key") in candidate_set
+    }
+    for pk in dict.fromkeys(candidates):
+        if load(key).get("steward_drift"):
+            return
+        raw_ping = open_pings.get(pk) if isinstance(open_pings, dict) else None
+        rec = open_by_key.get(pk)
+        if rec is not None:
+            if _all_older_than((rec.get("last_ts"), rec.get("ts"), raw_ping), started):
+                greenlight.resolve(pk, f"steward {op}", only=rec)
+        elif _all_older_than((raw_ping,), started):
+            greenlight.release_closed_key(pk)
+
+
+def resolve_steward_pings(op, key, card, ping_key, started):
+    """Resolve open steward drift/rereview pings without closing concurrently published replacements."""
+    with contextlib.suppress(Exception):
+        import greenlight
+
+        open_pings = greenlight.pinged()
+        if ping_key and ping_key in open_pings:
+            greenlight.resolve(ping_key, f"steward {op}")
+        elif op == "confirm" and ping_key is None and not load(key).get("steward_drift"):
+            _resolve_orphan_drift_pings(op, key, card, open_pings, started, greenlight)
+        if op == "off":
+            for pk in dict.fromkeys(k for k in open_pings if _ping_for_card(k, "rereview", key)):
+                greenlight.resolve(pk, f"steward {op}")
+
+
 def _cli_steward(args, opt):
     """CLI handler: ws_state.py steward <ws|#N|!N> on|off|confirm|status|log [--project P] [--json]."""
     if len(args) < 3 or args[2] not in ("on", "off", "confirm", "status", "log"):
@@ -2385,17 +2496,11 @@ def _cli_steward(args, opt):
     op, as_json = args[2], "--json" in args
     if op in ("on", "confirm"):  # it merges by itself from here on
         phone_origin.refuse()
+    started = int(time.time())
     c, ping_key = (set_steward(key, op == "on", row=row) if op in ("on", "off")
                    else confirm_drift(key) if op == "confirm" else (load(key), None))
-    if ping_key or op == "off":
-        with contextlib.suppress(Exception):
-            import greenlight
-            open_pings = greenlight.pinged()
-            to_close = ([ping_key] if ping_key and ping_key in open_pings else []) + (
-                [k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else []
-            )
-            for pk in dict.fromkeys(to_close):
-                greenlight.resolve(pk, f"steward {op}")
+    if ping_key or op in ("off", "confirm"):
+        resolve_steward_pings(op, key, c, ping_key, started)
     if op == "log":
         return _print_steward_log(key, c, as_json)
     if as_json:
