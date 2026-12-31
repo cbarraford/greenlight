@@ -259,21 +259,40 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
         assert swift_coverage.main(["--skip-attach", "--fail-under", "90", "--fail-under-logic", "90"]) == 1
 
 
-def test_coverage_summary_cli(tmp_path, monkeypatch, capsys):
+def test_make_python_coverage_matches_pr_gate():
+    make = subprocess.check_output(["make", "-n", "coverage", "coverage-all"], cwd=ROOT, text=True)
+    assert "scripts/coverage_summary.py --python-only" in make
+    assert any(line.endswith("scripts/coverage_summary.py") for line in make.splitlines())
+    with mock.patch.object(coverage_summary.subprocess, "call", return_value=1) as child:
+        assert coverage_summary.main(["--python-only"]) == 1
+    cmd = child.call_args.args[0]
+    assert cmd[cmd.index("--coverage") + 1] == "coverage.xml"
+    flags = "--fail-under 85 --min-file 80"
+    assert flags in " ".join(cmd)
+    workflow = (ROOT / ".github/workflows/tests.yml").read_text()
+    assert any("scripts/run_py_tests.py" in line and flags in line for line in workflow.splitlines())
+
+
+@pytest.mark.parametrize("total,lowest,rc", [(86, 82, 0), (85, 80, 0), (84, 80, 1), (85, 79, 1)])
+def test_coverage_summary_cli(monkeypatch, capsys, total, lowest, rc):
     def fake_run_json(cmd, json_path):
         s = " ".join(str(x) for x in cmd)
         if "run_py_tests.py" in s:
-            return True, {"line_pct": 86.0, "branch_pct": 80.5, "lines_covered": 860, "lines_valid": 1000}
+            floor = float(cmd[cmd.index("--fail-under") + 1])
+            per_file = float(cmd[cmd.index("--min-file") + 1])
+            return total >= floor and lowest >= per_file, {
+                "line_pct": total, "branch_pct": 80.5, "lines_covered": total * 10, "lines_valid": 1000,
+            }
         if "js_coverage.py" in s:
             return True, {"line_pct": 91.2, "lines_covered": 2900, "lines_valid": 3178}
         return True, {"core_logic_pct": 52.4, "core_logic_covered": 2486, "core_logic_valid": 4744, "line_pct": 39.4, "lines_covered": 6234, "lines_valid": 15818}
 
     monkeypatch.setattr(coverage_summary.sys, "platform", "darwin")
     with mock.patch.object(coverage_summary, "_run_json", side_effect=fake_run_json):
-        assert coverage_summary.main(["--include-ui"]) == 0
+        assert coverage_summary.main(["--include-ui"]) == rc
     out = capsys.readouterr().out
     assert "UNIFIED COVERAGE SUMMARY" in out
-    assert "86.00% line" in out and "91.20% line" in out and "52.40% line" in out
+    assert f"{total:.2f}% line" in out and "91.20% line" in out and "52.40% line" in out
 
 
 def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, monkeypatch, capsys):
