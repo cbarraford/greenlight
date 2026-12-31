@@ -53,12 +53,13 @@ import WidgetKit
     func tidy(closed: [String: Set<String>] = [:]) async {
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
+        // Ask WidgetKit before any await: leaving the app right after a question settles can suspend the task before a trailing reload runs.
+        WidgetCenter.shared.reloadAllTimelines()
         let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
         await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
                            held: Set(store.held.compactMap { h in store.hosts.first { $0.id == h.host }.map { Alerts.waitingID($0.host.device, h.q.id) } }),
                            chief: UIApplication.shared.applicationState == .active ? shown(store) : nil)
         if let n = store.count { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
-        WidgetCenter.shared.reloadAllTimelines()
     }
 
     // ---- what comes in
