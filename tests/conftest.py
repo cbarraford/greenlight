@@ -76,7 +76,6 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(cfg_store, "_SHARED_CONFIG", cfg)
 
     bindings: dict[str, dict[str, object]] = {
-        "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one
         "autonomy": {"MEMORY": home / "MEMORY.md"},
         "chat": {"DIR": str(home / "chat"), "PIDFILE": str(home / "chat" / "pid"), "CODEX_SESSIONS": str(home / "codex")},
         "dash": {"MEMORY": home / "memory"},
@@ -105,6 +104,7 @@ def gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GREENLIGHT_HOME", str(home))
     monkeypatch.setenv("GREENLIGHT_ME", "octo")
     monkeypatch.delenv("GREENLIGHT_RUN", raising=False)
+    monkeypatch.setattr("asks._spent", [float("inf")])  # bind even on a cold import, after isolating home
     _patch_loaded_modules(monkeypatch, home)
     state_io = sys.modules.get("_gl.state_io")
     if state_io is not None and hasattr(state_io, "clear_json_cache"):
