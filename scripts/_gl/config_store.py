@@ -251,13 +251,15 @@ def update(
     lock = p.parent / "config.lock"
     with state_io.file_lock(lock, mode=mode):
         raw: dict[str, Any] = {}
-        if p.exists():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                if propagate_read_errors:
-                    raise
-                raise ValueError(f"cannot update invalid {p}: {exc}") from exc
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            if propagate_read_errors:
+                raise
+            raise ValueError(f"cannot update invalid {p}: {exc}") from exc
+        else:
             if not isinstance(loaded, dict):
                 raise ValueError(f"cannot update {p}: expected a JSON object")
             raw = loaded

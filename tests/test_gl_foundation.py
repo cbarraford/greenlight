@@ -245,6 +245,10 @@ def test_config_store_update_dict_and_callable(gl_home: Path) -> None:
     with pytest.raises(ValueError, match="JSON object"):
         config_store.update({"name": "x"})
 
+    cfg_file.write_text("null", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        config_store.update({"name": "x"})
+
 
 def test_config_store_validate_config() -> None:
     assert config_store.validate_config({"merge_method": "squash", "forge_concurrency": 4, "auto_merge": True}) == []
@@ -608,3 +612,36 @@ def test_settings_preserve_read_errors(gl_home):
         with pytest.raises(ValueError, match="expected a JSON object"):
             setter()
     assert path.read_text() == "[]"
+
+
+def test_settings_preserve_inaccessible_symlink_target(gl_home):
+    import autonomy
+    import decide
+    import fullsend
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 000 directory permissions")
+    hidden = gl_home / "hidden"
+    hidden.mkdir()
+    target = hidden / "config.json"
+    target.write_text('{"keep": 1}\n', encoding="utf-8")
+    path = gl_home / "config.json"
+    path.symlink_to(target)
+    hidden.chmod(0o000)
+    try:
+        for setter in (
+            lambda: fullsend.set_conf(effort="high"),
+            lambda: fullsend.set_min_confidence(0.8),
+            lambda: decide.set_conf(fallback="haiku"),
+            lambda: autonomy.set_delivery([("watch", "desk")]),
+        ):
+            with pytest.raises(PermissionError):
+                setter()
+        with pytest.raises(ValueError, match="invalid"):
+            config_store.update({"name": "x"})
+        assert path.is_symlink()
+        assert os.readlink(path) == str(target)
+        assert not list(gl_home.glob(".config.json.*"))
+    finally:
+        hidden.chmod(0o700)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"keep": 1}
