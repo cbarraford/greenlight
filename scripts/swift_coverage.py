@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -160,6 +161,53 @@ def parse_llvm_cov_export(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SAMPLE_TOP_RE = re.compile(r"^(\s*)([^\s/\\][^\r\n/\\]*?)\s+\(in\s+([^)/\\]+)\)\s+(\d+)\s*$")
+_SAMPLE_THREAD_RE = re.compile(r"^(\s*\d+\s+Thread_\d+)(?:\s+(DispatchQueue_\d+:\s*[\w.\-]+(?:\s+\([^)/\\]+\))?))?")
+_SAMPLE_FRAME_RE = re.compile(r"^([\s+!:|]*\d+\s+)([^\s/\\][^\[\r\n/\\]*?)\s+\(in\s+([^)/\\]+)\)")
+
+
+def _format_sample_summary(sample_out: str, limit: int = 4000) -> str:
+    """Format a path-free stall summary using allowlisted frame patterns, reserving space for both sections."""
+    def clean_top(block: str) -> str:
+        return "\n".join(
+            f"{m.group(1)}{m.group(2).rstrip()} (in {m.group(3)}) {m.group(4)}"
+            for raw in block.splitlines()
+            if (m := _SAMPLE_TOP_RE.match(raw))
+        )
+
+    def clean_graph(block: str) -> str:
+        out: list[str] = []
+        for raw in block.splitlines():
+            if m := _SAMPLE_THREAD_RE.match(raw):
+                out.append(f"{m.group(1)} {m.group(2)}" if m.group(2) else m.group(1))
+            elif m := _SAMPLE_FRAME_RE.match(raw):
+                out.append(f"{m.group(1)}{m.group(2).rstrip()} (in {m.group(3)})")
+        return "\n".join(out)
+
+    top_text = ""
+    if "Sort by top of stack" in sample_out:
+        top = clean_top(sample_out.partition("Sort by top of stack")[2].split("Binary Images:")[0])
+        if top:
+            top_text = "Sort by top of stack\n" + top
+
+    graph_text = ""
+    if "Call graph:" in sample_out:
+        graph = sample_out.partition("Call graph:")[2]
+        for stop in ("Total number in stack", "Sort by top of stack", "Binary Images:"):
+            graph = graph.split(stop)[0]
+        clean = clean_graph(graph)
+        if clean:
+            graph_text = "Call graph:\n" + clean
+
+    if top_text and graph_text:
+        top_budget = min(1200, limit // 3)
+        top_part = top_text[:top_budget].rstrip()
+        graph_budget = max(0, limit - len(top_part) - 2)
+        return f"{top_part}\n\n{graph_text[:graph_budget].rstrip()}"
+    text = top_text or graph_text
+    return text[:limit].rstrip() if text else "No sample available"
+
+
 def _run_step(label: str, cmd: list[str], env: dict[str, str]) -> bool:
     print(f"=== {label} ===", flush=True)
     if label == "Swift --unittest" and env.get("RUNNER_ENVIRONMENT") == "github-hosted":
@@ -167,12 +215,11 @@ def _run_step(label: str, cmd: list[str], env: dict[str, str]) -> bool:
             try:
                 code = proc.wait(timeout=240)
             except subprocess.TimeoutExpired:
-                # Leave the tests running. Only print aggregate frame counts, never paths or the full sample.
+                # Leave the tests running. Print sanitized top-of-stack counts and call graph frames, never file paths.
                 try:
                     sample = subprocess.run(["/usr/bin/sample", str(proc.pid), "2", "-file", "/dev/stdout"],
                                             capture_output=True, text=True, timeout=10, errors="replace")
-                    frames = sample.stdout.partition("Sort by top of stack")[2].split("Binary Images:")[0]
-                    print(frames[:2000] or "No sample available", flush=True)
+                    print(_format_sample_summary(sample.stdout), flush=True)
                 except (OSError, subprocess.TimeoutExpired):
                     print("Sampling failed", flush=True)
                 code = proc.wait()
