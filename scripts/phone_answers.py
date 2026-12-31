@@ -227,6 +227,6 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
             if why := held(r, text):
                 return {"did": "held", "why": why}
         elif r.get("device") == device and r.get("answer_seen", shown) != shown:
-            return {"did": "stale", "why": "that question was reopened and answered again"}
+            return {"did": "stale", "why": "that question changed or was reopened before it was answered"}
         return r, text
     return decisions.land(find, "inbox", device, shown=shown, relay=lambda r, a: held(r, a, for_chief=True))  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() tells the other screens

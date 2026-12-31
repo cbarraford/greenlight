@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -463,10 +464,32 @@ def test_phone_reply_tracks_the_open_occurrence(srv):
         assert shown["id"] == q["id"]
     first = send(srv, token, shown, "Retry it")
     assert first.code == 200
-    assert send(srv, token, original, "Retry it").code == 409
+    stale = send(srv, token, original, "Retry it")
+    assert (stale.code, stale.doc["did"]) == (409, "stale")
     with decisions.book() as recs:
         recs[0]["goal"] = "backfilled after settlement"
     assert send(srv, token, shown, "Retry it").doc == first.doc
+
+
+def test_phone_reply_upgrade_compatibility(srv):
+    q, token = ask(), paired(srv)
+    shown = listed(srv, token)[0]
+    rec = rec_of(q["id"])
+    assert "answer_gen" not in rec
+    pre_upgrade_fields = tuple(f for f in phone_answers.SEEN_FIELDS if f != "answer_gen")
+    pre_upgrade_raw = json.dumps({f: rec.get(f) for f in pre_upgrade_fields}, sort_keys=True, separators=(",", ":"))
+    pre_upgrade_seen = hashlib.sha256(pre_upgrade_raw.encode()).hexdigest()[:32]
+    assert pre_upgrade_seen != shown["seen"]
+    rejected = send(srv, token, {**shown, "seen": pre_upgrade_seen}, "Retry it")
+    assert (rejected.code, rejected.doc["did"]) == (409, "changed")
+    assert decisions.is_open(rec_of(q["id"]))
+    first = send(srv, token, shown, "Retry it")
+    assert first.code == 200
+    with decisions.book() as recs:
+        assert recs[0].pop("answer_seen", None) == shown["seen"]
+    retried = send(srv, token, shown, "Retry it")
+    assert (retried.code, retried.doc) == (200, first.doc)
+    assert send(srv, token, shown, "Leave it").code == 409
 
 
 def test_a_retry_gets_the_first_result_and_runs_once(srv):
