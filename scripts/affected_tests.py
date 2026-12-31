@@ -150,7 +150,10 @@ _CLEAN_PY_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+\.py$")
 _CMD_REL_PY_RE = re.compile(r"""(?:^|[\s/"'\\])((?:scripts|app|tests)/[A-Za-z0-9_./-]+\.py)(?=$|[\s"'\\])""")
 _CMD_PYTHON_PY_RE = re.compile(r"""\bpython3?\s+(?:-[A-Za-z]+\s+)*([A-Za-z0-9_./-]+\.py)(?=$|[\s"'\\])""")
 _HTML_REF_RE = re.compile(r"\b(dashboard|terminal|stage)\.html\b")
-_REQUIRE_RE = re.compile(r"""require\(\s*["']([^"']+)["']\s*\)""")
+_REQUIRE_RE = re.compile(
+    r"""\brequire(?:\s*\.\s*resolve)?\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`$\r\n]+)`)\s*(?:,|\))"""
+)
+_CJS_IMPLICIT_EXTS: tuple[str, ...] = (".js", ".json")
 _APP_REF_RE = re.compile(r"app/[\w/.-]+\.(?:html|js|css|cjs|mjs)\b")
 
 
@@ -786,6 +789,85 @@ def _rel_if_inside(path: Path, root_res: Path) -> str:
     return path.relative_to(root_res).as_posix() if path.is_relative_to(root_res) else path.as_posix()
 
 
+def _is_dir_specifier(spec: str) -> bool:
+    return spec in (".", "..") or spec.endswith(("/", "/.", "/.."))
+
+
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_file_safe(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _extract_js_requires(text: str) -> list[str]:
+    """Return local relative specifier strings from static `require(...)` / `require.resolve(...)` calls."""
+    out: list[str] = []
+    for match in _REQUIRE_RE.finditer(text):
+        req = match.group(1) or match.group(2) or match.group(3)
+        if req and (req in (".", "..") or req.startswith(("./", "../"))):
+            out.append(req)
+    return out
+
+
+def _js_file_candidates(base_path: Path) -> list[Path]:
+    """Return Node CommonJS file candidates for `base_path` (exact path, then implicit `.js`/`.json`)."""
+    return [base_path, *(Path(f"{base_path}{ext}") for ext in _CJS_IMPLICIT_EXTS)]
+
+
+def _first_existing_file(candidates: Iterable[Path], tracked: list[Path], root_res: Path) -> Path | None:
+    for cand in candidates:
+        tracked.append(cand)
+        if _is_file_safe(cand):
+            real = _safe_resolve(cand)
+            return real if (real is not None and real.is_relative_to(root_res) and _is_file_safe(real)) else None
+    return None
+
+
+def _js_package_main(pkg_json: Path) -> str | None:
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    main = data.get("main") if isinstance(data, dict) else None
+    return main if isinstance(main, str) and main else None
+
+
+def _js_resolve_one(path: Path, req: str, root_res: Path) -> tuple[Path | None, list[Path]]:
+    """Resolve a single relative CommonJS specifier within `root_res` to `(matched_file, extra_tracked_paths)`."""
+    dir_only = _is_dir_specifier(req)
+    base_path = Path(os.path.normpath(path.parent / req))
+    if not base_path.is_relative_to(root_res):
+        return None, []
+    tracked: list[Path] = []
+    if not dir_only:
+        hit = _first_existing_file(_js_file_candidates(base_path), tracked, root_res)
+        if hit is not None:
+            return hit, tracked
+    pkg_json = base_path / "package.json"
+    tracked.append(pkg_json)
+    pkg_real = _safe_resolve(pkg_json)
+    if pkg_real is not None and pkg_real.is_relative_to(root_res) and _is_file_safe(pkg_real):
+        tracked.append(pkg_real)
+        main = _js_package_main(pkg_real)
+        if main:
+            main_base = Path(os.path.normpath(base_path / main))
+            if main_base.is_relative_to(root_res):
+                hit = _first_existing_file(_js_file_candidates(main_base), tracked, root_res)
+                if hit is None:
+                    hit = _first_existing_file((main_base / f"index{ext}" for ext in _CJS_IMPLICIT_EXTS), tracked, root_res)
+                if hit is not None:
+                    return hit, tracked
+    return _first_existing_file((base_path / f"index{ext}" for ext in _CJS_IMPLICIT_EXTS), tracked, root_res), tracked
+
+
 def _resolve_js_requires(path: Path, root: Path, seen: set[Path] | None = None) -> tuple[set[str], list[Path]]:
     """Recursively collect repo-relative paths of local `require("./...")` JS helpers (including missing/deleted ones)
     and existing helper paths so page/asset references inside helpers are scanned too.
@@ -798,22 +880,17 @@ def _resolve_js_requires(path: Path, root: Path, seen: set[Path] | None = None) 
     existing_helpers: list[Path] = []
     text = path.read_text(encoding="utf-8", errors="replace")
     root_res = root.resolve()
-    for req in _REQUIRE_RE.findall(text):
-        if not req.startswith("."):
-            continue
-        base_path = (path.parent / req).resolve()
-        candidates = [base_path] if base_path.suffix else [base_path, base_path.with_suffix(".cjs"), base_path.with_suffix(".js")]
-        matched = next((c for c in candidates if c.is_file()), None)
-        if matched is not None:
+    for req in _extract_js_requires(text):
+        matched, tracked = _js_resolve_one(path, req, root_res)
+        for cand in tracked:
+            out.add(_rel_if_inside(cand, root_res))
+        if matched is not None and matched.is_relative_to(root_res):
             out.add(_rel_if_inside(matched, root_res))
             existing_helpers.append(matched)
-            sub_rels, sub_paths = _resolve_js_requires(matched, root_res, visited)
-            out.update(sub_rels)
-            existing_helpers.extend(sub_paths)
-        else:
-            # Record missing/deleted candidate paths so deleting or renaming a required helper selects its consumers.
-            for cand in candidates:
-                out.add(_rel_if_inside(cand, root_res))
+            if matched.suffix != ".json":
+                sub_rels, sub_paths = _resolve_js_requires(matched, root_res, visited)
+                out.update(sub_rels)
+                existing_helpers.extend(sub_paths)
     return out, existing_helpers
 
 
@@ -853,10 +930,10 @@ def _classify_js_inputs(
             changed_pages[p.name] = f"changed {rel}"
         elif rel in shared_map or rel.startswith(("app/web/", "app/vendor/")):
             _add_web_asset_pages(rel, p, shared_map, changed_pages, changed_assets)
-        elif p.suffix in (".cjs", ".js", ".mjs"):
-            changed_helpers.add(rel)
         elif layout_rel and (rel == "brand/DESIGN.md" or rel.startswith("brand/icons/")):
             selected.setdefault(layout_rel, f"changed {rel}")
+        else:
+            changed_helpers.add(rel)
     return selected, changed_pages, changed_assets, changed_helpers
 
 

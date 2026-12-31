@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -914,3 +915,175 @@ def test_cli_path_aliases_in_affected_runners_and_mypy_ratchet(
         with contextlib.redirect_stdout(out_m), contextlib.redirect_stderr(err_m):
             rc_m = mypy_ratchet.main(["--changed", "--files", "tests/../scripts/icons.py"], root=ROOT)
         assert rc_m == 0 and "mypy --changed passed (0 errors in" in out_m.getvalue() and err_m.getvalue() == ""
+
+
+def test_js_require_whitespace_directory_package_and_failing_consumers(
+    sample_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # Whitespace/newline before `(`, static template literal, require.resolve with nested require,
+    # dotted stem, directory index.js (with sibling .cjs that Node ignores), and package.json main
+    _write(sample_repo, "tests/verify_harness.cjs", "module.exports = require('./js_harness.cjs');\n")
+    _write(sample_repo, "tests/test_js_harness.cjs", 'const h = require ("./verify_harness.cjs");\nh.run();\n')
+    _write(sample_repo, "tests/newline_helper.cjs", "module.exports = { v: 1 };\n")
+    _write(sample_repo, "tests/tpl_helper.cjs", "module.exports = { v: 2 };\n")
+    _write(sample_repo, "tests/resolved_helper.cjs", "module.exports = { v: 3 };\n")
+    _write(sample_repo, "tests/nested_paths.js", "module.exports = [];\n")
+    _write(sample_repo, "tests/dotted.v1.js", "module.exports = { v: 4 };\n")
+    _write(sample_repo, "tests/probe_lib.cjs", "throw new Error('node must not implicitly load .cjs');\n")
+    _write(sample_repo, "tests/probe_lib/index.js", "module.exports = { ok: () => true };\n")
+    _write(sample_repo, "tests/pkg_lib/package.json", '{"main": "./entry.cjs"}\n')
+    _write(sample_repo, "tests/pkg_lib/entry.cjs", "module.exports = { ok: () => true };\n")
+    _write(
+        sample_repo,
+        "tests/test_require_forms.cjs",
+        'const a = require\n("./newline_helper.cjs");\n'
+        "const b = require(`./tpl_helper.cjs`);\n"
+        'const c = require.resolve("./resolved_helper.cjs");\n'
+        'const c2 = require.resolve("fs", { paths: require("./nested_paths.js") });\n'
+        'const d = require("./dotted.v1");\n'
+        'const e = require("./probe_lib/");\n'
+        'const f = require("./pkg_lib");\n'
+        "if (!a || !b || !c || !c2 || !d || !e || !f.ok()) throw new Error('missing');\n",
+    )
+    _write(sample_repo, "tests/test_probe_lib.cjs", 'const lib = require("./probe_lib");\nlib.ok();\n')
+    # Package.json with escaping main and symlinked index/package.json must never read files outside the checkout
+    outside_secret = tmp_path / "outside_secret.js"
+    outside_secret.write_text('require("./never_read.js");\n', encoding="utf-8")
+    outside_pkg = tmp_path / "outside_pkg.json"
+    outside_pkg.write_text(json.dumps({"main": str(outside_secret)}) + "\n", encoding="utf-8")
+    _write(sample_repo, "tests/escape_pkg/package.json", json.dumps({"main": str(outside_secret)}) + "\n")
+    (sample_repo / "tests/symlink_escape").mkdir(parents=True, exist_ok=True)
+    (sample_repo / "tests/symlink_escape/package.json").symlink_to(outside_pkg)
+    (sample_repo / "tests/symlink_escape/index.js").symlink_to(outside_secret)
+    _write(sample_repo, "tests/test_escape_pkg.cjs", '// require("./escape_pkg"); require("./symlink_escape");\n')
+    # Double-extension foo.js.js, package main with trailing slash ("./lib/"), leading-space main,
+    # symlinked dir alias beside alias.js, deeply nested package.json, JSON asset ref, and deleted probe.js/index.js
+    _write(sample_repo, "tests/double.js.js", "module.exports = { ok: true };\n")
+    _write(sample_repo, "tests/slash_pkg/package.json", '{"main": "./lib/"}\n')
+    _write(sample_repo, "tests/slash_pkg/lib.js", "module.exports = { ok: true };\n")
+    _write(sample_repo, "tests/slash_pkg/lib/index.js", "throw new Error('node loads lib.js before lib/index.js');\n")
+    _write(sample_repo, "tests/space_pkg/package.json", '{"main": " entry.js"}\n')
+    _write(sample_repo, "tests/space_pkg/ entry.js", "module.exports = { ok: true };\n")
+    _write(sample_repo, "tests/deep_pkg/package.json", "[" * 2000 + "]" * 2000)
+    _write(sample_repo, "tests/deep_pkg/index.js", "module.exports = { ok: true };\n")
+    _write(sample_repo, "tests/target_dir/index.js", "throw new Error('node loads alias.js before target_dir');\n")
+    (sample_repo / "tests/alias_dir").symlink_to("target_dir")
+    _write(sample_repo, "tests/alias_dir.js", "module.exports = { ok: true };\n")
+    _write(sample_repo, "tests/pages_ref.json", '{"page": "stage.html"}\n')
+    _write(sample_repo, "tests/probe.js/index.js", "module.exports = { ok: true };\n")
+    # Symlinked package.json inside repo, extensionless package main, and overlong (>255 byte) specifier
+    _write(sample_repo, "tests/shared_manifest.json", '{"main": "entry"}\n')
+    _write(sample_repo, "tests/extless_pkg/entry", "module.exports = { ok: true };\n")
+    (sample_repo / "tests/extless_pkg/package.json").symlink_to("../shared_manifest.json")
+    _write(
+        sample_repo,
+        "tests/test_cjs_edge.cjs",
+        'require("./double.js");\n'
+        'require("./slash_pkg");\n'
+        'require("./space_pkg");\n'
+        'require("./alias_dir");\n'
+        'require("./pages_ref.json");\n'
+        'require("./extless_pkg");\n'
+        'require("./probe.js");\n',
+    )
+    _write(sample_repo, "tests/test_deep_pkg.cjs", f'// require("./deep_pkg"); require("./{"a" * 253}");\n')
+    _git(sample_repo, "add", "-A")
+    _git(sample_repo, "commit", "-qm", "add commonjs require fixtures")
+
+    # Each local helper form selects its exact consumer(s) and never the unrelated standalone suite
+    sel_space = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/verify_harness.cjs"])
+    assert sel_space.tests == {"tests/test_js_harness.cjs": "requires tests/verify_harness.cjs"}
+
+    sel_trans = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/js_harness.cjs"])
+    assert "tests/test_js_harness.cjs" in sel_trans.tests
+    assert "tests/test_standalone.cjs" not in sel_trans.tests
+
+    for helper in (
+        "tests/newline_helper.cjs",
+        "tests/tpl_helper.cjs",
+        "tests/resolved_helper.cjs",
+        "tests/nested_paths.js",
+        "tests/dotted.v1.js",
+        "tests/pkg_lib/entry.cjs",
+        "tests/pkg_lib/package.json",
+    ):
+        sel_h = affected_tests.select_affected_js_tests(sample_repo, changed=[helper])
+        assert sel_h.tests == {"tests/test_require_forms.cjs": f"requires {helper}"}
+
+    # Sibling probe_lib.cjs must NOT shadow probe_lib/index.js (Node only resolves .js/.json implicitly)
+    sel_idx = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/probe_lib/index.js"])
+    assert set(sel_idx.tests) == {"tests/test_probe_lib.cjs", "tests/test_require_forms.cjs"}
+    assert "tests/test_standalone.cjs" not in sel_idx.tests
+
+    # Escaping package.json main and symlinked index/package.json are ignored without reading outside files
+    escape_rels, escape_helpers = affected_tests._resolve_js_requires(sample_repo / "tests/test_escape_pkg.cjs", sample_repo)
+    assert outside_secret not in escape_helpers and str(outside_secret) not in escape_rels
+    assert not any("never_read" in r for r in escape_rels)
+
+    # Double-extension foo.js.js, trailing-slash main, leading-space main, symlink dir alias vs alias.js,
+    # symlinked manifest target, extensionless package main, deeply nested package.json + ENAMETOOLONG, and JSON asset ref
+    for edge_helper in (
+        "tests/double.js.js",
+        "tests/slash_pkg/lib.js",
+        "tests/space_pkg/ entry.js",
+        "tests/alias_dir.js",
+        "tests/extless_pkg/entry",
+        "tests/shared_manifest.json",
+    ):
+        assert affected_tests.select_affected_js_tests(sample_repo, changed=[edge_helper]).tests == {
+            "tests/test_cjs_edge.cjs": f"requires {edge_helper}"
+        }
+    assert affected_tests.select_affected_js_tests(sample_repo, changed=["tests/deep_pkg/index.js"]).tests == {
+        "tests/test_deep_pkg.cjs": "requires tests/deep_pkg/index.js"
+    }
+    assert "tests/test_cjs_edge.cjs" in affected_tests.select_affected_js_tests(sample_repo, changed=["app/stage.html"]).tests
+
+    # Real failing-consumer controls with real node via run_js_tests.py --affected --base HEAD
+    node_bin = shutil.which("node")
+    if node_bin:
+        monkeypatch.setattr(run_js_tests, "ROOT", sample_repo)
+        monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+        tests_dir = str(sample_repo / "tests")
+
+        # Clean baseline: every fixture suite passes under real node
+        for suite in (
+            "tests/test_js_harness.cjs",
+            "tests/test_probe_lib.cjs",
+            "tests/test_require_forms.cjs",
+            "tests/test_cjs_edge.cjs",
+        ):
+            assert run_js_tests.main(["--affected", "--files", suite, "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 0
+            capsys.readouterr()
+
+        assert run_js_tests.main(["--affected", "--base", "HEAD", "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 0
+        assert "0 affected page test file(s)" in capsys.readouterr().out
+
+        # Break only tests/verify_harness.cjs -> require ("./verify_harness.cjs") consumer runs and fails
+        _write(sample_repo, "tests/verify_harness.cjs", "module.exports = require('./js_harness.cjs');\nthrow new Error('boom-space');\n")
+        assert run_js_tests.main(["--affected", "--base", "HEAD", "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 1
+        cap1 = capsys.readouterr()
+        assert "boom-space" in (cap1.out + cap1.err) and "test_standalone.cjs" not in (cap1.out + cap1.err)
+
+        # Restore verify_harness.cjs and break only tests/probe_lib/index.js -> directory consumers run and fail
+        _write(sample_repo, "tests/verify_harness.cjs", "module.exports = require('./js_harness.cjs');\n")
+        _write(sample_repo, "tests/probe_lib/index.js", "throw new Error('boom-index');\n")
+        assert run_js_tests.main(["--affected", "--base", "HEAD", "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 1
+        cap2 = capsys.readouterr()
+        assert "boom-index" in (cap2.out + cap2.err) and "test_standalone.cjs" not in (cap2.out + cap2.err)
+
+        # Restore probe_lib/index.js and break only tests/pkg_lib/entry.cjs -> package main consumer runs and fails
+        _write(sample_repo, "tests/probe_lib/index.js", "module.exports = { ok: () => true };\n")
+        _write(sample_repo, "tests/pkg_lib/entry.cjs", "throw new Error('boom-pkg');\n")
+        assert run_js_tests.main(["--affected", "--base", "HEAD", "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 1
+        cap3 = capsys.readouterr()
+        assert "boom-pkg" in (cap3.out + cap3.err) and "test_standalone.cjs" not in (cap3.out + cap3.err)
+
+    # Deleting tests/probe_lib/index.js and tests/probe.js/index.js still selects their directory-import consumers
+    (sample_repo / "tests/probe_lib/index.js").unlink()
+    sel_del_idx = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/probe_lib/index.js"])
+    assert set(sel_del_idx.tests) == {"tests/test_probe_lib.cjs", "tests/test_require_forms.cjs"}
+    (sample_repo / "tests/probe.js/index.js").unlink()
+    (sample_repo / "tests/probe.js").rmdir()
+    assert affected_tests.select_affected_js_tests(sample_repo, changed=["tests/probe.js/index.js"]).tests == {
+        "tests/test_cjs_edge.cjs": "requires tests/probe.js/index.js"
+    }
