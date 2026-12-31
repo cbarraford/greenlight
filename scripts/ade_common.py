@@ -1,6 +1,9 @@
 """Helpers the non-Orca backends share: git facts Orca reports itself, orca flag parsing, what an agent's terminal shows
 (agent_state: one System One choice over its last lines, for any harness; draft: text typed but not sent), and goal
 storage for ADEs with no comment/description field."""
+
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import hashlib
@@ -22,9 +25,11 @@ from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
     AGY_OPTION_RE as AGY_OPTION_RE,
+    AGY_SETUP_TEXT as AGY_SETUP_TEXT,
     TRAY_RE as TRAY_RE,
     agy_question as agy_question,
     agy_scan as agy_scan,
+    agy_setup as agy_setup,
     agy_turns as _agy_turns,
     agy_task_entries as _agy_task_entries,
 )
@@ -56,7 +61,11 @@ from harnesses.codex import (
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
-from harnesses.generic import GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT, gemini_setup as gemini_setup
+from harnesses.generic import (
+    GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT,
+    gemini_setup as gemini_setup,
+    gemini_trust as gemini_trust,
+)
 from harnesses.screen_parse import (
     ANSI_RE as ANSI_RE,
     ANSWERED_RE as ANSWERED_RE,
@@ -83,7 +92,9 @@ from harnesses.screen_parse import (
     WRAPPED_MAX as WRAPPED_MAX,
     clean_prompt_str as clean_prompt_str,
     code_span as code_span,
+    empty_prompt_spans as empty_prompt_spans,
     is_empty_prompt as _empty_prompt,
+    is_placeholder as is_placeholder,
     menu_restarts as _menu_restarts,
     pane_width as pane_width,
     plain as plain,
@@ -290,18 +301,96 @@ def fork_origin(path):
     return ohost, oproj, bname, bproj
 
 
+_HEX_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_GIT_DIR_ENV = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY")
+
+
+def _first_line(p: Path) -> str:
+    with p.open(encoding="utf-8", errors="replace") as fh:
+        return fh.readline(4096).strip()
+
+
+def _resolve_git_path(base: Path, raw: str) -> Path:
+    return Path(os.path.realpath(raw if os.path.isabs(raw) else (base / raw)))
+
+
+def _valid_git_head(p: Path) -> bool:
+    if not p.is_file():
+        return False
+    line = _first_line(p)
+    if line.startswith("ref:"):
+        return bool(line[4:].strip())
+    return bool(_HEX_OID_RE.fullmatch(line))
+
+
+def _valid_git_common(common: Path) -> bool:
+    return (
+        common.is_dir()
+        and (common / "objects").is_dir()
+        and ((common / "refs").is_dir() or (common / "reftable").is_dir())
+    )
+
+
+def _resolve_git_file(root: Path, gp: Path) -> tuple[Path, Path] | None:
+    first = _first_line(gp)
+    raw_gd = first[7:].strip() if first.startswith("gitdir:") else ""
+    if not raw_gd:
+        return None
+    gd = _resolve_git_path(root, raw_gd)
+    if not _valid_git_head(gd / "HEAD"):
+        return None
+    cd_file = gd / "commondir"
+    if cd_file.is_file():
+        raw_cd = _first_line(cd_file)
+        common = _resolve_git_path(gd, raw_cd) if raw_cd else None
+    else:
+        common = gd
+    return (gd, common) if common and _valid_git_common(common) else None
+
+
+def git_dirs(path: str) -> tuple[Path, Path] | None:
+    """Resolve (git_dir, common_dir) directly from ``path/.git`` without spawning git, else None to fall back."""
+    if not path or any(os.environ.get(v) for v in _GIT_DIR_ENV):
+        return None
+    try:
+        root = Path(path)
+        gp = root / ".git"
+        if gp.is_dir():
+            real = Path(os.path.realpath(gp))
+            return (real, real) if _valid_git_head(real / "HEAD") and _valid_git_common(real) else None
+        if gp.is_file():
+            return _resolve_git_file(root, gp)
+        return None
+    except OSError:
+        return None
+
+
 def git_roots(path):
     """Return Git's common directory and main checkout, also for linked worktrees."""
-    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") if path else ""
+    if not path:
+        return "", ""
+    dirs = git_dirs(path)
+    common = str(dirs[1]) if dirs is not None else git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     repo = str(Path(common).parent) if common.endswith("/.git") else common
     return common, repo
 
 
 def git_info(path):
     """The Orca worktree fields that come from git."""
-    common, repo = git_roots(path)
+    if not path:
+        return {"path": path, "branch": "", "isMainWorktree": False, "repoId": "", "repo": "", "projectId": ""}
+    raw = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    lines = raw.splitlines()
+    if len(lines) == 2:
+        common, gdir = lines
+        repo = str(Path(common).parent) if common.endswith("/.git") else common
+    elif raw:
+        common, repo = git_roots(path)
+        gdir = git(path, "rev-parse", "--path-format=absolute", "--git-dir") if common else ""
+    else:
+        common = gdir = repo = ""
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
-            "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
+            "isMainWorktree": bool(common) and gdir == common,
             "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 
@@ -374,7 +463,7 @@ def flags(args):
     return out
 
 
-SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT)
+SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT, AGY_SETUP_TEXT)
 
 
 def first_run(lines):
@@ -383,6 +472,8 @@ def first_run(lines):
         return "claude", SETUP_TEXT
     if codex_setup(lines):
         return "codex", CODEX_SETUP_TEXT
+    if agy_setup(lines):
+        return "agy", AGY_SETUP_TEXT
     return ("gemini", GEMINI_SETUP_TEXT) if gemini_setup(lines) else None
 
 
@@ -391,7 +482,7 @@ def draft(lines, *, capture=None):
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
-    if first_run(lines):
+    if first_run(capture if capture is not None else lines) or gemini_trust(lines):
         return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
@@ -417,10 +508,10 @@ def draft(lines, *, capture=None):
             return ""
         under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
     width = pane_width(lines) if box[-1][1] == "›" and len(under) > 1 else 0
-    return _draft_text(parts, under, width)
+    return _draft_text(parts, under, width, wrapped_gemini=box[-1][1][:1] == ">")
 
 
-def _draft_text(parts, under, width):
+def _draft_text(parts, under, width, *, wrapped_gemini=False):
     for i, x in enumerate(under):
         t = x.strip()
         if t.lower() == "? for shortcuts":
@@ -438,7 +529,7 @@ def _draft_text(parts, under, width):
         else:
             return ""  # newer agent output means the old input was sent
     text = "\n".join(p for p in parts if p)
-    return "" if PLACEHOLDER_RE.match(text) else text
+    return "" if is_placeholder(text, wrapped_gemini=wrapped_gemini) else text
 
 
 # ---- what an agent's terminal shows, for any harness ----
@@ -497,11 +588,12 @@ _LIMIT_MENU_OPT_RE = re.compile(
 )
 
 
-def _is_limit_menu(nonblank, limited, passive, *, stripped=False):
+def _is_limit_menu(nonblank, limited, passive, *, stripped=False, passive_at=None):
     """True when lines after `limited` are a harness usage-limit menu rather than a genuine question or approval."""
     if limited < 0 or limited < len(nonblank) - 18:
         return False
-    tail = [x for x in nonblank[limited + 1:] if not passive(x)]
+    is_passive = passive_at or (lambda j: passive(nonblank[j]))
+    tail = [nonblank[j] for j in range(limited + 1, len(nonblank)) if not is_passive(j)]
     if not tail:
         return False
     if any(OUTPUT_RE.match(x) or ANSWERED_RE.search(x) or CMD_RE.match(x) or CMD_HEAD_RE.match(x) for x in tail):
@@ -644,6 +736,8 @@ def prompt_ask(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
     if setup := first_run(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
         return {"agent": setup[0], "kind": "trust", "text": setup[1], "cmd": ""}
+    if trust_text := gemini_trust(lines):
+        return {"agent": "gemini", "kind": "trust", "text": trust_text, "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
@@ -1016,12 +1110,12 @@ def _ends_in_question(rows, prompt, passive):
     return native and bool(re.search(r"""[\w`'"’”)\]}]\?$""", rest)) and not any(GLOB_DECLARATION_RE.search(s) for s in declarations)
 
 
-def _find_ask(nonblank, passive, ask):
+def _find_ask(nonblank, passive_at, ask):
     for i, line in enumerate(nonblank[:-2]):
         if (re.match(r"^\s*(?:Choose|Select|Pick)\b[^:]*:\s*$", line, re.I)
                 and re.match(r"^\s*1\.\s+\S", nonblank[i + 1])
                 and re.match(r"^\s*2\.\s+\S", nonblank[i + 2])
-                and all(passive(x) for x in nonblank[i + 3:])):
+                and all(passive_at(j) for j in range(i + 3, len(nonblank)))):
             ask = max(ask, i)
     return ask
 
@@ -1050,9 +1144,11 @@ def screen_state(lines, _ask_checked=False):
     nonblank = _join_codex_timer(nonblank)
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
+    empty_spans = empty_prompt_spans(nonblank)
+    empty_rows = {k for s, e in empty_spans for k in range(s, e + 1)}
     # A loop is current only if the repeated output is the latest substantive output.
     footer = lambda x: x.strip().lower() == "? for shortcuts" or bool(STATUS_BAR_RE.match(x)) or bool(TIP_RE.match(x))
-    output = [x.strip() for x in nonblank if not _empty_prompt(x) and not footer(x)
+    output = [x.strip() for i, x in enumerate(nonblank) if i not in empty_rows and not footer(x)
               and not re.search(r"\S+://\S+", x)
               and not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip())]
     repeated = [width for width in range(1, min(4, len(output) // 5) + 1)
@@ -1060,9 +1156,10 @@ def screen_state(lines, _ask_checked=False):
 
     border = lambda x: bool(re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip()))
     passive = lambda x: _empty_prompt(x) or border(x) or footer(x)
-    busy_tail = lambda x: passive(x) or bool(BUSY_TAIL_RE.match(x))
-    prompt = max((i for i, x in enumerate(nonblank) if _empty_prompt(x)), default=-1)
-    idle = prompt >= 0 and prompt >= len(nonblank) - 3 and all(border(x) or footer(x) for x in nonblank[prompt + 1:])
+    passive_at = lambda i: i in empty_rows or border(nonblank[i]) or footer(nonblank[i])
+    busy_tail = lambda i: passive_at(i) or bool(BUSY_TAIL_RE.match(nonblank[i]))
+    prompt, prompt_end = empty_spans[-1] if empty_spans else (-1, -1)
+    idle = prompt >= 0 and prompt_end >= len(nonblank) - 3 and all(border(x) or footer(x) for x in nonblank[prompt_end + 1:])
     recovered = at(re.compile(r"login successful|successfully logged in|logged in as|authentication successful|"
                               r"successfully authenticated|retry succeeded|retried and completed|"
                               r"(?:task|request) (?:successfully )?(?:completed|succeeded)|tests pass(?:ed)?|"
@@ -1076,18 +1173,18 @@ def screen_state(lines, _ask_checked=False):
         recovered = max(recovered, done)  # a successful write and completion after the credential retry
     diagnostic = lambda x: bool(re.search(r"Traceback|Error|Exception|^\s*(?:File |at |Caused by|detail)|"
                                           r"\b(?:failed|denied|unauthorized|quota)\b", x, re.I))
-    error_live = lambda i: i >= 0 and (i >= len(nonblank) - 8 or all(diagnostic(x) for x in nonblank[i + 1:] if not passive(x)))
+    error_live = lambda i: i >= 0 and (i >= len(nonblank) - 8 or all(diagnostic(nonblank[j]) for j in range(i + 1, len(nonblank)) if not passive_at(j)))
     typed = draft(ls)
-    ask = _find_ask(nonblank, passive, at(ASK_RE))
+    ask = _find_ask(nonblank, passive_at, at(ASK_RE))
     if idle and not typed and _ends_in_question(ls, nonblank[prompt], passive):
         ask = prompt  # the final question follows even a "Done." on the same row
     answered = at(ANSWERED_RE)
     typed_at = max((i for i, x in enumerate(nonblank) if typed and
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
-    menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
-    ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
-    limit_menu = _is_limit_menu(nonblank, limited, passive)
-    if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy, pane_width(ls)):]) and busy > max(dead, limited):
+    menu_tail = lambda i: bool(passive_at(i) or re.match(r"^\s*\d+\.\s+\S", nonblank[i]) or re.fullmatch(r"Esc to cancel", nonblank[i].strip(), re.I))
+    ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(j) for j in range(ask + 1, len(nonblank)))
+    limit_menu = _is_limit_menu(nonblank, limited, passive, passive_at=passive_at)
+    if busy >= 0 and all(busy_tail(j) for j in range(_busy_tail_start(nonblank, busy, pane_width(ls)), len(nonblank))) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"
