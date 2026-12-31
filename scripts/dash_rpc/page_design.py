@@ -404,7 +404,7 @@ def _fast_cached_suggest(
     att = ws_state.stage_attempts(card, r, check_local=True)
     adv = advice(r, attempts=att)
     key = suggest_key(r, att, adv, blk)
-    if cached.get("key") != key or (adv is None and "advice" not in cached):
+    if cached.get("key") != key or (adv is None and "advice" not in cached) or not _suggest_identity_matches(cached, r):
         return None
     st, _ = state_of(r, blk)
     sig_val = sig(
@@ -444,6 +444,7 @@ def suggest(
             sp["op"] = "gone"
             return {"name": name, "error": f"no workspace {name}"}
         cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        meta = {k: p[k] for k in ("path", "project") if p.get(k)}
         if usable_suggest(cached, p):
             sp["op"] = "hit"
             if "key" not in cached and p.get("suggest_key"):
@@ -468,7 +469,7 @@ def suggest(
         sp["op"] = "asked"
         tip, text = split_advice(text)
         out = {"name": name, "sig": s, "key": key, "prompt": text[:1000], "label": label, "advice": tip[:300]}
-        _write_json(cache, out | {"ok": True})
+        _write_json(cache, out | meta | {"ok": True})
         return out
 
 
@@ -578,8 +579,20 @@ def cached_suggest(name: str, *, source: DashDataSource | None = None) -> dict[s
     return _read_cached_json_file(dash_dir(source=source) / "suggest" / f"{safe(name)}.json") or {}
 
 
+def _suggest_identity_matches(sg: dict[str, Any], p: dict[str, Any]) -> bool:
+    """Reject cached suggestions whose recorded path or project belongs to another workspace."""
+    sg_path, p_path = sg.get("path"), p.get("path")
+    if sg_path and p_path and sg_path != p_path:
+        return False
+    sg_proj = sg.get("project") or sg.get("repo")
+    p_proj = p.get("project") or p.get("repo")
+    return not (sg_proj and p_proj and sg_proj != p_proj)
+
+
 def fresh_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
     """The cached suggestion is complete for this state."""
+    if not _suggest_identity_matches(sg, p):
+        return False
     key = p.get("suggest_key")
     same = sg.get("key") == key if key and "key" in sg else sg.get("sig") is not None and sg.get("sig") == p.get("sig")
     return (
@@ -608,6 +621,8 @@ def suggest_key(r: dict[str, Any], att: dict[str, Any] | None = None, adv: Any =
     return hashlib.sha1(
         json.dumps(
             [
+                r.get("project") or r.get("repo"),
+                r.get("path"),
                 nx.get("step"),
                 nx.get("owner"),
                 "logged out" in (nx.get("action") or ""),
@@ -659,10 +674,13 @@ def suggestion_fields(
             frame.suggestions[name] = cached_fn(name)
         sg = frame.suggestions[name]
     out: dict[str, Any] = {"suggest_key": key, "suggestion": None}
-    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+    target = {"sig": s, "suggest_key": key, "advice": adv, "path": r.get("path"), "project": r.get("project") or r.get("repo")}
+    if usable_suggest(sg, target):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
     for old in _stale_candidates(name, sg, frame, source=source):
+        if not _suggest_identity_matches(old, target):
+            continue
         if isinstance(old.get("prompt"), str) and old["prompt"] and (old.get("label") or old.get("ok") is True):
             out["suggestion_stale"] = {"label": old.get("label") or "", "prompt": old["prompt"]}
             break
