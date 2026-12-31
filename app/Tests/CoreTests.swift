@@ -1524,7 +1524,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     var removeErr = false
     responder = { r, _, s in
         if r.contains("task 'repos'") {
-            return ([#"{"repos":[{"name":"widgets","path":"acme/widgets","checkout":"/srv/widgets"}],"registered":["/srv/widgets","/srv/local-only"],"ade":"native"}"#], 0)
+            return ([#"{"repos":[{"name":"widgets","path":"acme/widgets","checkout":"/srv/widgets"}],"registered":["/srv/widgets","/srv/local-only","/srv/bare-app/.bare"],"ade":"native"}"#], 0)
         }
         if r.contains("task 'repo-remove'") {
             removedStdin.append(s)
@@ -1543,6 +1543,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rs.load(); rs.setAuto("ci", 0); rs.reviewOwn = true; rs.review = "Custom"; rs.saveReview()
     rs.save(); rs.reset(); rs.saveInstructions(); rs.note = "n1"; rs.noteText = "body"; rs.saveNote(); rs.deleteNote()
     let loadedBoth = rs.repos.contains("widgets") && rs.repos.contains("local-only") && rs.repoCheckouts["widgets"] == "/srv/widgets" && rs.adeBackend == "native"
+        && rs.repos.contains("bare-app") && !rs.repos.contains(".bare") && rs.repoCheckouts["bare-app"] == "/srv/bare-app/.bare"
     removeErr = true
     var errCallbackHit = false
     rs.removeRepo("local-only") { _ in errCallbackHit = true }
@@ -1554,6 +1555,37 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let removedOk = removedNote == "" && !rs.repos.contains("widgets") && rs.repoPaths["widgets"] == nil
         && rs.repoCheckouts["widgets"] == nil && rs.repo.isEmpty
         && (removedStdin.last?.contains("/srv/widgets") ?? false) && (removedStdin.last?.contains("acme/widgets") ?? false)
+
+    // 11a. RulesStore.gotReview & saveReview preserve read-only inherited prompt/agent metadata without falsely marking them own
+    var inheritedCalls = [(String, String)]()
+    responder = { r, _, s in
+        inheritedCalls.append((r, s))
+        if r.contains("prompt-get") {
+            return ([#"{"kind":"review","text":"","default":"Bundled","own":false,"vars":["mr"],"model":"","effort":"","inherited_from":"app","inherited_text":"Bare review\n","inherited_agent_from":"app","inherited_model":"claude-opus-5-5","inherited_effort":"low"}"#], 0)
+        }
+        if r.contains("prompt-agent-set") || r.contains("prompt-set") {
+            return ([#"{"kind":"review","text":"","default":"Bundled","own":false,"vars":["mr"],"model":"codex:gpt-5.5","effort":"high","inherited_from":"app","inherited_text":"Bare review\n"}"#], 0)
+        }
+        return ([], 0)
+    }
+    let inhStore = RulesStore()
+    inhStore.repo = "acme/app"; inhStore.kind = "review"
+    inhStore.getPrompt()
+    let inhLoaded = !inhStore.reviewOwn && inhStore.review.isEmpty && inhStore.promptModel.isEmpty && !inhStore.promptEdited
+        && inhStore.reviewInheritedFrom == "app" && inhStore.reviewInheritedText == "Bare review\n"
+        && inhStore.promptInheritedAgentFrom == "app" && inhStore.promptInheritedModel == "claude-opus-5-5" && inhStore.promptInheritedEffort == "low"
+    inhStore.promptModel = "codex:gpt-5.5"; inhStore.promptEffort = "high"
+    inhStore.saveReview()
+    let sentPromptSet = inheritedCalls.first { $0.0.contains("prompt-set") }
+    let inhSaved = (sentPromptSet?.0.contains("acme/app/review") ?? false) && sentPromptSet?.1 == ""
+        && !inhStore.reviewOwn && inhStore.reviewInheritedFrom == "app"
+        && inhStore.promptModel == "codex:gpt-5.5" && inhStore.promptInheritedModel.isEmpty
+        && inhStore.status.contains("Saved; still inheriting the prompt from app")
+    inhStore.gotReview(["kind": "review", "text": "Own", "default": "Bundled", "own": true, "vars": ["mr"], "model": "", "effort": ""])
+    inhStore.reviewOwn = false
+    inhStore.saveReview()
+    let inhCleared = !inhStore.reviewOwn && inhStore.status.contains("Cleared this repo’s prompt; still inheriting from app")
+    check("RulesStore preserves inherited prompt/agent metadata separately from own overrides on load, partial save, and reset", inhLoaded && inhSaved && inhCleared)
 
     // 11b. RepoConfigKey decoding/text (CFBoolean vs NSNumber int), RulesStore.gotConfig/setConfig, sequence guard, draft preservation & error/mirror status
     let numKey = RepoConfigKey(["key": "k", "value": NSNumber(value: 1), "source": "repo", "kind": "text"])
@@ -2855,6 +2887,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/app..v2"]], typedPath: "/repos/app..v2", hasProject: hasProj)
                   == .failed("Greenlight can’t open /repos/app..v2: paths with “..” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("Greenlight can’t open .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles/.bare"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("Greenlight can’t open .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/.dotfiles"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/.dotfiles"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("There’s no git repository at /code/.dotfiles.")
               && {
                   let longPath = "/" + String(repeating: "a/", count: 150) + "app"
                   return SettingsView.resolveAddRepo(response: ["invalid_repos": [longPath]], typedPath: longPath, hasProject: hasProj)

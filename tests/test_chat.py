@@ -8,6 +8,15 @@ import pytest
 from chat import Norm, step_title
 
 
+@pytest.fixture(autouse=True)
+def _isolated_agy_home(tmp_path, monkeypatch):
+    """Give chat tests an isolated signed-in AGY_HOME so simulated agy turns never depend on the host's real credentials."""
+    agy_home = tmp_path / "_agy_default"
+    agy_home.mkdir()
+    (agy_home / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": "fixture", "refresh_token": "fixture"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_home))
+
+
 def test_board_name_with_parenthesized_path():
     assert chat.board_name("- QA (#12, octo/repo, /work/Project (QA)/fix): review") == "QA"
     assert chat.board_name("- qa (#7, octo/app): Coordinate with release (#42, octo/api): wait") == "qa"
@@ -4976,7 +4985,7 @@ def test_image_marker_split_across_deltas():
 
 
 @pytest.fixture
-def chief_stream(gl_home, monkeypatch):
+def chief_stream(gl_home, signed_in_agents, monkeypatch):
     """Capture actual harness stdin and argv at the subprocess boundary."""
     import dash
     monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
@@ -6004,6 +6013,261 @@ def test_chat_falls_back_when_claude_never_ran(gl_home, tmp_path, monkeypatch):
     for body in ("echo 'API Error: 500'; exit 1", "kill -TERM $$", "kill -KILL $$"):
         evs = run_case(body)
         assert evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs), (body, evs)
+
+
+def test_chat_skips_signed_out_agy_and_aborts_expired_agy_oauth_stall(gl_home, tmp_path, monkeypatch):
+    """Chief skips signed-out agy proactively and aborts/fails over an expired-token agy OAuth stall quickly."""
+    agy_bin = tmp_path / "agy"
+    codex_bin = tmp_path / "codex"
+    agy_bin.write_text(
+        "#!/bin/sh\n"
+        "echo 'Authentication required. Please visit the URL to log in:' >&2\n"
+        "echo 'https://accounts.example.invalid/oauth' >&2\n"
+        "echo 'Waiting for authentication (timeout 60s)...' >&2\n"
+        "sleep 30\n"
+    )
+    agy_bin.chmod(0o755)
+    codex_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex reply'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n"
+    )
+    codex_bin.chmod(0o755)
+    agy_dir = gl_home / "agy-home"
+    agy_dir.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(tmp_path / "bg.json"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["agy", "codex"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {
+        "agy": {"bin": str(agy_bin), "bypass": True},
+        "codex": {"bin": str(codex_bin), "bypass": True},
+    })
+
+    # 1. Signed-out agy (no token file): skipped proactively with reason "auth"
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    ordered, proactive = chat._chat_candidates("agy", None, False)
+    assert proactive and ordered and ordered[0][0] == "codex"
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+
+    # Signed-out agy with no fallbacks fails with a sign-in message, not "usage limits"
+    events.clear()
+    chat.turn("hello", "agy", None, fallbacks=[])
+    assert events[-1]["ok"] is False and "not signed in" in events[-1]["text"], events
+
+    # 2. Expired agy token on disk: stalls on OAuth prompt (even after >64 KiB of stderr diagnostics) ->
+    # Chief aborts quickly (<5s), prunes any second agy model, and falls back to codex without spawning agy twice.
+    (agy_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
+    )
+    spawn_log = tmp_path / "agy-spawns"
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\nimport sys, time\n"
+        f"open({str(spawn_log)!r}, 'a').write('spawn\\n')\n"
+        "for _ in range(700): sys.stderr.write('x' * 100 + '\\n')\n"
+        "sys.stderr.write('Authentication required. Please visit the URL to log in:\\n')\n"
+        "sys.stderr.write('https://accounts.example.invalid/oauth\\n')\n"
+        "sys.stderr.write('Waiting for authentication (timeout 60s)...\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(30)\n"
+    )
+    agy_bin.chmod(0o755)
+    events.clear()
+    t0 = time.monotonic()
+    chat.turn("hello", "agy:gemini-4-neon-high", None, fallbacks=["agy:gemini-3.8-flash-medium", "codex"])
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"expected fast OAuth-stall abort, took {elapsed:.2f}s"
+    assert events[-1]["ok"] is True and events[-1]["text"] == "codex reply", events
+    assert len(spawn_log.read_text().splitlines()) == 1, "sibling agy model should be pruned after auth failure"
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+    assert chat.harness.unavailable("agy") == "auth"
+
+    # 3. Default warm Chief mode (GREENLIGHT_WARM_CHIEF=1): aborts expired agy OAuth stall quickly in warm worker
+    # without falling through to a second cold Popen spawn.
+    chat.harness.clear_auth_failure("agy")
+    spawn_log.unlink()
+    events.clear()
+    with _warm_mode(tmp_path, monkeypatch, True):
+        t0 = time.monotonic()
+        chat.turn("hello warm", "agy", None, fallbacks=["codex"])
+        elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"expected fast warm OAuth-stall abort, took {elapsed:.2f}s"
+    assert events[-1]["ok"] is True and events[-1]["text"] == "codex reply", events
+    assert len(spawn_log.read_text().splitlines()) == 1, "warm OAuth abort must not re-spawn agy via cold Popen"
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+    assert chat.harness.unavailable("agy") == "auth"
+
+
+def test_chat_aborts_unterminated_agy_oauth_prompt_before_eof(gl_home, tmp_path, monkeypatch):
+    """Cold and warm Chief both abort an agy OAuth prompt flushed without a newline before EOF/sleep."""
+    agy_bin = tmp_path / "agy"
+    codex_bin = tmp_path / "codex"
+    spawn_log = tmp_path / "agy-spawns"
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\nimport os, sys, time\n"
+        f"open({str(spawn_log)!r}, 'a').write(('warm' if 'GREENLIGHT_REQUEST_FILE' in os.environ else 'cold') + '\\n')\n"
+        "sys.stderr.write('Authentication required. ')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(0.05)\n"
+        "sys.stderr.write('Please visit the URL to log in:')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(4)\n"
+    )
+    agy_bin.chmod(0o755)
+    codex_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex reply'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n"
+    )
+    codex_bin.chmod(0o755)
+    agy_dir = gl_home / "agy-home"
+    agy_dir.mkdir()
+    (agy_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
+    )
+    (gl_home / "config.json").write_text(json.dumps({
+        "agents": ["agy", "codex"],
+        "harnesses": {
+            "agy": {"bin": str(agy_bin), "bypass": True},
+            "codex": {"bin": str(codex_bin), "bypass": True},
+        },
+    }))
+    chat_dir = gl_home / "chat"
+    chat_dir.mkdir()
+    base_env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_REQUEST_FILE"}
+    base_env.update(GREENLIGHT_HOME=str(gl_home), AGY_HOME=str(agy_dir))
+
+    for warm in (False, True):
+        chat.harness.clear_auth_failure("agy")
+        if spawn_log.exists():
+            spawn_log.unlink()
+        env = base_env | {"GREENLIGHT_WARM_CHIEF": "1" if warm else "0"}
+        with _warm_mode(chat_dir, monkeypatch, warm):
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, os.path.realpath(chat.__file__), "send", "--model", "agy", "--fallback", "codex"],
+                input="test", text=True, capture_output=True, env=env, timeout=10,
+            )
+            elapsed = time.monotonic() - t0
+        assert proc.returncode == 0, proc.stderr
+        evs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        done = [e for e in evs if e.get("e") == "done"]
+        assert elapsed < 2.5, f"warm={warm}: waited for EOF/sleep instead of aborting chunk ({elapsed:.2f}s)"
+        assert done and done[-1]["ok"] is True and done[-1]["text"] == "codex reply", evs
+        assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in evs), evs
+        assert spawn_log.read_text().splitlines() == ["warm" if warm else "cold"], f"warm={warm}: unexpected spawn mode/count"
+
+
+def test_chat_no_fallback_agy_oauth_sanitizes_url(gl_home, tmp_path, monkeypatch):
+    """Chief --no-fallback replaces stale agy OAuth login URLs with a sign-in instruction in done.text and chat/turns."""
+    marker_url = "https://example.invalid/oauth?state=MARKER&error=quota_exceeded"
+    spawn_log = tmp_path / "agy-spawns"
+    agy_bin = tmp_path / "agy"
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\nimport os, sys\n"
+        f"open({str(spawn_log)!r}, 'a').write(('warm' if 'GREENLIGHT_REQUEST_FILE' in os.environ else 'cold') + '\\n')\n"
+        f"os.write(2, ('Authentication required. Please visit the URL to log in:\\n' + {marker_url!r} + '\\n').encode())\n"
+        "sys.exit(1)\n"
+    )
+    agy_bin.chmod(0o755)
+    agy_dir = gl_home / "agy-home"
+    agy_dir.mkdir()
+    (agy_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
+    )
+    (gl_home / "config.json").write_text(json.dumps({
+        "agents": ["agy"],
+        "harnesses": {"agy": {"bin": str(agy_bin), "bypass": True}},
+    }))
+    chat_dir = gl_home / "chat"
+    chat_dir.mkdir()
+    base_env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_REQUEST_FILE"}
+    base_env.update(GREENLIGHT_HOME=str(gl_home), AGY_HOME=str(agy_dir))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["agy"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {"agy": {"bin": str(agy_bin), "bypass": True}})
+
+    for warm in (False, True):
+        chat.harness.clear_auth_failure("agy")
+        chat.harness.clear_limit("agy")
+        assert chat.harness.unavailable("agy") is None
+        if spawn_log.exists():
+            spawn_log.unlink()
+        env = base_env | {"GREENLIGHT_WARM_CHIEF": "1" if warm else "0"}
+        with _warm_mode(chat_dir, monkeypatch, warm):
+            proc = subprocess.run(
+                [sys.executable, os.path.realpath(chat.__file__), "send", "--model", "agy", "--no-fallback"],
+                input="test", text=True, capture_output=True, env=env, timeout=10,
+            )
+        assert proc.returncode == 0, proc.stderr
+        assert spawn_log.read_text().splitlines() == ["warm" if warm else "cold"], f"warm={warm}: unexpected spawn mode/count"
+        evs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        done = [e for e in evs if e.get("e") == "done"]
+        assert done and done[-1]["ok"] is False, evs
+        assert "sign in" in done[-1]["text"].lower() and "agy" in done[-1]["text"], done[-1]
+        assert "example.invalid" not in done[-1]["text"] and "MARKER" not in done[-1]["text"], done[-1]
+        assert chat.harness.unavailable("agy") == "auth"
+        assert not chat.harness.is_capped("agy"), "OAuth URL query must not misclassify auth stall as a rate limit"
+        turns_dir = chat_dir / "turns"
+        turn_files = list(turns_dir.iterdir()) if turns_dir.exists() else []
+        assert turn_files, "expected persisted chat/turns artifacts"
+        for tf in turn_files:
+            body = tf.read_text(errors="replace")
+            assert "example.invalid" not in body and "MARKER" not in body, (tf.name, body)
+
+    # Also when agy fails with OAuth URL and the fallback provider also fails: _name_both_failures must not leak the URL.
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\necho 'codex boom' >&2\nexit 1\n")
+    codex_bin.chmod(0o755)
+    chat.harness.clear_auth_failure("agy")
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(tmp_path / "bg.json"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["agy", "codex"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {
+        "agy": {"bin": str(agy_bin), "bypass": True},
+        "codex": {"bin": str(codex_bin), "bypass": True},
+    })
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("both fail", "agy", None, fallbacks=["codex"])
+    assert events[-1]["ok"] is False, events
+    assert "sign in" in events[-1]["text"].lower() and "codex boom" in events[-1]["text"], events[-1]
+    assert "example.invalid" not in events[-1]["text"] and "MARKER" not in events[-1]["text"], events[-1]
+
+
+def test_warm_pool_drain_stderr_chunks_and_limits():
+    """drain_stderr handles split UTF-8 bytes, matches straddling `limit`, and text-only streams."""
+    buf: list[str] = []
+    aborted: list[bool] = []
+    chunks = [b"x" * 10 + "\u2014".encode()[:2], "\u2014".encode()[2:] + b"Authentication required. Please visit the URL to log in:"]
+
+    class _ChunkedBuf:
+        def read1(self, _n):
+            return chunks.pop(0) if chunks else b""
+
+    class _FakeStream:
+        buffer = _ChunkedBuf()
+
+    chat._cc_warm.drain_stderr(
+        _FakeStream(), buf, limit=12, abort_re=chat.harness.AGY_OAUTH_WAIT_RE, on_abort=lambda: aborted.append(True),
+    )
+    assert aborted == [True] and chat.harness.AGY_OAUTH_WAIT_RE.search("".join(buf))
+    text_buf: list[str] = []
+    text_aborted: list[bool] = []
+    chat._cc_warm.drain_stderr(
+        io.StringIO("Authentication required. Please visit the URL to log in:"),
+        text_buf, limit=64, abort_re=chat.harness.AGY_OAUTH_WAIT_RE, on_abort=lambda: text_aborted.append(True),
+    )
+    assert text_aborted == [True] and "Authentication required" in "".join(text_buf)
 
 
 @contextlib.contextmanager

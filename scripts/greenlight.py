@@ -38,11 +38,12 @@ normalised into the GitLab MR shape (gh_pr), so the lifecycle steps, report and 
 State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json there overrides DEFAULTS below.
 """
 
+import contextlib
+import contextvars
 import datetime
 import fcntl
 import functools
 import json
-import contextlib
 import hashlib
 import os
 import random  # noqa: F401 - re-exported for tests patching greenlight.random
@@ -1081,8 +1082,14 @@ NOT_FOUND_CACHE_TTL = 6 * 3600  # seconds to avoid repeating expected 404 lookup
 
 
 class MrCache(_forge.MrCache):
-    def __init__(self, full_scan=True, ttl=None, every=None, force_refresh=False, branch_ttl=None):
-        super().__init__(state=STATE, config=CONFIG, full_scan=full_scan, ttl=ttl, every=every, force_refresh=force_refresh)
+    def __init__(
+        self, full_scan=True, ttl=None, every=None, force_refresh=False, branch_ttl=None,
+        started_ns=None, clock_id="",
+    ):
+        super().__init__(
+            state=STATE, config=CONFIG, full_scan=full_scan, ttl=ttl, every=every,
+            force_refresh=force_refresh, started_ns=started_ns, clock_id=clock_id,
+        )
         self.branch_ttl = float(CONFIG.get("by_branch_cache_ttl", BY_BRANCH_CACHE_TTL) if branch_ttl is None else branch_ttl)
         try:
             raw = json.loads(self.file.read_text())
@@ -1204,13 +1211,11 @@ class MrCache(_forge.MrCache):
             self.state.mkdir(parents=True, exist_ok=True)
             with (self.state / "mr_cache.lock").open("a+") as lf:
                 fcntl.flock(lf, fcntl.LOCK_EX)
-                try:
-                    disk = json.loads(self.file.read_text())
-                except (OSError, ValueError):
-                    disk = {}
+                disk = self._read_disk()
+                if disk is None:
+                    return
                 if prune:
-                    kept = tuple(self.key(f, p, "") for f, p in spare)
-                    keep_mrs = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
+                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
                     kept_b = tuple(f"{f}:{p}:" for f, p in spare)
                     now = time.time()
                     keep_b = {
@@ -1223,11 +1228,11 @@ class MrCache(_forge.MrCache):
                         if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
                         and 0 <= now - v <= NOT_FOUND_CACHE_TTL
                     }
-                    out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
+                    out["branches"] = keep_b
                     if keep_nf:
                         out["not_found"] = keep_nf
                 else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans)
+                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
                     out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
                     merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
                     if merged_nf:
@@ -1476,6 +1481,20 @@ _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
 
 def gh_branch_rules(project, branch):
     return _forge.gh_branch_rules(project, branch, gl=_SELF)
+
+
+fresh_branch_policy = _forge.fresh_branch_policy
+
+
+def gh_branch_policy(project, branch):
+    return _forge.gh_branch_policy(project, branch, gl=_SELF)
+
+
+def _ctx_pool_map(fn, items, *, max_workers):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(contextvars.copy_context().run, fn, item) for item in items]
+        return [f.result() for f in futs]
 
 
 def gh_required_approvals(project, branch):
@@ -2269,15 +2288,20 @@ def screen(ws, terminals):
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
-    visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
-               if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
+    content = rows[:ade_common.footer_start(rows)]  # the input box (with borders intact), not the status line under it
+    is_visible = lambda x: (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)
+    visible = [x for x in content if is_visible(x)]
     if seen["state"] in ("finished", "waiting_for_user") and visible:
         prompt = visible[-1].strip()
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        idle_prompt = not ade_common.spinner_above(shown) and not visible[-1][:1].isspace() and (  # running; a draft's
-            # indented "  > " line; a picker's row: none of them is an empty box
-            (prompt == "┃" and agent_type == "opencode") or
-            (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
+        last_vis = max(i for i, x in enumerate(content) if is_visible(x))
+        spans = ade_common.empty_prompt_spans(content)
+        wrapped = spans[-1] if spans and spans[-1][1] == last_vis and spans[-1][0] < spans[-1][1] else None
+        idle_prompt = not ade_common.spinner_above(shown) and (
+            (wrapped is not None and not content[wrapped[0]].startswith("  ") and not ade_common.draft(shown))
+            or (not visible[-1][:1].isspace() and (  # running; a draft's indented "  > " line; a picker's row: none of them is an empty box
+                (prompt == "┃" and agent_type == "opencode") or
+                (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))))
         if (seen["state"] == "waiting_for_user" and seen.get("provider") != "local" and not seen.get("ask") and idle_prompt
                 and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
                 and _completed_handoff(ws, visible)):
@@ -2286,8 +2310,9 @@ def screen(ws, terminals):
         if agent_type == "codex" and idle_prompt and not seen.get("ask"):
             # the ADE keeps no transcript for Codex: the reply it ended its turn on is its last message on screen
             seen["reply"] = "\n".join(x.strip().removeprefix("• ") for x in _final_message(ws["agent"], visible)).strip()
-        if len(visible) >= 2:
-            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(visible[-2].strip()))
+        prev_row = next((x for x in reversed(content[:wrapped[0]]) if is_visible(x)), "") if wrapped else (visible[-2] if len(visible) >= 2 else "")
+        if prev_row:
+            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(prev_row.strip()))
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
@@ -3089,9 +3114,7 @@ def list_projects(pairs, notify=False, strict=False, own=None):
     ordered = sorted(pairs)
     use_pool = len(ordered) > 1
     if use_pool:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as ex:
-            results = list(ex.map(_list_one_project, ordered))
+        results = _ctx_pool_map(_list_one_project, ordered, max_workers=min(8, len(ordered)))
     else:
         results = [_list_one_project(p, own) for p in ordered]
     open_by_branch: dict = {}
@@ -4015,11 +4038,9 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
             return scanner.one(r)
 
     if len(live_rows) > 1:
-        from concurrent.futures import ThreadPoolExecutor
         with _branch_info_scope():
             scanner.look_up_branches(live_rows)
-        with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
-            rows = list(ex.map(_eval_one, live_rows)) + stale
+        rows = _ctx_pool_map(_eval_one, live_rows, max_workers=min(8, len(live_rows))) + stale
     else:
         rows = [_eval_one(r) for r in live_rows] + stale
     after_holds(rows, list(prev_rows.values()))  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
@@ -4270,24 +4291,28 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     prev, prev_rows = _previous_scan()
-    with diag.span("scan_phase", name="listings", one=only is not None):
-        targeted, prefetched = _targeted_gitlab_listing(rows, prev_rows) if only is not None else (None, {})
-        if targeted is not None:
-            open_by_branch, closes, milestones, listed, failed = targeted
-            scanned_pairs = set()
-        else:
-            open_by_branch, closes, milestones, listed, failed = list_projects(
-                pairs, notify=only is None, strict=only is not None, own=_own_open_pr(rows) if only is not None else None)
-            scanned_pairs = pairs
-    mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
-    with diag.span("scan_phase", name="renew", one=only is not None):
-        _forge.gh_renew(mr_cache, listed, gl=_SELF)
-        _forge.gl_renew(mr_cache, listed, gl=_SELF)
-    scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
-                         _mod("lifestage").blocks(), save, prev_rows=prev_rows, prefetched=prefetched)  # blocks(): MRs someone is waiting on me for
-    scanner.stack_ctx = stack_context(listed, failed, scanned_pairs)  # a partial listing cannot prune other edges
-    with diag.span("scan_phase", name="evaluate", one=only is not None):
-        rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
+    with fresh_branch_policy() if (fresh or only is not None) else contextlib.nullcontext():
+        with diag.span("scan_phase", name="listings", one=only is not None):
+            targeted, prefetched = _targeted_gitlab_listing(rows, prev_rows) if only is not None else (None, {})
+            if targeted is not None:
+                open_by_branch, closes, milestones, listed, failed = targeted
+                scanned_pairs = set()
+            else:
+                open_by_branch, closes, milestones, listed, failed = list_projects(
+                    pairs, notify=only is None, strict=only is not None, own=_own_open_pr(rows) if only is not None else None)
+                scanned_pairs = pairs
+        mr_cache = MrCache(
+            full_scan=only is None, force_refresh=fresh or only is not None,
+            started_ns=scan_started_ns, clock_id=clock_id,
+        )
+        with diag.span("scan_phase", name="renew", one=only is not None):
+            _forge.gh_renew(mr_cache, listed, gl=_SELF)
+            _forge.gl_renew(mr_cache, listed, gl=_SELF)
+        scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
+                             _mod("lifestage").blocks(), save, prev_rows=prev_rows, prefetched=prefetched)  # blocks(): MRs someone is waiting on me for
+        scanner.stack_ctx = stack_context(listed, failed, scanned_pairs)  # a partial listing cannot prune other edges
+        with diag.span("scan_phase", name="evaluate", one=only is not None):
+            rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
     if only is None:  # an asked-for one-workspace scan keeps its row
         hid = {r["id"] for r in rows if not r.get("rebase") and scratch_row(r)}

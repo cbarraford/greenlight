@@ -340,7 +340,7 @@ var bubble: Color { Color(DS.Palette.elementRest, dark: isDark) }
 /// `CommandPaletteView` only re-render on theme/font/name changes instead of every `Core` keystroke, hover, or 1Hz tick.
 final class ChromeLook: ObservableObject {
     @Published var look: Int = 0
-    @Published var name: String = ud.string(forKey: "name") ?? "Greenlight"
+    @Published var name: String = AppSettings.normalizedAssistantName(ud.string(forKey: "name"))
 }
 
 /// Greenlight's mark (brand/icon/mark*.svg, bundled by build.sh) as template images: lit (blades and light), or the blades

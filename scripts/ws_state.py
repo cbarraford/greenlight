@@ -970,7 +970,7 @@ def _flow_publication(card, flow, row, now):
 
 
 def _verify_reason(mr):
-    v = mr.get("verify") or {}
+    v = mr["verify"] if isinstance(mr, dict) and isinstance(mr.get("verify"), dict) else {}
     if not v:
         return "initial"
     if v.get("pins_changed"):
@@ -1229,7 +1229,7 @@ def risks(row):
 def stage_of(row):
     nxt, life = row.get("next") or {}, row.get("life") or {}
     at = life.get("at")
-    return f"{at + ' ' if at else ''}{nxt.get('step', '?')}/{nxt.get('owner', '?')}"
+    return f"{f'{at} ' if at else ''}{nxt.get('step', '?')}/{nxt.get('owner', '?')}"
 
 
 def contract(row):
@@ -1833,7 +1833,7 @@ def sync_memory(db):
     have = dict(db.execute("SELECT id, stamp FROM docs WHERE kind = 'note'").fetchall())
     seen = set()
     for f in sorted(MEMORY.glob("*.md")) if MEMORY.is_dir() else []:
-        if f.name == "MEMORY.md":
+        if f.name.casefold() == "memory.md":
             continue
         doc, st = "note:" + f.name, f.stat()
         stamp = f"{st.st_mtime_ns}:{st.st_size}"
@@ -1987,7 +1987,7 @@ def attempt_sig(row, sha=None):
     step = (row.get("next") or {}).get("step") or ""
     if step == "freeform":
         return f"freeform:{digest(row.get('goal') or '')}"
-    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+    if step == "verified" and isinstance(v := (row.get("mr") or {}).get("verify"), dict) and v.get("phase") == "fix":
         step = "verified-fix"  # the builder's fix of a verdict, as orchestrate.sig keys it
     s = (row.get("mr") or {}).get("sha") if sha is None else sha
     return f"{step}@{s or ''}"
@@ -2043,8 +2043,9 @@ def moved_on(d, row, dispatches=()):
     a push-only turn whose commit landed or was followed by verification, or a fixer whose commit landed (the head moved off it).
     VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
-    mr = row.get("mr") or {}
-    head, v = mr.get("sha") or "", mr.get("verify") or {}
+    mr = row["mr"] if isinstance(row.get("mr"), dict) else {}
+    head = mr["sha"] if isinstance(mr.get("sha"), str) else ""
+    v = mr["verify"] if isinstance(mr.get("verify"), dict) else {}
     same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
@@ -2244,8 +2245,8 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
     step = nxt.get("step") or ""
     if not step or step in ("done", "parked", "plan"):
         return None
-    mr = row.get("mr") or {}
-    mr_iid, sha = mr.get("iid"), mr.get("sha") or ""
+    mr = row["mr"] if isinstance(row.get("mr"), dict) else {}
+    mr_iid, sha = mr.get("iid"), (raw_sha if isinstance(raw_sha := mr.get("sha"), str) else "")
     cur_sig = attempt_sig(row, sha)
     matching = _matching_attempts(card, step, mr_iid, cur_sig)
     any_working, any_active = _worktree_pane_activity(row, live_agents=live_agents)

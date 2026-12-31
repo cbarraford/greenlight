@@ -34,11 +34,13 @@ EXTRA_LIMIT_RE = re.compile(
     re.I,
 )
 MODEL_LIMIT_RE = re.compile(r"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b", re.I)
+AGY_OAUTH_WAIT_RE = re.compile(r"Authentication required\.\s+Please visit the URL to log in\b", re.I)
 AUTH_ERR_RE = re.compile(
     r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
     r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
     r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error|"
-    r"Error: authentication required\. Run 'agy'|authentication failed or timed out)",  # agy signed out: its exact lines, not git's
+    r"Error: authentication required\. Run 'agy'|authentication failed or timed out|"
+    + AGY_OAUTH_WAIT_RE.pattern + r")",  # agy signed out: its exact lines, not git's
     re.I | re.M,
 )
 SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")
@@ -75,6 +77,8 @@ def fallback_reason(
     """Return a diag token explaining why we should fall back to the next provider, or None."""
     if missing:
         return "missing"
+    if text and AGY_OAUTH_WAIT_RE.search(text):
+        return "auth"
     if is_limit_error(text):
         return "rate_limit"
     if is_unavailable_error(text):
@@ -92,22 +96,33 @@ def _limits_lock():
     return state_io.file_lock(_limits_path().with_suffix(".lock"))
 
 
+def _auth_path() -> Path:
+    return _gl_paths.state_path("provider-auth.json")
+
+
+def _auth_lock():
+    return state_io.file_lock(_auth_path().with_suffix(".lock"))
+
+
+AUTH_COOLDOWN = LIMIT_COOLDOWN  # 5m runtime auth outage cooldown unless credential file changes on disk
 _CACHE_LOCK = threading.Lock()
-_LIMITS_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, dict[str, Any]]] = (None, {})
+_STORE_CACHES: dict[str, tuple[tuple[str, int, int, int, int] | None, dict[str, dict[str, Any]]]] = {
+    "limits": (None, {}),
+    "auth": (None, {}),
+}
 _USAGE_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, Any] | None] = (None, None)
 
 
 def clear_caches() -> None:
-    """Reset stat-keyed limits/usage caches (for tests)."""
-    global _LIMITS_CACHE, _USAGE_CACHE
+    """Reset stat-keyed limits/auth/usage caches (for tests)."""
+    global _USAGE_CACHE
     with _CACHE_LOCK:
-        _LIMITS_CACHE = (None, {})
+        for slot in _STORE_CACHES:
+            _STORE_CACHES[slot] = (None, {})
         _USAGE_CACHE = (None, None)
 
 
-def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
-    global _LIMITS_CACHE
-    path = _limits_path()
+def _load_json_store(slot: str, path: Path, *, use_cache: bool = True) -> dict[str, dict[str, Any]]:
     key: tuple[str, int, int, int, int] | None = None
     if use_cache:
         try:
@@ -116,8 +131,9 @@ def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
         except OSError:
             return {}
         with _CACHE_LOCK:
-            if _LIMITS_CACHE[0] == key:
-                return {k: dict(v) for k, v in _LIMITS_CACHE[1].items()}
+            cached_key, cached = _STORE_CACHES[slot]
+            if cached_key == key:
+                return {k: dict(v) for k, v in cached.items()}
     try:
         with open(path) as f:
             data = json.load(f)
@@ -126,16 +142,67 @@ def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
     parsed = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
     if use_cache and key is not None:
         with _CACHE_LOCK:
-            _LIMITS_CACHE = (key, {k: dict(v) for k, v in parsed.items()})
+            _STORE_CACHES[slot] = (key, {k: dict(v) for k, v in parsed.items()})
     return parsed
 
 
-def _save_limits(data: dict[str, dict[str, Any]]) -> None:
-    global _LIMITS_CACHE
+def _save_json_store(slot: str, path: Path, data: dict[str, dict[str, Any]]) -> None:
     with contextlib.suppress(OSError):
-        state_io.write_json_atomic(_limits_path(), data)
+        state_io.write_json_atomic(path, data)
     with _CACHE_LOCK:
-        _LIMITS_CACHE = (None, {})
+        _STORE_CACHES[slot] = (None, {})
+
+
+def _load_auth(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
+    return _load_json_store("auth", _auth_path(), use_cache=use_cache)
+
+
+def _save_auth(data: dict[str, dict[str, Any]]) -> None:
+    _save_json_store("auth", _auth_path(), data)
+
+
+def record_auth_outage(name: str, *, token_sig: Sequence[int] | None = None, now: float | None = None) -> float:
+    """Record a runtime auth outage for `name`, invalidated early if the tracked credential file changes on disk."""
+    t = time.time() if now is None else now
+    until = int(t + AUTH_COOLDOWN)
+    entry: dict[str, Any] = {"until": until, "at": t, "token": list(token_sig) if token_sig is not None else None}
+    with contextlib.suppress(OSError), _auth_lock():
+        auth = _load_auth(use_cache=False)
+        auth[name] = entry
+        _save_auth(auth)
+    return float(until)
+
+
+def has_auth_outage(name: str, *, token_sig: Sequence[int] | None = None, now: float | None = None) -> bool:
+    """True when `name` has a live runtime auth outage for the same credential file (if tracked)."""
+    t = time.time() if now is None else now
+    rec = _load_auth().get(name)
+    if not isinstance(rec, dict) or _until_of(rec, t) <= t:
+        return False
+    return "token" not in rec or rec.get("token") == (list(token_sig) if token_sig is not None else None)
+
+
+def clear_auth_outage(name: str, *, started: float | None = None) -> None:
+    """Clear a recorded runtime auth outage for `name` (respecting `started` for concurrent updates)."""
+    if name not in _load_auth():
+        return
+    with contextlib.suppress(OSError), _auth_lock():
+        auth = _load_auth(use_cache=False)
+        rec = auth.get(name)
+        if not isinstance(rec, dict):
+            return
+        if started is not None and isinstance(at := rec.get("at"), int | float) and at > started:
+            return
+        del auth[name]
+        _save_auth(auth)
+
+
+def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
+    return _load_json_store("limits", _limits_path(), use_cache=use_cache)
+
+
+def _save_limits(data: dict[str, dict[str, Any]]) -> None:
+    _save_json_store("limits", _limits_path(), data)
 
 
 def _model_family(model: str | None) -> str:
