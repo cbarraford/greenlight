@@ -1453,6 +1453,8 @@ step_to = ci_intel.classify("macos-swift (swift)", "##[error]The action 'Swift -
 assert ci_intel.classify("deploy", "ERROR: database migration has timed out after 2 minutes")["kind"] == "unknown"
 assert ci_intel.classify("deploy", "The action 'deploy' failed: 'migration' has timed out after 2 minutes")["kind"] == "unknown"
 assert step_to["kind"] == "infra" and step_to["infra"] == "runner", step_to
+assert ci_intel.classify("macos-swift (swift)", "##[error]The action 'Swift --unittest' has timed out after 360 minutes.")["kind"] == "infra"
+assert any(rx.search("##[error]The action 'Swift --unittest' has timed out after <n> minutes.") for _, rx in ci_intel.INFRA_RES)
 
 reset()
 ip_job = {"name": "js-playwright (webkit)", "url": "https://github.com/octo/app/actions/runs/55/job/881"}
@@ -1502,6 +1504,8 @@ ci_intel.phase([running_infra], run=fake_phase_ip, now=t_now)
 assert any("/actions/jobs/883/logs" in c[-1] for c in ip_phase_calls)
 skip_ip = ci_intel.gate(running_infra, {}, now=t_now)
 assert skip_ip and skip_ip["do"] == "skip" and "in progress" in skip_ip["why"], skip_ip
+spent_key = ci_intel.retry_key(running_infra["mr"]["sha"], running_infra["mr"]["failed_jobs"][0])
+assert ci_intel.gate(running_infra, {"ci_retries": {spent_key: 99}}, now=t_now) is None
 running_infra["mr"]["ci_phase"] = None
 ready_retry = ci_intel.gate(running_infra, {}, now=t_now)
 assert ready_retry and ready_retry["do"] == "ci_retry", ready_retry
@@ -1512,3 +1516,8 @@ running_pr_fail["mr"]["ci_phase"] = "ci_running"
 running_pr_fail["mr"]["failed_jobs"][0]["url"] = "https://github.com/octo/app/actions/runs/55/job/884"
 ci_intel.phase([running_pr_fail], run=lambda cmd, **kw: TEST_FAIL if "/actions/jobs/884/logs" in cmd[-1] else "[]", now=t_now)
 assert ci_intel.gate(running_pr_fail, {}, now=t_now) is None
+# Mixed outage entry without `sig` does not crash wait_for_ci's override check
+assert ci_intel.wait_for_ci({**running_infra, "_ci": {"jobs": [
+    {"name": "unit", "outage": {"class": "infra_outage"}},
+    {"name": "build", "sig": "other", "red_on": "main"},
+]}})

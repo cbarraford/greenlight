@@ -615,6 +615,22 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
+def publish_spent(row, card, head):
+    """Non-quota publish dispatches counting toward MAX_AUTO_ATTEMPTS for `head` over the current PR head."""
+    import ws_state  # noqa: PLC0415
+    mr_sha = (row.get("mr") or {}).get("sha") or ""
+    if not (head and mr_sha):
+        return []
+    dispatches = (card or {}).get("dispatches") or []
+    prefix = f"publish@{head}:{mr_sha}:"
+    return [
+        d for d in dispatches
+        if (str(d.get("sig") or "").startswith(prefix)
+            or (d.get("one_turn") and len(parts := str(d.get("sig") or "").split(":")) > 1 and parts[1] == mr_sha))
+        and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, row, dispatches)))
+    ]
+
+
 def publication_identity_matches(row, rec):
     """Non-handoff identity of a publication question (worktree, goal, repo, forge, branch, MR, PR head, target)."""
     mr = row.get("mr") or {}

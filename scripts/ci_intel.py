@@ -89,7 +89,7 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
     ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
             r"Cannot allocate memory|JavaScript heap out of memory"),
     ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
-               r"execution took longer than|job timed out|The action '[^']+' has timed out after (?:\d+\s*minutes?|<dur>)|"
+               r"execution took longer than|job timed out|The action '[^']+' has timed out after (?:(?:\d+|<n>)\s*minutes?|<dur>)|"
                r"lost communication with the server|"
                r"the runner has received a shutdown signal|no space left on device|"
                r"The hosted runner encountered an error|The operation was canceled|"
@@ -860,14 +860,15 @@ def _cached_ci(r, now=None):
 def wait_for_ci(r):
     """Defer a stuck agent while CI is blocked upstream or retryable jobs are still running."""
     ci = r.get("_ci") or _cached_ci(r)
-    jobs = signal_jobs(ci.get("jobs") or [], r.get("forge"))
+    raw_jobs = ci.get("jobs") or []
+    if any(_protected(j) for j in raw_jobs):
+        return False
+    jobs = signal_jobs(raw_jobs, r.get("forge"))
     if not jobs:
         return in_progress(r)
-    if any(_protected(j) for j in jobs):
-        return False
     if all(j.get("outage") for j in jobs):
         return bool(_held(r, ci, opts(), time.time()))
-    if any(j.get("outage") and overridden(outage_key(r.get("project") or "", j["sig"])) for j in jobs):
+    if any(j.get("outage") and j.get("sig") and overridden(outage_key(r.get("project") or "", j["sig"])) for j in jobs):
         return False
     running = in_progress(r)
     return all(j.get("red_on") or j.get("outage") or
@@ -1186,8 +1187,6 @@ def gate(r, card, o=None, now=None):
     if not jobs or not all(reasons):
         return None
     forge, project = r.get("forge") or "gitlab", r.get("project") or ""
-    if forge == "github" and in_progress(r):
-        return {"do": "skip", "why": "workflow still in progress; waiting before retrying failed jobs", "recheck_at": now + 180}
     if not all(retry_cmd(forge, project, j) for j in jobs):
         return None  # cannot retry mechanically: let an agent look at it
     import ws_state  # noqa: PLC0415 - lazy, as in _sync_card
@@ -1227,6 +1226,8 @@ def gate(r, card, o=None, now=None):
         return None  # let an agent investigate indistinguishable replacements
     observed = {jid: rec.get("batch") for jid, rec in receipts.items()
                 if rec.get("key") in keys.values() and rec.get("status") in ("queued", "unsent")}
+    if forge == "github" and in_progress(r):
+        return {"do": "skip", "why": "workflow still in progress; waiting before retrying failed jobs", "recheck_at": now + 180}
     return {"do": "ci_retry", **({"recovered_base": recovered} if recovered else {}), "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)), "observed": observed,
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
 
