@@ -3023,27 +3023,10 @@ def _read_text_lossy(path):
     return raw.decode(enc, errors="replace").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _current_tab_id() -> str | None:
-    base = os.path.basename(DIR.rstrip("/"))
-    if base in ("chat", "chat-phone"):
-        return "main"
-    for prefix in ("chat-phone-", "chat-"):
-        if base.startswith(prefix) and re.fullmatch(r"tab-[1-9][0-9]{0,9}", base[len(prefix):]):
-            return base[len(prefix):]
-    return None
-
-
 def _turn_prompt(name):
     prompt = PROMPT
     if name and name.lower() != "greenlight":
         prompt += f" The user has named you {name} in the app; answer to that name."
-    if not os.environ.get("GREENLIGHT_ONLY") and (tab := _current_tab_id()):
-        prompt += (
-            f" You manage your own shared chat tabs (shown on Mac, iPhone, and live chat): "
-            f"`python3 {SCRIPTS}/chat_tabs.py list | add [--title T] [--select] | rename <id> <title> | select <id> | close <id>`. "
-            f"Create, rename, close, or switch the selected tab when it helps keep topics organized or the user asks. "
-            f"This conversation is in chat tab `{tab}`."
-        )
     if phone_origin.here():
         prompt += phone_origin.PROMPT
     rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))

@@ -160,18 +160,14 @@ def test_phone_chief_waiting_checks_non_main_tabs(srv, chief):  # noqa: F811
     assert by_id[tab2]["asking"] is True and by_id["main"]["asking"] is False
 
 
-def test_chief_manages_tabs_select_rename_close_and_permissions(srv, home, monkeypatch, capfd):  # noqa: F811
-    import chat  # noqa: PLC0415
-    import chief_perms  # noqa: PLC0415
-    import phone_origin  # noqa: PLC0415
-
+def test_host_tabs_cli_select_rename_and_self_close(srv, home, monkeypatch, capfd):  # noqa: F811
     token = paired(srv)
-    # Chief can create with --select, rename, select, and close tabs via CLI
+    # CLI can create with --select, rename, select, and close tabs
     assert chat_tabs.main(["add", "--title", "Release", "--select"]) == 0
     added = json.loads(capfd.readouterr().out)
     assert added["ok"] is True and added["selected"] == "tab-1" and added["select_seq"] == 1
 
-    # /v1/chief exposes selected + select_seq so iPhone follows Chief's tab switch
+    # /v1/chief exposes selected + select_seq so iPhone follows host tab switches
     snap = _chief_get(srv, token, tab="main").doc
     assert snap["selected"] == "tab-1" and snap["select_seq"] == 1
 
@@ -185,31 +181,12 @@ def test_chief_manages_tabs_select_rename_close_and_permissions(srv, home, monke
     outbox_lines = (home / "outbox.jsonl").read_text(encoding="utf-8").splitlines()
     assert any('"chat_tab_select": {"id": "main", "seq": 2}' in ln for ln in outbox_lines)
 
-    # Self-closing safety: closing the tab Chief itself is running inside does not fail or kill self
+    # Self-closing safety: closing the tab a runner is inside does not fail or kill self
     self_dir = chat_tabs.mac_dir("tab-1")
     self_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("GREENLIGHT_CHAT_DIR", str(self_dir))
     res = chat_tabs.close("tab-1")
     assert res["ok"] is True and res["selected"] == "main" and [t["id"] for t in res["tabs"]] == ["main"]
-
-    # Permissions: both Mac safe mode (chief_perms) and phone origin allow Chief to run chat_tabs.py
-    rules = chief_perms.profile(wts=[])["permissions"]["allow"]
-    scripts_dir = chief_perms.SCRIPTS
-    for verb in ("list", "add", "close", "rename", "select"):
-        assert any(f"chat_tabs.py {verb}:*" in r for r in rules), verb
-        cmd = f"python3 {scripts_dir}/chat_tabs.py {verb}"
-        assert phone_origin.held_command(cmd) is None, cmd
-
-    # Chat prompt tells Chief about tab management and its current tab (primary/phone only, NEVER secondary Center windows)
-    monkeypatch.setattr(chat, "DIR", str(home / "chat-tab-3"))
-    prompt = chat._turn_prompt("Chief")
-    assert "chat_tabs.py" in prompt and "`tab-3`" in prompt
-
-    monkeypatch.setattr(chat, "DIR", str(home / "chat-2"))
-    sec_prompt = chat._turn_prompt("Chief")
-    assert "chat_tabs.py" not in sec_prompt
-    monkeypatch.setattr(chat, "DIR", str(home / "chat-2-tab-1"))
-    assert "chat_tabs.py" not in chat._turn_prompt("Chief")
 
 
 def test_host_tabs_validation_races_revocation_and_relay(srv, chief, home, monkeypatch, capfd):  # noqa: F811
