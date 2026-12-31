@@ -916,7 +916,9 @@ greenlight.verify_record("octo/greenlight", 22, "pass", sha="abc", **GRADED)
 with mock.patch.object(greenlight, "orca", side_effect=fake_orca), mock.patch.object(greenlight, "gh_open_prs", return_value=OPEN), \
         mock.patch.object(greenlight, "mr_details", side_effect=fake_pr), mock.patch.object(greenlight, "gh", side_effect=fake_gh), \
         mock.patch.object(greenlight, "gl", side_effect=AssertionError("GitHub rows must not call GitLab")):
+    greenlight.PROJECT_HOST["octo/greenlight"] = "old.test"
     res = greenlight.scan(save=False)
+    assert greenlight.PROJECT_HOST["octo/greenlight"] == ""
     WTS[2]["comment"] = ""
     greenlight.backfills_update(lambda d: d.__setitem__("ws-branch", {"comment": "", "branch": "ws-branch", "linked_mr": None,
                                                             "resolved_mr": 21, "goal": "Merge #21: old PR", "forge": "github", "project": "octo/greenlight"}))

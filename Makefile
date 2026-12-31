@@ -25,10 +25,11 @@ typecheck: typecheck-py
 	@if base=$$(git merge-base HEAD origin/main 2>/dev/null) && git diff --quiet "$$base" -- $(SWIFT_INPUTS) 2>/dev/null \
 		&& new=$$(git ls-files --others --exclude-standard -- $(SWIFT_INPUTS)) && [ -z "$$new" ]; then \
 		echo "note: skipping Swift typecheck: no Swift changes since main"; \
-	elif $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
+	elif $(PY) scripts/tryout.py configured; then \
 		$(PY) scripts/tryout.py run --require --gates typecheck; \
-	else \
-		echo "note: skipping Swift typecheck on non-macOS host (configure tryout.host to run it remotely)"; \
+	elif [ "$$?" -eq 3 ]; then \
+		echo "note: skipping Swift typecheck on non-macOS host (no remote Mac configured)"; \
+	else exit 1; \
 	fi
 test-swift:
 	$(PY) scripts/tryout.py run --require --gates $@
