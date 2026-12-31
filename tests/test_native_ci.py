@@ -134,3 +134,39 @@ def test_main_and_nightly(tmp_path):
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
         env["PY"] = "failure"
         assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0
+
+
+def test_sweeps_require_a_complete_desktop_pass_on_the_same_commit(tmp_path):
+    from test_ci_parity import NATIVE_SHARDS
+
+    output = tmp_path / "out"
+    repo = "/repos/cbarraford/greenlight/actions"
+    query = f"{repo}/workflows/tests.yml/runs?branch=main&event=schedule&head_sha=abc&per_page=8"
+    names = ["macos-swift (swift)", *NATIVE_SHARDS]
+    runs = [{"id": n, "head_sha": "def" if n == 4 else "abc"} for n in (5, 4, 3, 2, 1)]
+
+    def jobs(results):
+        return 200, {"jobs": [dict(name=n, conclusion=c) for n, c in zip(names, results)]}
+
+    def sweep(results, *, attempt="1", cron="17 2,8,11,14,17,20,23 * * *", status=200):
+        routes = {query: (status, {"workflow_runs": runs})}
+        for n in (5, 4, 3, 2, 1):
+            routes[f"{repo}/runs/{n}/jobs?per_page=100"] = jobs(results if n == 2 else ["skipped" if n == 3 else "success"] * 4)
+        with _fake_github_api(routes) as url:
+            env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
+                       GITHUB_REPOSITORY="cbarraford/greenlight", GITHUB_SHA="abc", GITHUB_RUN_ID="5", GITHUB_RUN_NUMBER="5",
+                       GH_TOKEN="test", GITHUB_REF_NAME="main", GITHUB_API_URL=url, GITHUB_OUTPUT=str(output), CRON=cron)
+            output.write_text("")
+            subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
+            flags = dict(line.split("=") for line in output.read_text().splitlines())
+            return flags["app"], flags["native"], flags["iphone"]
+
+    passed = ["success"] * 4
+    full = ("true", "true", "false")
+    assert sweep(passed) == ("false", "false", "false")
+    assert sweep(passed, attempt="2") == full
+    assert sweep(passed, status=503) == full
+    assert sweep(passed, cron="17 5 * * *") == ("true", "true", "true")
+    assert sweep(passed[:-1]) == full
+    for result in ("failure", "cancelled", None):
+        assert sweep([result, *passed[1:]]) == full

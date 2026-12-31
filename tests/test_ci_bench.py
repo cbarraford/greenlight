@@ -41,6 +41,16 @@ def test_score():
     assert b.profile([jobs[0]], b.stamp(at(2)), b.stamp(at(3)))["minutes"]["total"] == 1
 
 
+def test_retired_shards_count_as_usage_only():
+    run = dict(number=1, id=1, event="pull_request", created_at=at(0), paths=["ios/Greenlight/Answer.swift"],
+               jobs=[job("iphone (rest)", 1, "failure"), job("iphone (loft-and-widgets)", 2)])
+    report = b.score([run], b.stamp(at(0)), b.stamp(at(30)))
+    assert report["minutes"]["total"] == 6
+    assert report["replay"]["avoidable_mac_minutes"] == 0
+    assert report["replay"]["omitted_first_attempt_demand_min"] == 0
+    assert not report["replay"]["missed_failures"]
+
+
 def test_shadow():
     names = [b.SWIFT, *(f"macos-swift (native-ui-{n})" for n in b.ci_matrix.NATIVE),
              *(f"iphone ({n})" for n in (*b.ci_matrix.PHONE, "remaining")), "ci-gate"]
@@ -84,7 +94,7 @@ def test_history(monkeypatch, capsys):
         b.load(run)
 
 
-@pytest.mark.parametrize("shadow", ["Shadow obsolete", "Shadow  / ", "Shadow x/y/z"])
+@pytest.mark.parametrize("shadow", ["Shadow obsolete", "Shadow  / ", "Shadow x/y/z", "Shadow floors/rest", "Shadow old/chief"])
 def test_missing_commit_and_malformed_shadow(monkeypatch, capsys, shadow):
     def api(path):
         if path.endswith("/jobs?per_page=100"):

@@ -644,8 +644,10 @@ The required `ci-gate` checks the selected jobs. Local verification still needs 
 
 **After merge**, Linux and desktop checks run on each main push. A newer push replaces pending desktop jobs.
 Set the repository variable `CI_SCHEDULE_MAC=true` to batch desktop checks on the latest main every three hours.
-Intermediate commits can go untested in this mode. Rerunning a main push requests desktop checks in either mode.
-The 05:17 UTC sweep includes desktop and all five simulator shards. Notification tests need a push token on the test Mac.
+Intermediate commits can go untested in this mode. Periodic sweeps skip a repeat only when the latest desktop attempt
+for that exact commit passed Swift and all three UI shards. Reruns and the daily sweep always run the desktop checks.
+The 05:17 UTC sweep includes desktop and all five simulator shards.
+Swift tests exercise real audio outputs and aggregate devices when available. Notification tests need a push token on the test Mac.
 
 **Measure throughput** with `uv run --no-project python scripts/ci_bench.py --hours 6` from a checkout with `gh` signed in.
 Use `--end 2026-12-30T16:50:00Z` to fix the UTC window. This reads one jobs page per attempt plus PR metadata and can

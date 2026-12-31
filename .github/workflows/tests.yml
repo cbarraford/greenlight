@@ -77,9 +77,11 @@ jobs:
               iphone=$(changed scripts/ci_matrix.py ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
             fi
           fi
-          # An older main push whose `changes` job ran late must not replace a newer push's waiting Mac jobs. It skips its
-          # Swift job, or both its native UI jobs, only once it sees that newer push runs have scheduled the same ones.
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ "${SCHEDULE_MAC:-}" != true ]; then
+          # Late pushes yield only to newer jobs. Periodic sweeps reuse only a complete pass on the same SHA.
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] && {
+            { [ "$GITHUB_EVENT_NAME" = push ] && [ "${SCHEDULE_MAC:-}" != true ]; } ||
+            { [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$CRON" != '17 5 * * *' ]; }
+          }; then
             superseded=$(python3 - <<'PY' || true
           import json, os, urllib.error, urllib.parse, urllib.request
           api = os.environ["GITHUB_API_URL"].rstrip("/")
@@ -92,6 +94,21 @@ jobs:
                   return json.loads(resp.read().decode("utf-8"))
           swift = {"macos-swift (swift)"}
           native = {"macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"}
+          if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+              sha = os.environ["GITHUB_SHA"]
+              q = urllib.parse.urlencode({"branch": branch, "event": "schedule", "head_sha": sha, "per_page": 8})
+              runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}")["workflow_runs"]
+              for r in runs:
+                  if r.get("head_sha") != sha or r.get("id") == int(os.environ["GITHUB_RUN_ID"]):
+                      continue
+                  jobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"]
+                  desktop = [j for j in jobs if j.get("name") in swift | native]
+                  if not desktop or all(j.get("conclusion") == "skipped" for j in desktop):
+                      continue
+                  if {j["name"] for j in desktop if j.get("conclusion") == "success"} == swift | native:
+                      print("false false")
+                  break
+              raise SystemExit
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
           runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
           newer = sorted((r for r in runs if int(r.get("run_number") or 0) > run_num), key=lambda r: int(r["run_number"]))
@@ -110,7 +127,7 @@ jobs:
           PY
             )
             read -r app native <<< "${superseded:-true true}"
-            echo "::notice::Mac jobs this push still needs to run: swift=$app native-ui=$native"
+            echo "::notice::Mac jobs still needed: swift=$app native-ui=$native"
           fi
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             page=false perf=false

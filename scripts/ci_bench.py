@@ -19,6 +19,8 @@ import diag  # noqa: E402
 Row = dict[str, Any]
 REPO = "repos/{owner}/{repo}/"
 SWIFT = "macos-swift (swift)"
+DESKTOP = {SWIFT, *(f"macos-swift (native-ui-{n})" for n in ci_matrix.NATIVE)}
+IOS = {f"iphone ({n})" for n in (*ci_matrix.PHONE, "remaining")}
 
 
 def api(path: str) -> Any:
@@ -60,6 +62,11 @@ def optional_api(path: str) -> Any:
         return None
 
 
+def valid_shadow(value: str) -> bool:
+    desktop, _, ios = value.partition("/")
+    return set(desktop.split(",")) <= ci_matrix.NATIVE | {"swift"} and set(ios.split(",")) <= {*ci_matrix.PHONE, "remaining"}
+
+
 def load(run: Row) -> Row:
     jobs: dict[int, Row] = {}
     for attempt in range(1, run["run_attempt"] + 1):
@@ -77,7 +84,7 @@ def load(run: Row) -> Row:
     if run["event"] == "pull_request" and any(map(mac, run["jobs"])):
         run["shadow"] = next((s["name"][7:] for j in jobs.values() if j["name"] == "changes"
                               for s in j["steps"] if s["name"].startswith("Shadow ") and s["conclusion"] == "success"
-                              and s["name"].count("/") == 1 and all(part.strip() for part in s["name"][7:].split("/"))), "")
+                              and valid_shadow(s["name"][7:])), "")
         if not pr:
             candidates = optional_api(f"commits/{run['head_sha']}/pulls?per_page=100") or []
             matches = [p for p in candidates if p["head"]["ref"] == run["head_branch"]]
@@ -108,7 +115,9 @@ def replay(run: Row, costs: dict[int, float], start: float, end: float) -> Row:
             native.add("swift")
     keep = {SWIFT if n == "swift" else f"macos-swift (native-ui-{n})" for n in native}
     keep.update(f"iphone ({n})" for n in phone)
-    omitted = [j for j in run["jobs"] if mac(j) and j["name"] not in keep]
+    # Retired shard names still cost time, but we cannot infer which of their tests would run today.
+    omitted_names = (DESKTOP | IOS) - keep
+    omitted = [j for j in run["jobs"] if mac(j) and j["name"] in omitted_names]
     return {"omitted": [j["name"] for j in omitted if j["run_attempt"] == 1], "saved": sum(costs.get(j["id"], 0) for j in omitted),
             "misses": sorted({j["name"] for j in omitted if j["conclusion"] in ("failure", "timed_out")
                               and j["completed_at"] and start <= stamp(j["completed_at"]) < end})}
@@ -154,10 +163,7 @@ def count_shadow(r: Row, start: float, end: float, shadow: collections.Counter[s
     desktop, ios = r["shadow"].split("/")
     done = {j["name"]: stamp(j["completed_at"]) for j in r["jobs"]
             if j["run_attempt"] == 1 and j["conclusion"] == "success" and j["completed_at"]}
-    for platform, proposal, required in (
-        ("desktop", desktop, {SWIFT, *(f"macos-swift (native-ui-{n})" for n in ci_matrix.NATIVE)}),
-        ("ios", ios, {f"iphone ({n})" for n in (*ci_matrix.PHONE, "remaining")}),
-    ):
+    for platform, proposal, required in (("desktop", desktop, DESKTOP), ("ios", ios, IOS)):
         if len(proposal.split(",")) < len(required) and required <= done.keys():
             if start <= max(done[name] for name in required) < end:
                 shadow[platform] += 1
