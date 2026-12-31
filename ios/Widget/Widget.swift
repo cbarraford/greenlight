@@ -166,7 +166,7 @@ struct CenterProvider: TimelineProvider {
         let fallback = placeholder(in: context)
         if context.isPreview { return completion(fallback) }
         Task {
-            let glance = await CenterGlance.ask(try? Vault().load().get())
+            let glance = await CenterGlance.ask(try? Vault().load().get(), currentHosts: { try? Vault().load().get() })
             completion(CenterEntry(date: .now, glance: glance))
         }
     }
@@ -174,7 +174,7 @@ struct CenterProvider: TimelineProvider {
     func getTimeline(in _: Context, completion: @escaping @Sendable (Timeline<CenterEntry>) -> Void) {
         Task {
             let now = Date.now
-            let glance = await CenterGlance.ask(try? Vault().load().get(), now: now)
+            let glance = await CenterGlance.ask(try? Vault().load().get(), now: now, currentHosts: { try? Vault().load().get() })
             completion(Timeline(entries: [CenterEntry(date: now, glance: glance)], policy: .after(now.addingTimeInterval(15 * 60))))
         }
     }

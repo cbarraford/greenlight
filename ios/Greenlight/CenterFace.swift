@@ -62,18 +62,92 @@ struct CenterGlance: Codable, Hashable, Sendable {
         return glance
     }
 
+    /// Serializes cache updates per file so an older in-flight refresh cannot resurrect a revoked or unpaired host.
+    private actor Cache {
+        static let shared = Cache()
+
+        private struct State {
+            var clock: UInt64 = 0
+            var revokedTick: [String: UInt64] = [:]
+        }
+
+        private var states: [String: State] = [:]
+
+        private func key(_ file: URL) -> String { file.standardizedFileURL.path }
+
+        private func load(_ file: URL) -> [String: Known] {
+            (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Known].self, from: $0) } ?? [:]
+        }
+
+        func begin(file: URL) -> UInt64 {
+            states[key(file), default: State()].clock
+        }
+
+        func read(file: URL) -> [String: Known] {
+            load(file)
+        }
+
+        func commit(
+            file: URL,
+            startTick: UInt64,
+            replies: [(host: Host, reply: API.BoardReply)],
+            now: Date,
+            currentHosts: (@Sendable () -> [Host]?)?
+        ) -> CenterGlance {
+            let k = key(file)
+            var state = states[k, default: State()]
+            let was = load(file)
+            let liveTokens: [String: String]? = currentHosts.flatMap { $0() }.map { live in
+                Dictionary(live.map { ($0.device, $0.token) }, uniquingKeysWith: { _, latest in latest })
+            }
+
+            var effective: [(host: Host, reply: API.BoardReply)] = []
+            for (host, reply) in replies {
+                if let liveTokens, liveTokens[host.device] != host.token {
+                    continue
+                }
+                if startTick < (state.revokedTick[host.device] ?? 0) {
+                    effective.append((host, .revoked))
+                    continue
+                }
+                if case .revoked = reply {
+                    state.clock += 1
+                    state.revokedTick[host.device] = state.clock
+                    effective.append((host, .revoked))
+                    continue
+                }
+                if case .ok = reply, let existing = was[host.device], existing.at > now {
+                    effective.append((host, .ok(BoardPage(workspaces: existing.spaces))))
+                    continue
+                }
+                effective.append((host, reply))
+            }
+            states[k] = state
+
+            let (glance, initialKnown) = CenterGlance.look(effective, was: was, at: now)
+            var known = initialKnown
+            for (device, entry) in known {
+                if let existing = was[device], existing.at > entry.at {
+                    known[device] = existing
+                }
+            }
+            try? JSONEncoder().encode(known).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return glance
+        }
+    }
+
     /// Asks paired hosts and caches their boards for next time.
     static func ask(
         _ hosts: [Host]?,
         file: URL = defaultFile,
         now: Date = .now,
+        currentHosts: (@Sendable () -> [Host]?)? = nil,
         fetch: @Sendable ([Host]) async -> [(host: Host, reply: API.BoardReply)] = { await API.boards($0) }
     ) async -> CenterGlance {
-        let was = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Known].self, from: $0) } ?? [:]
-        guard let hosts else { return unread(was: was) }
-        let (glance, known) = look(await fetch(hosts), was: was, at: now)
-        try? JSONEncoder().encode(known).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        return glance
+        guard let hosts else { return unread(was: await Cache.shared.read(file: file)) }
+        let startTick = await Cache.shared.begin(file: file)
+        let replies = await fetch(hosts)
+        return await Cache.shared.commit(file: file, startTick: startTick, replies: replies, now: now, currentHosts: currentHosts)
     }
 
     /// Deduplicates the same PR across hosts (keeping the more urgent host's copy, breaking ties in pairing order like Store.spots) and sorts most urgent first.

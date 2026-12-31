@@ -1720,6 +1720,66 @@ private extension Glance.Box {
         #expect(removedB.items.map(\.device) == ["a"])
     }
 
+    @Test func centerAskConcurrentRevocationAndUnpairNeverRestoreStaleHost() async throws {
+        let (a, b) = (try host("a"), try host("b"))
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let boardA = BoardPage(workspaces: [space("a1", name: "alpha", state: .needs, ref: "#1")])
+        let boardB = BoardPage(workspaces: [space("b1", name: "beta", state: .working, ref: "#2")])
+
+        // 1. Overlapping .offline finishing after a concurrent .revoked must not restore revoked workspaces.
+        let offlineFile = URL.temporaryDirectory.appending(path: "center-race-offline-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: offlineFile) }
+        _ = await CenterGlance.ask([a], file: offlineFile, now: t0) { _ in [(a, .ok(boardA))] }
+
+        let offlineGate = AsyncGate()
+        let slowOffline = Task {
+            await CenterGlance.ask([a], file: offlineFile, now: t0 + 60) { _ in
+                await offlineGate.arriveAndWait()
+                return [(a, .offline)]
+            }
+        }
+        await offlineGate.waitUntilStarted()
+        let revoked1 = await CenterGlance.ask([a], file: offlineFile, now: t0 + 70) { _ in [(a, .revoked)] }
+        #expect(!revoked1.paired && revoked1.items.isEmpty)
+        await offlineGate.release()
+        let staleOffline = await slowOffline.value
+        #expect(!staleOffline.paired && staleOffline.items.isEmpty)
+        let lockedAfterOffline = await CenterGlance.ask(nil, file: offlineFile, now: t0 + 80)
+        #expect(lockedAfterOffline.items.isEmpty && !lockedAfterOffline.loaded)
+
+        // 2. Overlapping delayed .ok finishing after a concurrent .revoked must not restore revoked workspaces.
+        let okFile = URL.temporaryDirectory.appending(path: "center-race-ok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: okFile) }
+        _ = await CenterGlance.ask([a], file: okFile, now: t0) { _ in [(a, .ok(boardA))] }
+
+        let okGate = AsyncGate()
+        let slowOk = Task {
+            await CenterGlance.ask([a], file: okFile, now: t0 + 60) { _ in
+                await okGate.arriveAndWait()
+                return [(a, .ok(boardA))]
+            }
+        }
+        await okGate.waitUntilStarted()
+        let revoked2 = await CenterGlance.ask([a], file: okFile, now: t0 + 70) { _ in [(a, .revoked)] }
+        #expect(!revoked2.paired && revoked2.items.isEmpty)
+        await okGate.release()
+        let staleOk = await slowOk.value
+        #expect(!staleOk.paired && staleOk.items.isEmpty)
+        let lockedAfterOk = await CenterGlance.ask(nil, file: okFile, now: t0 + 80)
+        #expect(lockedAfterOk.items.isEmpty && !lockedAfterOk.loaded)
+
+        // 3. A host unpaired mid-fetch is dropped before publishing or caching.
+        let unpairFile = URL.temporaryDirectory.appending(path: "center-race-unpair-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: unpairFile) }
+        _ = await CenterGlance.ask([a, b], file: unpairFile, now: t0) { _ in [(a, .ok(boardA)), (b, .ok(boardB))] }
+        let afterUnpair = await CenterGlance.ask([a, b], file: unpairFile, now: t0 + 90, currentHosts: { [a] }) { _ in
+            [(a, .ok(boardA)), (b, .ok(boardB))]
+        }
+        #expect(afterUnpair.items.map(\.device) == ["a"])
+        let lockedAfterUnpair = await CenterGlance.ask(nil, file: unpairFile, now: t0 + 100)
+        #expect(lockedAfterUnpair.items.map(\.device) == ["a"])
+    }
+
     @Test func apiBoardsDistinguishesOkRevokedAndOfflineInPairingOrder() async throws {
         let okSrv = try LocalHTTP(board: true) { _ in
             .json(200, ##"{"workspaces":[{"id":"w1","name":"sign-in","title":"Sign-in","project":"acme/shop","ref":"#1","url":"","state":"needs","agent":"waiting","next":"Answer"}]}"##)
@@ -1828,5 +1888,31 @@ private extension Glance.Box {
         let singleR = ImageRenderer(content: single)
         singleR.scale = 3
         Attachment.record(try #require(singleR.uiImage?.pngData()), named: "shot-center-small-single.png")
+    }
+}
+
+private actor AsyncGate {
+    private var started = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func arriveAndWait() async {
+        started = true
+        startedWaiter?.resume()
+        startedWaiter = nil
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiter = $0 }
+    }
+
+    func waitUntilStarted() async {
+        guard !started else { return }
+        await withCheckedContinuation { startedWaiter = $0 }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
     }
 }
