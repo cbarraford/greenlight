@@ -204,9 +204,11 @@ def test_cmd_route_skips_api_when_no_mac_jobs_wanted(monkeypatch, capsys):
 def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
     mode = {"kind": "truncated"}
     port_box: dict[str, int] = {}
+    requests_seen: list[str] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            requests_seen.append(self.path)
             if mode["kind"] == "truncated":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -273,8 +275,9 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
         assert "mac-p2" not in err2
 
-        # Cyclic Link + duplicate runner id across pages must not double-count capacity
+        # Cyclic Link + duplicate runner id across pages must stop after one visit per page and not double-count
         mode["kind"] = "cyclic"
+        requests_seen.clear()
         monkeypatch.setenv("WANT_IPHONE", "true")
         assert ci_mac_route.cmd_route() == 0
         out3, err3 = capsys.readouterr()
@@ -282,6 +285,7 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
         assert parsed3["swift"] == ci_mac_route.SELF_HEADLESS
         assert all(v == "xcode-27" for v in parsed3["iphone"].values())
         assert "idle_headless=1" in err3
+        assert len(requests_seen) == 2 and requests_seen[0] != requests_seen[1]
     finally:
         srv.shutdown()
         srv.server_close()
