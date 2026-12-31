@@ -114,9 +114,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         debCore.shareProjects(p1, debounce: 0.04, now: 600.0, force: true)
         debCore.shareProjects(p3, debounce: 0.04, now: 600.0, force: true)
         let beforeFire = debMock.calls.isEmpty
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let fired = spin(until: { !debMock.calls.isEmpty })
         check("projects sharing: shareProjects debounces rapid edits and bumps --at monotonically",
-              beforeFire && !debMock.calls.isEmpty
+              beforeFire && fired && !debMock.calls.isEmpty
               && debMock.calls.allSatisfy {
                   $0.remote.contains("/projects.py set --at 600.001") && $0.stdin == String(decoding: p3, as: UTF8.self)
               })
