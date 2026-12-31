@@ -322,8 +322,8 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
     // The way out when a shared connection is broken, so never through the user's own ControlMaster either (as SshMux.directArgs)
-    return (sshBin, ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                     "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    return (sshBin, ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
+                    + SshMux.rpcKeepaliveArgs + devSsh(host) + ["--", host, remote])
 }
 
 private let sshHostsLock = NSLock()

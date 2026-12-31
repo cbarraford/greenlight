@@ -2903,6 +2903,9 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up")
         give([one])
         fs_wait(home, one, False, "giving it back")
+        # Widen off LAYOUTS["min"] before switching back: below 560px of #main, Overview is intentionally disabled.
+        page_width(ui, LAYOUTS["1280"])
+        ui.wait_for("dashboard", "Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=10)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]  # the ? sheet's shots over the overview
         ui.wait_for("dashboard", "ui.view === 'overview'", timeout=5)
 

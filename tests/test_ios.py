@@ -14,6 +14,7 @@ import ade_basement
 import diag
 import greenlight
 import ios
+import trust
 
 
 def _cp(argv, rc=0, stdout="", stderr=""):
@@ -100,6 +101,8 @@ def test_inspect_xcodeproj_spm_and_greenlight_json(gl_home, tmp_path, monkeypatc
     (plain / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Custom", "mac_host": "my-mac"}}))
     assert ios.is_ios_project(plain) is True
     assert greenlight.needs_mac_reason(plain) == "iOS app"
+    assert ios.load_ios_config(plain) == {}  # unapproved repo ios config is held back
+    trust.allow(str(plain))  # approve fixture repo config (ios is now trust-gated)
     assert ios.load_ios_config(plain)["mac_host"] == "my-mac"
 
     # Global repo_hosts excludes bundled ios.md / macos.md templates
@@ -130,6 +133,7 @@ def test_a_bundle_id_that_is_a_build_setting_is_unknown_until_the_config_says_it
                                       "targets:\n  App:\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID)\n")
     assert ios.inspect_project(root)["bundle_id"] == ""  # so crashes are matched by the app's name, not by a wrong ID
     (root / ".greenlight.json").write_text('{"ios": {"bundle_id": "org.example.app"}}')
+    trust.allow(str(root))  # approve fixture repo config (ios is now trust-gated)
     assert ios.find_crashes(root)["bundle_id"] == "org.example.app"
 
 
@@ -198,8 +202,11 @@ def test_only_the_push_tests_restart_springboard():
     """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
     uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
-    others = [line for name, line in uses if name != "Notifications.swift"]
-    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
+    home = "AnswersOnHome.swift"  # adds a widget to the Home Screen, so it presses SpringBoard's buttons
+    assert [line for name, line in uses if name == home] == ['private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")']
+    assert not re.search(r"\bphone\s*\.\s*(terminate|launch|activate)\b", (ui / home).read_text()), "it may not restart SpringBoard"
+    others = [line for name, line in uses if name not in ("Notifications.swift", home)]
+    assert any(name == "Notifications.swift" for name, _ in uses) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 
 def test_a_command_that_times_out_keeps_its_output():
@@ -215,6 +222,7 @@ def test_bootstrap_copies_files_safely_and_runs_generator(gl_home, git_repo, tmp
     (main / "Config" / "Secrets.xcconfig").write_text("API_KEY = test\n")
     subprocess.run(["git", "-C", str(main), "add", "project.yml", ".greenlight.json"], check=True)
     subprocess.run(["git", "-C", str(main), "commit", "-q", "-m", "init"], check=True)
+    trust.allow(str(main))  # approve main repo config (ios is now trust-gated)
 
     wt = tmp_path / "ios-wt"
     subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "feat/x", str(wt)], check=True)
@@ -238,8 +246,12 @@ def test_bootstrap_copies_files_safely_and_runs_generator(gl_home, git_repo, tmp
     assert res["generated"] == ["xcodegen"]
     assert (wt / "Config" / "Secrets.xcconfig").read_text() == "API_KEY = test\n"
 
-    # Path traversal is rejected
+    # Path traversal is rejected: wt's unapproved branch config is ignored (never copied), and an approved main config still raises ValueError
     (wt / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["../escape.txt"]}}))
+    wt_res = ios.bootstrap_worktree(wt, force=True)
+    assert wt_res["ok"] is True and "../escape.txt" not in wt_res["copied"] and not (wt / "escape.txt").exists()
+    (main / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["../escape.txt"]}}))
+    trust.allow(str(main))  # approve main repo config so copy_files traversal guard is exercised
     with pytest.raises(ValueError):
         ios.bootstrap_worktree(wt, force=True)
 
@@ -499,6 +511,7 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
 
     dd = ios.derived_dir(ws)
     app_bundle = dd / "Build" / "Products" / "Debug-iphonesimulator" / "Demo.app"
@@ -572,6 +585,7 @@ def test_ui_actions_snap_matrix_and_devices(gl_home, tmp_path, monkeypatch):
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
     devices = [{"udid": "SIM-UI", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Booted", "isAvailable": True}]
 
     def fake_run(argv, **_kw):
@@ -730,6 +744,7 @@ def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch
     ws = tmp_path / "err-app"
     ws.mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "ErrApp", "mac_host": "builder-mac"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
 
     # Linux remote delegation via ios_bridge
     monkeypatch.setattr(ios.sys, "platform", "linux")
@@ -987,6 +1002,7 @@ def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
     monkeypatch.setattr(ios, "ensure_simulator", lambda *_a, **_kw: {"udid": "SIM-1"})
 
     def fake_run(argv, **_kw):

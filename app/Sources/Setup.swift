@@ -240,13 +240,13 @@ private func versionDirs(_ dir: String, home: String) -> [String] {
     }.sorted { $0.isDefault != $1.isDefault ? $0.isDefault : $1.v.lexicographicallyPrecedes($0.v) }.map { "\(root)/\($0.name)/\(rest)" }
 }
 /// This Mac's Python for what's started without a shell.
-func localPython(home: String = NSHomeDirectory(), exists: ((String) -> Bool)? = nil) -> String? {
+func localPython(home: String = NSHomeDirectory(), dirs: [String] = SetupFacts.dirs, exists: ((String) -> Bool)? = nil) -> String? {
     let binOk = exists ?? isExecutableBinary
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
     let hasApple = appleTools(fileOk)
     let saved = localPythonPath(), d = pythonDir(on: "local")
     let cands = (saved.isEmpty ? [] : [expandTilde(saved, home: home)]) + (d.isEmpty ? [] : [expandTilde(d, home: home) + "/python3"])
-        + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] + (hasApple ? ["/usr/bin/python3"] : [])
+        + dirs.map { expandTilde($0, home: home) + "/python3" } + (hasApple ? ["/usr/bin/python3"] : [])
     return cands.first { ($0 != "/usr/bin/python3" || hasApple) && binOk($0) }
 }
 
@@ -261,7 +261,7 @@ func waitsForSetup(_ remote: String, server: String = host, bundled: Bool = bund
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
     if isLocalHost(server), !fileOk(expandTilde(code, home: home) + "/scripts/greenlight.py") { return true }
     // Only trust a probe-verified Python or standard macOS prefixes — not unverified SetupFacts.dirs before a probe.
-    return !appleTools(fileOk) && localPython(home: home, exists: exists) == nil
+    return !appleTools(fileOk) && localPython(home: home, dirs: ["/opt/homebrew/bin", "/usr/local/bin"], exists: exists) == nil
 }
 
 /// Greenlight has to be somewhere it can stay: macOS runs a fresh download from a random read-only copy, and a disk image goes away.
