@@ -41,6 +41,30 @@ def test_a_backend_without_the_file_serves_the_first_protocol(tmp_path):
     assert update.serves(tmp_path) == [1, 2]
 
 
+@pytest.mark.parametrize("tagged", [False, True], ids=["protocol1-untagged", "protocol2-tagged"])
+def test_protocol_1_and_2_ping_replies_settle_on_current_backend(tmp_path, tagged):
+    """Protocol 2 adds @<record> tags to ping replies; this backend serves both 1 (untagged) and 2 (tagged)."""
+    assert update.PROTOCOL >= 2 and {1, 2}.issubset(set(update.SERVES))
+    home = tmp_path / ("tagged" if tagged else "untagged")
+    home.mkdir()
+    # Force _chat_candidates() to fail hermetically after retire_delivered_ping so host CLIs in /opt/homebrew/bin etc. never run.
+    (home / "config.json").write_text(json.dumps({"models": {"chat": "claude:missing-sub/sonnet"}}))
+    ping = run(SCRIPTS / "greenlight.py", "ping", "--key", "@test", "--kind", "goal", "Deploy?\nOptions: Yes | No", home=home)
+    assert ping.returncode == 0, ping.stderr
+    rec_id = json.loads((home / "outbox.jsonl").read_text().splitlines()[-1])["record"]
+    tag = f"@{rec_id}" if tagged else ""
+    reply = f'(Replying to your question{tag}: "Deploy?")\nYes'
+    ans = run(SCRIPTS / "decisions.py", "answer", home=home, stdin=reply)
+    assert ans.returncode == 0, ans.stderr
+    assert json.loads(ans.stdout) == {"did": "chief", "id": rec_id}
+    assert json.loads((home / "decisions.jsonl").read_text().splitlines()[-1])["answer"] == "Yes"
+    listed = run(SCRIPTS / "decisions.py", "list", "--open", "--json", home=home)
+    assert listed.returncode == 0 and json.loads(listed.stdout) == []
+    chat = run(SCRIPTS / "chat.py", "send", home=home, stdin=reply, HOME=str(home), PATH=str(home))
+    assert chat.returncode == 0, chat.stderr
+    assert (home / "outbox.jsonl").read_text().count("resolve_record") == 1
+
+
 def test_every_script_checks_the_saved_state_or_says_why_not():
     exempt = {"diag": "reports on it", "agent_hook": "runs through `current`, and must never stop an agent", "ade_basement": "a self-check"} | dict.fromkeys(
         ("check_diff_quality", "check_safety", "coverage_summary", "dev", "js_coverage", "js_lint", "mypy_ratchet", "run_py_tests",

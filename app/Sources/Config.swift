@@ -264,7 +264,7 @@ func posixLoginShell() -> String {
 }
 
 /// The app <-> backend command contract this app speaks (docs/UPDATES.md). The backend lists the ones it serves in its PROTOCOLS file.
-nonisolated(unsafe) var appProtocol = 1  // the tests change it
+nonisolated(unsafe) var appProtocol = 2  // the tests change it
 /// Exit code of a command the backend there can't serve: it's a different version from this app, or from the state saved there (diag.MISFIT).
 let misfit: Int32 = 96
 
