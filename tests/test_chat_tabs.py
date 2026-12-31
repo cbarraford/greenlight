@@ -690,3 +690,136 @@ def test_commit_775fbae84_recovery_markers_scan_faults_and_sweep_dedup(srv, home
         phone_api._relay(srv)
         srv.stopped.clear()
     assert calls == 4 and len(events) == 2, f"expected 2 deduped sweep events across 4 iterations, got {events}"
+
+
+def test_verify_round1_scope_isolation_inactive_self_close_and_enospc(srv, home, monkeypatch, capfd):  # noqa: F811
+    """Regression suite for Verification Round 1 defects:
+    - Blocker: scoped ($GREENLIGHT_ONLY) and secondary (chat-2) Chiefs cannot see or mutate shared tabs
+      at either chief_perms._read_rules or chat_tabs.py CLI boundaries
+    - Major: self-closing an inactive background tab (Mac or phone origin) preserves selected tab & select_seq
+      and emits no unrelated chat_tab_select in outbox.jsonl
+    - Minor: ENOSPC creating chat-tabs.lock returns structured JSON error (exit 1, no traceback) and recovers on retry
+    """
+    import errno  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import chat  # noqa: PLC0415
+    import chief_perms  # noqa: PLC0415
+
+    token = paired(srv)
+
+    # 1. Blocker: project-scoped and secondary Chiefs blocked at both chief_perms and chat_tabs CLI
+    with monkeypatch.context() as mc:
+        mc.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["red"]}))
+        assert chat_tabs.main(["add", "--title", "Red deploy"]) == 1
+        err_add = json.loads(capfd.readouterr().out)
+        assert err_add["ok"] is False and "project-scoped" in err_add["error"]
+        assert not any("chat_tabs.py" in r for r in chief_perms.profile(wts=[])["permissions"]["allow"])
+        mc.setattr(chat, "DIR", str(home / "chat-tab-1"))
+        assert "chat_tabs.py" not in chat._turn_prompt("Chief")
+
+    # Create primary tab-1 with a 50-message phone thread while unscoped
+    assert chat_tabs.main(["add", "--title", "Red deploy"]) == 0
+    assert json.loads(capfd.readouterr().out)["tab"]["id"] == "tab-1"
+    pdir1 = chat_tabs.phone_dir("tab-1")
+    pdir1.mkdir(parents=True, exist_ok=True)
+    thread1 = pdir1 / "thread.json"
+    thread1.write_text(json.dumps({"messages": [{"id": f"m{i}"} for i in range(50)]}), encoding="utf-8")
+
+    # Secondary + project-scoped Chief (including symlinked chat-2 -> chat and symlink/.. traversal) must not list/mutate tab-1
+    (home / "chat").mkdir(parents=True, exist_ok=True)
+    sym_sec = home / "chat-2-link"
+    sym_sec.symlink_to(home / "chat")
+    outside_sub = home.parent / "outside-dir" / "sub"
+    outside_sub.mkdir(parents=True, exist_ok=True)
+    sym_out = home / "jump"
+    sym_out.symlink_to(outside_sub)
+    for env_patch in (
+        {"GREENLIGHT_ONLY": json.dumps({"repos": ["blue"]}), "GREENLIGHT_CHAT_DIR": str(home / "chat-2")},
+        {"GREENLIGHT_CHAT_DIR": str(home / "chat-2")},
+        {"CHAT_DIR": str(home / "chat-2")},
+        {"GREENLIGHT_CHAT_DIR": str(home / "chat-2-tab-1")},
+        {"GREENLIGHT_CHAT_DIR": str(sym_sec)},
+        {"GREENLIGHT_CHAT_DIR": f"{sym_out}/../chat"},
+        {"GREENLIGHT_ONLY": json.dumps({"repos": ["blue"]}), "GREENLIGHT_CHAT_DIR": str(home / "chat")},
+    ):
+        with monkeypatch.context() as mc:
+            for k in ("GREENLIGHT_ONLY", "GREENLIGHT_CHAT_DIR", "CHAT_DIR"):
+                mc.delenv(k, raising=False)
+            for k, v in env_patch.items():
+                mc.setenv(k, v)
+            assert not any("chat_tabs.py" in r for r in chief_perms.profile(wts=[])["permissions"]["allow"]), env_patch
+            for argv in (["list"], ["close", "tab-1"], ["rename", "tab-1", "Hacked"], ["select", "tab-1"]):
+                assert chat_tabs.main(argv) == 1, (env_patch, argv)
+                out = capfd.readouterr().out
+                assert "Red deploy" not in out
+                assert json.loads(out)["ok"] is False
+    assert thread1.exists() and len(json.loads(thread1.read_text(encoding="utf-8"))["messages"]) == 50
+    assert any(t["id"] == "tab-1" and t["title"] == "Red deploy" for t in chat_tabs.load())
+
+    # 2. Major: self-closing an inactive background tab (Mac & phone origins) preserves selected tab-2 & select_seq
+    assert chat_tabs.main(["add", "--title", "Active work", "--select"]) == 0
+    added2 = json.loads(capfd.readouterr().out)
+    assert added2["tab"]["id"] == "tab-2" and added2["selected"] == "tab-2" and added2["select_seq"] == 1
+    outbox_path = home / "outbox.jsonl"
+
+    # Mac origin: GREENLIGHT_CHAT_DIR=chat-tab-1 closes inactive tab-1
+    chat_tabs.mac_dir("tab-1").mkdir(parents=True, exist_ok=True)
+    before_lines = len(outbox_path.read_text(encoding="utf-8").splitlines()) if outbox_path.exists() else 0
+    with monkeypatch.context() as mc:
+        mc.setenv("GREENLIGHT_CHAT_DIR", str(chat_tabs.mac_dir("tab-1")))
+        assert chat_tabs.main(["close", "tab-1"]) == 0
+        res_mac = json.loads(capfd.readouterr().out)
+    assert res_mac["ok"] is True and res_mac["selected"] == "tab-2" and res_mac["select_seq"] == 1
+    snap_mac = _chief_get(srv, token, tab="tab-2").doc
+    assert snap_mac["selected"] == "tab-2" and snap_mac["select_seq"] == 1
+    new_lines = outbox_path.read_text(encoding="utf-8").splitlines()[before_lines:]
+    assert new_lines and all("chat_tab_select" not in ln for ln in new_lines)
+
+    # Phone origin: GREENLIGHT_CHAT_DIR=chat-phone-tab-3 closes inactive tab-3 while tab-2 stays selected
+    assert chat_tabs.main(["add", "--title", "Background phone"]) == 0
+    tab3 = json.loads(capfd.readouterr().out)["tab"]["id"]
+    chat_tabs.phone_dir(tab3).mkdir(parents=True, exist_ok=True)
+    before_lines = len(outbox_path.read_text(encoding="utf-8").splitlines())
+    with monkeypatch.context() as mc:
+        mc.setenv("GREENLIGHT_CHAT_DIR", str(chat_tabs.phone_dir(tab3)))
+        assert chat_tabs.main(["close", tab3]) == 0
+        res_phone = json.loads(capfd.readouterr().out)
+    assert res_phone["ok"] is True and res_phone["selected"] == "tab-2" and res_phone["select_seq"] == 1
+    snap_phone = _chief_get(srv, token, tab="tab-2").doc
+    assert snap_phone["selected"] == "tab-2" and snap_phone["select_seq"] == 1
+    new_lines = outbox_path.read_text(encoding="utf-8").splitlines()[before_lines:]
+    assert new_lines and all("chat_tab_select" not in ln for ln in new_lines)
+
+    # Closing the SELECTED tab-2 itself still switches shared selection to main and bumps select_seq to 2
+    chat_tabs.mac_dir("tab-2").mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mc:
+        mc.setenv("GREENLIGHT_CHAT_DIR", str(chat_tabs.mac_dir("tab-2")))
+        assert chat_tabs.main(["close", "tab-2"]) == 0
+        res_sel = json.loads(capfd.readouterr().out)
+    assert res_sel["ok"] is True and res_sel["selected"] == "main" and res_sel["select_seq"] == 2
+
+    # 3. Minor: ENOSPC on creating chat-tabs.lock returns structured JSON error (no traceback) and retries cleanly
+    import builtins  # noqa: PLC0415
+
+    lock = chat_tabs.lock_path()
+    if lock.exists():
+        lock.unlink()
+    orig_open = builtins.open
+
+    def fail_lock_enospc(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == str(lock):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as mc:
+        mc.setattr(builtins, "open", fail_lock_enospc)
+        rc = chat_tabs.main(["list"])
+        captured = capfd.readouterr()
+    assert rc == 1 and captured.err == ""
+    err_doc = json.loads(captured.out)
+    assert err_doc["ok"] is False and "No space left on device" in err_doc["error"]
+
+    # Retry after restoring writes succeeds
+    assert chat_tabs.main(["list"]) == 0
+    recovered = json.loads(capfd.readouterr().out)
+    assert [t["id"] for t in recovered["tabs"]] == ["main"]
