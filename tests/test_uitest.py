@@ -1699,7 +1699,8 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     shot("almost")
     assert found("os Linux\n")["command"] == ""
     shot("other-linux")
-    r = found(ready + "code git\n")
+    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
+    r = found(ready + speaks.format("git", 2, "1, 2"))
     assert r["code"] == "git" and not r["canInstall"], r
     until("Done in Install's place", lambda r: "setup:close" in r["drawn"] and "setup:install" not in r["drawn"])
     shot("checkout")
@@ -1723,7 +1724,6 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     until("installed", lambda r: r["stage"] == "done" and "setup:reopen" in r["drawn"])
     shot("done")
 
-    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
     r = found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": true}', secs=2)
     assert r["canInstall"], r
     until("Update", lambda r: "setup:install" in r["drawn"])
@@ -1749,7 +1749,7 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert found(ready + speaks.format("versions", 2, "1, 2"), protocol=1)["visible"]
     until("one that serves both fits", lambda r: "setup:close" in r["drawn"])
 
-    ui1.action("setup", stage="move")
+    ui1.action("setup", stage="move", protocol=2)
     until("move it", lambda r: "setup:quit" in r["drawn"])
     shot("move")
     click("setup:stay")
