@@ -16,6 +16,8 @@ from typing import Any
 
 import asks as _asks
 import conflict_radar
+import greenlight
+import lifestage
 import placement
 import ws_state
 import yolo
@@ -1062,9 +1064,6 @@ def _dashboard_puck(
     include_thumbs: bool = False,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
-    import greenlight  # noqa: PLC0415
-    import lifestage  # noqa: PLC0415
-
     blk = frame.blocks
     state, why = state_of(r, blk)
     stages = _display_stages(r, frame.checklists)

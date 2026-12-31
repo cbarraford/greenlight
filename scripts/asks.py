@@ -106,46 +106,35 @@ def _stages(row):
 
 def pr_state(row):
     """One-line factual PR/MR status (ref, draft/ready, CI, conflicts, threads, approvals, verify, target)."""
-    mr = (row or {}).get("mr") if isinstance(row, dict) else None
-    if not isinstance(mr, dict) or not (mr.get("ref") or mr.get("iid") or mr.get("web_url") or mr.get("state")):
+    mr = row.get("mr") if isinstance(row, dict) else None
+    if not isinstance(mr, dict):
         return ""
     ref = mr.get("ref") or (f"#{mr['iid']}" if mr.get("iid") else "")
     state = mr.get("state") or ""
-    if state in ("merged", "closed"):
-        lead = f"{ref} ({state})" if ref else state
-    elif mr.get("draft") is True:
-        lead = f"{ref} (draft)" if ref else "draft"
-    elif mr.get("draft") is False:
-        lead = f"{ref} (ready)" if ref else "ready"
-    else:
-        lead = ref
+    if not (ref or state or mr.get("web_url")):
+        return ""
+    draft = mr.get("draft")
+    tag = state if state in ("merged", "closed") else ("draft" if draft is True else "ready" if draft is False else "")
+    lead = f"{ref} ({tag})" if ref and tag else (ref or tag)
     bits = [lead] if lead else []
-    pl = mr.get("pipeline")
-    if pl:
+    if pl := mr.get("pipeline"):
         pl_text = "passed" if pl == "success" else str(pl)
-        failed = [str(name) for j in (mr.get("failed_jobs") or [])[:4] if isinstance(j, dict) and isinstance(name := j.get("name"), str) and name]
+        failed = [name for j in (mr.get("failed_jobs") or [])[:4] if isinstance(j, dict) and isinstance(name := j.get("name"), str) and name]
         bits.append(f"CI {pl_text}" + (f" ({', '.join(failed)})" if pl == "failed" and failed else ""))
-    if mr.get("conflicts") is True:
-        bits.append("has conflicts")
-    elif mr.get("conflicts") is False:
-        bits.append("no conflicts")
-    threads = mr.get("threads")
-    if isinstance(threads, int) and not isinstance(threads, bool) and threads > 0:
+    if (conf := mr.get("conflicts")) is True or conf is False:
+        bits.append("has conflicts" if conf else "no conflicts")
+    if isinstance(threads := mr.get("threads"), int) and not isinstance(threads, bool) and threads > 0:
         bits.append(f"{threads} unresolved thread{'s' if threads != 1 else ''}")
     req, appr = mr.get("approvals_required"), mr.get("approvals")
     if isinstance(req, int) and not isinstance(req, bool) and req > 0:
         bits.append(f"{appr or 0}/{req} approved")
     elif isinstance(appr, int) and not isinstance(appr, bool) and appr > 0:
         bits.append(f"{appr} approved")
-    raw_v = mr.get("verify")
-    v = raw_v if isinstance(raw_v, dict) else {}
-    if v.get("verdict"):
+    if isinstance(v := mr.get("verify"), dict) and (verdict := v.get("verdict")):
         rnd = f" (round {v['round']}/{v.get('max_rounds') or 3})" if v.get("round") else ""
-        stale = ", stale" if v.get("stale") else ""
-        bits.append(f"verify {v['verdict']}{rnd}{stale}")
+        bits.append(f"verify {verdict}{rnd}{', stale' if v.get('stale') else ''}")
     summary = " · ".join(bits)
-    target = mr.get("target_branch")
-    return f"{summary} → {target}" if summary and target else summary
+    return f"{summary} → {target}" if summary and (target := mr.get("target_branch")) else summary
 
 
 def _norm_said(text):
