@@ -492,7 +492,8 @@ struct ChartBlock: Codable, Equatable, Sendable {
         if !pins.isEmpty {
             o["pins"] = pins.map { p -> [String: Any] in
                 var d: [String: Any] = ["index": p.index, "label": p.label]
-                if let at = p.at { d["at"] = at }
+                if let at = p.at, !at.isEmpty { d["at"] = at }
+                if let detail = p.detail, !detail.isEmpty { d["detail"] = detail }
                 return d
             }
         }

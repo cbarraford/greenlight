@@ -1452,8 +1452,11 @@ window.stage = {
       const stackMissing = labels.map((_, j) => ser.some(s => s.v[j] === null));
       const stackLabel = j => sums[j] == null ? "Unknown" : (stackMissing[j] ? `${fmt(sums[j])} + ?` : fmt(sums[j]));
       const lim = typeof o.limit === "number" && isFinite(o.limit) ? o.limit : (typeof o.threshold === "number" && isFinite(o.threshold) ? o.threshold : null);
-      const maxData = Math.max(lo ? 0 : 1e-9, ...(stack ? sums.filter(v => v !== null) : every), ...(lim != null ? [lim] : []));
-      const max = typeof o.max === "number" && isFinite(o.max) && o.max > lo ? o.max : maxData;
+      const scaleVals = (stack ? sums.filter(v => v !== null) : every).concat(lim != null ? [lim] : []);
+      const hasExplicitMax = typeof o.max === "number" && isFinite(o.max) && o.max > lo;
+      const floorOnly = !hasExplicitMax && !lo && (!scaleVals.length || Math.max(...scaleVals) <= 0);
+      const maxData = Math.max(lo ? 0 : 1e-9, ...scaleVals);
+      const max = hasExplicitMax ? o.max : maxData;
       const y = v => y0 - (v - lo) / (max - lo || 1) * h;
       // Type that would run into its neighbour: a long label is cut (whole on hover) and a crowded axis names every 2nd, 3rd… column, counted
       // back from the last; bars too narrow for their values get the line chart's guides instead. ponytail: 6.4 px a character, not measured
@@ -1463,24 +1466,31 @@ window.stage = {
       let L = 10, bw = (W - L - R) / n;
       const shownVals = stack ? labels.map((_, j) => stackLabel(j)) : every.map(fmt);
       const vals = kind !== "bar" || wide(shownVals) - 6 <= (stack ? bw : bw * .8 / (ser.length || 1));
-      const guides = lo ? [lo, max].filter(Boolean) : [max * .5, max];
-      if (!vals) { L += wide(guides.map(fmt)); bw = (W - R - L) / n }  // the guides' numbers get a gutter: bars would cover them
-      const step = Math.max(1, Math.ceil(Math.min(wide(labels), 56) / bw)), room = Math.max(1, Math.floor((bw * step - 8) / 6.4));
-      if (kind === "line" || !vals) guides.forEach(v => {
-        if (!(kind === "line" && lim != null && Math.abs(y(v) - y(lim)) < 1)) g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(v), y2: y(v), "stroke-dasharray": "3 4"}));
-        g.append(S("text", {x: 10, y: y(v) - 4}, fmtU(v)));
-      });
-      g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(Math.max(lo, Math.min(max, 0))), y2: y(Math.max(lo, Math.min(max, 0)))}));
+      const guides = floorOnly ? [] : (lo ? [lo, max].filter(Boolean) : [max * .5, max]);
       const validPins = kind === "line" ? arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16)
         .filter(p => { const j = Number(p.index); return Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null; }) : [];
       const pinnedCols = new Set(validPins.map(p => Number(p.index)));
       const guideBoxes = kind === "line" ? guides.map(v => [10, 10 + fmtU(v).length * 7.6 + 8, y(v) - 4]) : [];
+      if (!vals && guides.length) { L += wide(guides.map(fmt)); bw = (W - R - L) / n }  // the guides' numbers get a gutter: bars would cover them
+      const pinHitsGuide = (px, cy) => guideBoxes.find(([, gx2, gy]) => px - 10 < gx2 + 2 && cy - 10 < gy + 2 && cy + 10 > gy - 12);
+      if (validPins.length && guideBoxes.length) {
+        const baseVals = ser[0]?.v || [];
+        if (validPins.some(pin => { const j = Number(pin.index); return !!pinHitsGuide(x(j), Math.max(12, y(baseVals[j]) - 10)); })) {
+          const needL = Math.ceil(Math.max(...guideBoxes.map(([, gx2]) => gx2)) + 12);
+          L = Math.min(Math.round(W * .38), Math.max(L, needL));
+          bw = (W - R - L) / n;
+        }
+      }
+      const placedEnds = [];
       const avoidGuides = (x1, x2, ly) => {
-        const hit = cy => guideBoxes.find(([, gx2, gy]) => x1 < gx2 + 2 && 10 < x2 + 2 && Math.abs(gy - cy) < 20);
-        const hg = hit(ly);
-        if (!hg) return ly;
-        if (hg[2] + 20 <= y0 - 12 && !hit(hg[2] + 20)) return hg[2] + 20;
-        if (hg[2] - 20 >= 12 && !hit(hg[2] - 20)) return hg[2] - 20;
+        const hit = cy => guideBoxes.find(([, gx2, gy]) => x1 < gx2 + 2 && 10 < x2 + 2 && Math.abs(gy - cy) < 20)
+          || placedEnds.find(([ex1, ex2, ey]) => x1 < ex2 + 2 && ex1 < x2 + 2 && Math.abs(ey - cy) < 18);
+        if (!hit(ly)) return ly;
+        for (let k = 1; k <= 8; k++) {
+          const down = ly + k * 18, up = ly - k * 18;
+          if (down <= y0 - 12 && !hit(down)) return down;
+          if (up >= 12 && !hit(up)) return up;
+        }
         return ly;
       };
       const endPlacement = s => {
@@ -1491,22 +1501,47 @@ window.stage = {
           const hasPin = pinnedCols.has(lk);
           const rx = Math.min(hasPin ? x(lk) - 10 : x(lk), W - 2);
           const ly = avoidGuides(rx - ew, rx, hasPin ? y(s.v[lk]) + 4 : Math.max(12, y(s.v[lk]) - 8));
-          return {lbl, attrs: {class: "v", x: rx, y: ly, "text-anchor": "end"}, box: [rx - ew, rx, ly]};
+          const box = [rx - ew, rx, ly];
+          placedEnds.push(box);
+          return {lbl, attrs: {class: "v", x: rx, y: ly, "text-anchor": "end"}, box};
         }
         const ly = avoidGuides(lx, lx + ew, y(s.v[lk]) + 4);
-        return {lbl, attrs: {class: "v", x: lx, y: ly}, box: [lx, lx + ew, ly]};
+        const box = [lx, lx + ew, ly];
+        placedEnds.push(box);
+        return {lbl, attrs: {class: "v", x: lx, y: ly}, box};
       };
       const endPlacements = kind === "line" ? ser.map(endPlacement) : [];
+      const endBoxesOnly = endPlacements.map(ep => ep?.box).filter(Boolean);
+      const pinHitsEnd = (px, cy) => endBoxesOnly.some(([ex1, ex2, ey]) => px - 10 < ex2 + 2 && px + 10 > ex1 - 2 && cy - 10 < ey + 2 && cy + 10 > ey - 12);
+      const pinLayout = validPins.map(pin => {
+        const j = Number(pin.index), px = x(j), py = y((ser[0]?.v || [])[j]);
+        return {pin, j, px, cy: Math.max(12, py - 10)};
+      });
+      const placedPins = [];
+      for (const p of pinLayout) {
+        const blocked = c => !!pinHitsGuide(p.px, c) || pinHitsEnd(p.px, c) || placedPins.some(q => Math.abs(q.px - p.px) < 19 && Math.abs(q.cy - c) < 19);
+        if (blocked(p.cy)) {
+          for (let k = 1; k <= 8; k++) {
+            const down = p.cy + k * 19, up = p.cy - k * 19;
+            if (down + 9 <= y0 && !blocked(down)) { p.cy = down; break; }
+            if (up >= 12 && !blocked(up)) { p.cy = up; break; }
+          }
+        }
+        placedPins.push(p);
+      }
+      const step = Math.max(1, Math.ceil(Math.min(wide(labels), 56) / bw)), room = Math.max(1, Math.floor((bw * step - 8) / 6.4));
+      if (kind === "line" || !vals) guides.forEach(v => {
+        if (!(kind === "line" && lim != null && Math.abs(y(v) - y(lim)) < 1)) g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(v), y2: y(v), "stroke-dasharray": "3 4"}));
+        g.append(S("text", {x: 10, y: y(v) - 4}, fmtU(v)));
+      });
+      g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(Math.max(lo, Math.min(max, 0))), y2: y(Math.max(lo, Math.min(max, 0)))}));
       if (kind === "line" && lim != null) {
         const limY = y(lim);
         g.append(S("line", {class: "limit", x1: 10, x2: W - 10, y1: limY, y2: limY}));
         const ll = str(o.limitLabel).trim().slice(0, 40);
         if (ll) {
-          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 7.2 + 8, baseVals = ser[0]?.v || [];
-          const pinBoxes = validPins.map(pin => {
-            const j = Number(pin.index), px = x(j), cy = Math.max(12, y(baseVals[j]) - 10);
-            return [px - 9, px + 9, cy + 4];
-          });
+          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 7.2 + 8;
+          const pinBoxes = pinLayout.map(({px, cy}) => [px - 9, px + 9, cy + 4]);
           const endBoxes = endPlacements.map(ep => ep?.box).filter(Boolean).concat(pinBoxes);
           const clearAt = (x1, x2, cy) =>
             guideBoxes.every(([gx1, gx2, gy]) => gx2 < x1 - 2 || x2 < gx1 - 2 || Math.abs(gy - cy) >= 18)
@@ -1556,9 +1591,8 @@ window.stage = {
           const ep = endPlacements[si];
           if (ep) g.append(S("text", ep.attrs, ep.lbl));
         });
-        const baseS = ser[0]?.v || [];
-        validPins.forEach(pin => { const j = Number(pin.index);
-          const pinNum = pinKey.length + 1, px = x(j), py = y(baseS[j]), cy = Math.max(12, py - 10);
+        pinLayout.forEach(({pin, j, px, cy}) => {
+          const pinNum = pinKey.length + 1;
           const label = str(pin.label).trim(), at = str(pin.at).trim(), detail = str(pin.detail).trim();
           const meta = [at, detail].filter(Boolean).join(" · ");
           const tip = [`${pinNum}${label ? `: ${label}` : ""}`, meta].filter(Boolean).join(" · ");

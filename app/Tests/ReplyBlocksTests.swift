@@ -235,7 +235,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         ```
 
         ```stage
-        {"chart":"line","title":"build-1 memory","unit":"%","min":0,"max":100,"limit":80,"limitLabel":"80% limit","labels":["10:00","11:00","12:00","13:00","14:00"],"series":[{"name":"Memory","values":[59,null,74,82,86]}],"pins":[{"index":3,"label":"Passed 80%","at":"13:00"}]}
+        {"chart":"line","title":"build-1 memory","unit":"%","min":0,"max":100,"limit":80,"limitLabel":"80% limit","labels":["10:00","11:00","12:00","13:00","14:00"],"series":[{"name":"Memory","values":[59,null,74,82,86]}],"pins":[{"index":3,"label":"Passed 80%","at":"13:00","detail":"oom-guard triggered"}]}
         ```
         """
         let blocks = parseReplyBlocks(flowAndLine, streaming: false)
@@ -245,12 +245,23 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         }()
         let okLine: Bool = {
             guard blocks.count == 2, case .chart(_, let ch) = blocks[1] else { return false }
+            guard let call = blocks[1].stageCallPayload(), call.f == "stage.chart",
+                  let dict = call.arg as? [String: Any],
+                  let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+                  let decoded = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let pins = decoded["pins"] as? [[String: Any]],
+                  let pin0 = pins.first else { return false }
             return ch.kind == "line" && ch.minValue == 0 && ch.maxValue == 100 && ch.limit == 80
                 && ch.series.first?.values == [59.0, nil, 74.0, 82.0, 86.0]
                 && ch.pins.count == 1 && ch.pins[0].label == "Passed 80%"
-                && ch.stageChartDict()["limit"] as? Double == 80
+                && ch.pins[0].detail == "oom-guard triggered"
+                && decoded["limit"] as? Double == 80
+                && pin0["index"] as? Int == 3
+                && pin0["label"] as? String == "Passed 80%"
+                && pin0["at"] as? String == "13:00"
+                && pin0["detail"] as? String == "oom-guard triggered"
         }()
-        check("reply-blocks: flow diagram exposes outline/source and line chart preserves #1302 gaps/limit/pins/scale",
+        check("reply-blocks: flow diagram exposes outline/source and line chart preserves #1302 gaps/limit/pins/detail/scale",
               okFlow && okLine)
     }
 

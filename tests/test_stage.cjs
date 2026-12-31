@@ -272,6 +272,97 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     });
     assert.deepEqual(overlaps, [], "line limitLabel must not overlap guide or end label for " + JSON.stringify([seriesVals, limit]));
   }
+  // #1308 verification regressions:
+  // 1. 60-point descending line (60..1) in min with limit 60 and pin at index 0 at 480px (normal & more contrast):
+  //    painted pin circle and pin number must never overlap the "60 min" guide text.
+  for (const contrastMode of ["no-preference", "more"]) {
+    await p.emulateMedia({ forcedColors: "none", contrast: contrastMode });
+    await p.evaluate(() => stage.chart({
+      chart: "line", title: "Descending 60", unit: "min", limit: 60, limitLabel: "SLO",
+      labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+      series: [{ name: "CI", values: Array.from({ length: 60 }, (_, i) => 60 - i) }],
+      pins: [{ index: 0, label: "Start", at: "00:00", detail: "cold cache" }],
+    }));
+    const pinGuideHits = await p.$$eval("svg.chart", ([g]) => {
+      const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const painted = c => {
+        const r = c.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(c).strokeWidth) || 0) / 2;
+        return { left: r.left - pad, right: r.right + pad, top: r.top - pad, bottom: r.bottom + pad };
+      };
+      const guides = [...g.querySelectorAll("text")].filter(t => !t.classList.contains("v") && !t.classList.contains("pin-num") && /\bmin$/.test(t.textContent));
+      const pins = [...g.querySelectorAll("circle.pin-dot")];
+      const pinNums = [...g.querySelectorAll("text.pin-num")].map(t => t.textContent);
+      const textHits = [...g.querySelectorAll("text")].flatMap((t, i, all) =>
+        all.slice(i + 1).filter(o => hit(t.getBoundingClientRect(), o.getBoundingClientRect())).map(o => t.textContent + " over " + o.textContent));
+      const circleHits = pins.flatMap(c => {
+        const cr = painted(c);
+        return guides.filter(t => hit(cr, t.getBoundingClientRect())).map(t => "pin-dot over " + t.textContent);
+      });
+      return { pinCount: pins.length, pinNums, guideTexts: guides.map(t => t.textContent), textHits, circleHits };
+    });
+    assert.equal(pinGuideHits.pinCount, 1, `pin circle rendered (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.pinNums, ["1"], `pin number rendered (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.ok(pinGuideHits.guideTexts.includes("60 min"), `top 60 min guide present (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.textHits, [], `no text overlap on descending 60-point pinned line (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.circleHits, [], `pin circle must not mask 60 min guide (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+  }
+  await p.emulateMedia({ contrast: "no-preference" });
+  // 1b. Reserving the guide gutter must not cause nearby pins (e.g. indices 20 and 23) to collide with each other or a second series end label.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Nearby pins", unit: "min", limit: 60,
+    labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+    series: [
+      { name: "CI", values: Array.from({ length: 60 }, (_, i) => i === 0 ? 60 : (i === 59 ? 1 : 40)) },
+      { name: "Early", values: Array.from({ length: 60 }, (_, i) => i <= 21 ? 37 : null) },
+    ],
+    pins: [{ index: 0, label: "Start" }, { index: 20, label: "A" }, { index: 23, label: "B" }],
+  }));
+  const nearbyPins = await p.$$eval("svg.chart", ([g]) => {
+    const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const painted = c => {
+      const r = c.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(c).strokeWidth) || 0) / 2;
+      return { left: r.left - pad, right: r.right + pad, top: r.top - pad, bottom: r.bottom + pad };
+    };
+    const boxes = [...g.querySelectorAll("circle.pin-dot")].map(painted);
+    const ends = [...g.querySelectorAll("text.v")];
+    const pinHits = boxes.flatMap((a, i) => boxes.slice(i + 1).flatMap((b, j) => hit(a, b) ? [`${i + 1} over ${i + 2 + j}`] : []));
+    const endHits = boxes.flatMap((a, i) => ends.filter(t => hit(a, t.getBoundingClientRect())).map(t => `pin ${i + 1} over ${t.textContent}`));
+    return { count: boxes.length, pinNums: [...g.querySelectorAll("text.pin-num")].map(t => t.textContent), pinHits, endHits };
+  });
+  assert.equal(nearbyPins.count, 3, "all 3 pins rendered: " + JSON.stringify(nearbyPins));
+  assert.deepEqual(nearbyPins.pinNums, ["1", "2", "3"]);
+  assert.deepEqual(nearbyPins.pinHits, [], "nearby pins must not overlap after guide gutter reservation: " + JSON.stringify(nearbyPins));
+  assert.deepEqual(nearbyPins.endHits, [], "staggered pins must not overlap series end labels: " + JSON.stringify(nearbyPins));
+  // 1c. Reserving the guide gutter with a wide unit must not cause two series end labels to overlap.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Wide-unit multi-series", unit: "milliseconds", max: 60,
+    labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+    series: [
+      { name: "S1", values: Array.from({ length: 60 }, (_, i) => i === 0 ? 60 : (i <= 36 ? 40 : null)) },
+      { name: "S2", values: Array.from({ length: 60 }, (_, i) => 40) },
+    ],
+    pins: [{ index: 0, label: "Start" }],
+  }));
+  const wideEndHits = await p.$$eval("svg.chart", ([g]) => {
+    const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const ends = [...g.querySelectorAll("text.v")];
+    return {
+      count: ends.length,
+      hits: ends.flatMap((a, i) => ends.slice(i + 1).flatMap((b, j) => hit(a.getBoundingClientRect(), b.getBoundingClientRect()) ? [`${i} over ${i + 1 + j}`] : [])),
+    };
+  });
+  assert.equal(wideEndHits.count, 2, "both series end labels rendered: " + JSON.stringify(wideEndHits));
+  assert.deepEqual(wideEndHits.hits, [], "series end labels must not overlap after guide gutter reservation: " + JSON.stringify(wideEndHits));
+  // 2. All-zero/null and all-null line charts without explicit bounds must hide floor-derived 5e-10 / 1e-9 guides.
+  for (const vals of [[0, null, 0], [null, null, null]]) {
+    await p.evaluate(values => stage.chart({
+      chart: "line", title: "Zero/null", unit: "min",
+      labels: ["A", "B", "C"],
+      series: [{ name: "CI", values }],
+    }), vals);
+    const texts = await p.$$eval("svg.chart text", ts => ts.map(t => t.textContent));
+    assert.equal(texts.some(t => /e-10|e-9/i.test(t)), false, `floor-derived guide hidden for ${JSON.stringify(vals)}: ${JSON.stringify(texts)}`);
+  }
   await p.setViewportSize({ width: 1280, height: 720 });
   await p.evaluate(() => stage.spec({ kind: "table", title: "Small partial", partial: true, columns: ["WS", "State"], rows: [["a", "ok"], ["b", "ok"]] }));
   assert.match(await p.textContent(".foot"), /Partial data/);
