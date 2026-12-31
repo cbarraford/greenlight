@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -26,8 +30,13 @@ import diag  # noqa: E402
 HOSTED = "xcode-27"
 SELF_GUI = ["self-hosted", "macOS", "mac-gui"]
 SELF_HEADLESS = ["self-hosted", "macOS", "mac-headless"]
+_SELF_GUI_LABELS = frozenset(lab.lower() for lab in SELF_GUI)
+_SELF_HEADLESS_LABELS = frozenset(lab.lower() for lab in SELF_HEADLESS)
 NATIVE_SHARDS = ("settings", "floors", "multi")
 IPHONE_SHARDS = ("remaining", "live", "board", "chief", "pair-and-answer")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def default_routes() -> dict[str, Any]:
@@ -40,23 +49,31 @@ def default_routes() -> dict[str, Any]:
 
 
 def _labels_of(runner: dict[str, Any]) -> set[str]:
+    raw = runner.get("labels")
+    if not isinstance(raw, list):
+        return set()
     out: set[str] = set()
-    for item in runner.get("labels") or ():
+    for item in raw:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
-            out.add(item["name"])
+            out.add(item["name"].lower())
         elif isinstance(item, str):
-            out.add(item)
+            out.add(item.lower())
     return out
 
 
-def _count_idle_macs(runners: list[dict[str, Any]]) -> tuple[int, int, int]:
-    """Return `(gui_only, headless_only, both)` counts of online, non-busy self-hosted macOS runners."""
+def _count_idle_macs(runners: list[Any]) -> tuple[int, int, int]:
+    """Return `(gui_only, headless_only, both)` counts of online, explicitly idle self-hosted macOS runners."""
     gui_only = headless_only = both = 0
     for r in runners:
-        if (r.get("os") or "").lower() != "macos" or r.get("status") != "online" or r.get("busy"):
+        if not isinstance(r, dict):
+            continue
+        os_name = r.get("os")
+        if not isinstance(os_name, str) or os_name.lower() != "macos":
+            continue
+        if r.get("status") != "online" or r.get("busy") is not False:
             continue
         labs = _labels_of(r)
-        has_gui, has_headless = "mac-gui" in labs, "mac-headless" in labs
+        has_gui, has_headless = labs >= _SELF_GUI_LABELS, labs >= _SELF_HEADLESS_LABELS
         if has_gui and has_headless:
             both += 1
         elif has_gui:
@@ -67,7 +84,7 @@ def _count_idle_macs(runners: list[dict[str, Any]]) -> tuple[int, int, int]:
 
 
 def plan_routes(
-    runners: list[dict[str, Any]],
+    runners: list[Any],
     *,
     want_app: bool = True,
     want_native: bool = True,
@@ -114,21 +131,55 @@ def plan_routes(
     return routes, summary
 
 
-def fetch_runners(api_url: str, repo: str, token: str, *, timeout: float = 10.0) -> list[dict[str, Any]]:
-    """Fetch repository self-hosted runners from the GitHub REST API."""
-    url = f"{api_url.rstrip('/')}/repos/{repo}/actions/runners?per_page=100"
-    if not url.startswith(("https://", "http://")):
-        raise ValueError("unsupported API URL scheme")
+def _validate_api_origin(api_url: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(api_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return parsed.scheme, parsed.netloc
+    if parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
+        return parsed.scheme, parsed.netloc
+    raise ValueError("unsupported API URL scheme or host")
+
+
+def _next_page_url(link_header: str | None, expected_origin: tuple[str, str]) -> str | None:
+    if not link_header:
+        return None
+    m = _LINK_NEXT_RE.search(link_header)
+    if not m:
+        return None
+    candidate = m.group(1)
+    parsed = urllib.parse.urlsplit(candidate)
+    if (parsed.scheme, parsed.netloc) != expected_origin:
+        return None
+    return candidate
+
+
+def fetch_runners(
+    api_url: str, repo: str, token: str, *, timeout: float = 10.0, max_pages: int = 10,
+) -> list[Any]:
+    """Fetch repository self-hosted runners from the GitHub REST API, following same-origin pagination."""
+    if not _REPO_RE.fullmatch(repo):
+        raise ValueError("invalid repository name")
+    origin = _validate_api_origin(api_url)
+    url: str | None = f"{api_url.rstrip('/')}/repos/{repo}/actions/runners?per_page=100"
     headers = {
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    req = urllib.request.Request(url, headers=headers)  # noqa: S310 - scheme validated above
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
-        data = json.loads(resp.read().decode("utf-8"))
-    runners = data.get("runners") if isinstance(data, dict) else []
-    return runners if isinstance(runners, list) else []
+    all_runners: list[Any] = []
+    for _ in range(max_pages):
+        if not url:
+            break
+        req = urllib.request.Request(url, headers=headers)  # noqa: S310 - origin validated above
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - origin validated above
+            data = json.loads(resp.read().decode("utf-8"))
+            next_url = _next_page_url(resp.headers.get("Link"), origin)
+        page = data.get("runners") if isinstance(data, dict) else None
+        if isinstance(page, list):
+            all_runners.extend(page)
+        url = next_url
+    return all_runners
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -148,17 +199,22 @@ def cmd_route() -> int:
     want_native = _env_bool("WANT_NATIVE", True)
     want_iphone = _env_bool("WANT_IPHONE", False)
 
-    routes = default_routes()
-    summary = {"idle_gui": 0, "idle_headless": 0, "native_self": 0, "swift_self": 0, "iphone_self": 0}
-    reason = "same-repo disabled" if not same_repo else "no RUNNERS_READ_TOKEN" if not token else "missing repo"
-
-    if same_repo and token and repo:
+    routes, summary = plan_routes([], want_app=False, want_native=False, want_iphone=False)
+    if not same_repo:
+        reason = "same-repo disabled"
+    elif not (want_app or want_native or want_iphone):
+        reason = "no mac jobs"
+    elif not token:
+        reason = "no RUNNERS_READ_TOKEN"
+    elif not repo:
+        reason = "missing repo"
+    else:
         try:
             with diag.span("ci_mac_route"):
                 runners = fetch_runners(api_url, repo, token)
             routes, summary = plan_routes(runners, want_app=want_app, want_native=want_native, want_iphone=want_iphone)
             reason = "ok"
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
             reason = f"fallback ({type(e).__name__})"
 
     sys.stderr.write(
@@ -171,7 +227,11 @@ def cmd_route() -> int:
 
 
 def cmd_with_lock(pool: str, cmd: list[str]) -> int:
-    """Run `cmd` while holding tryout.py's local gui or ios slot lock (CI priority) on a self-hosted Mac."""
+    """Run `cmd` while holding tryout.py's local gui or ios slot lock on a self-hosted Mac.
+
+    Follows tryout.py's deadlock-free lock-order DAG (`flat < gui < heavy < {cpu, ios}`):
+    `gui` acquires `gui` (CI priority) then `heavy`; `ios` acquires `heavy` (CI priority) then `ios` (FIFO).
+    """
     if not cmd:
         return 2
     if os.environ.get("RUNNER_ENVIRONMENT") != "self-hosted":
@@ -181,12 +241,22 @@ def cmd_with_lock(pool: str, cmd: list[str]) -> int:
 
     gui_dir = Path(tryout.REMOTE_GUI_DIR).expanduser()
     folder = gui_dir if pool == "gui" else gui_dir.with_name("ios")
+    heavy = gui_dir.with_name("heavy")
     wait = tryout.GUI_WAIT_SECS if pool == "gui" else tryout.IOS_WAIT_SECS
-    sys.stderr.write(f"Waiting for self-hosted {pool} lock ({folder})...\n")
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(tryout.acquire_slot(folder, wait_secs=wait, label=f"ci-{pool}-{os.getpid()}", first=True))
-        if cap := tryout.host_heavy_slots(tryout.load_config(), "local") or tryout._small_mac_slots():
-            stack.enter_context(tryout._gui_slot(gui_dir.with_name("heavy"), "", wait, first=True, slots=cap))
+    sys.stderr.write(f"Waiting for self-hosted {pool} lock...\n")
+    with tryout._unwind_on_kill(), contextlib.ExitStack() as stack:
+        t0 = time.monotonic()
+        cap = tryout.host_heavy_slots(tryout.load_config(), "local") or tryout._small_mac_slots()
+        heavy_first = bool(cap) and pool == "ios"
+        if heavy_first:
+            stack.enter_context(tryout._gui_slot(heavy, "", wait, first=True, slots=cap))
+        left = max(0.0, wait - (time.monotonic() - t0)) if heavy_first else wait
+        stack.enter_context(
+            tryout.acquire_slot(folder, wait_secs=left, label=f"ci-{pool}-{os.getpid()}", first=(pool == "gui"))
+        )
+        if cap and not heavy_first:
+            left = max(0.0, wait - (time.monotonic() - t0))
+            stack.enter_context(tryout._gui_slot(heavy, "", left, first=True, slots=cap))
         return subprocess.run(cmd, check=False).returncode
 
 

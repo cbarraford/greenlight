@@ -1,26 +1,47 @@
-"""Unit tests for dynamic capacity-aware macOS runner routing (scripts/ci_mac_route.py)."""
+"""Unit and real-code-path tests for dynamic capacity-aware macOS runner routing (scripts/ci_mac_route.py)."""
 from __future__ import annotations
 
-import contextlib
+import http.server
 import json
+import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from unittest import mock
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ci_mac_route  # noqa: E402
+import tryout  # noqa: E402
+from _gl.quick_http import QuickHTTPServer  # noqa: E402
 from test_ci_parity import _fake_github_api  # noqa: E402
 
+WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+SAME_REPO_GUARD = (
+    "(github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true')"
+    " && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+)
 
-def _runner(name: str, *, os_name: str = "macOS", status: str = "online", busy: bool = False, labels: tuple[str, ...] = ()):
+
+def _runner(
+    name: str,
+    *,
+    os_name: str = "macOS",
+    status: str = "online",
+    busy: bool = False,
+    labels: tuple[str, ...] = (),
+    default_labels: tuple[str, ...] | None = None,
+):
+    base = ("self-hosted", os_name) if default_labels is None else default_labels
     return {
         "name": name,
         "os": os_name,
         "status": status,
         "busy": busy,
-        "labels": [{"name": lab} for lab in ("self-hosted", os_name, *labels)],
+        "labels": [{"name": lab} for lab in (*base, *labels)],
     }
 
 
@@ -50,6 +71,29 @@ def test_plan_routes_three_macs_no_double_booking():
     assert routes["swift"] == ci_mac_route.SELF_HEADLESS
     assert all(v == "xcode-27" for v in routes["iphone"].values())
     assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 2, "swift_self": 1, "iphone_self": 0}
+
+
+def test_plan_routes_requires_full_label_set_case_insensitively_and_ignores_malformed():
+    runners = [
+        # Registered with --no-default-labels: missing "macOS" or "self-hosted" cannot match runs-on
+        _runner("missing-macos", default_labels=("self-hosted",), labels=("mac-gui",)),
+        _runner("missing-self-hosted", default_labels=("macOS",), labels=("mac-headless",)),
+        # Mixed-case full label sets match GitHub Actions case-insensitive label matching
+        _runner("mixed-gui", default_labels=("Self-Hosted", "MACOS"), labels=("Mac-GUI",)),
+        _runner("mixed-headless", default_labels=("SELF-HOSTED", "macos"), labels=("MAC-HEADLESS",)),
+        # Malformed entries and missing/null busy must never crash or count as idle
+        None,
+        42,
+        {"os": 123, "status": "online", "busy": False, "labels": ["self-hosted", "macOS", "mac-gui"]},
+        {"os": "macOS", "status": "online", "labels": [{"name": "self-hosted"}, {"name": "macOS"}, {"name": "mac-gui"}]},
+        {"os": "macOS", "status": "online", "busy": None, "labels": ["self-hosted", "macOS", "mac-headless"]},
+        {"os": "macOS", "status": "online", "busy": False, "labels": 123},
+    ]
+    routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
+    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
+    assert routes["native"]["floors"] == "xcode-27"
+    assert routes["swift"] == ci_mac_route.SELF_HEADLESS
+    assert summary == {"idle_gui": 1, "idle_headless": 1, "native_self": 1, "swift_self": 1, "iphone_self": 0}
 
 
 def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
@@ -121,33 +165,264 @@ def test_cmd_route_live_http_and_fallbacks(monkeypatch, capsys):
         assert parsed_err == ci_mac_route.default_routes()
 
 
-def test_with_lock_passthrough_hosted_and_locks_self_hosted(monkeypatch):
+def test_cmd_route_skips_api_when_no_mac_jobs_wanted(monkeypatch, capsys):
+    calls: list[str] = []
+
+    class _CountingHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append(self.path)
+            self.send_response(500)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), _CountingHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "tok",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
+            "WANT_APP": "false",
+            "WANT_NATIVE": "false",
+            "WANT_IPHONE": "false",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "no mac jobs" in err
+        assert calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
+    mode = {"kind": "truncated"}
+    port_box: dict[str, int] = {}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if mode["kind"] == "truncated":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "500")
+                self.end_headers()
+                self.wfile.write(b'{"runners":[')
+                self.wfile.flush()
+                return
+            if self.path.endswith("page=2"):
+                body = json.dumps({"runners": [_runner("mac-p2", labels=("mac-headless",))]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                # Cross-origin Link must be ignored
+                self.send_header("Link", '<https://evil.example/next>; rel="next"')
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps({"runners": [_runner("linux-p1", os_name="Linux", labels=("slot-1",))]}).encode()
+            next_u = f"http://127.0.0.1:{port_box['port']}/repos/octo/repo/actions/runners?per_page=100&page=2"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Link", f'<{next_u}>; rel="next"')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), _Handler)
+    port_box["port"] = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "tok",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
+            "WANT_APP": "true",
+            "WANT_NATIVE": "false",
+            "WANT_IPHONE": "false",
+        }.items():
+            monkeypatch.setenv(k, v)
+        # Truncated HTTP response raises IncompleteRead -> caught and falls back cleanly
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "fallback (IncompleteRead)" in err
+
+        # Multi-page response discovers idle Mac on page 2 and ignores cross-origin Link
+        mode["kind"] = "paged"
+        assert ci_mac_route.cmd_route() == 0
+        out2, err2 = capsys.readouterr()
+        parsed = json.loads(out2.removeprefix("mac_routes="))
+        assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
+        assert "mac-p2" not in err2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fetch_runners_rejects_plaintext_remote_url_and_bad_repo():
+    with pytest.raises(ValueError, match="scheme or host"):
+        ci_mac_route.fetch_runners("http://api.github.com", "octo/repo", "tok")
+    with pytest.raises(ValueError, match="repository"):
+        ci_mac_route.fetch_runners("https://api.github.com", "octo/repo?extra=1", "tok")
+
+
+def _setup_real_lock_env(monkeypatch, tmp_path: Path) -> Path:
+    gl_home = tmp_path / "gl_home"
+    gl_home.mkdir()
+    (gl_home / "config.json").write_text(json.dumps({"tryout": {"heavy_slots": {"local": 1}}}), encoding="utf-8")
+    monkeypatch.setenv("GREENLIGHT_HOME", str(gl_home))
+    lock_root = tmp_path / "locks"
+    monkeypatch.setattr(tryout, "REMOTE_GUI_DIR", str(lock_root / "gui"))
+    monkeypatch.setattr(tryout, "GUI_WAIT_SECS", 10)
+    monkeypatch.setattr(tryout, "IOS_WAIT_SECS", 10)
+    return lock_root
+
+
+def test_with_lock_hosted_passthrough_and_real_gui_lock(monkeypatch, tmp_path: Path, capsys):
+    lock_root = _setup_real_lock_env(monkeypatch, tmp_path)
+
+    # github-hosted: passes straight through, propagates nonzero exit, creates no locks
     monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
-    assert ci_mac_route.cmd_with_lock("gui", [sys.executable, "-c", "import sys; sys.exit(0)"]) == 0
+    assert ci_mac_route.cmd_with_lock("gui", [sys.executable, "-c", "import sys; sys.exit(7)"]) == 7
+    assert not lock_root.exists()
 
+    # self-hosted gui: acquires real gui + heavy locks, propagates nonzero exit, releases both, hides path in stderr
     monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
-    acquired: list[tuple[str, bool]] = []
+    probe = tmp_path / "gui_seen.json"
+    child = (
+        "import json, pathlib, sys; "
+        f"root = pathlib.Path({str(lock_root)!r}); "
+        f"pathlib.Path({str(probe)!r}).write_text(json.dumps({{"
+        "'gui': (root / 'gui' / 'slot-1.lock').is_dir(), "
+        "'heavy': (root / 'heavy' / 'slot-1.lock').is_dir()"
+        "})); sys.exit(5)"
+    )
+    rc = ci_mac_route.cmd_with_lock("gui", [sys.executable, "-c", child])
+    err = capsys.readouterr().err
+    assert rc == 5
+    assert json.loads(probe.read_text(encoding="utf-8")) == {"gui": True, "heavy": True}
+    assert not (lock_root / "gui" / "slot-1.lock").exists()
+    assert not (lock_root / "heavy" / "slot-1.lock").exists()
+    assert str(tmp_path) not in err and "Waiting for self-hosted gui lock..." in err
 
-    @contextlib.contextmanager
-    def fake_acquire(folder, *, wait_secs, label, first=False):
-        acquired.append((Path(folder).name, first))
-        yield
 
-    @contextlib.contextmanager
-    def fake_heavy(folder, _reason, _wait, *, first=False, slots=1):
-        acquired.append((Path(folder).name, first))
-        yield
+def test_with_lock_real_ios_acquires_heavy_before_ios_and_waits_on_contention(monkeypatch, tmp_path: Path, capsys):
+    lock_root = _setup_real_lock_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
 
-    import tryout
-    with mock.patch.object(tryout, "acquire_slot", side_effect=fake_acquire), \
-            mock.patch.object(tryout, "_gui_slot", side_effect=fake_heavy), \
-            mock.patch.object(tryout, "host_heavy_slots", return_value=1):
-        rc = ci_mac_route.cmd_with_lock("ios", [sys.executable, "-c", "import sys; sys.exit(0)"])
-    assert rc == 0
-    assert acquired == [("ios", True), ("heavy", True)]
+    # Hold heavy first: while cmd_with_lock("ios") waits for heavy, it must NOT hold ios (deadlock-free heavy < ios DAG).
+    heavy_held = threading.Event()
+    release_heavy = threading.Event()
+    holder_err: list[BaseException] = []
+
+    def hold_heavy():
+        try:
+            with tryout._gui_slot(lock_root / "heavy", "tryout-holder", 10, slots=1):
+                heavy_held.set()
+                release_heavy.wait(timeout=5)
+        except BaseException as exc:  # noqa: BLE001
+            holder_err.append(exc)
+
+    holder = threading.Thread(target=hold_heavy, daemon=True)
+    holder.start()
+    assert heavy_held.wait(timeout=5)
+
+    probe = tmp_path / "ios_seen.json"
+    child = (
+        "import json, pathlib, sys; "
+        f"root = pathlib.Path({str(lock_root)!r}); "
+        f"pathlib.Path({str(probe)!r}).write_text(json.dumps({{"
+        "'ios': (root / 'ios' / 'slot-1.lock').is_dir(), "
+        "'heavy': (root / 'heavy' / 'slot-1.lock').is_dir()"
+        "})); sys.exit(3)"
+    )
+    rc_box: list[int] = []
+    worker = threading.Thread(target=lambda: rc_box.append(ci_mac_route.cmd_with_lock("ios", [sys.executable, "-c", child])))
+    worker.start()
+
+    # Wait until cmd_with_lock("ios") is queued on heavy; confirm it is NOT holding ios while blocked on heavy.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not list((lock_root / "heavy").glob("wait-*.json")):
+        time.sleep(0.02)
+    assert list((lock_root / "heavy").glob("wait-*.json"))
+    assert not (lock_root / "ios" / "slot-1.lock").exists()
+
+    release_heavy.set()
+    holder.join(timeout=5)
+    worker.join(timeout=10)
+    assert not holder_err
+    assert rc_box == [3]
+    assert json.loads(probe.read_text(encoding="utf-8")) == {"ios": True, "heavy": True}
+    assert not (lock_root / "ios" / "slot-1.lock").exists()
+    assert not (lock_root / "heavy" / "slot-1.lock").exists()
+    err = capsys.readouterr().err
+    assert str(tmp_path) not in err and "Waiting for self-hosted ios lock..." in err
+
+
+def test_workflow_fork_isolation_and_shard_parity():
+    # 1. `changes` route step must not run on fork PRs
+    route_step = WORKFLOW.split("      - id: route\n", 1)[1].split("\n  python-and-lint:", 1)[0]
+    assert f"if: {SAME_REPO_GUARD}" in route_step
+
+    # 2. All three dynamic macOS jobs must enforce the same-repo guard directly in YAML runs-on with xcode-27 fallback
+    for job_name, expr in (
+        ("iphone", "fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard]"),
+        ("macos-swift", "fromJSON(needs.changes.outputs.mac_routes).swift"),
+        ("macos-native-ui", "fromJSON(needs.changes.outputs.mac_routes).native[matrix.name]"),
+    ):
+        section = WORKFLOW.split(f"\n  {job_name}:\n", 1)[1].split("    steps:\n", 1)[0]
+        runs_on = next(line for line in section.splitlines() if line.strip().startswith("runs-on:"))
+        assert SAME_REPO_GUARD in runs_on, job_name
+        assert expr in runs_on, job_name
+        assert "|| 'xcode-27'" in runs_on, job_name
+
+    # 3. Shard names in ci_mac_route.py must stay in lockstep with tests.yml matrices
+    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    needs: changes", 1)[0]
+    workflow_iphone = re.findall(r"^\s+-\s+shard:\s+(\S+)", iphone_section, re.M)
+    assert set(workflow_iphone) == set(ci_mac_route.IPHONE_SHARDS)
+
+    native_section = WORKFLOW.split("\n  macos-native-ui:\n", 1)[1].split("    concurrency:", 1)[0]
+    workflow_native = re.findall(r"^\s+-\s+name:\s+(\S+)\n\s+suites:", native_section, re.M)
+    assert set(workflow_native) == set(ci_mac_route.NATIVE_SHARDS)
+
+
+def test_workflow_xcode_selection_branches(tmp_path: Path):
+    # Extract the real Xcode selection branch from &mac-xcode and test both environments + missing dir
+    xcode_step = WORKFLOW.split("      - &mac-xcode\n", 1)[1].split("      - &mac-tmux-cache\n", 1)[0]
+    m = re.search(r'(if \[ "\$\{RUNNER_ENVIRONMENT:-github-hosted\}".*?test -d "\$developer")', xcode_step, re.S)
+    assert m
+    snippet = m.group(1).replace("/Applications", str(tmp_path)) + '\necho "$developer"'
+
+    self_dir = tmp_path / "Xcode.app" / "Contents" / "Developer"
+    hosted_dir = tmp_path / "Xcode_27.2.app" / "Contents" / "Developer"
+    self_dir.mkdir(parents=True)
+    hosted_dir.mkdir(parents=True)
+
+    p_self = subprocess.run(["bash", "-euo", "pipefail", "-c", snippet], env={"RUNNER_ENVIRONMENT": "self-hosted"},
+                            capture_output=True, text=True, check=False)
+    assert p_self.returncode == 0 and p_self.stdout.strip() == str(self_dir)
+
+    p_hosted = subprocess.run(["bash", "-euo", "pipefail", "-c", snippet], env={}, capture_output=True, text=True, check=False)
+    assert p_hosted.returncode == 0 and p_hosted.stdout.strip() == str(hosted_dir)
+
+    hosted_dir.rmdir()
+    p_missing = subprocess.run(["bash", "-euo", "pipefail", "-c", snippet], env={"RUNNER_ENVIRONMENT": "github-hosted"},
+                               capture_output=True, text=True, check=False)
+    assert p_missing.returncode != 0
 
 
 def test_cli_entry_returns_nonzero_when_command_empty():
     p = subprocess.run([sys.executable, str(ROOT / "scripts/ci_mac_route.py"), "with-lock", "gui", "--"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False)
     assert p.returncode == 2

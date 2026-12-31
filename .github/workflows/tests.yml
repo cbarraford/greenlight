@@ -102,9 +102,10 @@ jobs:
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
           echo "iphone=$iphone" >> "$GITHUB_OUTPUT"
       - id: route
+        if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
-          SAME_REPO: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+          SAME_REPO: "true"
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
           WANT_IPHONE: ${{ steps.filter.outputs.iphone }}
@@ -235,7 +236,7 @@ jobs:
             tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
     needs: changes
     if: needs.changes.outputs.iphone == 'true'
-    runs-on: ${{ fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard] }}
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard] || 'xcode-27' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -278,7 +279,7 @@ jobs:
     name: macos-swift (swift)
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: ${{ fromJSON(needs.changes.outputs.mac_routes).swift }}
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).swift || 'xcode-27' }}
     timeout-minutes: 13
     # As in macos-native-ui: a newer main push replaces the pending job, never a running one.
     concurrency:
@@ -345,7 +346,7 @@ jobs:
     needs: [changes]
     if: >-
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true'
-    runs-on: ${{ fromJSON(needs.changes.outputs.mac_routes).native[matrix.name] }}
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).native[matrix.name] || 'xcode-27' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false

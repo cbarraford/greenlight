@@ -11,7 +11,10 @@ NATIVE = WORKFLOW.split("\n  macos-native-ui:", 1)[1]
 def test_native_ui_uses_dynamic_mac_routes_with_lock():
     job = NATIVE.split("\n  ci-gate:", 1)[0]
     assert "needs.changes.outputs.native == 'true'" in job
-    assert "runs-on: ${{ fromJSON(needs.changes.outputs.mac_routes).native[matrix.name] }}" in job
+    runs_on = next(line for line in job.splitlines() if line.strip().startswith("runs-on:"))
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in runs_on
+    assert "fromJSON(needs.changes.outputs.mac_routes).native[matrix.name]" in runs_on
+    assert "|| 'xcode-27'" in runs_on
     assert "*mac-xcode" in job
     assert "ci_mac_route.py with-lock gui" in job
     assert "tests/test_uitest.py" in job
