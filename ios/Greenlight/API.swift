@@ -374,6 +374,39 @@ struct PairLink: Hashable, Sendable {
     }
 }
 
+/// A `greenlight://` link that opens a screen in the app. Any web page can open one, so it may only show a screen, never send an answer.
+enum AppLink: Hashable, Sendable {
+    case loft
+    case question(device: String, id: String)
+
+    init?(_ link: URL) {
+        guard link.scheme?.lowercased() == "greenlight", let host = link.host()?.lowercased() else { return nil }
+        let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        switch host {
+        case "loft": self = .loft
+        case "question":
+            let device = q.first(where: { $0.name == "host" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let id = q.first(where: { $0.name == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !device.isEmpty, !id.isEmpty else { return nil }
+            self = .question(device: device, id: id)
+        default: return nil
+        }
+    }
+
+    var url: URL {
+        var c = URLComponents()
+        c.scheme = "greenlight"
+        switch self {
+        case .loft:
+            c.host = "loft"
+        case .question(let device, let id):
+            c.host = "question"
+            c.queryItems = [.init(name: "host", value: device), .init(name: "id", value: id)]
+        }
+        return c.url!
+    }
+}
+
 /// Calls to one phone server.
 enum API {
     private static let session: URLSession = {
@@ -400,7 +433,7 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual) async throws(Trouble) -> (Int, Data, String?) {
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual, retryLost: Bool = false) async throws(Trouble) -> (Int, Data, String?) {
         var r = URLRequest(url: url, timeoutInterval: secs)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -410,8 +443,10 @@ enum API {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         var got = await load(r)
-        // a connection kept from before the phone moved networks is found dead on its next use; reading again is always safe
-        if case .failure(let e) = got, method == "GET", (e as? URLError)?.code == .networkConnectionLost, (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
+        // a connection kept from before the phone moved networks or a widget extension woke is found dead on its next use; reads and idempotent widget answers are safe to send again
+        if case .failure(let e) = got, let code = (e as? URLError)?.code,
+           (method == "GET" && code == .networkConnectionLost) || (retryLost && (code == .networkConnectionLost || code == .timedOut)),
+           (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
         guard case .success(let (data, reply)) = got, let http = reply as? HTTPURLResponse else { throw .unreachable }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
     }
@@ -502,7 +537,15 @@ enum API {
 
     /// Safe to send again: the same answer from this phone is recorded once.
     static func answer(_ h: Host, _ q: Question, _ answer: String) async throws(Trouble) -> Outcome {
-        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/questions/\(q.id)/answer"), token: h.token, body: ["seen": q.seen, "answer": answer])
+        try await self.answer(h, id: q.id, seen: q.seen, answer)
+    }
+
+    /// Sends an answer using the `id` and `seen` shown on screen or in a widget.
+    static func answer(_ h: Host, id: String, seen: String, _ answer: String, retryLost: Bool = false) async throws(Trouble) -> Outcome {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != ".", clean != ".." else { throw Trouble.refused("That question isn't valid.") }
+        let url = h.url.appending(component: "v1").appending(component: "questions").appending(component: clean).appending(component: "answer")
+        let (code, data, _) = try await call("POST", url, token: h.token, body: ["seen": seen, "answer": answer], retryLost: retryLost)
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         switch f?.did {
         case "changed": return .changed

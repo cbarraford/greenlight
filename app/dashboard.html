@@ -51,7 +51,7 @@
   --orange:var(--ds-status-needs-solid); --yellow:var(--ds-status-your-move-solid); --blue:var(--ds-status-working-solid); --red:var(--ds-status-crashed-solid);
   --green:var(--ds-status-done-solid); --gray:var(--ds-status-queued-solid); --purple:var(--ds-status-waiting-solid); --teal:var(--ds-status-ci-solid);
   --orange-ink:var(--ds-status-needs-fg); --yellow-ink:var(--ds-status-your-move-fg); --blue-ink:var(--ds-status-working-fg); --red-ink:var(--ds-status-crashed-fg);
-  --green-ink:var(--ds-status-done-fg); --gray-ink:var(--ds-status-queued-fg); --purple-ink:var(--ds-status-waiting-fg); --teal-ink:var(--ds-status-ci-fg);
+  --green-ink:var(--ds-fg-muted); --gray-ink:var(--ds-fg-muted); --purple-ink:var(--ds-fg-muted); --teal-ink:var(--ds-status-ci-fg);
   --orange-tint:var(--ds-status-needs-bg); --yellow-tint:var(--ds-status-your-move-bg); --blue-tint:var(--ds-status-working-bg); --red-tint:var(--ds-status-crashed-bg);
   --green-tint:var(--ds-status-done-bg); --gray-tint:var(--ds-status-queued-bg); --purple-tint:var(--ds-status-waiting-bg); --teal-tint:var(--ds-status-ci-bg);
   --red-edge:var(--ds-status-crashed-border); --blue-edge:var(--ds-status-working-border); --yellow-edge:var(--ds-status-your-move-border); --teal-edge:var(--ds-status-ci-border);
@@ -105,7 +105,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .whead h2.sect,.shead h2.sect,h2.sect{margin:0 0 var(--sp-2);font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text3)}
 
 /* top bar */
-.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
+.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid transparent;z-index:5}
+.bar.scrolled{border-bottom-color:var(--hair)}
+.bar.board:not(.runway){display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:var(--sp-3)}
+.bar-l{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
+.bar-r{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-3);min-width:0}
+.bar.runway .bar-l,.bar.runway .bar-r{display:contents}
+@media (max-width:759px){.bar.board:not(.runway){display:flex} .bar-l,.bar-r{display:contents}}
 .title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
 .deskwrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
 .deskwrap:empty{flex-basis:0}
@@ -135,7 +141,14 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
-.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
+.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}.qwrap .search:placeholder-shown{padding-right:26px}
+.qwrap .qkbd{position:absolute;right:6px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs);font:var(--ds-type-caption);color:var(--ds-fg-muted);pointer-events:none}
+.qwrap .search:not(:placeholder-shown)+.qkbd{display:none}
+.qwrap.wait .qkbd{color:var(--faint);border-color:var(--hair)}
+@media (prefers-contrast: more){
+  #bar .qwrap:not(.wait) .search::placeholder,#bar .qwrap:not(.wait) .ic{color:var(--ds-fg-muted)}
+  #dock .dslot .sock polygon,#park .dslot .sock polygon{stroke:var(--ds-fg-muted)}
+}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:760px){.qwrap{min-width:60px}}
 @media (max-width:640px){.bar{gap:var(--sp-2);padding:0 var(--sp-3)} .seg button{padding:0 var(--sp-2)} .qwrap{min-width:40px}}
@@ -247,6 +260,8 @@ body.hasdock main{padding-right:var(--dock-w)}
 main.ov{background:var(--canvas)}
 body.nohex main{display:flex;flex-direction:column;overflow:hidden;background:var(--canvas)}
 .agents{padding:var(--sp-3) var(--sp-4);min-height:40px;justify-content:center;background:var(--strip);border-bottom:1px solid var(--hair);display:flex;flex-direction:column;gap:var(--sp-2)}
+.agents.quiet{min-height:0;padding:var(--sp-2) var(--sp-4) 0;background:none;border-bottom:0;gap:0}
+.aquiet{font:var(--ds-type-caption);letter-spacing:var(--ds-type-caption-track);color:var(--text3)}
 .agents.detached{flex:1;min-height:0;padding:0;gap:0;background:var(--canvas);border-bottom:0;justify-content:flex-start}
 .agents h2.sect{margin:0}
 .shead{display:flex;align-items:center;gap:var(--sp-2);min-height:24px;flex-wrap:wrap}
@@ -550,7 +565,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
 @media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
   .hx .step{animation:none;opacity:.5}
-  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
+  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on svg,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
 #dock,#park{position:fixed;top:var(--bar-h);bottom:var(--foot-h);width:var(--dock-w);z-index:20;background:var(--bar);
@@ -566,7 +581,8 @@ button.dslot{border:0;padding:0;background:none;color:inherit;font:inherit;borde
 #dock .dslot.full:hover::after,#park .dslot.full:hover::after,#dock .dslot.full:focus-within::after,#park .dslot.full:focus-within::after{content:attr(data-name);position:fixed;z-index:30;max-width:220px;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-1);background:var(--sheet);box-shadow:var(--elev);font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text);white-space:normal;overflow-wrap:anywhere;pointer-events:none}
 #dock .dslot.full:hover::after,#dock .dslot.full:focus-within::after{right:calc(var(--dock-w) + 4px)} #park .dslot.full:hover::after,#park .dslot.full:focus-within::after{left:calc(var(--park-w) + 4px)}
 .dslot.full:hover .dx,.dslot.full:focus-within .dx,.dx:focus-visible{opacity:1}.dx:hover{color:var(--text);background:var(--fill)}
-.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4;transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
+.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4}
+body.dragging .dslot .sock polygon{transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
 body.dockhot #dock .dslot .sock polygon{stroke:var(--accent)}
 body.dockhot #dock .dslot.target .sock polygon{fill:var(--accent-subtle)}
 .dlab{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;justify-content:center;font-size:var(--fs-1);font-weight:600;color:var(--text);pointer-events:none}
@@ -589,6 +605,7 @@ body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
+body:not(.hasdock):not(.dragging) #fsbox{right:var(--sp-4)}
 #fsbox:hover{border-color:var(--ds-border-hover)}
 #fsbox .fsbi{color:var(--ds-fg-muted)}
 #fsbox .fsbt{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
@@ -984,7 +1001,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .rec{display:flex;flex-direction:column;gap:2px;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font-size:var(--fs-3);line-height:var(--lh-3)}
 #hcard .rec.wait{color:var(--text3)} #hcard .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #hcard .hacts{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
-#hcard .hacts .btn{flex:1;height:32px} #hcard .hacts .btn.nx{flex-basis:100%}
+#hcard .hacts .btn{flex:1;height:32px} #hcard .hacts .nx{flex-basis:100%}
 #hcard .hts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 #hcard .ht{display:flex;flex-direction:column;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-2);border-radius:var(--r-1);background:var(--fill)}
 #hcard .goal,#hcard .ms{display:flex;flex-direction:column;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font-size:var(--fs-3);line-height:var(--lh-3)} #hcard .ms{flex-direction:row;justify-content:space-between;font-weight:600}
@@ -1062,8 +1079,9 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
-.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
-.rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
+.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
+.foot .rescan + .scan{margin-left:calc(-1 * var(--sp-2))}
+.rescan:hover{background:var(--fill)}.rescan.on{cursor:default}.rescan.on svg{animation:spin .9s linear infinite}
 
 /* shelf: waiting on others and done, neutral chips under the board */
 .shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) 16px var(--sp-3) var(--sp-4)}
@@ -1082,7 +1100,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .lchip{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:var(--fill);color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lchip:hover{background:var(--fill-hover)}
 .lchip[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent-fg)} .lchip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums} .lchip[aria-pressed=true] b{color:inherit}
-.sg{display:inline-flex;flex-shrink:0}.lsec b{font-weight:600}
+.sg{display:inline-flex;flex-shrink:0}svg[data-icon="queued"][width="12"]{stroke-width:2}.lsec b{font-weight:600}
 .lsec{margin:var(--sp-4) var(--sp-3) var(--sp-1);display:flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-2);font-weight:500;color:var(--text3)}
 .lsec .rule{flex-grow:1}
 .lmore{border:0;background:none;color:var(--accent-fg);font:inherit;font-size:var(--fs-2);font-weight:500}
@@ -1124,6 +1142,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .list.narrow .lmain{grid-area:main;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px var(--ds-space-8)}.list.narrow .lmain .t{grid-column:1/-1}  /* the title, then the name and what it says on one line */
 .list.narrow .lsig{grid-area:sig;display:flex;gap:var(--sp-1) var(--sp-3);flex-wrap:wrap}
 .list.narrow .lag{grid-area:ag;align-self:center}
+.list.narrow .lag:empty{display:none}
 
 .sub{color:var(--text2);font-size:var(--fs-2);line-height:var(--lh-2);margin:0;-webkit-user-select:text;user-select:text}
 
@@ -1201,7 +1220,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wbar .btn.tog.on,.wbar .btn.on{background:var(--ds-element-active)} .wbar .btn.tog.on .ic{color:var(--accent-fg)}
 .btn.danger{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid);font-weight:600} .btn.danger:hover:not(:disabled){background:var(--ds-red-10)}
 .wgoal textarea{box-sizing:border-box;width:100%;resize:vertical;padding:var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body-copy)}
-.wgoal textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
+.wgoal textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
 .wdel .lost{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-2)} .wdel .lost li{display:flex;gap:var(--sp-2);align-items:flex-start;color:var(--ds-status-crashed-fg)}
@@ -1210,7 +1229,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wtabs{display:flex;gap:var(--sp-1);box-shadow:inset 0 -1px 0 var(--hair)}
 .wtabs button{display:inline-flex;align-items:center;gap:var(--sp-1);height:32px;padding:0 var(--sp-3);border:0;background:none;color:var(--text2);font:var(--ds-type-label);cursor:pointer}
 .wtabs button:hover{color:var(--text)} .wtabs button[aria-selected=true]{color:var(--text);box-shadow:inset 0 -2px 0 var(--accent-solid)}
-.wtabs button:focus-visible{outline:2px solid var(--ds-ring);outline-offset:-2px} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
+.wtabs button:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} .wtabs button[aria-selected=true]:focus-visible{box-shadow:inset 0 -2px 0 var(--accent-solid)} @media (prefers-contrast: more){.wtabs button:focus-visible{outline-width:3px;outline-offset:-3px}} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
 #wp-dhint{flex-basis:14em}
 .wdiff{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .wdload .spin,.wdel .spin{width:12px;height:12px;display:inline-block;vertical-align:-1px}
@@ -1384,7 +1403,7 @@ body:has(>main.ov){background:var(--canvas)}
 /* toast: the one inverted surface, so it reads as passing (DESIGN.md §10.14) */
 .toast{position:fixed;left:50%;transform:translateX(-50%);z-index:90;display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);width:max-content;max-width:min(560px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--text);color:var(--bg);box-shadow:var(--elev);font-size:var(--fs-3);animation:tin var(--t-base) var(--ease)}
 @keyframes tin{from{opacity:0;translate:0 8px}}
-@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on{animation:none}}
+@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on svg{animation:none}}
 .toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit}
 .toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toast .btn{flex-shrink:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg) 35%,transparent);color:inherit;font-size:var(--fs-2)} .toast .btn:hover:not(:disabled){background:color-mix(in srgb,var(--bg) 14%,transparent)}
@@ -1467,7 +1486,7 @@ body:has(>main.ov){background:var(--canvas)}
 .sheet textarea.ptext::placeholder{color:var(--faint)}
 
 /* Open projects (L1's chip opens it): the same dialog as the Basement's, on the same tokens */
-#pp{--fg:var(--text);--dim:var(--text3);--r:var(--red-ink);z-index:60!important;font:var(--fs-2)/var(--lh-2) var(--font)} #pp .err{color:var(--r)} #pp .err:empty{display:none} #pp label.tile{flex-direction:row;border:0;min-height:0}
+#pp{--fg:var(--text);--dim:var(--text3);--r:var(--red-ink);z-index:65!important;font:var(--fs-2)/var(--lh-2) var(--font)} #pp .err{color:var(--r)} #pp .err:empty{display:none} #pp label.tile{flex-direction:row;border:0;min-height:0}
 #pp{position:fixed;inset:0;z-index:11;display:flex;justify-content:center;align-items:flex-start;padding-top:18vh;background:var(--scrim)} #pp[hidden]{display:none} #pp:has(form.big){align-items:center;padding-top:0}
 #pp form{width:min(320px,90vw);padding:var(--sp-4);border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);display:grid;gap:var(--sp-3)}
 #pp h3{margin:0 0 var(--sp-1);font-size:var(--fs-3);font-weight:600} #pp p{margin:0;color:var(--dim);line-height:var(--lh-3)} #pp code{color:var(--fg);font:var(--fs-1) var(--mono)}
@@ -1936,7 +1955,9 @@ const GLDiff = (() => {
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
-.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff button:focus-visible,.gldiff input:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
+.gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
+@media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
 .gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
 .gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
@@ -1966,6 +1987,7 @@ const GLDiff = (() => {
 .gldiff .dn{display:flex;gap:var(--ds-space-8);align-items:flex-start;margin:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) 52px;padding:var(--ds-space-8);border-radius:var(--ds-radius-md);background:var(--ds-bg-raised);box-shadow:var(--ds-elevation-1);font:var(--ds-type-body-copy)}
 .gldiff .dn>div{flex:1;display:grid;gap:var(--ds-space-4)} .gldiff .dn .lb{color:var(--ds-fg-muted);font:var(--ds-type-label)}
 .gldiff .dn textarea{flex:1;resize:vertical;font:var(--ds-type-body-copy);color:var(--ds-fg-default);background:var(--ds-bg-surface);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);padding:var(--ds-space-4) var(--ds-space-8)}
+.gldiff textarea:focus-visible,.gldiff .dn textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)}
 .gldiff .dn button.lite{color:var(--ds-diff-remove-fg)}
 .gldiff.page{border-radius:var(--ds-radius-md);overflow:hidden;background:var(--ds-bg-surface);box-shadow:inset 0 0 0 1px var(--ds-border-subtle);height:min(720px,calc(100vh - 220px));min-height:360px}
 @media (max-width:720px){.gldiff .dfb nav{display:none}}`;
@@ -2169,7 +2191,10 @@ const OverlayStack = (() => {
   }
   function pop(id, restore = false){
     const entry = remove(id);
-    if (entry && restore && entry.restoreFocus && entry.opener?.isConnected) entry.opener.focus({preventScroll: true});
+    const opener = entry && restore && entry.restoreFocus
+      ? (entry.opener?.isConnected ? entry.opener : (entry.opener?.id && document.getElementById(entry.opener.id)))
+      : null;
+    if (opener) opener.focus({preventScroll: true});
     return entry;
   }
   return {push, pop, remove, has: id => stack.some(x => x.id === id), top: () => stack[stack.length - 1] || null, get size(){ return stack.length }};
@@ -2439,7 +2464,14 @@ function askedHere(q, p){
   return !q.host || (p._runHost ? p._runHost === q.host : q.primary !== false);
 }
 const wsHost = p => p?.host || p?._runHost || "";  // the scan's own host when present (survives dual-host merge tagging _runHost), else _runHost
-const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.name || ""]) : "";
+const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.project || p.repo || "", p.name || ""]) : "";
+const repoId = p => p ? (p.project || p.repo || p.path || "") : "";
+const DUP_NEXT_MSG = "Multiple repos share this workspace name. Open its terminal to act on this copy.";
+function livePuck(p){
+  if (!p) return null;
+  const k = wsKey(p);
+  return ui.puckByKey?.get(k) || arr(ui.snap?.pucks).find(x => wsKey(x) === k) || null;
+}
 const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ? ui.ask[wsKey(x)] : undefined };
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
@@ -2453,17 +2485,44 @@ function relift(){
   const questions = questionsByWorkspace(ui.bell.asked || []);
   ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
-  const rm = new Map(), sm = new Map(), rbk = new Map(), sbk = new Map(), tm = new Map(), dup = new Set();
+  const rm = new Map(), sm = new Map(), rbk = new Map(), sbk = new Map(), tm = new Map(), dup = new Set(), nc = new Map(), reposByName = new Map();
+  if (!ui.sugKeyOwners) ui.sugKeyOwners = new Map();
+  if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+  const liveSugKeys = new Set();
   for (const p of ui.raw.pucks) {
     if (!rm.has(p.name)) rm.set(p.name, p);
     const k = wsKey(p); if (!rbk.has(k)) rbk.set(k, p);
   }
   for (const p of ui.snap.pucks) {
     const k = wsKey(p); if (!sbk.has(k)) sbk.set(k, p);
+    nc.set(p.name, (nc.get(p.name) || 0) + 1);
+    const rk = repoId(p);
+    let rs = reposByName.get(p.name);
+    if (!rs) reposByName.set(p.name, rs = new Set());
+    rs.add(rk);
+    const sk = skey(p);
+    if (p.name && sk) {
+      const ok = JSON.stringify([p.name, sk]);
+      liveSugKeys.add(ok);
+      let owners = ui.sugKeyOwners.get(ok);
+      if (owners) { ui.sugKeyOwners.delete(ok); ui.sugKeyOwners.set(ok, owners) }
+      else ui.sugKeyOwners.set(ok, owners = new Map());
+      owners.set(k, {repo: rk, path: p.path || "", host: p._runHost || ""});
+    }
     const q = sm.get(p.name); if (q && fsTwin(p) !== fsTwin(q)) dup.add(p.name); else if (!q || fsStand(p) > fsStand(q)) sm.set(p.name, p);
   }  // a name is its workspace's best copy: the one its row shows
+  if (ui.sugKeyOwners.size > 500) {
+    for (const [ek, ev] of ui.sugKeyOwners) {
+      if (ui.sugKeyOwners.size <= 500) break;
+      if (liveSugKeys.has(ek) || ui.sugPendingKeys.has(ek)) continue;
+      if (new Set([...ev.values()].map(o => o.repo)).size > 1) continue;
+      ui.sugKeyOwners.delete(ek);
+    }
+  }
+  const dupRepo = new Set();
+  for (const [n, rs] of reposByName) if (rs.size > 1) dupRepo.add(n);
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
-  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup;
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup; ui.nameCount = nc; ui.dupRepoNames = dupRepo;
 }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
@@ -3203,7 +3262,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(card._p) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: e => wait && !trust ? openAnswer(card._p, e.currentTarget) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : forgeSay(p, DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working")),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -3237,10 +3296,11 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   const waiting = live.filter(asking).length;
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
   const showCrash = crashed && !(detached && !live.length && hid);
+  const quietEmpty = !detached && !live.length && !showCrash && !hid;
   const showCards = !!(live.length && !(ui.agentsFolded && !ui.only));
-  const headSig = JSON.stringify([detached, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
+  const headSig = JSON.stringify([detached, quietEmpty, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
   const cardEntries = showCards ? live.map(p => [hexKey(p), agentCardSig(p), p]) : [];
-  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
+  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${quietEmpty}:${hid}:${cand.length}:${idle}`;
   const stripSig = `${headSig}\u0000${bodySig}`;
   if (prevStrip && prevStrip._stripSig === stripSig) {
     if (showCards) {
@@ -3266,9 +3326,17 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
     h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
       : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
     hid ? h("button", {type:"button", id:"ag-clear", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
-  const cls = "agents" + (detached ? " detached" : "");
+  const cls = "agents" + (detached ? " detached" : "") + (quietEmpty ? " quiet" : "");
   const sec = prevStrip && prevStrip.classList.contains("agents") ? prevStrip : h("section", {class: cls});
   if (sec.className !== cls) sec.className = cls;
+  if (quietEmpty) {
+    sec.replaceChildren(h("div", {class:"aquiet"}, "No agents running"));
+    sec._headSig = headSig;
+    sec._stripSig = stripSig;
+    return sec;
+  }
+  const oldQuiet = sec.querySelector(":scope > .aquiet");
+  if (oldQuiet) oldQuiet.remove();
   const oldHead = sec.querySelector(":scope > .shead");
   if (!oldHead || sec._headSig !== headSig) {
     const nextHead = makeHead();
@@ -3330,6 +3398,10 @@ function syncTimers(){
 function counts(rows = shown()){
   const n = {}; for (const p of rows) { const k = faceOf(p); n[k] = (n[k] || 0) + 1 } return n;
 }
+const narrowBoard = () => { const m = document.getElementById("main"); return (m ? m.clientWidth : innerWidth) < 560 };
+function syncBarEdge(main = document.getElementById("main")){
+  document.getElementById("bar")?.classList.toggle("scrolled", !!(main && main.scrollTop > 0));
+}
 function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
@@ -3337,6 +3409,7 @@ function topBar(fsAll){
     const page = ui.page;
     const had = bar._mode === "page" && samePage(bar._page, page) && bar.contains(document.activeElement) && document.activeElement.id;
     bar._mode = "page"; bar._page = page; bar._board = null;
+    bar.classList.remove("board", "runway");
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : "Runway"),
@@ -3374,12 +3447,16 @@ function topBar(fsAll){
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
-    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
+    const qKbd = h("kbd", {class:"qkbd", "aria-hidden":"true"}, "/");
+    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp, qKbd);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
+    const leftEl = h("div", {class:"bar-l"}, titleEl, deskEl);
+    const rightEl = h("div", {class:"bar-r"}, qWrap, tailEl);
+    bar.append(leftEl, segEl, rightEl);
     bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
+  bar.classList.add("board");
   const B = bar._board;
   const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
   if (B.deskSig !== deskSig) {
@@ -3401,10 +3478,13 @@ function topBar(fsAll){
   }
   bar.classList.toggle("runway", ui.view === "runway");
   B.segEl.className = "seg" + (live ? "" : " wait");
+  const narrow = narrowBoard(), narrowOv = onBoard() && narrow, effView = ui.view === "overview" && narrow ? "list" : ui.view;
   for (const v of SEGS) {
     const b = B.segBtns.get(v);
-    b.setAttribute("aria-pressed", String(ui.view === v));
-    b.disabled = !live;
+    b.setAttribute("aria-pressed", String(effView === v));
+    b.disabled = !live || (v === "overview" && narrowOv);
+    if (live && v === "overview" && narrowOv) b.title = "Widen window for Overview";
+    else b.removeAttribute("title");
   }
   const onRunway = ui.view === "runway", mergedOnly = onRunway && !live && !!ui.snap && runwayMerged().length > 0;
   const canSearch = live || !!ui.snap && onRunway && (runwayMerged().length > 0 || searching());
@@ -3486,10 +3566,10 @@ function deskStatusNode(st){
   if (st.state === "clear") {
     return h("span", {class: "deskline clear", "data-state": "clear", title: st.detail || st.line, "aria-label": label}, icon(glyph, 12), text);
   }
-  const onClick = () => {
+  const onClick = e => {
     if (st.state === "banner" && st.topKey) { mc.queue(true, st.topKey); return }
-    if (st.round) { dqOpenRound(st.round); return }
-    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
+    if (st.round) { dqOpenRound(st.round, e.currentTarget); return }
+    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen(e.currentTarget);
   };
   return h("button", {type: "button", id: "bar-desk", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
     icon(glyph, 12), text);
@@ -3502,7 +3582,7 @@ function setPathFilter(r, repos, dirs){
 }
 function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
+    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: e => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle(false, e.currentTarget) },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
       bellSvg(16, !!n),
       n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
@@ -4041,10 +4121,11 @@ function footer(){
   if (todo || nb) kids.push(h("span", {title: buildsTitle},
     nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (!buildsPar ? " (background builds off)" : "")));
   if (ui.snap) {
-    kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
-      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
+    kids.push(
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
-        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
+        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null),  // owed first: a snapshot that came before the click isn't its result; before .scan so text changes never shift it under the pointer
+      h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
+        title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText));
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
       kids.push(h("span", {class: "scanerr", title: lead + (se.fix ? `\nFix: ${se.fix}.` : "")},
@@ -4061,9 +4142,9 @@ function footer(){
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
-  if (um) umRestoreFocus(f, fid);
-  if (onBug) bugBtn().focus({preventScroll: true});
-  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
+  if (um && fid) keysHere(() => { if (!inDialog(false)) umRestoreFocus(f, fid) });
+  else if (onBug) keysHere(() => { if (!inDialog(false)) bugBtn()?.focus({preventScroll: true}) });
+  else if (had) keysHere(() => { if (!inDialog(false)) { const el = document.getElementById(had); if (el && !el.disabled) el.focus({preventScroll: true}) } });  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -4375,9 +4456,16 @@ function listSignals(p){
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
-const listPlainSay = p => p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
+const listPlainSay = p => {
+  if (p.state === "queued") {
+    const step = forgeSay(p, STEP_NAMES[p.step] || p.step || "");
+    return step && step !== stepTag(p) ? step : "";
+  }
+  if (p.state === "done") return stepTag(p) === "Done" ? "" : "Done";
+  return short(p.why || "Waiting on others", 60);
+};
 const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
-const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p) };
+const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p, e.currentTarget) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
 function listAgent(p){
   const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avType = a.type;
@@ -4390,7 +4478,8 @@ function listAgent(p){
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     avType ? h("span", {class:"lsub"}, av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
     h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: listRowOpenClick}, askLabel(p)));
-  return h("div", {class:"lag"}, h("span", {class:"lsub"}, listPlainSay(p)));
+  const plain = listPlainSay(p);
+  return h("div", {class:"lag"}, plain ? h("span", {class:"lsub"}, plain) : null);
 }
 // Delegate shared interactions once per list. Action buttons handle their own click
 // and stop propagation. Only the row itself handles Space and Enter.
@@ -4512,7 +4601,7 @@ function patchListRow(row, p){
     els.sig.replaceWith(nextSig); els.sig = nextSig;
   }
   if (prev.lagSig !== pt.lagSig) {
-    if (pt.plainLag && prev.plainLag) {
+    if (pt.plainLag && prev.plainLag && pt.plainSay && prev.plainSay) {
       const sub = els.lag.firstElementChild;
       if (sub && sub.textContent !== pt.plainSay) sub.textContent = pt.plainSay;
     } else {
@@ -5031,15 +5120,15 @@ function fsNow(p){  // what it's on: your answer on its way, its agent's questio
   return e ? fsSay(e, p) : short(sayOf(p), 200);
 }
 const fsByName = p => !ui.dupNames?.has(p.name);  // the answer sheet and dash.py answer know a workspace by its name: one that shares it is answered in its own terminal
-function fsAnswer(p){ if (fsByName(p)) openAnswer(p.name); else if (pingAsks(p) || !p.path) fsSelect(fsId(p)); else toBasement(p) }
+function fsAnswer(p, trigger = null){ if (fsByName(p)) openAnswer(p.name, trigger); else if (pingAsks(p) || !p.path) fsSelect(fsId(p)); else toBasement(p) }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
   const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump", e = p.answerErr;
   if (e) return Object.assign(h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
-    "aria-haspopup": e.state === "stale" && fsByName(p) ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") fsAnswer(p); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry"), {_focusKey: fsTwin(p) + "\0err"});
+    "aria-haspopup": e.state === "stale" && fsByName(p) ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") fsAnswer(p, ev.currentTarget); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry"), {_focusKey: fsTwin(p) + "\0err"});
   if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
   return Object.assign(h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask && fsByName(p) ? "dialog" : null,
-    title: ask && fsByName(p) ? "See what it needs and answer it" : ask && pingAsks(p) ? "Open its log and answer there" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) fsAnswer(p); else toBasement(p) }}, l), {_focusKey: fsTwin(p)});
+    title: ask && fsByName(p) ? "See what it needs and answer it" : ask && pingAsks(p) ? "Open its log and answer there" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) fsAnswer(p, e.currentTarget); else toBasement(p) }}, l), {_focusKey: fsTwin(p)});
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -6077,7 +6166,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
       asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
-      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
+      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: e => fsAnswer(ask, e.currentTarget)}, "Answer…")) : null,
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting to test`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
@@ -7404,9 +7493,21 @@ function batchReview(st, qs, busy){
         h("span", {class: "aval"}, h("span", {class: "aqq"}, String(q.question)), h("b", {class: ok ? null : "miss"}, ok ? val : "Not answered yet")),
         h("button", {type: "button", class: "btn sm", id: `arev-${i}`, disabled: busy, onclick: () => { b.step = i; bNext() }}, ok ? "Change" : "Answer")) })));
 }
+const MODAL_FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+const isTrapTab = e => e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e);
+function trapTab(e, box){
+  if (!isTrapTab(e) || !box) return false;
+  const fs = [...box.querySelectorAll(MODAL_FOCUSABLE)].filter(x => x.tabIndex >= 0 && x.getClientRects().length > 0 && getComputedStyle(x).visibility !== "hidden");
+  e.preventDefault(); e.stopPropagation();
+  if (!fs.length) { box.focus(); return true }
+  const at = fs.indexOf(document.activeElement);
+  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
+  return true;
+}
 /* the sheet's keys, on the sheet itself (never the window): digits pick (a one-question picker or a reply sends at once, as a
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
+  if (isTrapTab(e)) { trapTab(e, e.currentTarget); return }
   const p = answeringPuck(); if (!p || e.altKey) return;
   const st = askOf(p) || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
@@ -7537,7 +7638,15 @@ function pingBox(q, name){
       Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(target){ const p = typeof target === "string" ? null : target, name = p ? p.name : target; fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(target, trigger = null){
+  const p = typeof target === "string" ? null : target, name = p ? p.name : target;
+  if (!ui.answering) {
+    ui.answerBackEl = (trigger instanceof HTMLElement && trigger) || (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
+  }
+  fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
+  const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust");
+  if (i) i.focus();  // options: read the question first, nothing sends by accident
+}
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
 const fsWrites = p => { const a = askOf(p); return fsOn(p) && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
@@ -7578,7 +7687,7 @@ function answerSheet(){
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
   const nx = nextWaiting(p), waiting = waitingQueue().length, ping = pingAsks(p);
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
+    h("div", {class:"sheet", role:"dialog", "aria-modal":"true", tabindex:"-1", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
@@ -7591,8 +7700,13 @@ function answerSheet(){
 }
 function closeAnswer(){
   const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
-  const back = ui.answerBack; ui.answering = ui.answeringKey = ui.answerBack = ui.answerNote = null; render();
-  ringBack(back);  // a (from j/k): back where it was
+  const back = ui.answerBack, backEl = ui.answerBackEl;
+  ui.answering = ui.answeringKey = ui.answerBack = ui.answerBackEl = ui.answerNote = null; render();
+  if (back) ringBack(back);  // a (from j/k): back where it was
+  else {
+    const el = (backEl && backEl.isConnected && backEl) || (backEl?.id && document.getElementById(backEl.id)) || null;
+    if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false }
+  }
 }
 
 /* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
@@ -7608,12 +7722,8 @@ const statsWho = r => r.model && r.model !== "default" ? `${r.harness} · ${r.mo
 function statsTrap(e){
   if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); statsOpen(false); return }
   if (e.key !== "Tab") return;
-  const sh = document.querySelector("#stats .sheet"); if (!sh) return;
-  const fs = [...sh.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])")];
-  if (!fs.length) { e.stopPropagation(); e.preventDefault(); sh.focus(); return }
-  const at = fs.indexOf(document.activeElement);
-  e.stopPropagation(); e.preventDefault();
-  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
+  const sh = document.querySelector("#stats .sheet");
+  if (sh) trapTab(e, sh);
 }
 function statsOpen(open){
   document.getElementById("stats")?.remove();
@@ -8784,7 +8894,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const board = ui.snap && !ui.page && shows("hex") && onBoard() ? shown() : [];
   const wasOv = main.classList.contains("ov"), wasFs = main.classList.contains("fsmode");
   main.style.overflowY = "";
-  const narrowList = ui.view === "list" || main.clientWidth < 560;
+  const narrowList = ui.view === "list" || narrowBoard();
   const liveList = board.length && main.firstElementChild?.classList.contains("list") && narrowList ? main.firstElementChild : null;
   const liveOv = board.length && wasOv && !narrowList && main.querySelector(":scope > .whead") ? main : null;
   const liveAgentsOnly = ui.snap && !ui.page && !shows("hex") && shows("agents")
@@ -8834,7 +8944,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsDrag && !fsDragOn(ui.fsDrag)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
-  main.scrollTop = top; rwyKeepPlace(main, top);
+  main.scrollTop = top; rwyKeepPlace(main, top); syncBarEdge(main);
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -9044,6 +9154,7 @@ function applyPendingRestore(){
 }
 document.addEventListener("scroll", e => {
   const t = e.target;
+  if (t?.id === "main") syncBarEdge(t);
   if (t?.id === "main" && ui.rwyTop) {
     const end = scrollEnd(t), y = clampScroll(t, end);
     if (!rwyHeld(t)) ui.rwyTop = null;
@@ -9128,7 +9239,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  renderPark(true); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -9260,12 +9371,7 @@ function hoverCard(p, tab = "overview"){
   const swapTab = next => () => {
     ui.cardTab = next;
     const old = document.getElementById("hcard"); if (!old) return;
-    const fresh = hoverCard(puckOf(p.name) || p, next);
-    fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-    fresh.addEventListener("mouseleave", leaveCard);
-    old.replaceWith(fresh);
-    const r = fresh.getBoundingClientRect();
-    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+    replaceCard(old, hoverCard(cardPuck(old) || p, next));
   };
   const tabs = h("div", {class: "hctabs", role: "tablist", "aria-label": "Card view"},
     h("button", {type: "button", role: "tab", "aria-selected": String(tab !== "log"), onclick: swapTab("overview")}, "Overview"),
@@ -9300,10 +9406,16 @@ function hoverCard(p, tab = "overview"){
       h("span", {class: "hfx"}, gs === "crashed" ? `${a.type ? who : "Agent"} crashed` : a.type ? `${who} ${{working: "is working", waiting: "is waiting"}[a.state] || "is idle"}` : "No agent",
         a.type && a.state !== "working" && a.idle_h != null ? h("span", {class: "hm"}, ` · ${ago(a.idle_h)}`) : null),
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
+  card._wsKey = wsKey(p);
   card._target = cardTarget(p);
   card._pipeline = mr?.pipeline_url;
   card._syncSig = cardSyncSig(p);
   return card;
+}
+function cardPuck(card){
+  if (!card) return null;
+  if (card._wsKey) return ui.puckByKey?.get(card._wsKey) || arr(ui.snap?.pucks).find(x => wsKey(x) === card._wsKey) || null;
+  return card.dataset.name ? puckOf(card.dataset.name) : null;
 }
 function agentBusy(p){
   const a = p && p.agent;
@@ -9315,26 +9427,51 @@ function agentBusy(p){
 function cardSyncSig(p){
   const busy = !!(agentBusy(p) || isActing(p));
   const stuck = !!(p.attempts && p.attempts.stuck && !busy);
-  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}`;
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}|${dupSuggest(p)}`;
+}
+function matchFocusIn(focused, root){
+  const list = [...(root.matches?.("button:not([disabled]),a[href]") ? [root] : []), ...root.querySelectorAll("button:not([disabled]),a[href]")];
+  return list.find(el => focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent)
+    || (focused.getAttribute?.("role") === "tab" && list.find(el => el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") === "true"))
+    || (focused.classList?.contains("sttog") && list.find(el => el.classList.contains("sttog")))
+    || (focused.closest?.(".nx") && list.find(el => el.closest?.(".nx")))
+    || list[0] || null;
+}
+function replaceCard(old, fresh, reposition = false){
+  const focused = document.activeElement, hadFocus = !!focused && old.contains(focused);
+  const match = hadFocus ? matchFocusIn(focused, fresh) : null;
+  fresh.style.animation = "none";
+  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
+  fresh.addEventListener("mouseleave", leaveCard);
+  old.replaceWith(fresh);
+  if (reposition) orphanCard();
+  else {
+    const r = fresh.getBoundingClientRect();
+    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+  }
+  if (hadFocus) {
+    const hex = cardHex(fresh);
+    const dest = match || hex;
+    if (dest === hex && hex) { ui.cardBack = true; hex.focus({preventScroll: true}); ui.cardBack = false }
+    else if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+  }
 }
 function syncCard(){
   const old = document.getElementById("hcard");
   if (!old || !old.dataset.name) return;
-  const p = puckOf(old.dataset.name);
+  const p = cardPuck(old);
   if (!p) return hideCard();
   const sig = cardSyncSig(p);
   if (old._syncSig === sig) return;
-  const fresh = hoverCard(p, old.dataset.tab || "overview");
-  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-  fresh.addEventListener("mouseleave", leaveCard);
-  old.replaceWith(fresh);
+  replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
-  const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  const s0 = sugOf(p) || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  if (!say && dupSuggest(p) && !sg.prompt) return null;
   // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
-  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p.name);
+  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
 }
@@ -9380,7 +9517,7 @@ function askChiefStuck(p, label, att){
 function resetAttemptsFor(p){
   hideCard();
   post({cmd: "resetAttempts", path: p.path, name: p.name});
-  const live = puckOf(p.name); if (live) delete live.attempts;
+  const live = livePuck(p); if (live) delete live.attempts;
   note("Attempts reset", `${p.name} is ready for a fresh try.`);
   render();
 }
@@ -9524,7 +9661,8 @@ function rememberCI(p, target, facts){
   searchStale();  // its state may have changed with it
   // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
   // Only this twin's own click: another twin's pending one keeps its target.
-  if (fixCI(p) && supersededCI(p) && ui.autorun.get(p.name)?.target === cardTarget(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
+  const ak = wsKey(p), sg = sugOf(p);
+  if (fixCI(p) && supersededCI(p) && ui.autorun.get(ak)?.target === cardTarget(p) && ui.autorun.delete(ak) && sg?.loading) sg.expired = true;
 }
 function supersededCI(p){
   const live = liveCIFor(p);
@@ -9538,10 +9676,11 @@ function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
   const prepare = page && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
-  if (page && !prepare && !safeHttpUrl(url)) return null;
+  const prepBtn = prepare ? nextBtn(p, true) : null;
+  if (page && !prepBtn && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
-    prepare ? nextBtn(p, true) : null,
-    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
+    prepBtn,
+    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
       openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
     }}, "View diff") : null,
@@ -9549,8 +9688,10 @@ function ciActions(p, page){
 }
 function nextBtn(p, page = false){
   if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
-  suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const dup = dupSuggest(p);
+  if (!dup) suggestCon(p);  // normally already written or on its way; the app never asks twice at once
+  const s0 = sugOf(p), sg = s0?.sig === skey(p) ? s0 : {}, hasPrompt = !sg.stale && !!sg.prompt;
+  const ready = !sg.stale && !!(sg.prompt || (!dup && sg.error)), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -9560,33 +9701,53 @@ function nextBtn(p, page = false){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: dup && !hasPrompt ? DUP_NEXT_MSG : ready ? sg.prompt || sg.error || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
+  if (dup && !hasPrompt) {
+    if (page) return null;
+    return h("div", {class: "he nx", role: "status"},
+      h("span", {class: "hk"}, "Next step unavailable"),
+      h("span", {class: "hm"}, DUP_NEXT_MSG),
+      !fixCI(p) && p.path ? h("button", {type: "button", class: "btn sm", onclick: () => toBasement(p)}, "Open terminal") : null);
+  }
   if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
-    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p.name)},
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p)},
     !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
-  return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { nextStep(p.name) }},
+  return h("button", {class: "btn sm go nx", title: sg.prompt || sg.error || "", disabled: !ready, "aria-busy": ready ? null : "true",
+    onclick: () => { nextStep(p) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
-// The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
-const actionPuck = name => ui.page?.name === name ? pagePuck() : puckOf(name);
+// The workspace a name-keyed action means: the open page's host twin, else the open hover card's puck, else the board's first row of that name.
+const actionPuck = name => {
+  if (ui.page?.name === name) return pagePuck();
+  const card = cardEl();
+  if (card?.dataset.name === name) return cardPuck(card);
+  return puckOf(name);
+};
 function relabelCard(name){  // the open card's button now says what it will send
-  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
-  const update = (el, fresh) => {
-    if (!fresh) return el.remove();
-    const focused = document.activeElement === el;
+  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && cardPuck(card);
+  const update = (el, fresh, host) => {
+    const focused = document.activeElement, hadFocus = !!focused && el.contains(focused);
+    if (!fresh) {
+      el.remove();
+      const dest = hadFocus && host ? matchFocusIn(focused, host) : null;
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+      return;
+    }
     el.replaceWith(fresh);
-    if (focused) fresh.focus({preventScroll:true});
+    if (hadFocus) {
+      const dest = matchFocusIn(focused, fresh) || (host && matchFocusIn(focused, host));
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+    }
   };
-  if (p) update(b, nextBtn(p));
+  if (p) update(b, nextBtn(p), card);
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
   const pp = wp && actionPuck(name);
   if (pp) update(wp, nextBtn(pp, true));
-  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
+  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && cardPuck(card);
   if (q) rec.replaceWith(recEl(q) || "");
 }
 // The cache key intentionally survives some scans (including agent changes). A retry grants
@@ -9608,16 +9769,19 @@ function targetFields(p){
     .map(value => JSON.stringify(value ?? null, orderedFields));
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
-function nextStep(name){
-  const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
-  if (!target || isActing(p) || ui.autorun.has(name)) return;
+function nextStep(target){
+  const p = typeof target === "string" ? actionPuck(target) : livePuck(target) || target;
+  const name = typeof target === "string" ? target : p?.name;
+  const targetSig = nextTarget(p), sg = sugOf(p), ak = wsKey(p);
+  if (!name || !targetSig || isActing(p) || ui.autorun.has(ak)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
-  if (sg?.error) delete ui.sug[name];
+  if (dupSuggest(p)) return;
+  if (sg?.error) delSug(p);
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
   const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
-  ui.autorun.set(name, {target, retry, page});
-  suggestCon(name, retry);
+  ui.autorun.set(ak, {name, target: targetSig, retry, page});
+  suggestCon(p, retry);
   relabelCard(name);
 }
 // When the card comes and goes. The first one waits for the pointer to settle on a hex (open); once a card is up, or just went, the next hex's
@@ -9638,15 +9802,30 @@ addEventListener("pointermove", e => {
   hcPt = [e.clientX, e.clientY];
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
-const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
+const hexSel = n => `.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`;
+const hexOn = n => document.querySelector(hexSel(n));  // a workspace's hex in the hive or a fan
+const cardMatchesEl = (card, el, p = dkAt(el)) => !!(card && (card._wsKey ? (p && card._wsKey === wsKey(p)) : card.dataset.name === (p ? p.name : el?.dataset.dock)));
+function cardHex(card){  // the hex an open card belongs to (disambiguates same-named workspaces across repos/hosts)
+  if (!card || !card.dataset.name) return null;
+  const q = hexSel(card.dataset.name);
+  if (card._wsKey) {
+    for (const el of document.querySelectorAll(q)) {
+      const p = dkAt(el);
+      if (p && wsKey(p) === card._wsKey) return el;
+    }
+    return null;
+  }
+  return document.querySelector(q);
+}
 function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
   const live = ui.rawPuckMap, liveByKey = ui.rawPuckByKey;
   if (live.size) {
     if (ui.ask) for (const k of Object.keys(ui.ask)) if (!liveByKey.has(k) && !ui.ask[k]?.sending) delete ui.ask[k];  // an answer on its way stays until it's heard
-    for (const bag of [ui.sug, ui.ansd]) {
-      if (!bag) continue;
-      for (const k of Object.keys(bag)) if (!live.has(k) && !bag[k]?.sending) delete bag[k];
+    if (ui.sug) for (const k of Object.keys(ui.sug)) {
+      const st = ui.sug[k];
+      if (st?._wsKey ? !liveByKey.has(st._wsKey) : !live.has(k)) delete ui.sug[k];
     }
+    if (ui.ansd) for (const k of Object.keys(ui.ansd)) if (!live.has(k) && !ui.ansd[k]?.sending) delete ui.ansd[k];
     while (reviews.size > 40) reviews.delete(reviews.keys().next().value);
   }
   const gone = [...ui.picked].filter(n => !live.has(n));
@@ -9655,20 +9834,20 @@ function dropGone(){  // a refresh without a workspace (merged, cleaned up): it 
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again
 }
 function orphanCard(){  // after a refresh: a card whose hex is gone (workspace done, parked elsewhere, filtered) goes with it; one whose hex moved follows it
-  const card = cardEl(), el = card && hexOn(card.dataset.name);
+  const card = cardEl(), el = cardHex(card);
   if (el) placeCard(card, el); else if (card) hideCard();
 }
 document.addEventListener("mouseover", e => {
   hcPt = [e.clientX, e.clientY];
   if (e.target.closest("#hcard")) { hcOn = null; hcPend = null; hcFrom = null; return clearTimeout(hcT) }
-  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
   if (!el) { if (hcOn) leaveHex(hcOn); return }
   hcOn = el;
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
-  if (card && card.dataset.name === p.name) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
+  if (card && cardMatchesEl(card, el, p)) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
   if (card && aiming()) { hcPend = {el, p}; return wantCard(el, p, HC.rest) }  // passing through on the way to the card
   wantCard(el, p, card || performance.now() - hcGone < HC.warmFor ? HC.warm : HC.open);
 });
@@ -9684,24 +9863,16 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }
 function refreshActionCard(refreshed){
-  const card = cardEl(), current = card && puckOf(card.dataset.name);
+  const card = cardEl(), current = cardPuck(card);
   if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
-    const fresh = hoverCard(current, card.dataset.tab);
-    fresh.style.animation = "none";
-    fresh.addEventListener("mouseleave", leaveCard);
-    const focused = document.activeElement;
-    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
-      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
-    card.replaceWith(fresh);
-    orphanCard();
-    if (match) { match.focus({preventScroll:true}); clearTimeout(hcT) }
+    replaceCard(card, hoverCard(current, card.dataset.tab), true);
   }
 }
 const hoverThumbs = new Map();
 let hoverThumbReq = null;
 function hoverThumbKey(p){
   const v = p?.mr?.verify, shots = arr(v && v.screenshots);
-  return shots.length ? `${p.name}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
+  return shots.length ? JSON.stringify([wsKey(p), v.sha || "", v.ts || 0, shots]) : "";
 }
 function rememberHoverThumbs(puck){
   const k = hoverThumbKey(puck), thumbs = arr(puck?.mr?.verify?.thumbs);
@@ -9744,14 +9915,14 @@ function showCard(el, p){
   placeCard(card, el);
 }
 document.addEventListener("focusin", e => {  // a hex reached by Tab shows its card as the pointer would
-  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   if (p && !p.members && el.matches(":focus-visible") && !ui.cardBack) { clearTimeout(hcT); showCard(el, p) }
 });
 document.addEventListener("focusout", e => { if (e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard"))) leaveCard() });
 function leaveHex(el){
   hcOn = null;
   const card = cardEl();
-  if (card && card.dataset.name === el.dataset.dock) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
+  if (card && cardMatchesEl(card, el)) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
   leaveCard();
 }
 document.addEventListener("mouseout", e => {
@@ -9765,7 +9936,7 @@ addEventListener("wheel", e => { if (!(e.target.closest && e.target.closest("#hc
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#hcard")) hideCard() }, true);
 document.addEventListener("keydown", e => {
   const card = document.getElementById("hcard"); if (!card) return;
-  const from = hexOn(card.dataset.name);
+  const from = cardHex(card);
   if (e.key === "Tab" && !e.shiftKey && from && document.activeElement === from) { const b = card.querySelector("button:not([disabled]),a[href]"); if (b) { e.preventDefault(); clearTimeout(hcT); b.focus() } }
   else if (e.key === "Escape" && card.contains(document.activeElement)) { e.preventDefault(); e.stopImmediatePropagation(); hideCard(); if (from) { ui.cardBack = true; from.focus({preventScroll: true}); ui.cardBack = false } }
 }, true);
@@ -9775,8 +9946,9 @@ document.addEventListener("focusout", e => { const card = document.getElementByI
 const DOCK_R = 22, PARK_R = 22;  // 44px hexes in 60-64px columns; a drop lands on the rail it's over
 ui.dock = []; ui.dk = {};  // dock: [{key, item}] in the chat's context; dk: name -> draggable item from the last render
 function dockable(it){ ui.dk[it.name] = it; return it.name }
-function dkAt(el){  // the item an element stands for: twins share a name (and ui.dk's slot), so a hex's data-host picks its own copy
-  const it = ui.dk[el.dataset.dock], host = el.dataset.host;
+function dkAt(el){  // the item an element stands for: twins and same-named repos share a name (and ui.dk's slot), so prefer the element's own puck
+  if (el?._p) return el._p;
+  const it = ui.dk[el?.dataset.dock], host = el?.dataset.host;
   return it && host && !it.members ? arr(ui.snap?.pucks).find(p => p.name === it.name && p._runHost === host) || it : it;
 }
 const inDock = p => ui.dock.some(d => d.key === p.name || (d.item.members || []).some(m => m.name === p.name));  // itself, or in a docked stack
@@ -9808,7 +9980,8 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, narrowListDock = !!ui.snap && !ui.page && onBoard() && shown().length > 0 && narrowBoard();
+  const on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0) && (!narrowListDock || ui.dock.length > 0 || !!dr);  // wide: always drawn so drops have a target; narrow list: auto-hide when empty to preserve row width
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -9935,7 +10108,7 @@ document.addEventListener("pointerdown", e => {
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
 ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
-function toBasement(ws){ const p = typeof ws !== "string" ? ws : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
+function toBasement(ws){ const p = typeof ws !== "string" ? (livePuck(ws) || ws) : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
 function basementTip(p){
   const r = p.resume || {}, n = Object.hasOwn(HARNESS, r.harness) ? HARNESS[r.harness] : "";
@@ -9952,10 +10125,70 @@ function puckOf(name, raw){
 const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || null;  // a tab is a puck's name or a worktree's path
 // a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
 const skey = p => p.suggest_key || p.sig;
-function suggestCon(name, retry){
-  const p = actionPuck(name), sg = ui.sug[name];
-  if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
-  ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
+function sameNameCount(name){
+  if (ui.nameCount) return ui.nameCount.get(name) || 0;
+  let n = 0;
+  for (const p of arr(ui.snap?.pucks)) if (p.name === name && ++n > 1) return n;
+  return n;
+}
+function dupRepoName(name){
+  if (ui.dupRepoNames) return ui.dupRepoNames.has(name);
+  const rs = new Set();
+  for (const p of arr(ui.snap?.pucks)) {
+    if (p.name !== name) continue;
+    rs.add(repoId(p));
+    if (rs.size > 1) return true;
+  }
+  return false;
+}
+function suggestKeyRepos(name, key, filter){
+  const seen = name && key && ui.sugKeyOwners?.get(JSON.stringify([name, key]));
+  if (!seen) return 0;
+  const repos = new Set();
+  for (const o of seen.values()) {
+    if (filter?.path && o.path !== filter.path) continue;
+    if (filter?.host && o.host && o.host !== filter.host) continue;
+    if (filter?.project && o.repo !== filter.project) continue;
+    repos.add(o.repo);
+  }
+  return repos.size;
+}
+const sharedSuggestKey = (p, key = p && skey(p)) => !!(p && suggestKeyRepos(p.name, key) > 1);
+const dupSuggest = p => !!(p && (dupRepoName(p.name) || sharedSuggestKey(p)));
+function sugOf(p){
+  if (!p) return undefined;
+  const k = wsKey(p);
+  if (Object.hasOwn(ui.sug, k)) return ui.sug[k];
+  const byName = ui.sug[p.name];
+  if (!byName) return undefined;
+  if (byName._wsKey) return byName._wsKey === k ? byName : undefined;
+  return sameNameCount(p.name) <= 1 ? byName : undefined;
+}
+function setSug(p, val){
+  if (!p) return;
+  const k = wsKey(p), multi = sameNameCount(p.name) > 1;
+  ui.sug[multi ? k : p.name] = {...val, _wsKey: k};
+  if (multi && ui.sug[p.name]?._wsKey === k) delete ui.sug[p.name];
+  else if (!multi && Object.hasOwn(ui.sug, k)) delete ui.sug[k];
+}
+function delSug(p){
+  if (!p) return;
+  const k = wsKey(p);
+  delete ui.sug[k];
+  if (Object.hasOwn(ui.sug, p.name) && (!ui.sug[p.name]?._wsKey || ui.sug[p.name]._wsKey === k)) delete ui.sug[p.name];
+}
+function suggestCon(target, retry){
+  const p = typeof target === "string" ? actionPuck(target) : livePuck(target) || target;
+  const name = typeof target === "string" ? target : p?.name;
+  if (!p || !name || dupSuggest(p)) return;
+  const sg = sugOf(p);
+  if (sg && (sg.loading || sg.sig === skey(p))) return;
+  const sk = skey(p);
+  if (sk) {
+    if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+    ui.sugPendingKeys.add(JSON.stringify([name, sk]));
+  }
+  setSug(p, {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), name, loading: true, sig: sk});  // the last one stays up, greyed, meanwhile
   post({cmd: "suggest", name, retry});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
@@ -10359,10 +10592,10 @@ function dqLogRound(r){
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
   post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+function dqOpen(trigger = null){ if (ui.dq.open) return; hideCard(); const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement; ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: ae, backName: (ae?.matches?.(NAV) || ae === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element or id)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
-function dqOpenRound(opts){
+function dqOpenRound(opts, trigger = null){
   const o = opts && typeof opts === "object" ? opts : {};
   const pending = ui.decisions && ui.decisions.round;
   const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
@@ -10375,9 +10608,10 @@ function dqOpenRound(opts){
   const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
   const wasOpen = ui.dq.open;
   if (!wasOpen) hideCard();
+  const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement;
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
-    ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    ...(wasOpen ? {} : {back: ae, backName: (ae?.matches?.(NAV) || ae === document.body) && ringNow()}),
     round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
@@ -10392,15 +10626,16 @@ function dqClose(fromToggle){
   dqFinishRound();
   clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  const el = back && back !== document.body && (back.isConnected ? back : (back.id && document.getElementById(back.id)));
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
-  else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (el) el.focus({preventScroll: true});
   else if (back && !back.isConnected && ui.view === "runway" && !ui.page) runwayKeys(back.id)?.focus({preventScroll: true});  // a Runway card's button, drawn again under the queue
 }
-function dqToggle(force){
+function dqToggle(force, trigger = null){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
-  if (force || !ui.dq.open) dqOpen(); else dqClose(true);
+  if (force || !ui.dq.open) dqOpen(trigger); else dqClose(true);
 }
-function dqFocus(){ const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
+function dqFocus(){ if (ui.out || OverlayStack.has("pp")) return; const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
 function dqMove(d){
   const items = dqItems(); if (!items.length) return;
   dqCur(items); const i = Math.max(0, Math.min(items.length - 1, ui.dq.idx + d));
@@ -10570,16 +10805,17 @@ function syncQueue(){
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
 function dqKeys(e){
-  if (ui.out) return;  // All output covers everything: its keys are its own
+  if (ui.out || OverlayStack.has("pp")) return;  // All output or Open Projects on top covers the queue
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "u") { e.preventDefault(); e.stopImmediatePropagation(); post({cmd: "queue"}); dqToggle(); return }
   if (!ui.dq.open) return;
+  if (isTrapTab(e)) { e.stopImmediatePropagation(); trapTab(e, document.getElementById("dq")); return }
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
     if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
     else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
     return;
   }
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || imeKey(e)) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const keys = {Escape: () => ui.dq.armed ? dqDisarm() : dqClose(), j: () => dqMove(1), ArrowDown: () => dqMove(1), k: () => dqMove(-1), ArrowUp: () => dqMove(-1),
     Enter: () => {
@@ -10591,10 +10827,10 @@ function dqKeys(e){
     r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
   if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
   if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^(j|k|Arrow(Up|Down))$/.test(k)) keys[k]() }  // held: only moving repeats, never an answer or its confirm
-  else if (k !== "Tab") e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
+  else e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
 }
 document.addEventListener("keydown", dqKeys, true);
-document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
+document.addEventListener("focusin", e => { if (ui.dq.open && !OverlayStack.has("pp") && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
 ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
@@ -10605,15 +10841,21 @@ function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {
 // Open projects on L1: the terminal page's dialog (terminal.html pickProjects), the same tiles and buttons; list comes from the app (a terminal page's projects, "" No Man's Land last)
 function pickProjects(list, only, here = true){
   const d = document.getElementById("pp") || document.body.appendChild(h("div", {id: "pp", hidden: true}));
-  const end = (restore = false) => { OverlayStack.pop("pp", restore); d.hidden = true; d.replaceChildren() };
+  const end = (restore = false) => {
+    d.hidden = true; d.replaceChildren();
+    OverlayStack.pop("pp", restore);
+  };
   const pk = buildProjectPicker({list, only, here, onEdit: () => { end(); post({cmd: "editProjects"}) }});
   const yes = h("button", {class: "pri", type: "submit"});
   const no = h("button", {type: "button", onclick: () => end(true)}, "Cancel");
   const dh = h("div", {class: "dh"}, h("h3", null, "Open projects"), h("span", {class: "gap"}), pk.seg);
   const btns = h("div", {class: "btns"}, pk.ed, h("span", {class: "gap"}), pk.tot, no, yes);
-  const f = h("form", {class: "big nw", role: "dialog", "aria-label": "Open projects"}, dh, pk.body, btns);
+  const f = h("form", {class: "big nw", role: "dialog", "aria-modal": "true", "aria-label": "Open projects"}, dh, pk.body, btns);
   f.onsubmit = e => { e.preventDefault(); post({cmd: pk.isInPlace() ? "project" : "window", only: pk.selected()}); end() };
-  f.onkeydown = e => { if (e.key !== "Escape") e.stopPropagation() };
+  f.onkeydown = e => {
+    if (isTrapTab(e)) { trapTab(e, f); return }
+    if (e.key !== "Escape") e.stopPropagation();
+  };
   d.replaceChildren(f); d.hidden = false; pk.syncMode(yes);
   OverlayStack.push({id: "pp", outside: false, close: () => end(true)});
   pk.find.focus();
@@ -10755,10 +10997,17 @@ function updateHostClocks(snap){
 function parkTs(snap, host){ return (arr(snap.halves).find(x => x.host === host) || snap).ts }  // when that copy's host last looked
 function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
-    const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
-    if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
-    else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})};  // the last step, greyed until the new one lands
+    const sg = sugOf(p), k = skey(p), old = !p.suggestion && p.suggestion_stale;
+    const sProj = p.suggestion?.project || p.suggestion?.repo;
+    const sugMismatch = !!(p.suggestion && ((p.suggestion.path && p.suggestion.path !== p.path)
+      || (sProj && sProj !== repoId(p))
+      || (p.suggestion.host && p._runHost && p.suggestion.host !== p._runHost)));
+    const dup = dupSuggest(p);
+    const dupBlocked = sugMismatch || (dup && (!p.suggestion?.path
+      || suggestKeyRepos(p.name, k, {path: p.suggestion.path, host: p.suggestion.host || p._runHost, project: sProj}) > 1));
+    if (p.suggestion && !dupBlocked && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { setSug(p, {name: p.name, sig: k, ...p.suggestion}); relabelCard(p.name) }
+    else if (old && !dup && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
+      setSug(p, {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})});  // the last step, greyed until the new one lands
       relabelCard(p.name);
     }
   }
@@ -10837,10 +11086,10 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       if (live.blocked.every(([i, value]) => value !== current[i])) delete live.blocked;
     }
   }
-  for (const [name, {target}] of ui.autorun) {
+  for (const [ak, {target}] of ui.autorun) {
     // Either twin may own the click (a board card or the open page): keep it while its own target holds.
-    const owner = arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === target);
-    if (!owner || isActing(owner)) ui.autorun.delete(name);
+    const owner = ui.puckByKey?.get(ak);
+    if (!owner || nextTarget(owner) !== target || isActing(owner)) ui.autorun.delete(ak);
   }
   refreshActionCard();
   reconcilePending(snap, fromHeartbeat);
@@ -10929,7 +11178,7 @@ window.mc = {
     ringBack(p.name); return focusedWs() === p.name },
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();
-    const on = [...ui.picked].map(n => [hexOn(n), ui.dk[n]]).filter(([e, p]) => e && p && !p.members);
+    const on = [...ui.picked].map(n => { const e = hexOn(n); return [e, e && dkAt(e)] }).filter(([e, p]) => e && p && !p.members);
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
@@ -10980,47 +11229,115 @@ window.mc = {
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
   suggest(r, ticket, displaced = []){
-    const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
+    const name = r.name, key = r.key || r.sig, rProj = r.project || r.repo;
+    if (name && key && ui.sugPendingKeys) ui.sugPendingKeys.delete(JSON.stringify([name, key]));
+    const matches = arr(ui.snap?.pucks).filter(x => x.name === name
+      && (!r.path || x.path === r.path)
+      && (!rProj || repoId(x) === rProj)
+      && (!r.host || !x._runHost || x._runHost === r.host));
+    let pendKey = null, pending = null, exactTicket = false;
+    for (const [ak, entry] of ui.autorun) {
+      if (entry.name !== name) continue;
+      const owner = ui.puckByKey?.get(ak);
+      if (r.path && owner?.path !== r.path) continue;
+      if (rProj && owner && repoId(owner) !== rProj) continue;
+      if (r.host && owner?._runHost && owner._runHost !== r.host) continue;
+      if (ticket && entry.retry === ticket) { pendKey = ak; pending = entry; exactTicket = true; break }
+      if (displaced.includes(entry.retry)) { pendKey = ak; pending = entry; exactTicket = true }
+      else if (!pending) { pendKey = ak; pending = entry }
+    }
+    const pendOwner = pending && ui.puckByKey?.get(pendKey);
+    const sameKey = key ? matches.filter(x => skey(x) === key) : [];
+    const ambiguous = (matches.length > 1 && new Set(sameKey.map(repoId)).size > 1)
+      || (!!key && suggestKeyRepos(name, key, {path: r.path, host: r.host, project: rProj}) > 1);
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
-    const p = (pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target)) || actionPuck(name);
-    if (!p) { delete ui.sug[name]; return }
-    const sg = ui.sug[name];
+    let p = null;
+    if (matches.length) {
+      if (exactTicket && pendOwner && matches.includes(pendOwner)) p = pendOwner;
+      else if (matches.length === 1) p = matches[0];
+      else if (sameKey.length === 1) p = sameKey[0];
+      else if (pendOwner && matches.includes(pendOwner) && nextTarget(pendOwner) === pending.target) p = pendOwner;
+      else { const ap = actionPuck(name); p = ap && matches.includes(ap) ? ap : matches[0] }
+    }
+    if (!p) {
+      if (!r.path && !r.host && !sameNameCount(name)) {
+        delete ui.sug[name];
+        for (const k of Object.keys(ui.sug)) if (ui.sug[k]?.name === name) delete ui.sug[k];
+      } else {
+        for (const k of Object.keys(ui.sug)) {
+          const st = ui.sug[k];
+          if (st?.name === name && st._wsKey && !ui.puckByKey?.has(st._wsKey)) delete ui.sug[k];
+        }
+      }
+      return;
+    }
+    const sg = sugOf(p), ownPend = pending && pendKey === wsKey(p) ? pending : null;
     // Current bridges always send a ticket (empty for passive replies). Only legacy
     // non-CI actions still accept a callback with no second argument.
-    const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
+    const requested = ownPend && (ownPend.retry === ticket || (ticket === undefined && !fixCI(p)));
     // A newer click in another window owns the launch. Settle this one as a passive reply.
-    if (pending && !requested && !displaced.includes(pending.retry)) return;
-    if (pending) ui.autorun.delete(name);
-    if (!pending && fixCI(p) && supersededCI(p)) {
+    if (ownPend && !requested && !displaced.includes(ownPend.retry)) return;
+    if (ownPend) ui.autorun.delete(pendKey);
+    if (!ownPend && fixCI(p) && supersededCI(p)) {
       // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
-      if (sg?.expired) ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
-      else if (sg?.loading) delete ui.sug[name];
+      if (sg?.expired) setSug(p, {name, error:"Fix CI request expired", sig:skey(p)});
+      else if (sg?.loading) delSug(p);
       relabelCard(name); return;
     }
-    if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
-      ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+    if (ownPend && (ownPend.page && ownPend.page !== ui.page || fixCI(p) && supersededCI(p))) {
+      setSug(p, {name, error:"Fix CI request expired", sig:skey(p)});
       relabelCard(name); return;
+    }
+    if (ambiguous) {
+      if (requested || sg?.loading) {
+        setSug(p, {name, error:r.error || DUP_NEXT_MSG, sig:skey(p)});
+        relabelCard(name);
+      }
+      return;
     }
     if (key !== skey(p) || !key) {
       if (!requested && !sg?.loading) return;
       if (sg?.loading && sg.sig !== skey(p)) {
         // Native joined the old ask. Its completion frees the slot for this state.
-        delete ui.sug[name];
+        delSug(p);
       } else {
-        ui.sug[name] = {error:r.error || "No current prompt received", sig:skey(p)};
+        setSug(p, {name, error:r.error || "No current prompt received", sig:skey(p)});
       }
       relabelCard(name); return;
     }
     const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
-    ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
-    if (requested && pending.target === nextTarget(p) && valid && !isActing(p))
+    setSug(p, valid ? {...r, name, sig:skey(p)} : {name, error:r.error || "No prompt received", sig:skey(p)});
+    if (!r.path && !r.host) {
+      for (const other of matches) {
+        if (other === p) continue;
+        const osg = sugOf(other);
+        if (osg?.loading) setSug(other, {name, error:r.error || "No current prompt received", sig:skey(other)});
+      }
+    }
+    if (requested && ownPend.target === nextTarget(p) && valid && !isActing(p))
       act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: r.prompt}));
     relabelCard(name);
   },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
-  ran(r){ if (r.ok || r.waiting === "trust") delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
+  ran(r){
     const ks = actingKeys({name: r.name, host: r.host, path: r.path, kinds: ["run"]});
+    if (r.ok || r.waiting === "trust") {
+      if (ks.length) {
+        for (const k of ks) {
+          const ap = ui.puckByKey?.get(k);
+          if (ap) delSug(ap);
+          else delete ui.sug[k];
+        }
+      } else if (r.path) {
+        const p = arr(ui.snap?.pucks).find(x => x.name === r.name && x.path === r.path && (!r.host || !x._runHost || x._runHost === r.host));
+        if (p) delSug(p);
+      } else if (sameNameCount(r.name) <= 1) {
+        delSug(puckOf(r.name) || {name: r.name});
+      } else {
+        delete ui.sug[r.name];
+      }
+    }  // the agent changes the state; the next suggestion follows it
     if (r.waiting === "trust") for (const k of ks) ui.acting[k].fail = `${r.name}: waiting on a trust prompt`;
     const err = r.ok ? null : r.status || r.error || "it didn't start";
     for (const k of ks) acted(k, err);
@@ -11112,13 +11429,8 @@ window.mc = {
     render();
     const old = document.getElementById("hcard");
     if (old && old.dataset.name === r.name) {
-      const p = puckOf(r.name);
-      if (p) {
-        const fresh = hoverCard(p, old.dataset.tab || "overview");
-        fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-        fresh.addEventListener("mouseleave", leaveCard);
-        old.replaceWith(fresh);
-      }
+      const p = cardPuck(old);
+      if (p) replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
     }
   },
   rescanned(code){
@@ -11297,7 +11609,13 @@ document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
   if (centerKeys(e)) return;  // j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
-  if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
+  if (isTrapTab(e)) {
+    const ppForm = document.querySelector("#pp:not([hidden]) form[role=dialog]");
+    if (ppForm) { trapTab(e, ppForm); return }
+    if (ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom")) { statsTrap(e); return }
+    const ansSheet = ui.answering && !ui.dq.open && !document.querySelector(".kdlg,.vzoom") && document.querySelector("body > .sheetbg:not(#stats) .sheet[role=dialog]");
+    if (ansSheet) { trapTab(e, ansSheet); return }
+  }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);
@@ -11320,8 +11638,11 @@ document.addEventListener("pointerdown", e => {
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => afterPress(() => {  // a press right after a resize keeps its click too
+    const driving = ui.page ? [] : fsPucks();
+    renderPark(true); renderDock(true);
+    if (!ui.page) topBar(driving);
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else renderMain();
+    else renderMain(driving.length > 0);
     footer();
   }), 60);
 });

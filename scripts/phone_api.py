@@ -892,12 +892,15 @@ def uninstall() -> int:
         print(f"{f} removed. {paths.FILES_ONLY}")
         return 0
     if sys.platform == "darwin":
-        subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
+        with contextlib.suppress(OSError):
+            subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
         f.unlink(missing_ok=True)
     else:
-        subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
+        with contextlib.suppress(OSError):  # no systemd: only the file is left to remove
+            subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
         f.unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        with contextlib.suppress(OSError):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
     print(f"{UNIT} removed")
     return 0
 

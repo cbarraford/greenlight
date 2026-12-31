@@ -189,8 +189,12 @@ struct Draft {
     private(set) var unpairing: Set<Host> = []          // hosts with an unpair call in flight
     private(set) var pairing = false                    // a pair call is in flight
     private(set) var hostNotices: [Host: String] = [:]  // Host (incl. token) → unresolved host-management notice
+    /// Where a `greenlight://` widget link asks the app to open.
+    enum Route: Equatable { case loft, answer(String) }
+
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
+    var route: Route?                                   // the screen a greenlight:// link asked to show
     var floor = Floor.loft
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
@@ -723,6 +727,24 @@ struct Draft {
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
     func lookAtChief(_ host: URL) { askChief(host, "") }
+
+    /// Shows what a `greenlight://` link points to, never sending an answer. Returns the host whose questions should be refreshed, if any.
+    @discardableResult func open(_ link: AppLink) -> Host? {
+        if vaultError == .unavailable { reloadVault() }
+        switch link {
+        case .loft:
+            route = .loft
+            return nil
+        case .question(let device, let id):
+            guard let host = hosts.first(where: { $0.host.device == device })?.host else {
+                route = .loft
+                return nil
+            }
+            doubt(host.id, unlessKnown: id)
+            route = .answer(Asked.id(host, id))
+            return host
+        }
+    }
 
     /// The host whose Chief the Chief tab shows: the one just asked for, else the one picked there, else the first.
     func chiefHost(_ chosen: String?) -> HostState? {
