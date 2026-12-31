@@ -4,6 +4,13 @@ import Foundation
 
 // MARK: Settings: repo lifecycles, instructions, memory
 
+/// Matches `scripts/gl_core/lifecycle.py`'s `flag_on`: bare (`""`) or any value other than false/no/off/0.
+func lifecycleFlagOn(_ value: String?) -> Bool {
+    guard let value else { return false }
+    let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return norm != "false" && norm != "no" && norm != "off" && norm != "0"
+}
+
 /// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
 struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "", own = false }  // own: yours, even while its key reads like a built-in's
 
@@ -60,6 +67,7 @@ final class RulesStore: ObservableObject {
     @Published var stages = [Stage]()
     @Published var openStages = Set<String>()  // expanded built-in stages in Settings
     @Published var options = [String: String]()
+    var loadedOptions = [String: String]()  // last served options from lifecycle-get/set, used to preserve explicit `=false` opt-outs on toggle-off
     @Published var rules = ""
     @Published var checklist = ""  // the lifecycle's ## Checklist: diff-triggered reliability checks every agent brief carries
     @Published var intro = ""
@@ -133,6 +141,11 @@ final class RulesStore: ObservableObject {
     @Published var reviewVars = [String]()
     @Published var promptModel = ""  // the agent and model this kind's button runs on ("" = the default agent); dash.py's prompts/<repo>/agents.json
     @Published var promptEffort = ""
+    @Published var reviewInheritedFrom = ""  // read-only legacy bare fallback when a qualified org/repo has no explicit prompt override
+    @Published var reviewInheritedText = ""
+    @Published var promptInheritedAgentFrom = ""  // read-only legacy bare fallback when a qualified org/repo has no explicit agent pick
+    @Published var promptInheritedModel = ""
+    @Published var promptInheritedEffort = ""
     @Published var kind = "review"
     static let kinds = [("review", "Review"), ("verify", "Verify"), ("threads", "Resolve threads"), ("ci", "Fix CI"), ("conflicts", "Fix conflicts")]
     @Published var autoKinds = [(kind: String, when: String, gates: [String])]()  // Auto-run: dash.py's AUTO, and this repo's {kind: gate}
@@ -213,11 +226,12 @@ final class RulesStore: ObservableObject {
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
     private enum InvalidRepoReason: Hashable {
-        case badName, nameTooLong, dotDot, pathTooLong, badParent
+        case badName, leadingDot, nameTooLong, dotDot, pathTooLong, badParent
 
         func clause(plural: Bool) -> String {
             switch self {
             case .badName: return "folder names must be letters, digits and ._- only"
+            case .leadingDot: return "folder names starting with “.” aren’t supported"
             case .nameTooLong: return plural ? "folder names over 100 characters aren’t supported" : "the folder name is over 100 characters"
             case .dotDot: return "paths with “..” aren’t supported"
             case .pathTooLong: return plural ? "paths over 301 characters aren’t supported" : "the path is over 301 characters"
@@ -230,8 +244,9 @@ final class RulesStore: ObservableObject {
         let name = repoFolderName(path)
         let validNameChars = path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]+\z"#, options: .regularExpression) != nil
         if !validNameChars { return (name, .badName) }
-        if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
         if path.contains("..") { return (path, .dotDot) }
+        if name.hasPrefix(".") { return (name, .leadingDot) }
+        if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
         if path.unicodeScalars.count > 301 { return (path, .pathTooLong) }
         return (path, .badParent)
     }
@@ -241,7 +256,7 @@ final class RulesStore: ObservableObject {
         switch reason {
         case .badName: return "Greenlight needs a folder name of letters, digits and ._- only."
         case .nameTooLong: return "Greenlight needs a folder name of 100 characters or fewer."
-        case .dotDot, .pathTooLong, .badParent: return "Greenlight can’t open \(label): \(reason.clause(plural: false))."
+        case .leadingDot, .dotDot, .pathTooLong, .badParent: return "Greenlight can’t open \(label): \(reason.clause(plural: false))."
         }
     }
     /// One or more skipped invalid repos grouped by their exact reason, so a bad folder name isn't lumped with bad paths.
@@ -319,7 +334,8 @@ final class RulesStore: ObservableObject {
             names.append(n)
         }
         for checkout in (payload["registered"] as? [String]) ?? [] where !checkout.isEmpty {
-            guard let n = checkout.split(separator: "/").last.map(String.init), !n.isEmpty else { continue }
+            let n = repoFolderName(checkout)
+            guard !n.isEmpty else { continue }
             if local { if localRepoCheckouts[n] == nil { localRepoCheckouts[n] = checkout } }
             else if repoCheckouts[n] == nil { repoCheckouts[n] = checkout }
             names.append(n)
@@ -423,7 +439,7 @@ final class RulesStore: ObservableObject {
     }
     /// Nothing of the last repo's stays on the page, where a save or a switch would write it to the next one.
     private func clearRepo() {
-        stages = []; options = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
+        stages = []; options = [:]; loadedOptions = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
         autoKinds = []; autoOn = [:]; autoRepo = ""
         cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""; cfgRepo = ""
         lifecycleLoading = ""; autoLoading = ""; cfgLoading = ""
@@ -431,6 +447,8 @@ final class RulesStore: ObservableObject {
     }
     private func clearPrompt() {
         review = ""; reviewDefault = ""; reviewOwn = false; promptModel = ""; promptEffort = ""; promptFor = ""
+        reviewInheritedFrom = ""; reviewInheritedText = ""
+        promptInheritedAgentFrom = ""; promptInheritedModel = ""; promptInheritedEffort = ""
         promptLoading = ""
     }
     private func getLifecycle(_ r: String, _ seq: Int, clearOnChange: Bool = false) {
@@ -615,7 +633,7 @@ final class RulesStore: ObservableObject {
                 self.executor.run(DashCommand.task("host-set", r), on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
-            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedOptions = opts; self.loadedDoc["options"] = nil }  // yours now
             if let src = j["source"] as? String, self.repo == r { self.source = src }
             self.applyHostInfo(j, for: r, clearOnChange: true)
         }
@@ -657,19 +675,31 @@ final class RulesStore: ObservableObject {
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
+        reviewInheritedFrom = j["inherited_from"] as? String ?? ""
+        reviewInheritedText = j["inherited_text"] as? String ?? ""
+        promptInheritedAgentFrom = j["inherited_agent_from"] as? String ?? ""
+        promptInheritedModel = j["inherited_model"] as? String ?? ""
+        promptInheritedEffort = j["inherited_effort"] as? String ?? ""
         promptFor = "\(repo)/\(kind)"; savedPrompt = promptNow
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
         promptLoadSeq += 1; promptLoading = ""
         let r = repo, k = kind, text = review, model = promptModel, sent = promptNow, asked = promptLoadSeq
+        let hadOwn = savedPrompt.first == "own"
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         let savePrompt: () -> Void = { [weak self] in
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
-                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
+                if self.kind == k {
+                    let inheritedFrom = (j["inherited_from"] as? String) ?? ""
+                    self.status = own ? "Saved the prompt."
+                        : inheritedFrom.isEmpty ? "Using the default prompt."
+                        : hadOwn ? "Cleared this repo’s prompt; still inheriting from \(inheritedFrom)."
+                        : "Saved; still inheriting the prompt from \(inheritedFrom)."
+                }
                 if self.kind == k && !self.promptLoaded { self.getPrompt(); return }  // see reloadLifecycle
                 let edited = self.kind == k && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
@@ -695,6 +725,7 @@ final class RulesStore: ObservableObject {
             var newOpts = served
             if !applyHost { newOpts["host"] = keptHostOpt }
             options = newOpts
+            loadedOptions = served
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
@@ -752,6 +783,69 @@ final class RulesStore: ObservableObject {
     func lifecycleDoc() -> [String: Any] {
         ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
          "options": options, "rules": rules, "checklist": checklist, "intro": intro]
+    }
+    /// Reads a boolean lifecycle option using `scripts/gl_core/lifecycle.py`'s `flag_on` semantics.
+    func flagOption(_ key: String) -> Bool {
+        lifecycleFlagOn(options[key])
+    }
+    /// Toggles a boolean lifecycle option without deleting an explicit `=false`/`=no`/`=off`/`=0` opt-out
+    /// or losing the loaded spelling on a round-trip back to the loaded state.
+    func setFlagOption(_ key: String, _ on: Bool) {
+        if on {
+            if lifecycleFlagOn(options[key]) { return }
+            if let orig = loadedOptions[key], lifecycleFlagOn(orig) {
+                options[key] = orig
+            } else {
+                options[key] = ""
+            }
+            return
+        }
+        if let cur = options[key], !lifecycleFlagOn(cur) { return }
+        if let orig = loadedOptions[key], !lifecycleFlagOn(orig) {
+            options[key] = orig
+        } else {
+            options[key] = nil
+        }
+    }
+    /// Reads a lowercased, trimmed choice lifecycle option (e.g. `merge_method`).
+    func choiceOption(_ key: String) -> String {
+        (options[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    /// Sets a choice lifecycle option without dirtying `lifecycleEdited` on a no-op or round-trip back to the loaded value.
+    func setChoiceOption(_ key: String, _ value: String) {
+        let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm != choiceOption(key) else { return }
+        let loadedNorm = (loadedOptions[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if norm == loadedNorm {
+            options[key] = loadedOptions[key]
+            return
+        }
+        if norm.isEmpty { options[key] = nil } else { options[key] = norm }
+    }
+    private static func humanApprovalValue(in opts: [String: String]) -> String {
+        if let v = opts["human_approval"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           v == "true" || v == "false" {
+            return v
+        }
+        return lifecycleFlagOn(opts["no_human_approval"]) ? "false" : ""
+    }
+    /// Reads the `human_approval` picker value (`"true"`, `"false"`, or `""` for global default),
+    /// matching `scripts/gl_core/lifecycle.py`'s `repo_human_approval`.
+    func humanApprovalOption() -> String {
+        Self.humanApprovalValue(in: options)
+    }
+    /// Sets `human_approval` (`"true"`, `"false"`, or `""` for default) and clears legacy `no_human_approval` on change,
+    /// restoring the loaded approval keys when returning to the loaded selection.
+    func setHumanApprovalOption(_ value: String) {
+        let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm != humanApprovalOption() else { return }
+        if norm == Self.humanApprovalValue(in: loadedOptions) {
+            options["human_approval"] = loadedOptions["human_approval"]
+            options["no_human_approval"] = loadedOptions["no_human_approval"]
+            return
+        }
+        options["no_human_approval"] = nil
+        if norm.isEmpty { options["human_approval"] = nil } else { options["human_approval"] = norm }
     }
     func reset() {
         let r = repo

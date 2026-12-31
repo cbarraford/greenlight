@@ -5031,6 +5031,54 @@ test("⌘V of text: one block, newlines as ↵, a stray end-of-paste stripped; t
   assert.equal((await ins(page, id)).length, 2);
 });
 
+test("bracketed paste: nested ESC[200~/201~ and C1 0x9b 200~/201~ escapes are stripped to fixed point", async page => {
+  const id = await page.evaluate(() => {
+    cur.focus.t.write("\x1b[?2004h");
+    return cur.focus.id;
+  });
+  await page.waitForFunction(() => cur.focus.t.wasmTerm.hasBracketedPaste());
+  const rawPaste = async text => {
+    await page.evaluate(() => { window.__posts = []; });
+    assert.equal(await paste(page, {text}), true);
+    const msgs = (await posts(page, "in")).filter(m => m.id === id).map(m => m.d);
+    assert.equal(msgs.length, 1, "one bracketed paste payload");
+    const raw = msgs[0];
+    assert.ok(raw.startsWith("\x1b[200~") && raw.endsWith("\x1b[201~"), `outer bracketed paste wrapper intact: ${JSON.stringify(raw)}`);
+    const inner = raw.slice("\x1b[200~".length, -"\x1b[201~".length);
+    assert.doesNotMatch(inner, /(?:\x1b\[|\x9b)20[01]~/, `inner payload must contain zero bracketed-paste escapes: ${JSON.stringify(inner)}`);
+    return raw;
+  };
+  assert.equal(await rawPaste("a\x1b[201~b\x1b[200~c"), "\x1b[200~abc\x1b[201~", "single 7-bit CSI 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x1b[\x1b[201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested ESC[ESC[201~201~ stripped to fixed point");
+  assert.equal(await rawPaste("pre\x1b[\x1b[\x1b[201~201~201~post"), "\x1b[200~prepost\x1b[201~", "doubly-nested ESC[201~ stripped to fixed point");
+  assert.equal(await rawPaste("x\x1b[20\x1b[200~1~y"), "\x1b[200~xy\x1b[201~", "mixed 200~/201~ nesting stripped to fixed point");
+  assert.equal(await rawPaste("a\x9b201~b\x9b200~c"), "\x1b[200~abc\x1b[201~", "C1 CSI 0x9b 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x9b\x9b201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested C1 CSI 0x9b stripped to fixed point");
+  assert.equal(await rawPaste("cross\x1b[\x9b201~201~\x9b\x1b[200~201~end"), "\x1b[200~crossend\x1b[201~", "cross-nested 7-bit/C1 CSI stripped to fixed point");
+  assert.equal(await rawPaste("hi 🚀\x1b[\x1b[201~201~✨"), "\x1b[200~hi 🚀✨\x1b[201~", "surrogate pairs preserved around stripped nested escapes");
+  assert.equal(await rawPaste("line1\nline2\r\nline3"), "\x1b[200~line1\rline2\rline3\x1b[201~", "normal multi-line paste wrapped cleanly");
+
+  // Deeply nested escapes and >65k payloads strip in linear time without UI stall or stack overflow
+  const deep7 = "pre" + "\x1b[".repeat(30000) + "201~".repeat(30000) + "post";
+  const deepC1 = "a" + "\x9b".repeat(30000) + "200~".repeat(30000) + "b";
+  const t0 = Date.now();
+  assert.equal(await rawPaste(deep7), "\x1b[200~prepost\x1b[201~", "30k-deep nested 7-bit CSI stripped to fixed point");
+  assert.equal(await rawPaste(deepC1), "\x1b[200~ab\x1b[201~", "30k-deep nested C1 CSI stripped to fixed point");
+  assert.ok(Date.now() - t0 < 1500, `deeply nested bracketed paste must strip in linear time (took ${Date.now() - t0}ms)`);
+  const large = "A".repeat(70000) + "\x1b[\x1b[201~201~B";
+  assert.equal(await rawPaste(large), `\x1b[200~${"A".repeat(70000)}B\x1b[201~`, ">65k payload with nested escape stripped without stack overflow");
+
+  // Agent-targeted paste (toAgent) and dropped-file path paste (term.filed) also strip to fixed point
+  await page.evaluate(([id, d]) => term.feed(id, d), [id, Buffer.from("\x1b]0;✳ Claude Code\x07").toString("base64")]);
+  const ws = await page.evaluate(() => cur.focus.tab.ws);
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([ws]) => toAgent(ws, "review\x1b[\x1b[201~201~ \x9b\x9b201~201~this\nplease"), [ws]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~review this\rplease\x1b[201~"], "toAgent strips nested 7-bit and C1 bracketed-paste escapes cleanly");
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([id]) => term.filed(id, "/tmp/a\x1b[\x1b[201~201~b\x9b201~c"), [id]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~'/tmp/abc' \x1b[201~"], "filed strips nested bracketed-paste escapes from pasted path");
+});
+
 test("drop: files over a pane show where they'll land; dropped, each goes for the pane under the pointer (issue 128)", async page => {
   const first = await page.evaluate(() => cur.focus.id); await page.evaluate(() => split(cur.focus));
   const second = await page.evaluate(() => cur.focus.id); assert.notEqual(first, second);
@@ -5358,6 +5406,33 @@ test("show() debounces focusWs hints and avoids standby thrash on synchronous ba
   assert.equal(countAfter, countBefore, "synchronous A -> B -> A bounce must not thrash focusWs");
   await page.evaluate(() => { newTab("/w/sidebar") });
   await page.waitForFunction(() => window.__posts.filter(m => m.cmd === "focusWs").pop()?.ws === "/w/sidebar", null, {timeout: 2000});
+});
+
+test("narrow pane controls fit beside the sidebar and App Preview", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 801, height: 520});
+  await page.evaluate(() => window.__rz);
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#pvbtn");
+  assert.ok(await page.isVisible("#side") && await page.isVisible("#preview"));
+  const panes = page.locator(".root:not([hidden]) .pane");
+  assert.equal(await panes.count(), 3);
+  for (const pane of await panes.all()) {
+    await pane.hover();
+    const box = await pane.boundingBox();
+    for (const name of ["Split right", "Split down", "Close pane"]) {
+      const button = pane.getByRole("button", {name, exact: true});
+      const b = await button.boundingBox();
+      assert.ok(b && b.x >= box.x && b.x + b.width <= box.x + box.width, name + " clipped in " + box.width + "px");
+      await button.click({trial: true, timeout: 2000});
+    }
+  }
+  await panes.nth(1).hover();
+  await panes.nth(1).getByRole("button", {name: "Split down"}).click();
+  assert.equal(await panes.count(), 4);
+  await panes.nth(2).getByRole("button", {name: "Close pane"}).click();
+  assert.equal(await panes.count(), 3);
 });
 
 test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs actions, and renders screenshots", async page => {
@@ -5997,6 +6072,124 @@ test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘
   // HTTP/1.1 on row 2 is NOT matched as a file link
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
   assert.equal(await page.evaluate(() => $("lnk").hidden || $("lnkDest").textContent !== "HTTP/1.1"), true, "HTTP/1.1 not treated as file link");
+}, "?editor=Zed");
+
+test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output and reject unsafe file URIs", async page => {
+  await page.evaluate(() => openWs("/w/fix-login"));
+  const id = (await posts(page, "open")).pop().id;
+  // Direct unit checks on parseFileTarget for valid RFC 8089 hostnames and unsafe inputs
+  const parsed = await page.evaluate(() => ({
+    localEmpty: parseFileTarget("file:///srv/gl/README.md"),
+    localhost: parseFileTarget("file://localhost/srv/gl/README.md"),
+    hostname: parseFileTarget("file://workbox.local/srv/gl/README.md"),
+    shortHost: parseFileTarget("file://devbox/srv/gl/my%20file.py:42:5"),
+    encodedHash: parseFileTarget("file://workbox.local/srv/gl/fix-%231.md"),
+    encodedColon: parseFileTarget("file://devbox/srv/report%3A42"),
+    encodedParen: parseFileTarget("file://devbox/srv/report%29"),
+    proseDot: parseFileTarget("file://workbox.local/srv/gl/README.md.", true),
+    proseLineDot: parseFileTarget("file://workbox.local/srv/gl/foo.py:42:5.", true),
+    fragment: parseFileTarget("file://workbox.local/srv/gl/README.md#L10"),
+    trailingDotHost: parseFileTarget("file://workbox.local./srv/gl/README.md"),
+    rejected: [
+      parseFileTarget("file://workbox.local/srv/gl/../etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/%2e%2e/etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/..:10"),
+      parseFileTarget("file://localhost/srv/gl/..", true),
+      parseFileTarget("file://localhost/srv/gl/..;", true),
+      parseFileTarget("file://localhost/srv/gl/..?", true),
+      parseFileTarget("file://localhost/srv/gl/...", true),
+      parseFileTarget("file://localhost/srv/gl/%2e.", true),
+      parseFileTarget("file://localhost/srv/gl/..:10.", true),
+      parseFileTarget("file://workbox.local/srv/gl/foo%00bar"),
+      parseFileTarget("file://workbox.local/srv/gl/foo%0abar"),
+      parseFileTarget("file://workbox.local/srv/gl/a%2fb"),
+      parseFileTarget("file://workbox.local/srv/gl/a%5cb"),
+      parseFileTarget("file:////server/share/file.txt"),
+      parseFileTarget("file://workbox.local\\srv\\gl\\README.md"),
+      parseFileTarget("file://workbox.local"),
+      parseFileTarget("file://acct@devbox/srv/gl/README.md"),
+      parseFileTarget("file://workbox.local:8080/srv/gl/README.md"),
+      parseFileTarget("file://a..b/srv/gl/README.md"),
+      parseFileTarget("file://_devbox/srv/gl/README.md"),
+      parseFileTarget("file://devbox_/srv/gl/README.md"),
+      parseFileTarget("file://256.0.0.1/srv/gl/README.md"),
+      parseFileTarget("file://bad host/srv/gl/README.md"),
+      parseFileTarget("smb://server/share/file.txt"),
+      parseFileTarget("javascript:alert(1)"),
+    ],
+  }));
+  assert.deepEqual(parsed.localEmpty, {path: "/srv/gl/README.md", line: null, col: null, uri: "file:///srv/gl/README.md"});
+  assert.deepEqual(parsed.localhost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://localhost/srv/gl/README.md"});
+  assert.deepEqual(parsed.hostname, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.shortHost, {path: "/srv/gl/my file.py", line: 42, col: 5, uri: "file://devbox/srv/gl/my%20file.py"});
+  assert.deepEqual(parsed.encodedHash, {path: "/srv/gl/fix-#1.md", line: null, col: null, uri: "file://workbox.local/srv/gl/fix-%231.md"});
+  assert.deepEqual(parsed.encodedColon, {path: "/srv/report:42", line: null, col: null, uri: "file://devbox/srv/report%3A42"});
+  assert.deepEqual(parsed.encodedParen, {path: "/srv/report)", line: null, col: null, uri: "file://devbox/srv/report)"});
+  assert.deepEqual(parsed.proseDot, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.proseLineDot, {path: "/srv/gl/foo.py", line: 42, col: 5, uri: "file://workbox.local/srv/gl/foo.py"});
+  assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local./srv/gl/README.md"});
+  assert.equal(parsed.rejected.every(v => v === null), true, "all malformed/unsafe file URIs rejected");
+  // End-to-end OSC 8 rendering, hover preview, ⌘-click, and Open button for file://<hostname>/path
+  const seq = [
+    `\x1b]8;;file://workbox.local/srv/gl/README.md\x07README.md\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/gl/my%20file.py:42:5\x07my file.py\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%3A42\x07report:42\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%29\x07report)\x1b]8;;\x07`,
+    `\x1b]8;;file://other.example/srv/gl/config.json\x07foreign\x1b]8;;\x07`,
+    `\x1b]8;;file://workbox.local/srv/gl/%2e%2e/etc/passwd\x07badlink\x1b]8;;\x07`,
+    `\x1b]8;;file:////server/share/secret.txt\x07unclink\x1b]8;;\x07`,
+    `file://localhost/srv/gl/..`,
+  ].join("\r\n") + "\r\n";
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, seq]);
+  await page.waitForTimeout(100);
+  const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
+  const {cw, ch} = await page.evaluate(() => { const t = cur.focus.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
+  // Row 0: file://workbox.local/srv/gl/README.md — hover preview + ⌘-click preserves file://<host> URI for Swift validation
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 0.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://workbox.local/srv/gl/README.md");
+  assert.match(await page.textContent("#lnkOpen"), /Open in Zed/);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 0.5);
+  await page.keyboard.up("Meta");
+  let opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://workbox.local/srv/gl/README.md", line: undefined, col: undefined});
+  // Row 1: file://devbox/srv/gl/my%20file.py:42:5 — hover preview + Open button preserves host URI and passes line/col separately
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 1.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://devbox/srv/gl/my%20file.py:42:5");
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/gl/my%20file.py", line: 42, col: 5});
+  // Row 2 & Row 3: encoded colon and paren survive without bogus :line extraction or punctuation stripping
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report%3A42", line: undefined, col: undefined});
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 3.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report)", line: undefined, col: undefined});
+  // Row 4: foreign hostname is preserved across the bridge so TerminalBridge.parseOpenFileURI rejects it against paneHost
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 4.5); await page.waitForTimeout(80);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 4.5);
+  await page.keyboard.up("Meta");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://other.example/srv/gl/config.json", line: undefined, col: undefined});
+  // Row 5, Row 6, Row 7: unsafe OSC 8 and plain-text traversal file URIs must NOT register as links
+  const openCountBefore = (await posts(page, "openFile")).length;
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 5.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 6.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("secret.txt")), true, "UNC OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 7.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("/srv/gl/..")), true, "plain-text terminal .. ignored");
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 5.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 6.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 7.5);
+  await page.keyboard.up("Meta");
+  assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 and plain-text traversal links never emit openFile");
 }, "?editor=Zed");
 
 test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {

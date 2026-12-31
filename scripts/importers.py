@@ -149,7 +149,7 @@ def gather(sources, paths=()):
     return out
 
 
-_REPO_NAME_RE = re.compile(r"[\w.-]{1,100}")
+_REPO_NAME_RE = re.compile(r"[\w-][\w.-]{0,99}")
 
 
 def plan(found):
