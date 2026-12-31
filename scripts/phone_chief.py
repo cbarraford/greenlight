@@ -205,6 +205,7 @@ def clean(text: str, live: bool = False) -> tuple[str, list[str]]:
     return re.sub(r"\n{3,}", "\n\n", words)[:MAX_REPLY], options
 
 
+# Preserve main-tab call arity so existing phone_chief test monkeypatches keep working alongside per-tab calls.
 def _is_alive(tid: str, tab_id: str) -> bool:
     return _alive(tid) if tab_id == chat_tabs.MAIN_ID else _alive(tid, tab_id)
 
@@ -464,6 +465,7 @@ def _tidied(tab_id: str = chat_tabs.MAIN_ID) -> None:
         time.sleep(0.02)
 
 
+# Preserve main-tab call arity so existing phone_chief test monkeypatches keep working alongside per-tab calls.
 def _run_tidied(tab_id: str) -> None:
     if tab_id == chat_tabs.MAIN_ID:
         _tidied()

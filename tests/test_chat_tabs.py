@@ -212,18 +212,9 @@ def test_chief_manages_tabs_select_rename_close_and_permissions(srv, home, monke
     assert "chat_tabs.py" not in chat._turn_prompt("Chief")
 
 
-def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capfd):  # noqa: F811
-    """Regression suite for all Round 1 confirmed host findings:
-    - monotonic rev & strict CLI validation
-    - auto_title space boundary & reset-auto-title never clobbering manual Chief renames
-    - corrupt-registry recovery never reusing IDs of existing on-disk orphan dirs
-    - send vs close TOCTOU race during _tidied (no zombie folder/turn)
-    - revoked-phone _let_go across multiple non-main tabs and self-closing tabs
-    - self-closing tab outlives its active runner and sweeps cleanly after exit
-    - relayed answer never double-delivered when main tab closes mid-relay
-    - waiting_all skips expired approvals and surfaces newer approvals in other tabs
-    - wait(..., tabs_rev=...) wakes immediately on mid-turn Chief tab switch
-    """
+def test_host_tabs_validation_races_revocation_and_relay(srv, chief, home, monkeypatch, capfd):  # noqa: F811
+    """Host tab edge cases: CLI validation, auto-title/reset, orphan recovery, send-vs-close race,
+    revoked-phone stop across tabs, self-close sweep, relay pinning, approval expiry, and wait wake."""
     import decisions  # noqa: PLC0415
     import os  # noqa: PLC0415
     import phone_api  # noqa: PLC0415
@@ -392,13 +383,9 @@ def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capf
     assert rec_after["chief"]["state"] == "sent"
 
 
-def test_re_review_1_deadlock_recovery_concurrent_close_and_no_resurrect(srv, chief, home, monkeypatch):  # noqa: F811
-    """Regression suite for Re-review Round 1 host findings:
-    - Concurrent phone_chief.thread("main") and thread("tab-1") never AB-BA deadlock
-    - Corrupt registry recovery advances rev & select_seq past earlier high rev
-    - Concurrent chat_tabs.close() on 2 tabs serializes before stopping surviving tab's turn
-    - _locked_thread(existing_only=True) / stop(only=...) / _tab_state / waiting_all never recreate deleted tab dirs
-    """
+def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home, monkeypatch):  # noqa: F811
+    """Shared tab concurrency & recovery: no AB-BA deadlock across tabs, monotonic rev recovery,
+    serialized concurrent close of last two tabs, and closed tab dirs never resurrected."""
     import decisions  # noqa: PLC0415
     import phone_api  # noqa: PLC0415
     import threading  # noqa: PLC0415
@@ -491,14 +478,9 @@ def test_re_review_1_deadlock_recovery_concurrent_close_and_no_resurrect(srv, ch
     assert rec_gone["chief"]["state"] == "sent" and "chief_tab" not in rec_gone
 
 
-def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief, home, monkeypatch):  # noqa: F811
-    """Regression suite for Re-review Round 2 host findings:
-    - Corrupt registry recovery recovers live non-.closed tab dirs instead of discarding them
-    - Malformed non-dict JSON in .closed turn.active never breaks _runner_alive_in/sweep_orphans
-    - sweep_orphans failure in phone_api._relay never prevents phone_chief.relay from running
-    - 13-digit epoch-ms tabs_rev works over HTTP /v1/chief/turns/<id>
-    - Unpinned _heard() on a closed tab returns None without recreating its deleted directory
-    """
+def test_recovery_preserves_live_tabs_and_relay_isolation(srv, chief, home, monkeypatch):  # noqa: F811
+    """Corrupt tab-registry recovery preserves live tabs, skips .closed dirs, supports epoch-ms tabs_rev,
+    isolates orphan-sweep errors from phone_chief.relay, and avoids resurrecting closed tabs in _heard."""
     import phone_api  # noqa: PLC0415
     import threading  # noqa: PLC0415
 
@@ -569,11 +551,9 @@ def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief
     assert not phone_chief.folder(live_id).exists()
 
 
-def test_re_review_3_twelve_non_main_recovery_and_thread_retry(home, monkeypatch):  # noqa: F811
-    """Regression tests for Re-review Round 3 confirmed host findings:
-    - F1: Corrupt registry recovery with closed Main and 12 live non-Main tabs preserves all 12 without resurrecting Main
-    - F4: Exhausting retries in phone_chief.thread() raises instead of publishing fabricated empty messages
-    """
+def test_twelve_non_main_tab_recovery_and_thread_retry(home, monkeypatch):  # noqa: F811
+    """Corrupt recovery with closed main and 12 live non-main tabs preserves all 12;
+    exhausting retries in phone_chief.thread() raises instead of returning empty messages."""
     import contextlib  # noqa: PLC0415
 
     # 1. Close Main and create 12 live non-Main tabs on disk, then corrupt chat-tabs.json
@@ -605,14 +585,9 @@ def test_re_review_3_twelve_non_main_recovery_and_thread_retry(home, monkeypatch
             phone_chief.thread(created[0])
 
 
-def test_commit_775fbae84_recovery_markers_scan_faults_and_sweep_dedup(srv, home, monkeypatch):  # noqa: F811
-    """Regression suite for findings on 775fbae84:
-    - Live Main + 11 tabs + leftover unmarked dir + corrupt registry preserves live Main
-    - Interrupted non-self close writes .closed before rmtree so closed tab does not resurrect
-    - Per-entry OSError during marker inspection never truncates higher-numbered tab scan
-    - Stray regular file chat-tab-<n> still reserves its number in _disk_tab_numbers
-    - phone_api._relay deduplicates repeated sweep_orphans errors and re-arms after success
-    """
+def test_tab_recovery_markers_scan_faults_and_sweep_dedup(srv, home, monkeypatch):  # noqa: F811
+    """Tab-registry recovery keeps live main over unmarked orphan dirs, writes .closed before rmtree,
+    tolerates per-entry OSError during disk scan, and deduplicates repeated orphan-sweep error events."""
     import diag  # noqa: PLC0415
     import phone_api  # noqa: PLC0415
 
@@ -692,14 +667,9 @@ def test_commit_775fbae84_recovery_markers_scan_faults_and_sweep_dedup(srv, home
     assert calls == 4 and len(events) == 2, f"expected 2 deduped sweep events across 4 iterations, got {events}"
 
 
-def test_verify_round1_scope_isolation_inactive_self_close_and_enospc(srv, home, monkeypatch, capfd):  # noqa: F811
-    """Regression suite for Verification Round 1 defects:
-    - Blocker: scoped ($GREENLIGHT_ONLY) and secondary (chat-2) Chiefs cannot see or mutate shared tabs
-      at either chief_perms._read_rules or chat_tabs.py CLI boundaries
-    - Major: self-closing an inactive background tab (Mac or phone origin) preserves selected tab & select_seq
-      and emits no unrelated chat_tab_select in outbox.jsonl
-    - Minor: ENOSPC creating chat-tabs.lock returns structured JSON error (exit 1, no traceback) and recovers on retry
-    """
+def test_shared_tabs_scope_isolation_inactive_self_close_and_enospc(srv, home, monkeypatch, capfd):  # noqa: F811
+    """Shared Chief tabs refuse project-scoped and secondary windows, preserve active tab selection when
+    self-closing an inactive background tab, and report lock ENOSPC as structured JSON."""
     import errno  # noqa: PLC0415
     import os  # noqa: PLC0415
     import chat  # noqa: PLC0415
