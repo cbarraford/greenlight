@@ -219,7 +219,9 @@ if __name__ == "__main__":
                 del os.environ[key]
         os.environ.update(GIT_CONFIG_NOSYSTEM="1", XDG_CONFIG_HOME=home)
         os.environ.pop("GREENLIGHT_ONLY", None)
-        os.environ.update(GREENLIGHT_HOME=home, HOME=home, GREENLIGHT_ME="octo", GREENLIGHT_ADE="native",
+        memory = Path(home) / "memory"
+        memory.mkdir()
+        os.environ.update(GREENLIGHT_MEMORY=str(memory), GREENLIGHT_HOME=home, HOME=home, GREENLIGHT_ME="octo", GREENLIGHT_ADE="native",
                           GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")
         (Path(home) / "imported.json").write_text("{}")
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
