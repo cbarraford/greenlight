@@ -13991,6 +13991,325 @@ test("same-named workspaces block delayed name-only replies across ownership cha
   assert.equal(await page.evaluate(() => document.activeElement?.closest("#hcard") && document.activeElement.textContent), "Reset", "relabelCard keeps focus on Reset inside multi-button .mvs.nx");
 });
 
+test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scroll edge, empty Agents caption, and Increase Contrast legibility", async page => {
+  const {execFileSync} = require("child_process");
+  const shotContrastJs = (theme, on) => execFileSync("python3", ["-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import tryout; print(tryout._shot_state_js(sys.argv[2], sys.argv[3] == '1'))",
+    path.join(__dirname, "../scripts"), theme, on ? "1" : "0"], {encoding: "utf8"});
+  const qPuck = (name, goal, step = "goal", extra = {}) => ({
+    ...puck(name, goal, "idle"),
+    state: "queued", step, owner: "greenlight",
+    why: `work toward goal: ${goal}`,
+    agent: {state: "idle", type: "", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: null, ...extra,
+  });
+  const fsDriver = () => ({
+    ...qPuck("fs-driver", "Background full send task", "mr_open"),
+    full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 600,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "goal"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+
+  // Wide (1280px) and medium (900px): polish-4 (centred seg, search kbd chip, scroll-edge hairline) & polish-5 (empty Agents caption)
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 820});
+    await page.evaluate(s => { window.mc.update(s); render() }, snap);
+    const topGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar"), seg = bar.querySelector(".seg");
+      const br = bar.getBoundingClientRect(), sr = seg.getBoundingClientRect();
+      const qkbd = bar.querySelector(".qwrap .qkbd");
+      const qPadR = parseFloat(getComputedStyle(document.getElementById("q")).paddingRight);
+      return {
+        barMid: (br.left + br.right) / 2,
+        segMid: (sr.left + sr.right) / 2,
+        kbdText: qkbd ? qkbd.textContent : null,
+        kbdVisible: qkbd ? getComputedStyle(qkbd).display !== "none" : false,
+        qPadR,
+        scrolled: bar.classList.contains("scrolled"),
+        barBorder: getComputedStyle(bar).borderBottomColor,
+      };
+    });
+    assert.ok(Math.abs(topGeom.segMid - topGeom.barMid) <= 2, `Overview|List must be centred at ${width}px: ${JSON.stringify(topGeom)}`);
+    assert.equal(topGeom.kbdText, "/", `empty Search shows / shortcut hint chip at ${width}px`);
+    assert.equal(topGeom.kbdVisible, true, `Search shortcut hint chip visible when empty at ${width}px`);
+    assert.equal(topGeom.qPadR, 26, `empty Search reserves right padding for / chip at ${width}px`);
+    assert.equal(topGeom.scrolled, false, `top bar unscrolled at scrollTop=0 (${width}px)`);
+    assert.equal(topGeom.barBorder, "rgba(0, 0, 0, 0)", `top bar bottom hairline transparent at scrollTop=0 (${width}px)`);
+  }
+
+  // Search hint chip hides while Search has text (and right padding releases for native clear button), then returns when cleared
+  await page.fill("#q", "metrics");
+  assert.equal(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint hides while Search has text");
+  assert.ok(await page.$eval("#q", el => parseFloat(getComputedStyle(el).paddingRight)) < 20, "Search releases extra right padding while typing");
+  await page.fill("#q", "");
+  assert.notEqual(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint returns when Search cleared");
+
+  // Scroll-edge hairline appears on real wheel scroll of #main and clears when scrolled back to top
+  await page.setViewportSize({width: 1280, height: 420});
+  await page.click("#bar .seg button[data-view=list]");
+  await page.evaluate(s => {
+    const many = Array.from({length: 20}, (_, i) => ({
+      ...s.pucks[0], name: `q-${i}`, path: `/w/q-${i}`, goal: `Goal item ${i}`, sig: `q-${i}`,
+    }));
+    window.mc.update({...s, pucks: many});
+  }, snap);
+  const mainBox = await page.locator("#main").boundingBox();
+  await page.mouse.move(mainBox.x + mainBox.width / 2, mainBox.y + mainBox.height / 2);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.mouse.wheel(0, 260);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop > 0 && document.getElementById("bar").classList.contains("scrolled"));
+  assert.notEqual(await page.$eval("#bar", el => getComputedStyle(el).borderBottomColor), "rgba(0, 0, 0, 0)", "top bar hairline visible when scrolled");
+  await page.mouse.wheel(0, -600);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop === 0 && !document.getElementById("bar").classList.contains("scrolled"));
+  await page.click("#bar .seg button[data-view=overview]");
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.evaluate(s => { window.mc.update(s); render() }, snap);
+  assert.equal(await page.$eval("#bar", el => el.classList.contains("scrolled")), false, "top bar clears .scrolled back at top");
+
+  // polish-5: 0 running agents collapses Agents strip to a single caption line, and cleanly exits/re-enters quiet mode
+  const agInfo = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      text: sec?.textContent.trim(),
+      hasHead: !!sec?.querySelector(".shead"),
+      hasPop: !!sec?.querySelector(".pop"),
+      borderBottom: sec ? getComputedStyle(sec).borderBottomWidth : "",
+    };
+  });
+  assert.deepEqual(agInfo, {quiet: true, text: "No agents running", hasHead: false, hasPop: false, borderBottom: "0px"},
+    "0 running agents collapses Agents strip to a single caption line");
+  // Transition out of quietEmpty when an agent starts working, then back when idle again
+  const activeSnap = {
+    ...snap, ts: 11,
+    pucks: [...snap.pucks, {...puck("live-worker", "Run benchmarks", "working"), mr: {iid: 42, ref: "!42", pipeline: "pending", title: "Run benchmarks", state: "opened"}}],
+  };
+  await page.evaluate(s => window.mc.update(s), activeSnap);
+  const agActive = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    const nonSg12 = sec?.querySelector(".acard .asig svg[data-icon='queued'][width='12']");
+    const hex16 = document.querySelector("#main .hx.st-queued svg.hg[data-icon='queued'][width='16']");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      hasQuietCaption: !!sec?.querySelector(".aquiet"),
+      hasHead: !!sec?.querySelector(".shead"),
+      cards: sec?.querySelectorAll(".acard").length || 0,
+      nonSg12StrokeW: nonSg12 ? parseFloat(getComputedStyle(nonSg12).strokeWidth) : 0,
+      hex16StrokeW: hex16 ? parseFloat(getComputedStyle(hex16).strokeWidth) : 0,
+    };
+  });
+  assert.equal(agActive.quiet, false, "Agents strip leaves quiet mode when an agent starts");
+  assert.equal(agActive.hasQuietCaption, false, "Agents strip removes .aquiet when an agent starts");
+  assert.equal(agActive.hasHead, true, "Agents strip restores header when an agent starts");
+  assert.equal(agActive.cards, 1, "Agents strip renders live agent card");
+  assert.ok(agActive.nonSg12StrokeW >= 1.9, `12px queued icon outside .sg (.asig) gets 2 viewBox stroke: ${agActive.nonSg12StrokeW}`);
+  assert.ok(agActive.hex16StrokeW > 0 && agActive.hex16StrokeW <= 1.6, `16px queued icon stays at 1.5 viewBox stroke: ${agActive.hex16StrokeW}`);
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main > section.agents", el => el.classList.contains("quiet") && el.textContent.trim() === "No agents running"), true,
+    "Agents strip returns to quiet caption once agents stop");
+
+  // polish-6 & polish-7: Queued icon, Context dashed hex, and Search icon/placeholder in Dark & Increase Contrast
+  for (const theme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+    await page.evaluate(t => { document.documentElement.dataset.appearance = t }, theme);
+    const std = await page.evaluate(() => {
+      const qsvg = document.querySelector(".whead .lg .sg svg[data-icon='queued']");
+      const sock = document.querySelector("#dock .dslot .sock polygon");
+      const qic = document.querySelector("#bar .qwrap .ic");
+      return {
+        qStrokeW: qsvg ? parseFloat(getComputedStyle(qsvg).strokeWidth) : 0,
+        sockStroke: sock ? getComputedStyle(sock).stroke : "",
+        qicColor: qic ? getComputedStyle(qic).color : "",
+      };
+    });
+    assert.ok(std.qStrokeW >= 1.9, `Queued 12px dotted icon uses 2 viewBox stroke (=1.5px on screen) in ${theme}: ${std.qStrokeW}`);
+
+    // Test both real prefers-contrast: more and tryout's _shot_state_js copy path
+    for (const via of ["media", "shot"]) {
+      if (via === "media") await page.emulateMedia({colorScheme: theme, contrast: "more"});
+      else {
+        await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+        await page.evaluate(shotContrastJs(theme, true));
+      }
+      const hi = await page.evaluate(s => {
+        const probe = v => { const el = document.createElement("span"); el.style.color = `var(${v})`; document.body.append(el); const c = getComputedStyle(el).color; el.remove(); return c };
+        const muted = probe("--ds-fg-muted"), faint = probe("--faint");
+        const qsg = document.querySelector(".whead .lg .sg");
+        const sock = document.querySelector("#dock .dslot .sock polygon");
+        const qwrap = document.querySelector("#bar .qwrap");
+        const qinp = document.querySelector("#bar .search");
+        const qic = qwrap.querySelector(".ic");
+        const qkbd = qwrap.querySelector(".qkbd");
+        const out = {
+          muted, faint,
+          qsgColor: qsg ? getComputedStyle(qsg).color : "",
+          sockStroke: sock ? getComputedStyle(sock).stroke : "",
+          qicColor: qic ? getComputedStyle(qic).color : "",
+          phColor: getComputedStyle(qinp, "::placeholder").color,
+        };
+        // Drive real empty-board disabled Search state through mc.update()
+        window.mc.update({...s, ts: s.ts + 1, pucks: []});
+        out.waitClass = qwrap.classList.contains("wait");
+        out.waitReadOnly = qinp.readOnly;
+        out.waitAriaDisabled = qinp.getAttribute("aria-disabled");
+        out.waitIc = getComputedStyle(qic).color;
+        out.waitPh = getComputedStyle(qinp, "::placeholder").color;
+        out.waitKbd = getComputedStyle(qkbd).color;
+        window.mc.update(s);
+        return out;
+      }, snap);
+      assert.equal(hi.qsgColor, hi.muted, `${theme} (${via}): Queued glyph steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.sockStroke, hi.muted, `${theme} (${via}): Context dashed hex steps up to fg.muted in Increase Contrast`);
+      assert.notEqual(hi.sockStroke, std.sockStroke, `${theme} (${via}): Context dashed hex changes in Increase Contrast`);
+      assert.equal(hi.qicColor, hi.muted, `${theme} (${via}): Search icon steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.phColor, hi.muted, `${theme} (${via}): Search placeholder steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.waitClass, true, `${theme} (${via}): empty snapshot puts Search in .wait state`);
+      assert.equal(hi.waitReadOnly, true, `${theme} (${via}): empty snapshot sets Search readOnly`);
+      assert.equal(hi.waitAriaDisabled, "true", `${theme} (${via}): empty snapshot sets Search aria-disabled`);
+      assert.equal(hi.waitIc, hi.faint, `${theme} (${via}): disabled .qwrap.wait icon stays faint in Increase Contrast`);
+      assert.equal(hi.waitPh, hi.faint, `${theme} (${via}): disabled .qwrap.wait placeholder stays faint in Increase Contrast`);
+      assert.equal(hi.waitKbd, hi.faint, `${theme} (${via}): disabled .qwrap.wait kbd chip stays faint in Increase Contrast`);
+      if (via === "shot") await page.evaluate(shotContrastJs(theme, false));
+    }
+  }
+  await page.emulateMedia({colorScheme: "light", contrast: "no-preference"});
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  // polish-1, polish-2, polish-3 at narrow width (480x760)
+  await page.setViewportSize({width: 480, height: 760});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .list .lrow[data-name]").length >= 2 &&
+    document.getElementById("dock").hidden === true &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === true
+  );
+  // Reveal Done rows via real click if collapsed so we verify done/done listPlainSay too
+  const doneToggle = page.locator("#main .lmore");
+  if (await doneToggle.count()) await doneToggle.click();
+  const narrow = await page.evaluate(() => {
+    const goalLagEl = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const doneLagEl = document.querySelector("#main .lrow[data-name='shipped-pr'] .lag");
+    return {
+      listCount: document.querySelectorAll("#main .list .lrow[data-name]").length,
+      ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+      ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+      listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+      dockHidden: document.getElementById("dock").hidden,
+      hasdock: document.body.classList.contains("hasdock"),
+      fsRight: parseFloat(getComputedStyle(document.getElementById("fsbox")).right),
+      rowRight: document.querySelector("#main .lrow[data-name='add-metrics']").getBoundingClientRect().right,
+      goalLag: goalLagEl.textContent.trim(),
+      goalLagEmpty: goalLagEl.childElementCount === 0 && getComputedStyle(goalLagEl).display === "none",
+      ciLag: document.querySelector("#main .lrow[data-name='fix-auth'] .lag").textContent.trim(),
+      doneLagEmpty: doneLagEl.childElementCount === 0 && getComputedStyle(doneLagEl).display === "none",
+    };
+  });
+  assert.equal(narrow.listCount, 3, "narrow width renders List rows including Done");
+  assert.equal(narrow.ovPressed, "false", "polish-1: Overview is not highlighted when narrow forces List");
+  assert.equal(narrow.ovDisabled, true, "polish-1: Overview is disabled when narrow forces List");
+  assert.equal(narrow.listPressed, "true", "polish-1: List is highlighted when narrow forces List");
+  assert.equal(narrow.dockHidden, true, "polish-2: empty Context dock auto-hides at narrow width");
+  assert.equal(narrow.hasdock, false, "polish-2: body.hasdock clears when narrow dock hides");
+  assert.equal(narrow.fsRight, 16, "polish-2: #fsbox aligns to --sp-4 when narrow dock is hidden");
+  assert.ok(narrow.rowRight > 440, `polish-2: List row uses full width without dock gutter: ${narrow.rowRight}`);
+  assert.equal(narrow.goalLag, "", "polish-3: Goal row omits redundant 'Next: Goal'");
+  assert.equal(narrow.goalLagEmpty, true, "polish-3: empty Goal .lag has no child and hides on narrow List");
+  assert.equal(narrow.ciLag, "CI pending", "polish-3: queued step drops 'Next:' prefix while keeping extra detail");
+  assert.equal(narrow.doneLagEmpty, true, "polish-3: Done row omits redundant 'Done' and hides empty .lag");
+
+  // Live patchListRow transitions between empty and non-empty plainLag states on the same workspace
+  const stepSnap1 = {
+    ts: 12, scanned: 12,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "ci_green"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "goal"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap1);
+  const patched1 = await page.evaluate(() => {
+    const mLag = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const fLag = document.querySelector("#main .lrow[data-name='fix-auth'] .lag");
+    return {
+      mText: mLag.textContent.trim(),
+      mDisplay: getComputedStyle(mLag).display,
+      fEmpty: fLag.childElementCount === 0 && getComputedStyle(fLag).display === "none",
+    };
+  });
+  assert.equal(patched1.mText, "CI pending", "patchListRow populates .lag when transitioning empty -> non-empty");
+  assert.notEqual(patched1.mDisplay, "none", "patchListRow reveals .lag when transitioning empty -> non-empty");
+  assert.equal(patched1.fEmpty, true, "patchListRow removes .lsub when transitioning non-empty -> empty so :empty matches");
+
+  // Non-empty -> quiet waiting reason -> empty Done
+  const stepSnap2 = {
+    ts: 13, scanned: 13,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "review", {state: "quiet", why: "Waiting on reviewers"}),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap2);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.textContent.trim()), "Waiting on reviewers",
+    "patchListRow updates .lag text in place between two non-empty plainLag states");
+  // Restore original snap (add-metrics back to queued/goal -> empty)
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.childElementCount === 0 && getComputedStyle(el).display === "none"), true,
+    "patchListRow clears .lag back to :empty when transitioning quiet -> queued/goal");
+
+  // polish-2: real pointer drag at narrow width reveals hidden #dock mid-drag, shifts #fsbox, docks on drop, and × button auto-hides #dock again
+  const rowBox = await page.locator("#main .lrow[data-name='add-metrics']").boundingBox();
+  await page.mouse.move(rowBox.x + 60, rowBox.y + rowBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(rowBox.x + 110, rowBox.y + rowBox.height / 2 + 20, {steps: 4});
+  const midDrag = await page.evaluate(() => ({
+    dragging: document.body.classList.contains("dragging"),
+    dockHidden: document.getElementById("dock").hidden,
+    hasdock: document.body.classList.contains("hasdock"),
+    fsRight: parseFloat(getComputedStyle(document.getElementById("fsbox")).right),
+  }));
+  assert.equal(midDrag.dragging, true, "polish-2: pointer drag enters dragging state at narrow width");
+  assert.equal(midDrag.dockHidden, false, "polish-2: #dock reveals immediately during narrow drag");
+  assert.equal(midDrag.hasdock, false, "polish-2: narrow list stays put (no hasdock reflow) mid-drag");
+  assert.ok(midDrag.fsRight > 16, `polish-2: #fsbox steps clear of floating #dock during drag: ${midDrag.fsRight}`);
+  const dockBox = await page.locator("#dock").boundingBox();
+  await page.mouse.move(dockBox.x + dockBox.width / 2, dockBox.y + dockBox.height / 2, {steps: 5});
+  await page.mouse.up();
+  assert.equal(await page.$eval("#dock", el => el.hidden), false, "polish-2: #dock stays visible at narrow width after dropping an item");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), true, "polish-2: body.hasdock restores for docked item");
+  assert.equal(await page.locator("#dock .dslot.full").count(), 1, "polish-2: dropped item appears in #dock");
+  await page.hover("#dock .dslot.full");
+  await page.click("#dock .dx");
+  assert.equal(await page.$eval("#dock", el => el.hidden), true, "polish-2: clicking × auto-hides #dock again once emptied at narrow width");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), false, "polish-2: body.hasdock clears after removing last docked item");
+  assert.equal(await page.$eval("#fsbox", el => parseFloat(getComputedStyle(el).right)), 16, "polish-2: #fsbox returns to --sp-4 after #dock hides");
+
+  // polish-1 & polish-2: widening back to 1280 restores Overview and #dock
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .cell").length === 2 &&
+    document.getElementById("dock").hidden === false &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === false
+  );
+  const wideAgain = await page.evaluate(() => ({
+    ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+    ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+    listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+    dockHidden: document.getElementById("dock").hidden,
+    cells: document.querySelectorAll("#main .cell").length,
+  }));
+  assert.deepEqual(wideAgain, {ovPressed: "true", ovDisabled: false, listPressed: "false", dockHidden: false, cells: 2},
+    "widening back restores Overview active/enabled and #dock visible");
+});
+
 test("List view: closePage restores prior scrollTop within 2px and focuses clicked row without jumping", async page => {
   const p = await boot(page.context().browser(), {view: "list"});
   try {

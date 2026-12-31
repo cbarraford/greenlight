@@ -206,7 +206,7 @@ final class TestHostWorker: ObservableObject {
         localCode: String,
         prefix: String
     ) -> String {
-        let pathExport = "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; "
+        let pathExport = App.fastPathPrefix
         let script = "\(shellPath(localCode))/scripts/tryout_worker.py"
         return "\(pathExport)\(prefix)\(pythonPath(on: "local"))exec python3 \(script) run "
             + "--server \(shellQuote(server)) --id \(shellQuote(workerId)) "
