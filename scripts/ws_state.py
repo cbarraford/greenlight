@@ -1622,14 +1622,23 @@ def _detect_card_changes(c, row, old_situation, new_situation, stage, source):
     return flags, old_mr, old_key, new_key, new_target
 
 
-def _resolve_observe_touch(row, touch_prior, same_files_scope, precomputed):
-    if precomputed is not _UNSET:
-        return precomputed
-    return touched(
-        row, touch_prior["touched_files"] if same_files_scope else [],
-        touch_prior.get("touched_dirty", []) if same_files_scope else [],
-        touch_prior.get("touched_committed") if same_files_scope else [], with_dirty=True,
-    )
+def _touch_snapshot(key, card):
+    scope = tuple(card.get(k) for k in ("forge", "project", "mr_ref", "branch", "target_branch"))
+    return key, scope, card["touched_files"], card.get("touched_dirty"), card.get("touched_committed")
+
+
+def _prefetch_touch(row):
+    if row.get("rebase"):
+        return _UNSET
+    key = row.get("card") or row["name"]
+    snapshot = _touch_snapshot(key, load(key))
+    _, scope, files, dirty, committed = snapshot
+    mr = row.get("mr") or {}
+    same_scope = scope == (row.get("forge"), row.get("project"), mr.get("ref", ""), row.get("branch"), mr.get("target_branch"))
+    if not same_scope:
+        files, dirty, committed = [], [], []
+    result = touched(row, files, dirty or [], committed, with_dirty=True)
+    return snapshot, result if result is not None or same_scope else ([], [], [])
 
 
 def _record_stage_activity(card, stage, sha, target, now):
@@ -1654,32 +1663,15 @@ def _record_stage_activity(card, stage, sha, target, now):
 def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
     name, published_key = row["name"], row.get("card")
-    touch_key = published_key or name
-    touch_prior = load(touch_key)
     if row.get("rebase"):
-        return touch_prior, None  # a detached checkout must not archive the assignment or its open decisions
-    same_files_scope = (
-        touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project")
-        and touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "")
-        and touch_prior.get("branch") == row.get("branch")
-        and touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch")
-    )
-    touch = _resolve_observe_touch(row, touch_prior, same_files_scope, _precomputed_touch)
+        return load(published_key or name), None  # a detached checkout must not archive the assignment
+    snapshot, touch = _prefetch_touch(row) if _precomputed_touch is _UNSET else _precomputed_touch
     with lock():
         _verify_scan_current(row)
         key = keyed([row])[0]["card"]
         c, now = load(key), int(time.time())
-        touch_current = (
-            key == touch_key and c.get("touched_files") == touch_prior.get("touched_files")
-            and c.get("touched_committed") == touch_prior.get("touched_committed")
-            and c.get("touched_dirty") == touch_prior.get("touched_dirty")
-        )
-        touch_scope_current = (
-            c.get("forge"), c.get("project"), c.get("mr_ref"), c.get("branch"), c.get("target_branch")
-        ) == (
-            touch_prior.get("forge"), touch_prior.get("project"), touch_prior.get("mr_ref"),
-            touch_prior.get("branch"), touch_prior.get("target_branch"),
-        )
+        touch_current = snapshot == _touch_snapshot(key, c)
+        had_id = c.get("id")
         stage, sha = stage_of(row), (row.get("mr") or {}).get("sha") or ""
         source = row.get("goal") or ""
         goal = contract if contract is not None else (c["goal_contract"] if c.get("goal_source") == source and c["goal_contract"] else source)
@@ -1722,7 +1714,7 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
         c.update(id=row.get("id"), display_name=name, project=row.get("project"), forge=row.get("forge"), branch=row.get("branch"),
                  mr_ref=(row.get("mr") or {}).get("ref") or "", target_branch=(row.get("mr") or {}).get("target_branch"),
                  goal_contract=goal, goal_source=source, situation_source=json.dumps(new_situation))
-        c["assignment_goal_source"] = assignment_goal if row.get("_goal_backfill") and touch_prior.get("id") else source
+        c["assignment_goal_source"] = assignment_goal if row.get("_goal_backfill") and had_id else source
         _observe_steward(c, row, old_mr, new_situation[3], sha, new_target or "")
         _record_stage_activity(c, stage, sha, new_target, now)
         if flags["moved"]:
@@ -1733,8 +1725,6 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             c["last_stage"] = stage
         if touch is not None and touch_current:
             c["touched_files"], c["touched_committed"], c["touched_dirty"] = touch
-        elif touch is None and not same_files_scope and touch_current and touch_scope_current:
-            c["touched_files"], c["touched_committed"], c["touched_dirty"] = [], [], []
         c["sha"] = sha
         if isinstance(row.get("overlaps"), list):
             c["overlaps"] = row["overlaps"]
@@ -2370,19 +2360,21 @@ def current_key(name):
     return matches[0]["card"] if matches else name
 
 
-def _prefetch_touch(row):
-    touch_prior = load(row.get("card") or row["name"])
-    same_scope = (
-        touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project")
-        and touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "")
-        and touch_prior.get("branch") == row.get("branch")
-        and touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch")
-    )
-    return touched(
-        row, touch_prior["touched_files"] if same_scope else [],
-        touch_prior.get("touched_dirty", []) if same_scope else [],
-        touch_prior.get("touched_committed") if same_scope else [], with_dirty=True,
-    )
+def prefetch_touches(rows, *, best_effort=False):
+    if len(rows) < 2:
+        return [_UNSET] * len(rows)
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    def compute(row):
+        try:
+            return _prefetch_touch(row)
+        except Exception:  # noqa: BLE001 - retry in observe so the orchestrator reports failures per card
+            if not best_effort:
+                raise
+            return _UNSET
+
+    with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
+        return list(pool.map(compute, rows))
 
 
 def observe_all(scan=None):
@@ -2392,11 +2384,7 @@ def observe_all(scan=None):
         scan = greenlight.scan
     rows = keyed(scan(save=True)["rows"])
     recs = decision_records()
-    pre_touches: list = [_UNSET] * len(rows)
-    if len(rows) > 1:
-        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
-            pre_touches = list(pool.map(_prefetch_touch, rows))
+    pre_touches = prefetch_touches(rows)
     moves = []
     for r, pt in zip(rows, pre_touches):
         _, moved = observe(r, contract(r), recs=recs, _precomputed_touch=pt)
