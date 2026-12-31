@@ -1,10 +1,13 @@
 """Tests for scripts/ios.py and its Greenlight integrations (lifecycle, doctor, verify screenshots, cleanup, basement)."""
 from __future__ import annotations
 
+import http.client
 import json
 import plistlib
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -172,34 +175,108 @@ def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_pa
         ios.test_app(tmp_path, scheme="App", suite_secs=0)
 
 
-@pytest.mark.parametrize(("path", "code", "held"), [
-    ("/v1/questions", 200, True), ("/v1/questions", 304, True), ("/v1/questions", 503, False),
-    ("/v1/chief", 200, True), ("/v1/chief", 304, False),
-    ("/v1/chief/send", 500, True), ("/v1/chief/send", 200, False),
-])
-def test_phone_fixture_holds_only_the_requested_reply(path, code, held):
+def _http_call(url, method, path, body=None, headers=None):
+    port = int(url.rsplit(":", 1)[1])
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, resp.getheader("ETag") or "", (json.loads(raw) if raw else {})
+    finally:
+        conn.close()
+
+
+def _wait_parked(ctrl_url, want, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if _http_call(ctrl_url, "POST", "/state", {})[2]["parked"] == want:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"expected parked == {want}")
+
+
+def test_phone_fixture_holds_only_the_requested_reply(tmp_path):
     import ios_fixture
 
-    class Base:
-        _reply = mock.Mock()
+    worker, ctrl_url = ios_fixture._spawn_host_worker("studio", ios_fixture._make_owned_home(tmp_path, "studio"))
 
-    handler = ios_fixture._make_handler(mock.Mock(Handler=Base))
-    control = mock.Mock(handler_cls=handler)
-    request = handler()
-    request.command, request.path = ("POST" if path.endswith("/send") else "GET"), path
+    def ctrl(what, body=None):
+        code, _, doc = _http_call(ctrl_url, "POST", f"/{what}", body or {})
+        assert code == 200, doc
+        return doc
 
-    def release(_):
-        assert len(handler.parked) == 1
-        Base._reply.assert_not_called()
-        ios_fixture.Control.late(control, on="no")
+    def pair():
+        c = ctrl("reset")
+        code, _, doc = _http_call(c["url"], "POST", "/v1/pair", {"code": c["code"], "name": "A"})
+        assert code == 200, doc
+        return c["url"], {"Authorization": f"Bearer {doc['token']}"}
 
-    ios_fixture.Control.late(control, **({"path": path} if path != "/v1/chief" else {}))
-    with mock.patch.object(ios_fixture, "time") as clock:
-        clock.sleep.side_effect = release
-        request._reply(code, {})
-        assert clock.sleep.called == held
-    assert not handler.parked
-    Base._reply.assert_called_once_with(code, {}, "")
+    def start_held(api_url, method, path, hdrs, body=None):
+        out: list[tuple[int, str, dict]] = []
+        t = threading.Thread(target=lambda: out.append(_http_call(api_url, method, path, body=body, headers=hdrs)), daemon=True)
+        t.start()
+        _wait_parked(ctrl_url, 1)
+        assert t.is_alive()
+        return t, out
+
+    try:
+        api_url, auth = pair()
+
+        # /v1/questions 200 held; unrelated /v1/chief 200 and /v1/questions 503 pass through.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth)
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("fail", {"path": "/v1/questions"})
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 503
+        assert t.is_alive()
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        q_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+
+        # /v1/questions 304 (real If-None-Match) is also held until released.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth | {"If-None-Match": q_etag})
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 304
+        _wait_parked(ctrl_url, 0)
+
+        # Default /v1/chief holds 200 (letting /v1/questions pass), does not hold 304, and reset clears it.
+        ctrl("late")
+        t, out = start_held(api_url, "GET", "/v1/chief", auth)
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        c_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+        ctrl("late")
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth | {"If-None-Match": c_etag})[0] == 304
+        api_url, auth = pair()
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+
+        # /v1/chief/send holds real fail_tell 500 (letting /v1/chief pass) and does not hold a 200 send.
+        ctrl("late", {"path": "/v1/chief/send"})
+        ctrl("fail_tell")
+        t, out = start_held(api_url, "POST", "/v1/chief/send", auth, {"id": "msg-0001", "text": "Look at search"})
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 500
+        _wait_parked(ctrl_url, 0)
+        ctrl("late", {"path": "/v1/chief/send"})
+        assert _http_call(api_url, "POST", "/v1/chief/send", {"id": "msg-0002", "text": "Where are we?"}, headers=auth)[0] == 200
+        assert ctrl("state")["parked"] == 0
+    finally:
+        ios_fixture._stop_workers([worker])
 
 
 def test_the_whole_iphone_suite_fits_its_limits():

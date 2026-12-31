@@ -269,9 +269,11 @@ def _make_handler(phone_api):
             failed_send = self.command == "POST" and self.path == "/v1/chief/send" and code == 500
             if self.path == Handler.late_path and (page or failed_send):
                 Handler.parked.add(threading.get_ident())
-                while Handler.late_path == self.path:
-                    time.sleep(0.02)
-                Handler.parked.discard(threading.get_ident())
+                try:
+                    while Handler.late_path == self.path:
+                        time.sleep(0.02)
+                finally:
+                    Handler.parked.discard(threading.get_ident())
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError

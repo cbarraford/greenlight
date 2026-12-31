@@ -135,10 +135,11 @@ import XCTest
 
         app.terminate()
         try host("late", ["path": "/v1/questions"])
-        launch()
+        launch("-timeout", "60")
         app.tabBars.buttons["Center"].tap()
         see(hex)
         try until("the host has the questions request but hasn't answered") { try host.parked > 0 }
+        XCTAssertFalse(text("Can't reach").exists)
         XCTAssertFalse(text("Connected over Tailscale").exists)
         try host("late", ["on": "no"])
         see(text("Connected over Tailscale"))
