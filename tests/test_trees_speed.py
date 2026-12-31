@@ -472,11 +472,17 @@ def test_trees_batches_git_upstream_sha_per_repo(tmp_path: Path, monkeypatch: py
     subprocess.run(
         ["git", "-C", str(main_repo), "update-ref", "--stdin"],
         input=(
-            b"create refs/remotes/origin/bad-\xff " + head_sha.encode() + b"\n"
+            b"create refs/remotes/origin/bad-x " + head_sha.encode() + b"\n"
             + f"create refs/heads/line\u2028sep {head_sha}\n".encode()
         ),
         check=True,
     )
+
+    # APFS rejects non-UTF-8 filenames. Keep the invalid byte in Git's packed refs.
+    subprocess.run(["git", "-C", str(main_repo), "pack-refs", "--all"], check=True)
+    packed = main_repo / ".git" / "packed-refs"
+    packed.write_bytes(packed.read_bytes().replace(b"refs/remotes/origin/bad-x", b"refs/remotes/origin/bad-\xff"))
+    assert b"refs/remotes/origin/bad-\xff" in subprocess.check_output(["git", "-C", str(main_repo), "for-each-ref"])
 
     wts: list[tuple[Path, str, bool]] = []
     # 4 pushed branches, 1 unpushed branch (no upstream), 1 detached HEAD

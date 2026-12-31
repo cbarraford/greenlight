@@ -638,7 +638,28 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
-On `main`, GitHub Actions runs every job; a newer push replaces Mac jobs that haven't started. A pull request always runs the Python tests. It runs the Mac jobs and the browser page tests only when it changes `app/`, those tests or what runs them (`app_paths` in [`tests.yml`](.github/workflows/tests.yml)). So a script change that breaks the app shows up on `main`, right after the merge: run `make test-js` and the UI suites yourself when you change a script the app calls.
+Every PR runs Python checks. [GitHub Actions](.github/workflows/tests.yml) also selects browser, desktop and iPhone checks by changed path.
+Each iPhone matrix waits for Python and uses at most two hosted Macs at a time. A new revision cancels the old PR run.
+The required `ci-gate` checks the selected jobs. Local verification still needs every shard before reusing a full UI suite.
+
+**After merge**, Linux and desktop checks run on each main push. A newer push replaces pending desktop jobs.
+Set the repository variable `CI_SCHEDULE_MAC=true` to batch desktop checks on the latest main every three hours.
+Intermediate commits can go untested in this mode. Periodic sweeps skip a repeat only when the latest desktop attempt
+for that exact commit passed Swift and all three UI shards. Reruns and the daily sweep always run the desktop checks.
+The 05:17 UTC sweep includes desktop and all five simulator shards.
+Swift tests exercise real audio outputs and aggregate devices when available. Notification tests need a push token on the test Mac.
+
+**Measure throughput** with `uv run --no-project python scripts/ci_bench.py --hours 6` from a checkout with `gh` signed in.
+Use `--end 2026-12-30T16:50:00Z` to fix the UTC window. This reads one jobs page per attempt plus PR metadata and can
+use hundreds of API requests. It includes runs created up to 12 hours before the window. Older runs and other workflows
+can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
+separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
+
+**Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
+Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.
+Historical diff estimates do not count toward the suggested 100 complete shadow runs per platform.
+Investigate missed failures before changing which checks run. Unmapped paths retain the full platform.
+Run local UI tests when editing scripts the app calls.
 
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits. `make perf-gate` fails when a change makes the key ones do more work, and `make fuzz-smoke` runs concurrent writers against the shared state files. CI runs both on pull requests and holds the Swift tests to a coverage floor (`make coverage-swift`).
 
