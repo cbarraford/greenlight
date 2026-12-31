@@ -2449,6 +2449,373 @@ def test_branch_base_qualified_refs_and_per_worktree_routing(tmp_path):
     assert trees_mod._head_branch_fast(chained / ".git", chained / ".git") is None
 
 
+def test_steward_confirm_cleared_drift_is_idempotent_via_cli(monkeypatch, tmp_path, capsys):
+    import greenlight
+    import ws_state
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    ws_path = tmp_path / "repoA" / "fix-ci"
+    ws_path.mkdir(parents=True)
+    (home / "last.json").write_text(json.dumps({
+        "ts": 1,
+        "rows": [{"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(ws_path), "mr": {"iid": 1, "state": "opened", "sha": "aaa", "target_branch": "main"}}],
+    }))
+    ws_state.set_steward("repoA:fix-ci", True)
+    errors: list[Exception] = []
+    monkeypatch.setattr(dash, "oops", lambda _a, e: errors.append(e))
+
+    dash.main(["steward", "confirm", "fix-ci", "--path", str(ws_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert "error" not in out
+    assert out["steward"] is True
+    assert out["steward_drift"] is None
+    assert out["path"] == str(ws_path)
+    assert errors == []
+
+
+def test_duplicate_name_cli_routes_by_path_across_park_fullsend_steward_and_logs(monkeypatch, tmp_path, capsys):
+    import fullsend
+    import greenlight
+    import io
+    import ws_state
+    from dash_rpc import page_design, run_ops, transcripts
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(fullsend, "FILE", home / "fullsend.json", raising=False)
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    rows = [
+        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a), "goal": "goal A", "branch": "fix-ci",
+         "mr": {"iid": 1, "state": "opened", "sha": "aaa", "target_branch": "main"}, "next": {"step": "ci_green", "owner": "agent"}},
+        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b), "goal": "goal B", "branch": "fix-ci",
+         "mr": {"iid": 2, "state": "opened", "sha": "bbb", "target_branch": "main"}, "next": {"step": "ci_green", "owner": "agent"}},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    live = {
+        "wt-a": ({"worktreeId": "wt-a", "displayName": "fix-ci", "path": str(p_a), "comment": "goal A"}, {}),
+        "wt-b": ({"worktreeId": "wt-b", "displayName": "fix-ci", "path": str(p_b), "comment": "goal B"}, {}),
+    }
+    orca_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(dash, "live_agents", lambda: live)
+    monkeypatch.setattr(greenlight, "orca", lambda *args: orca_calls.append(args))
+    monkeypatch.setattr(fullsend, "wake", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_kw: None)
+
+    # 1. park without --path refuses ambiguity instead of silently parking Repo A
+    ambig = run_ops.park("fix-ci", True)
+    assert "ambiguous" in (ambig.get("error") or "")
+    assert orca_calls == []
+
+    # 2. park with --path targets Repo B only
+    dash.main(["park", "fix-ci", "on", "--path", str(p_b)])
+    park_out = json.loads(capsys.readouterr().out)
+    assert park_out["ok"] is True
+    assert park_out["goal"] == "goal B (parked)"
+    assert park_out["path"] == str(p_b)
+    assert orca_calls == [("worktree", "set", "--worktree", "id:wt-b", "--comment", "goal B (parked)")]
+
+    # 3. fullsend with --path and with exact colon card key targets Repo B
+    dash.main(["fullsend", "on", "fix-ci", "--path", str(p_b)])
+    fs_out = json.loads(capsys.readouterr().out)
+    assert fs_out["ok"] is True and fs_out["card"] == "repoB:fix-ci" and fs_out["full_send"] is True
+    assert fs_out["path"] == str(p_b)
+    dash.main(["fullsend", "off", "repoB:fix-ci"])
+    fs_off = json.loads(capsys.readouterr().out)
+    assert fs_off["ok"] is True and fs_off["card"] == "repoB:fix-ci" and fs_off["full_send"] is False
+
+    # 4. steward with --path and with exact colon card key targets Repo B
+    dash.main(["steward", "on", "fix-ci", "--path", str(p_b)])
+    st_on = json.loads(capsys.readouterr().out)
+    assert st_on["ok"] is True and st_on["card"] == "repoB:fix-ci" and st_on["steward"] is True
+    assert st_on["path"] == str(p_b)
+    assert ws_state.load("repoA:fix-ci")["steward"] is False
+    dash.main(["steward", "off", "repoB:fix-ci"])
+    st_off = json.loads(capsys.readouterr().out)
+    assert st_off["ok"] is True and st_off["card"] == "repoB:fix-ci" and st_off["steward"] is False
+
+    # 5. transcript, logextras, logshare, and suggest accept --path and resolve Repo B
+    seen_paths: list[str] = []
+    monkeypatch.setattr(transcripts, "_pane_transcript", lambda path, **_kw: seen_paths.append(path) or {"entries": [], "source": "pane"})
+    dash.main(["transcript", "fix-ci", "--path", str(p_b)])
+    tr_out = json.loads(capsys.readouterr().out)
+    assert tr_out["path"] == str(p_b) and seen_paths == [str(p_b)]
+
+    monkeypatch.setattr(dash, "transcript_files", lambda path: [])
+    monkeypatch.setattr(dash, "tree_diff", lambda path, mode: {"files": [[f"from:{Path(path).parent.name}", "1", "0"]], "mode": mode})
+    dash.main(["logextras", "fix-ci", "--path", str(p_b), "--req", "7"])
+    ex_out = json.loads(capsys.readouterr().out)
+    assert ex_out["req"] == 7 and ex_out["path"] == str(p_b)
+    assert ex_out["files"]["files"][0][0] == "from:repoB"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"at {p_b} and {p_a}\n"))
+    dash.main(["logshare", "fix-ci", "--path", str(p_b), "--req", "9"])
+    sh_out = json.loads(capsys.readouterr().out)
+    assert sh_out["req"] == 9 and sh_out["path"] == str(p_b)
+    assert str(p_b) not in sh_out["text"]
+
+    snap_pucks = [
+        {"name": "fix-ci", "path": str(p_a), "sig": "sigA", "suggest_key": "keyA", "advice": ""},
+        {"name": "fix-ci", "path": str(p_b), "sig": "sigB", "suggest_key": "keyB", "advice": ""},
+    ]
+    monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": snap_pucks})
+    monkeypatch.setattr(dash, "suggest_facts", lambda p, _d: {"path": p["path"]})
+    monkeypatch.setattr(dash, "ask", lambda prompt, *_a, **_kw: f"Fix {Path(json.loads(prompt.split('Facts:\n', 1)[1])['path']).parent.name}\nWork on {json.loads(prompt.split('Facts:\n', 1)[1])['path']}")
+    monkeypatch.setattr(dash, "DASH", home / "dash")
+    # Ambiguous without --path on transcript, logextras, logshare, and suggest
+    assert "ambiguous" in (transcripts.transcript("fix-ci").get("error") or "")
+    assert "ambiguous" in (transcripts.log_extras("fix-ci").get("error") or "")
+    assert "ambiguous" in (page_design.suggest("fix-ci").get("error") or "")
+    monkeypatch.setattr("sys.stdin", io.StringIO("log line\n"))
+    dash.main(["logshare", "fix-ci", "--req", "10"])
+    assert "ambiguous" in (json.loads(capsys.readouterr().out).get("error") or "")
+
+    dash.main(["suggest", "fix-ci", "--path", str(p_b)])
+    sg_out = json.loads(capsys.readouterr().out)
+    assert sg_out["sig"] == "sigB" and sg_out["key"] == "keyB" and sg_out["path"] == str(p_b)
+
+
+def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, tmp_path):
+    import blocking
+    import greenlight
+    import ws_state
+    from dash_rpc import page_design
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(dash, "DASH", home / "dash")
+    monkeypatch.setattr(blocking, "cached", dict)
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    common = {"name": "fix-ci", "goal": "Fix tests", "branch": "fix-ci", "mr": None, "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}}
+    rows = [
+        {**common, "id": "wt-a", "card": "repoA:fix-ci", "path": str(p_a)},
+        {**common, "id": "wt-b", "card": "repoB:fix-ci", "path": str(p_b)},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    key_a = page_design.suggest_key(rows[0], {}, None, {})
+    key_b = page_design.suggest_key(rows[1], {}, None, {})
+    assert key_a != key_b
+    pucks = [
+        {"name": "fix-ci", "path": str(p_a), "page_id": f"fix-ci@{ws_state.digest(str(p_a))}", "sig": "sA", "suggest_key": key_a, "advice": ""},
+        {"name": "fix-ci", "path": str(p_b), "page_id": f"fix-ci@{ws_state.digest(str(p_b))}", "sig": "sB", "suggest_key": key_b, "advice": ""},
+    ]
+    asked: list[str] = []
+    monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": pucks})
+    monkeypatch.setattr(dash, "suggest_facts", lambda p, _d: {"path": p["path"]})
+    monkeypatch.setattr(
+        dash,
+        "ask",
+        lambda prompt, *_a, **_kw: (
+            asked.append(prompt),
+            f"Run {Path(json.loads(prompt.split('Facts:\n', 1)[1])['path']).parent.name}\nDo work in {json.loads(prompt.split('Facts:\n', 1)[1])['path']}",
+        )[1],
+    )
+
+    out_a = page_design.suggest("fix-ci", path=str(p_a))
+    assert str(p_a) in out_a["prompt"] and len(asked) == 1
+    # Repo B has identical suggest_key but MUST NOT receive Repo A's cached prompt via _fast_cached_suggest or usable_suggest
+    out_b = page_design.suggest("fix-ci", path=str(p_b))
+    assert str(p_b) in out_b["prompt"] and str(p_a) not in out_b["prompt"] and len(asked) == 2
+    # Subsequent call for Repo A hits the real on-disk _fast_cached_suggest without calling snapshot or ask
+    monkeypatch.setattr(dash, "snapshot", lambda **_kw: (_ for _ in ()).throw(AssertionError("should hit fast cache")))
+    fast_a = page_design.suggest("fix-ci", path=str(p_a))
+    fast_b = page_design.suggest("fix-ci", path=str(p_b))
+    assert str(p_a) in fast_a["prompt"] and str(p_b) in fast_b["prompt"] and len(asked) == 2
+
+    # Clearing Repo A's suggest cache via run_ops entry points leaves Repo B's cache intact
+    from dash_rpc import run_ops
+
+    run_ops.tree_reset_attempts(str(p_a))
+    assert page_design._fast_cached_suggest("fix-ci", None, path=str(p_a)) is None
+    still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
+    assert still_b is not None and str(p_b) in still_b["prompt"]
+
+    # Verify tree_attempt, _record_run_launch, and _record_fresh_launch each clear Repo A's real cache while leaving Repo B intact
+    real_clear = page_design._clear_suggest_cache
+    cleared_calls: list[tuple[object, ...]] = []
+
+    def spy_clear(*a):
+        cleared_calls.append(a)
+        real_clear(*a)
+
+    monkeypatch.setattr(dash, "_clear_suggest_cache", spy_clear)
+    monkeypatch.setattr(greenlight, "history_file", lambda _n: home / "hist.md")
+    for op_call in (
+        lambda: run_ops.tree_attempt(str(p_a), json.dumps({"step": "mr_open", "kind": "suggest"})),
+        lambda: run_ops._record_run_launch(
+            {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", "suggest", "board", False, "repoA:fix-ci", "codex", {"ok": True}, None
+        ),
+        lambda: run_ops._record_fresh_launch(
+            {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", None, "codex", {"ok": True}, None
+        ),
+    ):
+        cleared_calls.clear()
+        op_call()
+        assert cleared_calls == [("fix-ci", str(p_a))]
+        still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
+        assert still_b is not None and str(p_b) in still_b["prompt"]
+
+
+def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_path):
+    import decisions
+    import fullsend
+    import greenlight
+    import orchestrate
+    import time
+    import ws_state
+    from dash_rpc import admin
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    now_int = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: float(now_int) + 0.75)
+    p_repo = tmp_path / "repo"
+    p_sub = tmp_path / "repo-sub"
+    p_repo.mkdir()
+    p_sub.mkdir()
+    rows = [
+        {"id": "wt-1", "name": "repo", "card": "repo", "path": str(p_repo)},
+        {"id": "wt-2", "name": "fix-ci", "card": "repo:fix-ci", "path": str(p_sub)},
+    ]
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+
+    ws_state.set_steward("repo", True)
+    old_rec = {"id": "d-old", "key": "@drift:repo:old111", "ts": 100, "last_ts": 100, "asked": 1, "open": True}
+    open_pings = {
+        "@drift:repo:old111": 100,
+        "@drift:repo:fix-ci:other222": 100,
+        "@drift:repo:same_sec": now_int,  # same integer second as confirm started (concurrent _act_drift race)
+    }
+    open_records: list[dict[str, object]] = [old_rec]
+    resolved: list[tuple[str, object]] = []
+    released: list[str] = []
+    monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
+    monkeypatch.setattr(decisions, "load", lambda: list(open_records))
+    monkeypatch.setattr(decisions, "is_open", lambda r: bool(r.get("open", True)))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why, only=None: (resolved.append((pk, only)), open_pings.pop(pk, None)))
+    monkeypatch.setattr(greenlight, "release_closed_key", lambda pk: (released.append(pk), open_pings.pop(pk, None), True)[2])
+
+    # Idempotent confirm on card `repo` closes ONLY its older orphan ping via conditional `only=rec`, NEVER `repo:fix-ci` or same-second ping
+    out = admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert out["ok"] is True
+    assert resolved == [("@drift:repo:old111", old_rec)]
+    assert "@drift:repo:fix-ci:other222" in open_pings
+    assert "@drift:repo:same_sec" in open_pings
+
+    # Active drift confirm closes ONLY the exact ping_key returned by confirm_drift
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "deadbeef", "old_value": "11112222", "ping_key": "@drift:repo:active444", "ts": 200}
+        ws_state.save(c)
+    open_pings["@drift:repo:active444"] = 200
+    resolved.clear()
+    admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert resolved == [("@drift:repo:active444", None)]
+    assert "@drift:repo:same_sec" in open_pings
+
+    # Re-published last_pk in the same second (even if decision record still shows older ts) is NOT closed
+    open_pings["@drift:repo:active444"] = now_int
+    open_records[:] = [{"id": "d-new", "key": "@drift:repo:active444", "ts": 100, "last_ts": 100, "asked": 1, "open": True}]
+    resolved.clear()
+    released.clear()
+    admin.steward_op("confirm", "repo", path=str(p_repo))
+    assert resolved == [] and released == []
+    assert "@drift:repo:active444" in open_pings
+
+    # orchestrate._act_confirm_drift is a silent no-op if drift was already cleared concurrently
+    monkeypatch.setattr(fullsend, "is_member", lambda _r: True)
+    before_act = len(ws_state.load("repo")["activity"])
+    assert orchestrate._act_confirm_drift(rows[0], "repo") == []
+    assert len(ws_state.load("repo")["activity"]) == before_act
+
+    # orchestrate._act_confirm_drift does NOT consume a replacement drift that arrived after load()
+    orig_drift = {"kind": "head_changed", "sha": "aaa11111", "old_value": "00000000", "ping_key": "@drift:repo:orig", "ts": 10}
+    repl_drift = {"kind": "target_changed", "sha": "bbb22222", "target": "release", "old_value": "main", "ping_key": "@drift:repo:repl", "ts": 20}
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = orig_drift
+        ws_state.save(c)
+    real_confirm = ws_state.confirm_drift
+
+    def race_confirm(name, *, expected=None):
+        with ws_state.lock():
+            cc = ws_state.load(name)
+            cc["steward_drift"] = repl_drift
+            ws_state.save(cc)
+        return real_confirm(name, expected=expected)
+
+    monkeypatch.setattr(ws_state, "confirm_drift", race_confirm)
+    assert orchestrate._act_confirm_drift(rows[0], "repo") == []
+    assert ws_state.load("repo")["steward_drift"] == repl_drift
+
+
+def test_dash_cli_opt_path_validation_and_fullsend_gone_fallback(monkeypatch, tmp_path):
+    import fullsend
+    import greenlight
+    import ws_state
+    from dash_rpc import admin
+
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setattr(greenlight, "STATE", home)
+    monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    monkeypatch.setattr(fullsend, "FILE", home / "fullsend.json", raising=False)
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+
+    # _opt_path rejects missing, empty, or NUL path values
+    for bad in (["ws", "--path"], ["ws", "--path", ""], ["ws", "--path", "/bad\x00path"]):
+        with pytest.raises(SystemExit, match="bad --path"):
+            dash._opt_path(bad)
+
+    # _cli_named_ws handles --path with missing or invalid workspace name cleanly, while still accepting leading-hyphen names
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path)]) is False
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path)]) is False
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "bad\nname"]) is False
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "--model", "x"]) is False
+    seen_suggest: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(dash, "suggest", lambda name, path=None, **_kw: seen_suggest.append((name, path)) or {"name": name})
+    assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "-fix-ci"]) is True
+    assert seen_suggest == [("-fix-ci", str(tmp_path))]
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path), "--before", "s:1"]) is False
+    seen_transcript: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(dash, "transcript", lambda name, _before=None, path=None, **_kw: seen_transcript.append((name, path)) or {"entries": []})
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path), "-fix-ci"]) is True
+    assert seen_transcript == [("-fix-ci", str(tmp_path))]
+
+    # fullsend_op("off", ..., path=...) falls back to _leave_gone(path) when workspace disappeared from last.json
+    gone_path = str(tmp_path / "repoB" / "gone-ws")
+    seen_removed: list[str] = []
+    monkeypatch.setattr(
+        fullsend,
+        "remove_at",
+        lambda p: (seen_removed.append(p), {"name": "gone-ws", "card": "repoB:gone-ws", "id": "wt-gone"})[1],
+    )
+    out = admin.fullsend_op("off", "gone-ws", path=gone_path)
+    assert out["ok"] is True and out["full_send"] is False
+    assert seen_removed == [gone_path]
+
 
 def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(gl_home, tmp_path, monkeypatch):
     """Dot-prefixed repos (e.g. ~/.dotfiles) are rejected cleanly via invalid_repos on import, and legacy or dot-remote clones can still be removed."""
