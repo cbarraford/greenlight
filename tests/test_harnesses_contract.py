@@ -128,6 +128,7 @@ def test_harnesses_gen_parity_with_python_swift_and_js() -> None:
 def test_adapter_protocol_registry_and_identify_agent() -> None:
     adapters = harnesses.all_adapters()
     assert len(adapters) == len(harnesses_gen.HARNESS_IDS)
+    assert {adapter.name for adapter in adapters} == set(harnesses_gen.HARNESS_IDS)
     for adapter in adapters:
         assert isinstance(adapter, protocol.HarnessAdapter)
 
@@ -225,6 +226,7 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
 
     # All prompts aggregated
     prompts = harnesses.all_prompts()
+    assert list(dict.fromkeys(h for h, _, _ in prompts)) == ["codex", "agy", "claude", "gemini"]
     assert any(h == "claude" for h, _, _ in prompts)
     assert any(h == "codex" for h, _, _ in prompts)
     assert any(h == "agy" for h, _, _ in prompts)

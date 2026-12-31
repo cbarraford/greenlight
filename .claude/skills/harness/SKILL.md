@@ -6,9 +6,9 @@ description: Add or change a coding-agent harness (a CLI greenlight runs, like c
 # Harnesses and models
 
 A **harness** is an agent CLI greenlight drives headless (chat, automations, dashboard calls) and interactive (Basement/Orca
-terminals). `scripts/harness.py`'s `H` is the source of truth for the names; about two dozen other places list them too
-(Python modules that avoid importing `harness`, the Swift app, the pages). `tests/test_contracts.py::test_every_harness_list_names_every_harness`
-checks every one of those lists against `H` and names each site a new harness is still missing from.
+terminals). `contracts/harnesses.json` defines the harness names and aliases. `scripts/harness.py` builds `H` from the generated registry.
+`tests/test_contracts.py::test_every_harness_list_names_every_harness`
+checks the Python, Swift and web harness lists against `H` and names each site a new harness is still missing from.
 
 ## Add a harness
 
@@ -33,18 +33,22 @@ Install it and read its `--help` (and its docs for the stream format). Write the
 
 ### 2. Wire it in
 
-1. `scripts/harness.py` & `scripts/harness_models.py`: add it to `contracts/harnesses.json` (then run `python3 scripts/contracts.py generate`
-   to regenerate `scripts/_gl/harnesses_gen.py` and `app/Sources/HarnessesGen.swift`), and add an explicit branch everywhere a function
+1. Add the harness to `contracts/harnesses.json`. Choose safe and bypass permissions explicitly. Run
+   `python3 scripts/contracts.py generate` for `scripts/_gl/harnesses_gen.py`, `app/Sources/HarnessesGen.swift`
+   and `app/web/shared/harnesses_gen.js`, then `python3 scripts/web_build.py generate` to sync the pages.
+   Register its adapter in `scripts/harnesses/__init__.py` under the canonical name. Order matters for first-match
+   prompt handling. Check alias lookup with `get_adapter`.
+   In `scripts/harness.py` and `scripts/harness_models.py`, add an explicit branch everywhere a function
    switches on the name. **Several fall through to another harness's flags** rather than failing: `argv` (the final `else`
    is pi's), `model_args` (falls to `--model`), `interactive`'s first-prompt flag
    (falls to `-- PROMPT`). For `resume_cmd`, set `resume_args` with one standalone `{id}` and match
    `resume_template` to the harness name followed by those tokens. Check the separate OSC allowlist. Also: `argv`'s toolless `perms` dict, `CONTINUE`, dynamic model discovery in `scripts/harness_models.py`
    and `_catalog`/`_MODEL_HARNESSES` in `scripts/harness.py` (always wire live discovery — never a static-only list when the CLI or
    provider API can list models), `answer()` if its toolless stdout isn't the plain reply, `_TOOLLESS_ISOLATE_CWD` if
-   it reads repo config from its cwd, `ALIASES` if an ADE calls it something else, and the module docstring.
+   it reads repo config from its cwd, contract aliases if an ADE calls it something else, and the module docstring.
 2. Run the drift test and fix each site it names:
    ```bash
-   uv run --no-project --with pytest python -m pytest -q tests/test_contracts.py -k every_harness
+   uv run --no-project --with pytest python -m pytest -q tests/test_contracts.py tests/test_harnesses_contract.py -k harness
    ```
    If you move or rename one of those lists, update `_HARNESS_LIST_SITES` in that test (a stale anchor fails it).
 3. Behaviour the test can't check. Decide for each; most need code:
@@ -52,7 +56,7 @@ Install it and read its `--help` (and its docs for the stream format). Write the
    - `scripts/harness_limits.py`: `_window_applies` (which usage windows cap which models) and `is_limit_error`'s patterns if its quota message is new.
    - Plan usage and its footer meter: see [Usage](#usage-plan-quota-and-the-footer-meters) below.
    - `scripts/worktree_trust.py`: `trust_args`, if it has a folder-trust gate greenlight should pre-answer.
-   - `scripts/ade_common.py`: prompt patterns (`trust`, `command`, `edit`, …) so the board reads its TUI as waiting on you.
+   - `scripts/harnesses/`: adapter prompt patterns (`trust`, `command`, `edit`, …) so the board reads its TUI as waiting on you.
    - `scripts/ade_basement.py`: `agent_type` (title glyph or command name → harness); `scripts/session_reaper.py` if its
      footer/draft lines are unusual.
    - `scripts/external.py`: `PACKAGES` if it runs as `node`/`bun` with a recognisable package path.
