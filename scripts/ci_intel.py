@@ -89,7 +89,8 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
     ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
             r"Cannot allocate memory|JavaScript heap out of memory"),
     ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
-               r"execution took longer than|job timed out|lost communication with the server|"
+               r"execution took longer than|job timed out|has timed out after (?:\d+\s*minutes?|<dur>)|"
+               r"lost communication with the server|"
                r"the runner has received a shutdown signal|no space left on device|"
                r"The hosted runner encountered an error|The operation was canceled|"
                r"all 1 tryout slot\(s\) busy in .*/locks/gui after (?:\d+s|<dur>)"),
@@ -552,7 +553,34 @@ def _fetch_gh_annotations(project, jid, run):
     return "\n".join(str(a["message"]) for a in items if isinstance(a, dict) and a.get("message"))[-LOG_TAIL:]
 
 
-def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
+def _gh_api_log_cmd(project, jid, *, allow_escape=True):
+    return ["gh", "api", *(["--allow-escape-sequences"] if allow_escape else ()), f"repos/{project}/actions/jobs/{jid}/logs"]
+
+
+def _fetch_gh_api_log(project, jid, run):
+    """Fetch a completed GitHub job's log through REST (works even while sibling jobs in the workflow run are still in progress)."""
+    try:
+        return run(_gh_api_log_cmd(project, jid, allow_escape=True), timeout=60, tries=2)[-LOG_TAIL:]
+    except Exception as e:  # noqa: BLE001 - older gh CLIs lack --allow-escape-sequences
+        low = str(e).lower()
+        if "unknown flag" in low and "allow-escape-sequences" in low:
+            return run(_gh_api_log_cmd(project, jid, allow_escape=False), timeout=60, tries=2)[-LOG_TAIL:]
+        raise
+
+
+def _fetch_raw_log(forge, project, jid, cmd, run, in_progress):
+    """Fetch raw log tail; use GitHub's job REST endpoint when the parent workflow run is still in progress."""
+    if forge == "github" and in_progress:
+        return _fetch_gh_api_log(project, jid, run)
+    try:
+        return run(cmd, timeout=60, tries=2)[-LOG_TAIL:]
+    except Exception as e:  # noqa: BLE001 - fallback when a workflow run is still in progress
+        if forge == "github" and "still in progress" in str(e).lower():
+            return _fetch_gh_api_log(project, jid, run)
+        raise
+
+
+def fetch_log(forge, project, job, budget, run=None, *, prune_old=True, in_progress=False):
     """The job's log tail: cached by (project, job id), else fetched within the budget. None: not now."""
     _, jid = job_ref(job)
     cmd = fetch_cmd(forge, project, job)
@@ -568,7 +596,7 @@ def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
         run = greenlight.run
     with diag.span("ci_fetch", forge=forge) as d:
         try:
-            text = run(cmd, timeout=60, tries=2)[-LOG_TAIL:]
+            text = _fetch_raw_log(forge, project, jid, cmd, run, in_progress)
         except Exception as e:  # noqa: BLE001 - a failed fetch leaves the job unclassified (dispatched as before)
             cls = getattr(e, "_gl_class", None) or diag.classify(e)
             d.update(msg_class=cls, outcome="failed")
@@ -593,7 +621,13 @@ def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
 # ---- the tick phase
 
 
-def _job_info(led, forge, project, job, budget, run, now, prefetched=None):
+def in_progress(r):
+    """True when the row's workflow/pipeline still has running or queued jobs alongside a failed one."""
+    mr = (r or {}).get("mr") or {}
+    return (mr.get("ci_phase") or mr.get("_ci_phase")) in ("ci_running", "ci_queued")
+
+
+def _job_info(led, forge, project, job, budget, run, now, prefetched=None, *, row_in_progress=False):
     """The cached or fresh classification of one failed job, or None when it can't be had this tick."""
     _, jid = job_ref(job)
     key = f"{project}|{jid}" if jid else None
@@ -605,7 +639,7 @@ def _job_info(led, forge, project, job, budget, run, now, prefetched=None):
     if prefetched is not None and key in prefetched:
         log = prefetched[key]
     else:
-        log = fetch_log(forge, project, job, budget, run)
+        log = fetch_log(forge, project, job, budget, run, in_progress=row_in_progress)
     if log is None:
         return None
     info = classify(job.get("name"), log)
@@ -637,8 +671,9 @@ def _observe_row(led, r, budget, o, run, now, base_names=(), prefetched=None):
     sha, jobs = mr.get("sha") or "", []
     src = mr.get("source_branch") or r.get("branch")
     base = bool(src) and (src == r.get("_base_branch") or src in base_names)
+    running = in_progress(r)
     for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
-        info = _job_info(led, forge, project, job, budget, run, now, prefetched=prefetched)
+        info = _job_info(led, forge, project, job, budget, run, now, prefetched=prefetched, row_in_progress=running)
         entry = {"name": job.get("name"), "stage": job.get("stage") or "", "url": job.get("url"), "id": job.get("id")}
         if info:
             record_failure(led, project, src, sha, info, base=base, now=now, job_id=job_ref(job)[1])
@@ -658,14 +693,14 @@ def _observe_row(led, r, budget, o, run, now, base_names=(), prefetched=None):
 
 
 def _collect_uncached_jobs(rows, led_snap, limit):
-    """Collect up to `limit` unique uncached (key, forge, project, job) entries from red ci_green rows."""
-    to_fetch: list[tuple[str, str, str, dict]] = []
+    """Collect up to `limit` unique uncached (key, forge, project, job, in_progress) entries from red ci_green rows."""
+    to_fetch: list[tuple[str, str, str, dict, bool]] = []
     seen_keys: set[str] = set()
     for r in rows:
         mr, nxt = r.get("mr") or {}, r.get("next") or {}
         if r.get("_stale_forge") or not (nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed"):
             continue
-        project, forge = r.get("project") or "", r.get("forge") or "gitlab"
+        project, forge, running = r.get("project") or "", r.get("forge") or "gitlab", in_progress(r)
         for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
             _, jid = job_ref(job)
             key = f"{project}|{jid}" if jid else None
@@ -674,7 +709,7 @@ def _collect_uncached_jobs(rows, led_snap, limit):
             seen_keys.add(key)
             if ((hit := led_snap["jobs"].get(key)) and led_snap["sigs"].get(hit["sig"])) or _log_file(project, jid).exists():
                 continue
-            to_fetch.append((key, forge, project, job))
+            to_fetch.append((key, forge, project, job, running))
             if len(to_fetch) >= limit:
                 return to_fetch
     return to_fetch
@@ -688,16 +723,16 @@ def _prefetch_logs(rows, led_snap, budget, run):
         return {}
     prefetched: dict[str, str | None] = {}
     # Probe the first uncached job serially so a 429/auth error halts immediately with 1 call.
-    k0, f0, p0, j0 = to_fetch[0]
-    prefetched[k0] = fetch_log(f0, p0, j0, budget, run, prune_old=False)
+    k0, f0, p0, j0, ip0 = to_fetch[0]
+    prefetched[k0] = fetch_log(f0, p0, j0, budget, run, prune_old=False, in_progress=ip0)
     rest = to_fetch[1:]
     if rest and not budget.stopped and budget.left > 0:
         if len(rest) == 1:
-            k1, f1, p1, j1 = rest[0]
-            prefetched[k1] = fetch_log(f1, p1, j1, budget, run, prune_old=False)
+            k1, f1, p1, j1, ip1 = rest[0]
+            prefetched[k1] = fetch_log(f1, p1, j1, budget, run, prune_old=False, in_progress=ip1)
         else:
             with ThreadPoolExecutor(max_workers=min(4, len(rest))) as ex:
-                results = list(ex.map(lambda t: (t[0], fetch_log(t[1], t[2], t[3], budget, run, prune_old=False)), rest))
+                results = list(ex.map(lambda t: (t[0], fetch_log(t[1], t[2], t[3], budget, run, prune_old=False, in_progress=t[4])), rest))
             prefetched.update(results)
     _prune_log_cache()
     return prefetched
@@ -1120,6 +1155,8 @@ def gate(r, card, o=None, now=None):
     if not jobs or not all(reasons):
         return None
     forge, project = r.get("forge") or "gitlab", r.get("project") or ""
+    if forge == "github" and in_progress(r):
+        return {"do": "skip", "why": "workflow still in progress; waiting before retrying failed jobs", "recheck_at": now + 180}
     if not all(retry_cmd(forge, project, j) for j in jobs):
         return None  # cannot retry mechanically: let an agent look at it
     import ws_state  # noqa: PLC0415 - lazy, as in _sync_card

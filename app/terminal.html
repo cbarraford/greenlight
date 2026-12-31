@@ -3848,7 +3848,7 @@ const aiming = () => {
 };
 const unhover = () => { clearTimeout(hoverT); if (cardHover && !$("card").hidden) hoverT = setTimeout(() => { if (cardHover) { $("card").hidden = true; cardHost = null } }, 250) };
 addEventListener("mouseover", e => {
-  if (e.target.closest("#card, #menu")) return clearTimeout(hoverT);
+  if (e.target.closest("#card, #menu")) { hoverRow = null; return clearTimeout(hoverT); }
   if (!e.target.closest("#side, #sdv")) { hoverRow = null; return unhover() }  // the terminal, its tabs: not where the card belongs
   const r = e.target.closest(".ws, .hchip, #shead .host"); if (r && r === hoverRow) return;  // on a gap it goes on: clearing hoverT drops a pending close
   hoverRow = r; clearTimeout(hoverT);

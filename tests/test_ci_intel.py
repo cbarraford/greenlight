@@ -1426,3 +1426,69 @@ assert all(x["failed"] == {"unit": 201} for x in ci_intel.load()["targets"].valu
 gl_status = "success"
 ci_intel.phase([gl_row], run=gl_target, now=t_now + ci_intel.TARGET_TTL + 5)
 assert ci_intel.gate({**gl_row, "_fs_generation": "handed-off"}, {})["recovered_base"] == "fixed"
+
+
+# ---- GitHub step timeout infra, in-progress REST log fetch & in-progress retry hold
+
+step_to = ci_intel.classify("macos-swift (swift)", "##[error]The action 'Swift --unittest' has timed out after 9 minutes.")
+assert step_to["kind"] == "infra" and step_to["infra"] == "runner", step_to
+
+reset()
+ip_job = {"name": "js-playwright (webkit)", "url": "https://github.com/octo/app/actions/runs/55/job/881"}
+api_calls: list[list[str]] = []
+def fake_ip_run(cmd, **kw):
+    api_calls.append(cmd)
+    if cmd[:3] == ["gh", "api", "--allow-escape-sequences"]:
+        return "\ufeff2026-12-31T09:42:26Z FAIL host metrics\n2026-12-31T09:42:26Z ##[error]tests/test_terminal.cjs [3/3] failed\n"
+    raise AssertionError(f"unexpected cmd for in_progress=True: {cmd}")
+
+
+got_ip = ci_intel.fetch_log("github", "octo/app", ip_job, ci_intel.Budget(4), fake_ip_run, in_progress=True)
+assert got_ip and "test_terminal.cjs" in got_ip and len(api_calls) == 1
+assert api_calls[0] == ["gh", "api", "--allow-escape-sequences", "repos/octo/app/actions/jobs/881/logs"]
+
+# Fallback from `gh run view --log-failed` on "still in progress", plus older-gh fallback without --allow-escape-sequences
+reset()
+fb_job = {"name": "js-playwright (webkit)", "url": "https://github.com/octo/app/actions/runs/55/job/882"}
+fb_calls: list[list[str]] = []
+def fake_fb_run(cmd, **kw):
+    fb_calls.append(cmd)
+    if cmd[:3] == ["gh", "run", "view"]:
+        raise RuntimeError("run 55 is still in progress; logs will be available when it is complete")
+    if "--allow-escape-sequences" in cmd:
+        raise RuntimeError("unknown flag: --allow-escape-sequences")
+    return "2026-12-31T09:42:26Z ##[error]The action 'Swift --unittest' has timed out after 9 minutes.\n"
+
+
+got_fb = ci_intel.fetch_log("github", "octo/app", fb_job, ci_intel.Budget(4), fake_fb_run, in_progress=False)
+assert got_fb and "timed out after 9 minutes" in got_fb
+assert [c[:3] for c in fb_calls] == [["gh", "run", "view"], ["gh", "api", "--allow-escape-sequences"], ["gh", "api", "repos/octo/app/actions/jobs/882/logs"]]
+
+# In-progress GitHub workflow: retryable infra/red_on jobs wait cleanly instead of retrying or dispatching; PR test failures still dispatch
+reset()
+running_infra = gh_row("running-infra", gate=False)
+running_infra["mr"]["ci_phase"] = "ci_running"
+running_infra["mr"]["failed_jobs"][0]["url"] = "https://github.com/octo/app/actions/runs/55/job/883"
+ip_phase_calls: list[list[str]] = []
+def fake_phase_ip(cmd, **kw):
+    ip_phase_calls.append(cmd)
+    if cmd[:2] == ["gh", "api"] and "/actions/jobs/883/logs" in cmd[-1]:
+        return "2026-12-31T09:42:26Z ##[error]The action 'Swift --unittest' has timed out after 9 minutes.\n"
+    raise AssertionError(f"unexpected cmd: {cmd}")
+
+
+ci_intel.phase([running_infra], run=fake_phase_ip, now=t_now)
+assert any("/actions/jobs/883/logs" in c[-1] for c in ip_phase_calls)
+skip_ip = ci_intel.gate(running_infra, {}, now=t_now)
+assert skip_ip and skip_ip["do"] == "skip" and "in progress" in skip_ip["why"], skip_ip
+running_infra["mr"]["ci_phase"] = None
+ready_retry = ci_intel.gate(running_infra, {}, now=t_now)
+assert ready_retry and ready_retry["do"] == "ci_retry", ready_retry
+
+reset()
+running_pr_fail = gh_row("running-pr-fail", gate=False)
+running_pr_fail["mr"]["ci_phase"] = "ci_running"
+running_pr_fail["mr"]["failed_jobs"][0]["url"] = "https://github.com/octo/app/actions/runs/55/job/884"
+ci_intel.phase([running_pr_fail], run=lambda cmd, **kw: TEST_FAIL if "/actions/jobs/884/logs" in cmd[-1] else "[]", now=t_now)
+assert ci_intel.gate(running_pr_fail, {}, now=t_now) is None
+

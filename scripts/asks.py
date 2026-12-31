@@ -509,6 +509,8 @@ def _pushes_past(act, key, row, local):
 def _awaits_push_yes(rec, row, act):
     """An answer that pushes a rewritten branch, still without your yes on the publish question: its agent would only be refused
     by the push gate, so it waits, unclaimed, for that yes (or goes stale). Either question may be answered first."""
+    import ade_common  # noqa: PLC0415
+    import audit  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     if not _pushes_past(act, rec.get("key"), row, "diverged") or time.time() - (rec.get("answered") or 0) > LATE_SECS:
@@ -518,7 +520,15 @@ def _awaits_push_yes(rec, row, act):
     if act.get("past_head"):
         return False  # yolo._refusal checked the rewrite is one the gate takes, and no publish question comes while its refusal stands
     with contextlib.suppress(Exception):  # a checkout that can't be read holds up no other workspace's answer: this one goes out, to the gate
-        return fullsend.relation(row) == "diverged" and not fullsend.push_approval(row, local_gates.head_sha(row["path"]))
+        if fullsend.relation(row) != "diverged":
+            return False
+        head = local_gates.head_sha(row["path"])
+        if fullsend.push_approval(row, head):
+            return False
+        target = (local_gates._git(row["path"], "rev-parse", "--verify",
+                                   ade_common.target_ref(row["path"], (row.get("mr") or {}).get("target_branch"))) or "").strip()
+        # _blocked_push never offers publish approval while an audit objection stands
+        return not (head and target and audit.push_objection(row, head, target))
     return False
 
 

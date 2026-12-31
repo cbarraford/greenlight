@@ -620,3 +620,38 @@ def test_the_board_says_chief_is_deciding(env, monkeypatch):
     comment[0] = "Ship it (parked)"
     p = dash.snapshot()["pucks"][0]
     assert "deciding" not in p and p["state"] == "needs"
+
+
+def test_ci_green_agent_stuck_defers_while_in_progress_or_base_broken(env):
+    """Never burn tries or auto-park on ci_green agent-stuck while a workflow is still in progress (unclassified/infra/flake)
+    or every failed signal job is a known outage / red on target; real PR-specific test failures still escalate normally."""
+    env.row["next"]["step"] = "ci_green"
+    env.row["forge"] = "github"
+    for _ in range(3):
+        tried(env, "tell", step="ci_green")
+    tried(env, "fresh", step="ci_green")  # next non-deferred ask would park
+
+    # 1. In-progress workflow with unclassified or infra failure -> defer ("later"), never park
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"] = {"jobs": [{"name": "js-playwright (webkit)", "stage": "tests"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+    env.row["_ci"] = {"jobs": [{"name": "macos-swift (swift)", "sig": "s1", "kind": "infra", "infra": "runner"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+
+    # 2. Completed workflow where every signal job is red on main or in an outage -> defer ("later"), never park
+    env.row["mr"]["ci_phase"] = None
+    env.row["_ci"] = {"jobs": [{"name": "js-playwright (webkit)", "sig": "s2", "kind": "test", "red_on": "main"},
+                               {"name": "ci-gate", "sig": "s3", "kind": "unknown"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+
+    # 3. PR-specific test failure (not outage, not red_on, not verified flake) -> still parks once tries + fresh are spent
+    env.row["_ci"] = {"jobs": [{"name": "python-and-lint", "sig": "s4", "kind": "test"}]}
+    q = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
+    assert isinstance(q, dict) and picked(q) == "park"
+
+    # 4. Protected verify/audit job -> never deferred even while in progress
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"] = {"jobs": [{"name": "verify", "stage": "verify", "sig": "s5", "kind": "infra", "infra": "runner"}]}
+    q2 = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
+    assert isinstance(q2, dict) and picked(q2) == "park"
+

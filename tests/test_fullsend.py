@@ -3519,6 +3519,10 @@ def test_only_an_answer_that_pushes_a_rewritten_branch_waits(waiting, monkeypatc
     with monkeypatch.context() as m:  # a checkout that can't be read never stops the answers behind it: the gate still refuses this push
         m.setattr(fullsend, "relation", lambda row: 1 / 0)
         assert not asks._awaits_push_yes(rec, r, push)
+    with monkeypatch.context() as m:  # an active audit push objection suppresses the publish question, so don't deadlock waiting for it
+        import audit
+        m.setattr(audit, "push_objection", lambda row, h, t: {"blocked": ["NoScopeCreep"], "error": False, "stamp": "s"})
+        assert not asks._awaits_push_yes(rec, r, push)
     monkeypatch.setattr(fullsend, "is_member", lambda row: False)
     assert not asks._awaits_push_yes(rec, r, push)
 
