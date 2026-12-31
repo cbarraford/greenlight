@@ -2402,3 +2402,121 @@ def test_a_remote_probe_reads_memory_once_for_its_rank_and_its_heavy_slot(isolat
         with tryout.acquire_slot(tmp_path / "locks/heavy", wait_secs=1, label="gui-job"):
             info = tryout._probe_host_slot("mini", str(tmp_path), "ios")
     assert (info["ram_gb"], info["busy"], info["any_busy"]) == (gib, busy, True)
+
+
+def test_select_remote_host_balances_by_active_and_queued_pool_load(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    cfg = {"host": "mini", "hosts": ["mgmt", "worker:mbp"], "windowless_hosts": ["mgmt"], "allow_workers": True, "max_slots": 2}
+    # 1. Both hosts non-full (busy=False) and running something (any_busy=True):
+    #    32 GiB host already has 1 ios job, 16 GiB host has 0 ios jobs (only cpu) -> pick 0-ios host!
+    probes = {
+        "worker:mbp": {"host": "worker:mbp", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 1, "ram_gb": 32.0},
+        "mgmt": {"host": "mgmt", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 0, "ram_gb": 16.0},
+    }
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a: probes[h]):
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "mgmt"
+
+    # 2. Both hosts busy: pick host with smaller active+queued depth instead of always piling onto highest-RAM host.
+    probes_busy = {
+        "worker:mbp": {"host": "worker:mbp", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "active": 3, "ram_gb": 32.0},
+        "mgmt": {"host": "mgmt", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "active": 1, "ram_gb": 16.0},
+    }
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a: probes_busy[h]):
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "mgmt"
+        # Tie on active depth: higher RAM wins for ios.
+        probes_busy["mgmt"]["active"] = 3
+        assert tryout.select_remote_host(["mgmt", "worker:mbp"], cfg, pool="ios", needs_window=False) == "worker:mbp"
+
+    # 3. Local & remote SSH probes include live wait-*.json tickets in `active`, ignore dead/malformed/bool PIDs,
+    #    and mark queued-only hosts (handoff gap) as `any_busy=True` so they never win the idle tier.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    gap_root = tmp_path / "gap-root"
+    gap_ios = gap_root / "locks" / "ios"
+    gap_ios.mkdir(parents=True)
+    (gap_ios / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "queued"}))
+    (gap_ios / "wait-00000000000000000002.json").write_text(json.dumps({"number": 2, "pid": 99999999, "label": "dead"}))
+    (gap_ios / "wait-00000000000000000003.json").write_text("[]")
+    (gap_ios / "wait-00000000000000000004.json").write_text("null")
+    (gap_ios / "wait-00000000000000000005.json").write_text(json.dumps({"pid": [1]}))
+    (gap_ios / "wait-00000000000000000006.json").write_text(json.dumps({"pid": True}))
+    with here:
+        # Queued waiter with no current holder (handoff gap): must NOT look idle (`any_busy=False`).
+        rem_gap = tryout._probe_host_slot("mgmt", str(gap_root), "ios", max_slots=1)
+        loc_gap = tryout._probe_host_slot("local", str(gap_root), "ios", max_slots=1)
+        assert (rem_gap["active"], rem_gap["busy"], rem_gap["any_busy"]) == (1, False, True)
+        assert (loc_gap["active"], loc_gap["busy"], loc_gap["any_busy"]) == (1, False, True)
+        # In select_remote_host, a 0-ios Mac running cpu (busy=False, any_busy=True, active=0) beats the queued-only Mac (active=1).
+        gap_probes = {
+            "queued": {**rem_gap, "host": "queued", "ram_gb": 32.0},
+            "cpu_only": {"host": "cpu_only", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 0, "ram_gb": 16.0},
+        }
+        with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+             mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a, **_kw: gap_probes[h]):
+            assert tryout.select_remote_host(["queued", "cpu_only"], {"max_slots": 1}, pool="ios", needs_window=False) == "cpu_only"
+
+        # Holding the slot + 1 live waiter -> active=2 (ignoring dead, [], null, [1], True).
+        ios_dir = tmp_path / "locks" / "ios"
+        ios_dir.mkdir(parents=True, exist_ok=True)
+        with tryout.acquire_slot(ios_dir, wait_secs=1):
+            (ios_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "queued"}))
+            (ios_dir / "wait-00000000000000000002.json").write_text(json.dumps({"number": 2, "pid": 99999999, "label": "dead"}))
+            (ios_dir / "wait-00000000000000000003.json").write_text("[]")
+            (ios_dir / "wait-00000000000000000004.json").write_text(json.dumps({"pid": True}))
+            rem_info = tryout._probe_host_slot("mgmt", str(tmp_path), "ios", max_slots=1)
+            loc_info = tryout._probe_host_slot("local", str(tmp_path), "ios", max_slots=1)
+        assert rem_info["active"] == 2 and rem_info["busy"] is True
+        assert loc_info["active"] == 2 and loc_info["busy"] is True
+
+    # 4. Remote SSH waiter probe treats PermissionError (EPERM) on os.kill(pid, 0) as alive, matching state_io.pid_alive.
+    eperm_dir = tmp_path / "eperm-root"
+    (eperm_dir / "locks" / "ios").mkdir(parents=True)
+    (eperm_dir / "locks" / "ios" / "wait-1.json").write_text(json.dumps({"pid": 424242}))
+
+    def run_with_eperm(_h, body, timeout):
+        shim = "import os\n_ok=os.kill\ndef _k(p,s):\n if p==424242: raise PermissionError()\n return _ok(p,s)\nos.kill=_k\n"
+        return json.loads(subprocess.check_output([sys.executable, "-c", shim + body], timeout=timeout))
+
+    with mock.patch.object(tryout, "_remote_inline_py", run_with_eperm):
+        ep_info = tryout._probe_host_slot("mgmt", str(eperm_dir), "ios", max_slots=1)
+    assert ep_info["active"] == 1 and ep_info["busy"] is False and ep_info["any_busy"] is True
+
+    # 5. heavy-capped (<=8 GiB) Macs count heavy lock + heavy/wait-*.json in `active` so they don't black-hole queued ios jobs.
+    heavy_root = tmp_path / "heavy-root"
+    (heavy_root / "locks" / "ios").mkdir(parents=True)
+    heavy_dir = Path(tryout.REMOTE_GUI_DIR).expanduser().with_name("heavy")
+    heavy_dir.mkdir(parents=True, exist_ok=True)
+    with here, tryout.acquire_slot(heavy_dir, wait_secs=1, label="gui-job"):
+        (heavy_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "ios-wait"}))
+        try:
+            rem_h = tryout._probe_host_slot("mini", str(heavy_root), "ios", max_slots=1, heavy_slots=1)
+            loc_h = tryout._probe_host_slot("local", str(heavy_root), "ios", max_slots=1, heavy_slots=1)
+        finally:
+            (heavy_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
+    assert (rem_h["busy"], rem_h["any_busy"], rem_h["active"]) == (True, True, 2)
+    assert (loc_h["busy"], loc_h["any_busy"], loc_h["active"]) == (True, True, 2)
+    # Overlapping gui + heavy queue on heavy-capped Mac: ios holds heavy, gui1 holds gui & waits on heavy, gui2 waits on gui -> 3 jobs.
+    gui_dir = Path(tryout.REMOTE_GUI_DIR).expanduser()
+    with here, tryout.acquire_slot(heavy_dir, wait_secs=1, label="ios-job"), \
+         tryout.acquire_slot(gui_dir, wait_secs=1, label="gui-1"):
+        (heavy_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "gui-1-heavy"}))
+        (gui_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "gui-2"}))
+        try:
+            rem_gh = tryout._probe_host_slot("mini", str(heavy_root), "gui", max_slots=1, heavy_slots=1)
+            loc_gh = tryout._probe_host_slot("local", str(heavy_root), "gui", max_slots=1, heavy_slots=1)
+        finally:
+            (heavy_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
+            (gui_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
+    assert (rem_gh["busy"], rem_gh["active"]) == (True, 3)
+    assert (loc_gh["busy"], loc_gh["active"]) == (True, 3)
+    # In select_remote_host, a busy 16 GiB Mac with active=1 beats the heavy-busy 8 GiB Mac with active=2.
+    heavy_probes = {
+        "mini": {**rem_h, "ram_gb": 8.0},
+        "mgmt": {"host": "mgmt", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "active": 1, "ram_gb": 16.0},
+    }
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a, **_kw: heavy_probes[h]):
+        assert tryout.select_remote_host(["mini", "mgmt"], {"max_slots": 1}, pool="ios", needs_window=False) == "mgmt"
