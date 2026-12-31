@@ -172,6 +172,36 @@ def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_pa
         ios.test_app(tmp_path, scheme="App", suite_secs=0)
 
 
+@pytest.mark.parametrize(("path", "code", "held"), [
+    ("/v1/questions", 200, True), ("/v1/questions", 304, True), ("/v1/questions", 503, False),
+    ("/v1/chief", 200, True), ("/v1/chief", 304, False),
+    ("/v1/chief/send", 500, True), ("/v1/chief/send", 200, False),
+])
+def test_phone_fixture_holds_only_the_requested_reply(path, code, held):
+    import ios_fixture
+
+    class Base:
+        _reply = mock.Mock()
+
+    handler = ios_fixture._make_handler(mock.Mock(Handler=Base))
+    control = mock.Mock(handler_cls=handler)
+    request = handler()
+    request.command, request.path = ("POST" if path.endswith("/send") else "GET"), path
+
+    def release(_):
+        assert len(handler.parked) == 1
+        Base._reply.assert_not_called()
+        ios_fixture.Control.late(control, on="no")
+
+    ios_fixture.Control.late(control, **({"path": path} if path != "/v1/chief" else {}))
+    with mock.patch.object(ios_fixture, "time") as clock:
+        clock.sleep.side_effect = release
+        request._reply(code, {})
+        assert clock.sleep.called == held
+    assert not handler.parked
+    Base._reply.assert_called_once_with(code, {}, "")
+
+
 def test_the_whole_iphone_suite_fits_its_limits():
     """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac.
     The gate must outlast it, or a stuck run leaves no log."""

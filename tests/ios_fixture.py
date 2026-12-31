@@ -223,7 +223,7 @@ def _make_handler(phone_api):
         blind = False
         refuse = False
         slow_until = 0.0
-        late = False
+        late_path = ""
         parked: ClassVar[set[int]] = set()  # the threads whose answer `late` holds
 
         def parse_request(self):
@@ -264,9 +264,12 @@ def _make_handler(phone_api):
         def _reply(self, code, obj, etag=""):
             if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
                 raise ConnectionResetError
-            if Handler.late and code == 200 and self.command == "GET" and self.path == "/v1/chief":
+            # A cached questions list is fresh only after the host replies, including a 304.
+            page = self.command == "GET" and (code == 200 or (code == 304 and self.path == "/v1/questions"))
+            failed_send = self.command == "POST" and self.path == "/v1/chief/send" and code == 500
+            if self.path == Handler.late_path and (page or failed_send):
                 Handler.parked.add(threading.get_ident())
-                while Handler.late:
+                while Handler.late_path == self.path:
                     time.sleep(0.02)
                 Handler.parked.discard(threading.get_ident())
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
@@ -336,7 +339,7 @@ class Control:
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.blind = self.handler_cls.refuse = False
         self.handler_cls.slow_until = 0.0
-        self.handler_cls.late = False
+        self.handler_cls.late_path = ""
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
@@ -504,9 +507,9 @@ class Control:
         """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
         self.handler_cls.blind = on == "yes"
 
-    def late(self, on="yes", **_):
-        """What the host says of a changed conversation with Chief waits from now on, though the phone was let in; or is let go."""
-        self.handler_cls.late = on == "yes"
+    def late(self, on="yes", path="/v1/chief", **_):
+        """Hold a page or a simulated send failure until the test has checked the pending state."""
+        self.handler_cls.late_path = path if on == "yes" else ""
 
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""
