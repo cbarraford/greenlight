@@ -655,6 +655,10 @@ use hundreds of API requests. It includes runs created up to 12 hours before the
 can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
 separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
 
+`runner_minutes` splits Mac time by hosted, self-hosted and unknown runner labels. `five_slot_utilization` counts
+only hosted `xcode-27` minutes and is null when any Mac time cannot be classified. `retry_minutes_by_job` shows
+where reruns spent Mac time. A failed-shard retry that reuses a successful iPhone build adds no build minutes.
+
 **Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
 Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.
 Historical diff estimates do not count toward the suggested 100 complete shadow runs per platform.
