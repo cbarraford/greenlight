@@ -1024,6 +1024,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.equal(await p.$eval(".options a.option", a => getComputedStyle(a).textDecorationLine), "none");  // a button, not an underlined link
   assert.equal(await p.$eval(".options a.option", a => getComputedStyle(a).color), await p.$eval(".doc p", e => getComputedStyle(e).color));
   await p.evaluate(() => { document.querySelector("#s a:not(.option)")?.remove(); document.activeElement?.blur(); });
+  await p.click(".doc p");  // reset sequential focus navigation starting point before .options (blur() alone keeps it at #hist [data-go=back])
   await p.keyboard.press("Tab");  // keyboard focus shows the §10.2 ring
   assert.equal(await p.evaluate(() => document.activeElement.className), "option");
   assert.notEqual(await p.evaluate(() => getComputedStyle(document.activeElement).boxShadow), "none");
