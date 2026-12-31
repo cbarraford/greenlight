@@ -233,6 +233,19 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     assert any(h == "gemini" for h, _, _ in prompts)
 
 
+def test_prompt_ask_prefers_later_registered_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    import ade_common
+
+    shared = re.compile(r"^\s*Proceed with shared prompt\?", re.I)
+    monkeypatch.setattr(ade_common, "PROMPT_RES", [("codex", "command", shared), ("claude", "permission", shared)])
+    ask = ade_common.prompt_ask(["Proceed with shared prompt?", "1. Yes", "2. No"])
+    assert ask is not None
+    assert ask["agent"] == "claude"
+    assert ask["kind"] == "permission"
+
+
 def test_screen_parse_primitives() -> None:
     assert screen_parse.plain("\x1b[32mhello\x1b[0m") == "hello"
     assert screen_parse.plain("❯ \x1b[2mghost\x1b[0m", ghost=False) == "❯ "

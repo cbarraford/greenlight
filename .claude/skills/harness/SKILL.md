@@ -36,8 +36,9 @@ Install it and read its `--help` (and its docs for the stream format). Write the
 1. Add the harness to `contracts/harnesses.json`. Choose safe and bypass permissions explicitly. Run
    `python3 scripts/contracts.py generate` for `scripts/_gl/harnesses_gen.py`, `app/Sources/HarnessesGen.swift`
    and `app/web/shared/harnesses_gen.js`, then `python3 scripts/web_build.py generate` to sync the pages.
-   Register its adapter in `scripts/harnesses/__init__.py` under the canonical name. Order matters for first-match
-   prompt handling. Check alias lookup with `get_adapter`.
+   Register its adapter in `scripts/harnesses/__init__.py` under the canonical name. Order matters: `identify_agent`
+   uses first-match, while `ade_common.prompt_ask` picks the last matching prompt (`hits[-1]`) so later adapters win on
+   the same row. Check alias lookup with `get_adapter`.
    In `scripts/harness.py` and `scripts/harness_models.py`, add an explicit branch everywhere a function
    switches on the name. **Several fall through to another harness's flags** rather than failing: `argv` (the final `else`
    is pi's), `model_args` (falls to `--model`), `interactive`'s first-prompt flag
