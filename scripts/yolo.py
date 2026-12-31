@@ -284,33 +284,16 @@ def _last_turn(row, recs, raw):
     return act | {"say": f"{act['say']}\n\n{SAY}"}
 
 
-def _ci_wait_defer(row, slug):
-    """True when a ci_green agent-stuck should wait instead of burning tries or parking: an active outage/base-broken
-    failure, or an in-progress workflow whose failed jobs aren't classified as PR-specific test failures."""
-    if slug != "agent-stuck" or (row.get("next") or {}).get("step") != "ci_green":
-        return False
-    import ci_intel  # noqa: PLC0415
-    ci = row.get("_ci") or ci_intel._cached_ci(row)
-    jobs = ci_intel.signal_jobs(ci.get("jobs") or [], row.get("forge"))
-    if not jobs:
-        return ci_intel.in_progress(row)
-    if any(ci_intel._protected(j) for j in jobs):
-        return False
-    if all(j.get("outage") or j.get("red_on") for j in jobs):
-        return True
-    if not ci_intel.in_progress(row):
-        return False
-    return all("sig" not in j or j.get("kind") == "infra" or j.get("verified") for j in jobs)
-
-
 def _choose(row, text, raw, key, slug, compose, ask):
     """(the answer, the question compose wrote or None). No answer: try again next tick."""
     recs, waiting = decisions.load(), (row.get("agent") or {}).get("state") == "waiting"
     asking = ((row.get("agent") or {}).get("asking") or {}).get("kind")
     if (FOUND_SECRET_RE if AUDIT_RE.search(raw) else SECRET_RE).search(text) or asking == "trust" or str(key).startswith("@drift:"):
         return PARK, None
-    if _ci_wait_defer(row, slug):
-        return None, None
+    if slug == "agent-stuck" and (row.get("next") or {}).get("step") == "ci_green":
+        import ci_intel  # noqa: PLC0415
+        if ci_intel.wait_for_ci(row):
+            return None, None
     if waiting and (act := _refusal(row, recs, text)):
         return act, None
     # A waiting agent asks something of its own: an answer to the verifier's last word isn't one to it.

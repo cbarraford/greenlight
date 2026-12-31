@@ -89,7 +89,7 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
     ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
             r"Cannot allocate memory|JavaScript heap out of memory"),
     ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
-               r"execution took longer than|job timed out|has timed out after (?:\d+\s*minutes?|<dur>)|"
+               r"execution took longer than|job timed out|The action '.+' has timed out after (?:\d+\s*minutes?|<dur>)|"
                r"lost communication with the server|"
                r"the runner has received a shutdown signal|no space left on device|"
                r"The hosted runner encountered an error|The operation was canceled|"
@@ -837,7 +837,36 @@ def _cached_ci(r, now=None):
             item = led["targets"].get("passes|" + "|".join(key), {})
             if now - item.get("ts", 0) < TARGET_TTL:
                 _apply_target_pass(led, project, job, item, now, o)
+        if job.get("outage") or job.get("target_pass") or "sig" not in job or not (key := _target_key(r, job)):
+            continue
+        item = led["targets"].get("|".join(key), {})
+        if now - item.get("ts", 0) >= TARGET_TTL or job_key(job["name"]) not in (item.get("red") or []):
+            continue
+        # As in _base_failure, a different test in the same job is not a match.
+        if job["kind"] == "test" and (jid := item.get("failed", {}).get(job["name"])):
+            try:
+                log = _log_file(project, str(jid)).read_text(errors="replace")
+            except OSError:  # the cache may have been pruned since the tick
+                continue
+            if not log or classify(job["name"], log)["sig"] != job["sig"]:
+                continue
+        job["red_on"] = key[2]
     return {"jobs": jobs}
+
+
+def wait_for_ci(r):
+    """Defer a stuck agent while CI is blocked upstream or retryable jobs are still running."""
+    ci = r.get("_ci") or _cached_ci(r)
+    jobs = signal_jobs(ci["jobs"], r.get("forge"))
+    if not jobs:
+        return in_progress(r)
+    if any(_protected(j) for j in jobs):
+        return False
+    if all(j.get("outage") for j in jobs):
+        return bool(_held(r, ci, opts(), time.time()))
+    running = in_progress(r)
+    return all(j.get("red_on") or j.get("outage") or
+               (running and ("sig" not in j or j.get("kind") == "infra" or j.get("verified"))) for j in jobs)
 
 
 def saved_hold(r):

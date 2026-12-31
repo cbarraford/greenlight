@@ -251,10 +251,12 @@ with mock.patch.object(greenlight, "pinged", return_value={g1["group"]: 1, "@oth
     assert orchestrate.phase_ci([], {})["ok"]
 assert resolved == [g1["group"]], resolved
 # the user can override the hold
+assert ci_intel.wait_for_ci(r1)
 with open(HOME / "decisions.jsonl", "w") as fh:
     fh.write(json.dumps({"key": g1["group"], "answered": int(time.time()), "choice": 1}) + "\n")
 g = ci_intel.gate(r1, ws_state.load("alpha"))
 assert g is None or g["do"] == "ci_retry", g  # no hold: the infra failure is retried (or dispatched)
+assert not ci_intel.wait_for_ci({**r1, "_ci": None})
 (HOME / "decisions.jsonl").unlink()
 # a broken phase never stops the tick: red rows dispatch as before
 with mock.patch.object(ci_intel, "phase", side_effect=RuntimeError("boom")):
@@ -1073,6 +1075,7 @@ ci_intel.phase([rm], run=fr)
 assert ["gh", "run", "list", "-R", "octo/app", "--branch", "main", "--workflow", "tests", "--event", "push", "--status", "completed", "--limit", "5",
         "--json", "databaseId,conclusion"] in fr.calls and ["gh", "run", "view", "77", "-R", "octo/app", "--json", "jobs"] in fr.calls, fr.calls
 assert rm["_ci"]["jobs"][0]["red_on"] == "main" and "red_on" not in rm["_ci"]["jobs"][1], rm["_ci"]
+assert ci_intel.wait_for_ci({**rm, "_ci": None})  # YOLO reads the scan saved before phase()
 assert "it failed in main's latest run too" in ws_state.load("redmain")["ci_intel"][0]
 g = ci_intel.gate(rm, ws_state.load("redmain"))
 assert g["do"] == "ci_retry" and g["why"] == "red on main" and [j["name"] for j in g["jobs"]] == ["macos-swift"], g
@@ -1363,6 +1366,9 @@ unrelated = gh_forge({"31": TEST_FAIL, "701": FLAKY}, runs=MAIN_RED,
 ci_intel.phase([different], run=unrelated, now=t_now)
 assert not different["_ci"]["jobs"][0].get("outage")
 assert ci_intel.gate(different, {}, now=t_now) is None
+assert not ci_intel.wait_for_ci({**different, "_ci": None})
+ci_intel._log_file("octo/app", "701").unlink()
+assert not ci_intel.wait_for_ci({**different, "_ci": None})
 
 # A push run on main proves an inherited test failure even on the first affected PR.
 reset()
@@ -1431,6 +1437,7 @@ assert ci_intel.gate({**gl_row, "_fs_generation": "handed-off"}, {})["recovered_
 # ---- GitHub step timeout infra, in-progress REST log fetch & in-progress retry hold
 
 step_to = ci_intel.classify("macos-swift (swift)", "##[error]The action 'Swift --unittest' has timed out after 9 minutes.")
+assert ci_intel.classify("deploy", "ERROR: database migration has timed out after 2 minutes")["kind"] == "unknown"
 assert step_to["kind"] == "infra" and step_to["infra"] == "runner", step_to
 
 reset()
@@ -1491,4 +1498,3 @@ running_pr_fail["mr"]["ci_phase"] = "ci_running"
 running_pr_fail["mr"]["failed_jobs"][0]["url"] = "https://github.com/octo/app/actions/runs/55/job/884"
 ci_intel.phase([running_pr_fail], run=lambda cmd, **kw: TEST_FAIL if "/actions/jobs/884/logs" in cmd[-1] else "[]", now=t_now)
 assert ci_intel.gate(running_pr_fail, {}, now=t_now) is None
-

@@ -644,6 +644,11 @@ def test_ci_green_agent_stuck_defers_while_in_progress_or_base_broken(env):
                                {"name": "ci-gate", "sig": "s3", "kind": "unknown"}]}
     assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
 
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"]["jobs"].append({"name": "swift", "sig": "s1", "kind": "infra", "infra": "runner"})
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+    env.row["mr"]["ci_phase"] = None
+
     # 3. PR-specific test failure (not outage, not red_on, not verified flake) -> still parks once tries + fresh are spent
     env.row["_ci"] = {"jobs": [{"name": "python-and-lint", "sig": "s4", "kind": "test"}]}
     q = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
@@ -654,4 +659,3 @@ def test_ci_green_agent_stuck_defers_while_in_progress_or_base_broken(env):
     env.row["_ci"] = {"jobs": [{"name": "verify", "stage": "verify", "sig": "s5", "kind": "infra", "infra": "runner"}]}
     q2 = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
     assert isinstance(q2, dict) and picked(q2) == "park"
-
