@@ -80,6 +80,9 @@ def test_native_ci(tmp_path):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
         if_block = section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
         assert f"needs.changes.outputs.{flag} == 'true'" in if_block and if_block.count("needs.changes.outputs.") == 1, name
+        # Mac selectors check mac_routes for an empty value before decoding it.
+        expected = 3 if name in ("macos-swift", "macos-native-ui", "iphone") else 1
+        assert section.count("needs.changes.outputs.") == expected, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
