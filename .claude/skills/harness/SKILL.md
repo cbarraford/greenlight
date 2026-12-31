@@ -36,8 +36,9 @@ Install it and read its `--help` (and its docs for the stream format). Write the
 1. `scripts/harness.py` & `scripts/harness_models.py`: add it to `contracts/harnesses.json` (then run `python3 scripts/contracts.py generate`
    to regenerate `scripts/_gl/harnesses_gen.py` and `app/Sources/HarnessesGen.swift`), and add an explicit branch everywhere a function
    switches on the name. **Several fall through to another harness's flags** rather than failing: `argv` (the final `else`
-   is pi's), `resume_cmd` (falls to `--resume ID`), `model_args` (falls to `--model`), `interactive`'s first-prompt flag
-   (falls to `-- PROMPT`). Also: `argv`'s toolless `perms` dict, `CONTINUE`, dynamic model discovery in `scripts/harness_models.py`
+   is pi's), `model_args` (falls to `--model`), `interactive`'s first-prompt flag
+   (falls to `-- PROMPT`). For `resume_cmd`, set `resume_args` with one standalone `{id}` and match
+   `resume_template` to the harness name followed by those tokens. Check the separate OSC allowlist. Also: `argv`'s toolless `perms` dict, `CONTINUE`, dynamic model discovery in `scripts/harness_models.py`
    and `_catalog`/`_MODEL_HARNESSES` in `scripts/harness.py` (always wire live discovery — never a static-only list when the CLI or
    provider API can list models), `answer()` if its toolless stdout isn't the plain reply, `_TOOLLESS_ISOLATE_CWD` if
    it reads repo config from its cwd, `ALIASES` if an ADE calls it something else, and the module docstring.
