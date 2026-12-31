@@ -114,7 +114,12 @@ svg.chart .limit{stroke:var(--dim);stroke-width:1px;stroke-dasharray:3 3}
 svg.chart .pin-stem{stroke:var(--line);stroke-width:1px}
 svg.chart .pin-dot{fill:var(--text);stroke:var(--bg);stroke-width:2px}
 svg.chart .pin-num{fill:var(--bg);font:var(--ds-type-label-sm);font-family:var(--font)}
-svg.chart rect,svg.chart path{stroke:var(--bg);stroke-width:2px}
+svg.chart rect:not(.missing-cap),svg.chart path{stroke:var(--bg);stroke-width:2px}
+svg.chart rect.missing-cap{fill:var(--card);stroke:var(--dim);stroke-width:1.5px;stroke-dasharray:3 2}
+.pins{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-16);font:var(--ds-type-caption);font-family:var(--font);color:var(--dim);font-variant-numeric:tabular-nums}
+.pins li{display:inline-flex;align-items:baseline;gap:var(--ds-space-4)}
+.pins .pin-badge{display:inline-flex;align-items:center;justify-content:center;min-width:var(--ds-space-16);height:var(--ds-space-16);padding:0 var(--ds-space-4);border-radius:var(--ds-radius-full);background:var(--text);color:var(--bg);font:var(--ds-type-label-sm);font-family:var(--font)}
+.pins b{font-weight:500;color:var(--text)}
 .phases{display:flex;gap:var(--ds-space-2);height:var(--ds-space-8);margin-bottom:var(--ds-space-12);border-radius:var(--ds-radius-xs);overflow:hidden;background:var(--card)}
 .phases i{display:block;height:100%;background:var(--bar)}
 .phases i.peak{background:var(--c1)}
@@ -517,13 +522,13 @@ const TEMPLATES = {
       const h = Math.floor(tot / 60), rem = tot % 60;
       return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
     };
-    const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d > 0 ? d : null; });
+    const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d >= 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;
     let bar = null;
     if (knownDurs.length >= 2 && totDur > 0) {
       bar = $("div", "phases"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", `Phase durations, total ${fmtDur(totDur)}`);
-      items.forEach((it, idx) => { const d = durs[idx]; if (d == null) return;
+      items.forEach((it, idx) => { const d = durs[idx]; if (d == null || d <= 0) return;
         const cls = Object.hasOwn(TONE, it.tone) ? it.tone : (d === peakDur ? "peak" : null);
         const seg = $("i", cls); seg.style.flex = `${d} 0 0`; seg.title = `${str(it.label)} (${fmtDur(d)})`; bar.append(seg); });
     }
@@ -1408,7 +1413,7 @@ window.stage = {
       rawSeries.length > ser.length && `showing ${ser.length} of ${rawSeries.length} series`].filter(Boolean).join(" · ");
     const withNote = base => [base, suffix].filter(Boolean).join(" · ");
     // drawn at the size it shows, so its type is the caption role, not scaled down
-    const W = Math.round(Math.max(280, Math.min(900, innerWidth - 48))), H = Math.round(W / 2), T = 26, B = 28, g = S("svg", {viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img"}), y0 = H - B, h = y0 - T, legend = [];
+    const W = Math.round(Math.max(280, Math.min(900, innerWidth - 48))), H = Math.round(W / 2), T = 26, B = 28, g = S("svg", {viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img"}), y0 = H - B, h = y0 - T, legend = [], pinKey = [];
     if (kind === "bar" && ser.length === 1 && labels.length <= 16) {  // Ledger rows: label, bar, value; missing values stay Unknown (#1308)
       const v = ser[0].v, known = v.filter(x => x !== null), max = Math.max(1e-9, ...known.map(Math.abs));
       let peak = -1, peakVal = -Infinity;
@@ -1450,42 +1455,52 @@ window.stage = {
       const maxData = Math.max(lo ? 0 : 1e-9, ...(stack ? sums.filter(v => v !== null) : every), ...(lim != null ? [lim] : []));
       const max = typeof o.max === "number" && isFinite(o.max) && o.max > lo ? o.max : maxData;
       const y = v => y0 - (v - lo) / (max - lo || 1) * h;
-      let L = 10, bw = (W - 20) / n;
       // Type that would run into its neighbour: a long label is cut (whole on hover) and a crowded axis names every 2nd, 3rd… column, counted
       // back from the last; bars too narrow for their values get the line chart's guides instead. ponytail: 6.4 px a character, not measured
       const wide = ts => Math.max(0, ...ts.map(t => t.length)) * 6.4 + 8;
+      const lineEnds = kind === "line" ? ser.map(s => { const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1); return lk >= 0 ? fmtU(s.v[lk]) : ""; }).filter(Boolean) : [];
+      const R = lineEnds.length ? Math.min(Math.round(W * .32), Math.max(10, Math.ceil(Math.max(...lineEnds.map(t => t.length)) * 7.2) + 14)) : 10;
+      let L = 10, bw = (W - L - R) / n;
       const shownVals = stack ? labels.map((_, j) => stackLabel(j)) : every.map(fmt);
       const vals = kind !== "bar" || wide(shownVals) - 6 <= (stack ? bw : bw * .8 / (ser.length || 1));
       const guides = lo ? [lo, max].filter(Boolean) : [max * .5, max];
-      if (!vals) { L += wide(guides.map(fmt)); bw = (W - 10 - L) / n }  // the guides' numbers get a gutter: bars would cover them
+      if (!vals) { L += wide(guides.map(fmt)); bw = (W - R - L) / n }  // the guides' numbers get a gutter: bars would cover them
       const step = Math.max(1, Math.ceil(Math.min(wide(labels), 56) / bw)), room = Math.max(1, Math.floor((bw * step - 8) / 6.4));
       if (kind === "line" || !vals) guides.forEach(v => {
         if (!(kind === "line" && lim != null && Math.abs(y(v) - y(lim)) < 1)) g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(v), y2: y(v), "stroke-dasharray": "3 4"}));
         g.append(S("text", {x: 10, y: y(v) - 4}, fmtU(v)));
       });
       g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(Math.max(lo, Math.min(max, 0))), y2: y(Math.max(lo, Math.min(max, 0)))}));
+      const validPins = kind === "line" ? arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16)
+        .filter(p => { const j = Number(p.index); return Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null; }) : [];
+      const pinnedCols = new Set(validPins.map(p => Number(p.index)));
+      const endPlacement = s => {
+        const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
+        if (lk < 0) return null;
+        const lbl = fmtU(s.v[lk]), ew = lbl.length * 7.2 + 4, lx = x(lk) + 6;
+        if (lx + ew > W - 2) {
+          const hasPin = pinnedCols.has(lk);
+          const rx = Math.min(hasPin ? x(lk) - 10 : x(lk), W - 2);
+          const ly = hasPin ? y(s.v[lk]) + 4 : Math.max(12, y(s.v[lk]) - 8);
+          return {lbl, attrs: {class: "v", x: rx, y: ly, "text-anchor": "end"}, box: [rx - ew, rx, ly]};
+        }
+        const ly = y(s.v[lk]) + 4;
+        return {lbl, attrs: {class: "v", x: lx, y: ly}, box: [lx, lx + ew, ly]};
+      };
       if (kind === "line" && lim != null) {
         const limY = y(lim);
         g.append(S("line", {class: "limit", x1: 10, x2: W - 10, y1: limY, y2: limY}));
         const ll = str(o.limitLabel).trim().slice(0, 40);
         if (ll) {
-          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 6.4 + 8;
-          const pinList = arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16), baseVals = ser[0]?.v || [];
-          const pinBoxes = pinList.map(pin => {
-            const j = Number(pin.index);
-            if (!Number.isInteger(j) || j < 0 || j >= n || baseVals[j] == null) return null;
-            const px = x(j), cy = Math.max(12, y(baseVals[j]) - 10);
+          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 6.4 + 8, baseVals = ser[0]?.v || [];
+          const pinBoxes = validPins.map(pin => {
+            const j = Number(pin.index), px = x(j), cy = Math.max(12, y(baseVals[j]) - 10);
             return [px - 9, px + 9, cy + 4];
-          }).filter(Boolean);
-          const endBoxes = ser.map(s => {
-            const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
-            if (lk < 0) return null;
-            const ex = x(lk) + 6, ew = fmtU(s.v[lk]).length * 6.4 + 4;
-            return [ex, ex + ew, y(s.v[lk]) + 4];
-          }).filter(Boolean).concat(pinBoxes);
+          });
+          const endBoxes = ser.map(s => endPlacement(s)?.box).filter(Boolean).concat(pinBoxes);
           const clearAt = (x1, x2, cy, left) =>
-            (!left || guideYs.every(oy => Math.abs(oy - cy) >= 14))
-            && endBoxes.every(([ex1, ex2, ey]) => ex2 < x1 - 2 || x2 < ex1 - 2 || Math.abs(ey - cy) >= 14);
+            (!left || guideYs.every(oy => Math.abs(oy - cy) >= 16))
+            && endBoxes.every(([ex1, ex2, ey]) => ex2 < x1 - 2 || x2 < ex1 - 2 || Math.abs(ey - cy) >= 18);
           let attrs = null;
           if (clearAt(10, 10 + llW, limY - 4, true)) attrs = {x: 10, y: limY - 4};
           else if (clearAt(W - 10 - llW, W - 10, limY - 4, false)) attrs = {x: W - 10, y: limY - 4, "text-anchor": "end"};
@@ -1528,13 +1543,20 @@ window.stage = {
             const dots = new Set(isolated); if (lastKnown >= 0) dots.add(lastKnown);
             [...dots].sort((a, b) => a - b).forEach(j => { const v = s.v[j]; g.append(S("circle", {cx: x(j), cy: y(v), r: 4, fill: lim != null && v >= lim ? limCol : s.c, stroke: "var(--bg)", "stroke-width": 2})); });
           }
-          if (lastKnown >= 0) g.append(S("text", {class: "v", x: x(lastKnown) + 6, y: y(s.v[lastKnown]) + 4}, fmtU(s.v[lastKnown])));
+          const ep = endPlacement(s);
+          if (ep) g.append(S("text", ep.attrs, ep.lbl));
         });
-        const pins = arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16), baseS = ser[0]?.v || [];
-        pins.forEach((pin, idx) => { const j = Number(pin.index); if (!Number.isInteger(j) || j < 0 || j >= n || baseS[j] == null) return;
-          const px = x(j), py = y(baseS[j]), cy = Math.max(12, py - 10);
-          g.append(S("line", {class: "pin-stem", x1: px, x2: px, y1: cy + 8, y2: y0}), S("circle", {class: "pin-dot", cx: px, cy, r: 8}),
-            S("text", {class: "pin-num", x: px, y: cy + 4, "text-anchor": "middle"}, String(idx + 1))); });
+        const baseS = ser[0]?.v || [];
+        validPins.forEach(pin => { const j = Number(pin.index);
+          const pinNum = pinKey.length + 1, px = x(j), py = y(baseS[j]), cy = Math.max(12, py - 10);
+          const label = str(pin.label).trim(), at = str(pin.at).trim(), detail = str(pin.detail).trim();
+          const meta = [at, detail].filter(Boolean).join(" · ");
+          const tip = [`${pinNum}${label ? `: ${label}` : ""}`, meta].filter(Boolean).join(" · ");
+          const pg = S("g", {class: "pin"});
+          pg.append(S("title", {}, tip), S("line", {class: "pin-stem", x1: px, x2: px, y1: cy + 8, y2: y0}),
+            S("circle", {class: "pin-dot", cx: px, cy, r: 8}), S("text", {class: "pin-num", x: px, y: cy + 4, "text-anchor": "middle"}, String(pinNum)));
+          g.append(pg);
+          pinKey.push({num: pinNum, label: label || labels[j] || `#${pinNum}`, meta}); });
         const latest = ser[0]?.v?.reduce((acc, v) => v !== null ? v : acc, null), peak = every.length ? Math.max(...every) : null;
         g.setAttribute("aria-label", [str(o.title) || "Line chart", latest != null && `latest ${fmtU(latest)}`, peak != null && `peak ${fmtU(peak)}`,
           `${every.length} measured`].filter(Boolean).join(", "));
@@ -1561,7 +1583,9 @@ window.stage = {
               g.append(S("line", {class: "gap", x1: bx + 1, x2: bx + Math.max(2, w - 1), y1: at0 - 1, y2: at0 - 1, "data-missing": "1"}));
             } else if (stackMissing[j]) {
               const capH = 6, capY = Math.max(T - capH, top - capH);
-              g.append(S("rect", {x: bx + 0.5, y: capY, width: Math.max(1, w - 1), height: capH, fill: "none", stroke: "var(--dim)", "stroke-width": 1.25, "stroke-dasharray": "3 2", "data-missing": "1"}));
+              const cap = S("rect", {class: "missing-cap", x: bx + 0.5, y: capY, width: Math.max(1, w - 1), height: capH, "data-missing": "1"});
+              cap.append(S("title", {}, `${labels[j]}: ${stackLabel(j)}`));
+              g.append(cap);
               labelTop = capY;
             }
             if (vals) g.append(S("text", {class: "v", x: x(j), y: Math.max(12, labelTop - 6), "text-anchor": "middle"}, stackLabel(j)));
@@ -1574,9 +1598,18 @@ window.stage = {
         const prefix = kind === "bar" ? (!ks.length ? "Unknown " : (ks.length < s.v.length ? `${tot} + ? ` : `${tot} `)) : "";
         legend.push([s.c, prefix + s.name]); });
     }
+    const pk = $("ol", "pins");
+    if (pinKey.length) {
+      pk.setAttribute("aria-label", "Chart annotations");
+      pinKey.forEach(({num: pn, label, meta}) => {
+        const li = $("li"); li.append($("span", "pin-badge", String(pn)), $("b", null, label));
+        if (meta) li.append($("span", null, meta));
+        pk.append(li);
+      });
+    }
     const lg = $("div", "legend"); if (ser.length > 1 || kind === "pie") legend.forEach(([c, t]) => { const d = $("span", null, t), i = $("i"); i.style.background = c; d.prepend(i); lg.append(d) });
     const footNote = withNote(o.note ? str(o.note) : "");
-    show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), g], lg.children.length ? [lg] : [], footNote ? [$("div", "foot", footNote)] : []));
+    show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), g], pk.children.length ? [pk] : [], lg.children.length ? [lg] : [], footNote ? [$("div", "foot", footNote)] : []));
   },
   // Chief's [screen] text under the spoken gist: {lead, md, live}. Markdown is read for its structure; everything lands as text.
   // live (issue 208): the reply is still being written. The first such call starts the rolling frontier; each later one keeps

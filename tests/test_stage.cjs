@@ -167,6 +167,86 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.ok((await p.$eval('svg.chart rect[data-missing="1"]', r => +r.getAttribute("height"))) > 0);
   assert.equal(await p.locator('svg.chart line.gap[data-missing="1"]').count(), 1);
   assert.match(await p.textContent(".legend"), /30 \+ \? Build.*10 \+ \? Wait/);
+  // #1308 round-2 regressions: dense 12-bar stacked missing cap contrast in light & dark at 480px,
+  // 60-point line end label staying inside SVG bounds at 480px, numbered pin tooltip + key, and timeline 0m vs null
+  await p.setViewportSize({ width: 480, height: 560 });
+  for (const appearance of ["light", "dark"]) {
+    await p.evaluate(app => {
+      document.documentElement.dataset.appearance = app;
+      stage.chart({
+        chart: "bar", title: "Dense stack", stacked: true,
+        labels: Array.from({ length: 12 }, (_, i) => "T" + (i + 1)),
+        series: [
+          { name: "Build", values: Array(12).fill(10) },
+          { name: "Wait", values: Array.from({ length: 12 }, (_, i) => i === 3 ? null : 0) },
+        ],
+      });
+    }, appearance);
+    const capPaint = await p.evaluate(() => {
+      const cap = document.querySelector('svg.chart rect.missing-cap[data-missing="1"]');
+      const cs = getComputedStyle(cap), bg = getComputedStyle(document.body).backgroundColor;
+      return { stroke: cs.stroke, fill: cs.fill, dash: cs.strokeDasharray, bg, h: +cap.getAttribute("height") };
+    });
+    assert.ok(capPaint.h >= 6, `dense missing cap has height in ${appearance}`);
+    assert.notEqual(capPaint.stroke, capPaint.bg, `missing cap stroke must contrast with background in ${appearance}: ${JSON.stringify(capPaint)}`);
+    assert.notEqual(capPaint.stroke, "none", `missing cap stroke must be painted in ${appearance}`);
+    assert.notEqual(capPaint.dash, "none", `missing cap must be dashed in ${appearance}`);
+  }
+  await p.evaluate(() => { delete document.documentElement.dataset.appearance; });
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Trend", unit: "min",
+    labels: Array.from({ length: 60 }, (_, i) => "T" + (i + 1)),
+    series: [{ name: "CI", values: Array.from({ length: 60 }, (_, i) => i === 59 ? 21 : 10 + (i % 7)) }],
+    pins: [{ index: 2, label: "Runner offline" }],
+  }));
+  const lineEndCheck = await p.evaluate(() => {
+    const svg = document.querySelector("svg.chart").getBoundingClientRect();
+    const endLbl = [...document.querySelectorAll("svg.chart text.v")].at(-1).getBoundingClientRect();
+    return { endRight: endLbl.right, svgRight: svg.right, winWidth: window.innerWidth, text: [...document.querySelectorAll("svg.chart text.v")].at(-1).textContent };
+  });
+  assert.equal(lineEndCheck.text, "21 min");
+  assert.ok(lineEndCheck.endRight <= lineEndCheck.svgRight + 1 && lineEndCheck.endRight <= lineEndCheck.winWidth,
+    `final line label must fit inside SVG and viewport at 480px: ${JSON.stringify(lineEndCheck)}`);
+  assert.match(await p.textContent("svg.chart g.pin title"), /1: Runner offline/);
+  assert.deepEqual(await p.locator("ol.pins li").allTextContents(), ["1Runner offline"]);
+  // Flipped long-unit end label must clear a pin on the final point, and skipped/metadata/fallback pins stay numbered cleanly
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Throughput", unit: "requests/second",
+    labels: Array.from({ length: 60 }, (_, i) => "T" + (i + 1)),
+    series: [{ name: "req", values: Array.from({ length: 60 }, (_, i) => i === 1 ? null : (i === 59 ? 123 : 50)) }],
+    pins: [
+      { index: 1, label: "On null" },
+      { index: 99, label: "Out of range" },
+      { index: 2, label: "Deploy", at: "14:02", detail: "v42" },
+      { index: 59, label: "" },
+    ],
+  }));
+  const flippedPinCheck = await p.evaluate(() => {
+    const svg = document.querySelector("svg.chart").getBoundingClientRect();
+    const endLbl = [...document.querySelectorAll("svg.chart text.v")].at(-1).getBoundingClientRect();
+    const lastPin = [...document.querySelectorAll("svg.chart circle.pin-dot")].at(-1).getBoundingClientRect();
+    return {
+      endRight: endLbl.right, svgRight: svg.right,
+      overlapsPin: endLbl.left < lastPin.right - 1 && lastPin.left < endLbl.right - 1 && endLbl.top < lastPin.bottom - 1 && lastPin.top < endLbl.bottom - 1,
+    };
+  });
+  assert.ok(flippedPinCheck.endRight <= flippedPinCheck.svgRight + 1, "flipped end label stays inside SVG: " + JSON.stringify(flippedPinCheck));
+  assert.equal(flippedPinCheck.overlapsPin, false, "flipped end label must not overlap final-point pin: " + JSON.stringify(flippedPinCheck));
+  assert.deepEqual(await p.locator("svg.chart text.pin-num").allTextContents(), ["1", "2"]);
+  assert.deepEqual(await p.locator("svg.chart g.pin title").allTextContents(), ["1: Deploy · 14:02 · v42", "2"]);
+  assert.deepEqual(await p.locator("ol.pins li").allTextContents(), ["1Deploy14:02 · v42", "2T60"]);
+  await p.evaluate(() => stage.spec({
+    kind: "timeline", title: "Phases",
+    items: [
+      { label: "Build", duration_min: 18 },
+      { label: "Review", duration_min: 47 },
+      { label: "Instant", duration_min: 0 },
+      { label: "Unknown", duration_min: null },
+    ],
+  }));
+  assert.deepEqual(await p.locator("ol.timeline time").allTextContents(), ["18m", "47m", "0s", ""]);
+  assert.equal(await p.locator(".phases i").count(), 2, "zero and null durations do not create phantom phase segments");
+  await p.setViewportSize({ width: 1280, height: 720 });
   await p.evaluate(() => stage.chart({ chart: "bar", title: "Tiny latency", unit: "min", labels: ["A", "B", "C", "D"], series: [{ name: "lat", values: [0.04, null, 0, 1.2e-10] }] }));
   assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["0.04 min", "Unknown", "0 min", "1.2e-10 min"]);
   assert.match(await p.textContent(".foot"), /total 0\.04 min · avg 0\.013 min \(3 of 4\) · peak A/);
