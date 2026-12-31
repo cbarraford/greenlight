@@ -23,4 +23,5 @@ def test_native_ui_runs_on_hosted_xcode27():
 def test_nightly_coverage_reserves_tryout_desktop():
     nightly = (ROOT / ".github/workflows/nightly.yml").read_text()
     coverage = nightly.split("\n  macos-swift-coverage:", 1)[1]
+    assert "runs-on: [self-hosted, macOS, mac-gui]" in coverage
     assert int(coverage.split("timeout-minutes:")[1].split()[0]) >= (tryout.GUI_WAIT_SECS + sum(tryout.CI_UI_SECS.values())) / 60 + 25

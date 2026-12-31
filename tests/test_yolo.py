@@ -620,3 +620,70 @@ def test_the_board_says_chief_is_deciding(env, monkeypatch):
     comment[0] = "Ship it (parked)"
     p = dash.snapshot()["pucks"][0]
     assert "deciding" not in p and p["state"] == "needs"
+
+
+def test_ci_green_agent_stuck_defers_while_in_progress_or_base_broken(env):
+    """Never burn tries or auto-park on ci_green agent-stuck while a workflow is still in progress (unclassified/infra/flake)
+    or every failed signal job is a known outage / red on target; real PR-specific test failures still escalate normally."""
+    env.row["next"]["step"] = "ci_green"
+    env.row["forge"] = "github"
+    for _ in range(3):
+        tried(env, "tell", step="ci_green")
+    tried(env, "fresh", step="ci_green")  # next non-deferred ask would park
+
+    # 1. In-progress workflow with unclassified or infra failure -> defer ("later"), never park
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"] = {"jobs": [{"name": "js-playwright (webkit)", "stage": "tests"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+    env.row["_ci"] = {"jobs": [{"name": "macos-swift (swift)", "sig": "s1", "kind": "infra", "infra": "runner"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+
+    # 2. Completed workflow where every signal job is red on main or in an outage -> defer ("later"), never park
+    env.row["mr"]["ci_phase"] = None
+    env.row["_ci"] = {"jobs": [{"name": "js-playwright (webkit)", "sig": "s2", "kind": "test", "red_on": "main"},
+                               {"name": "ci-gate", "sig": "s3", "kind": "unknown"}]}
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"]["jobs"].append({"name": "swift", "sig": "s1", "kind": "infra", "infra": "runner"})
+    assert env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck") == "later"
+    env.row["mr"]["ci_phase"] = None
+
+    # 3. PR-specific test failure (not outage, not red_on, not verified flake) -> still parks once tries + fresh are spent
+    env.row["_ci"] = {"jobs": [{"name": "python-and-lint", "sig": "s4", "kind": "test"}]}
+    q = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
+    assert isinstance(q, dict) and picked(q) == "park"
+
+    # 4. Protected verify/audit job (including an aggregate-named job in a protected stage) -> never deferred while in progress
+    env.row["mr"]["ci_phase"] = "ci_running"
+    env.row["_ci"] = {"jobs": [{"name": "verify", "stage": "verify", "sig": "s5", "kind": "infra", "infra": "runner"}]}
+    q2 = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
+    assert isinstance(q2, dict) and picked(q2) == "park"
+    env.row["_ci"] = {"jobs": [{"name": "ci-gate", "stage": "verify", "sig": "s5", "kind": "infra", "infra": "runner"},
+                               {"name": "macos-swift (swift)", "stage": "CI", "sig": "s1", "kind": "infra", "infra": "runner"}]}
+    q3 = env.yolo.question("ws: a agy dispatch didn't move it", "@stuck:ws:1", ["wt-ws"], "agent-stuck")
+    assert isinstance(q3, dict) and picked(q3) == "park"
+
+    # 5. Local publication, audit, rebase, dirty-ahead, and rereview holds on ci_green are NEVER deferred,
+    #    while answer_open() replays (ask=True) and a workspace named "audit" still defer dispatch-stuck keys.
+    env.row["_ci"] = {"jobs": [{"name": "macos-swift (swift)", "sig": "s1", "kind": "infra", "infra": "runner"}]}
+    for non_dispatch_key in ("@stuck:ws:publish@abc1234:diverged", "@stuck:ws:publish@abc1234:diverged:audit:deadbeef",
+                             "@stuck:ws:dirty-ahead", "@rereview:ws:1"):
+        q_hold = env.yolo.question("ws: NoScopeCreep blocked publication of abc1234.", non_dispatch_key, ["wt-ws"], "agent-stuck")
+        assert isinstance(q_hold, dict), (non_dispatch_key, q_hold)
+    # An interrupted rebase is human-owned via _yours(), and _ci_wait_defer never suppresses its rebase@ key
+    assert not env.yolo._ci_wait_defer(env.row, "agent-stuck", "@stuck:ws:rebase@abc1234")
+    env.row["rebase"] = {"branch": "feat/x"}
+    assert env.yolo.question("ws: rebase paused on conflicts.\nOptions: I'll finish it | Abort", "@stuck:ws:rebase@abc1234", ["wt-ws"], "agent-stuck") == "later"
+    env.row.pop("rebase", None)
+    saved_recs = list(env.recs)
+    env.recs[:] = [*(r | {"answer": r.get("answer", "tell"), "closed": r.get("closed")} for r in saved_recs),
+                   {"id": "open-stuck", "key": "@stuck:ws:open1234", "worktree_id": "wt-ws", "via": "ping", "kind": "agent-stuck",
+                    "question": "ws: a agy dispatch didn't move it", "options": ["dispatch again", "leave it"],
+                    "answer": None, "closed": None, "ts": time.time() - 60}]
+    assert env.yolo.answer_open([env.row]) == []
+    env.recs[:] = saved_recs
+    env.row["card"] = "audit"
+    assert env.yolo.question("audit: a agy dispatch didn't move it", "@stuck:audit:123456abcdef", ["wt-ws"], "agent-stuck") == "later"
+    assert isinstance(env.yolo.question("audit: publish hold", "@stuck:audit:publish@abc1234:diverged", ["wt-ws"], "agent-stuck"), dict)
+    env.row["card"] = "ws"

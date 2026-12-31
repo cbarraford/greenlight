@@ -35,6 +35,16 @@ def test_update_then_gate_catches_extra_work(tmp_path, monkeypatch, capsys):
     assert "PERF FAIL: one workspace's details: lines" in err and "--update" in err
 
 
+def test_chief_counts_ignore_inherited_memory(tmp_path, monkeypatch):
+    args = perf_gate.CASES["Chief's board note, 1000 rows"]
+    monkeypatch.delenv("GREENLIGHT_MEMORY", raising=False)
+    files = perf_gate.measure(args)["files"]
+    for i in range(25):
+        (tmp_path / f"note-{i}.md").write_text("A synthetic note.")
+    monkeypatch.setenv("GREENLIGHT_MEMORY", str(tmp_path))
+    assert perf_gate.measure(args)["files"] == files
+
+
 def test_counts_do_not_depend_on_how_deep_the_temp_folder_is(tmp_path, monkeypatch):
     args = perf_gate.CASES["one workspace's details"]
     here = perf_gate.measure(args)
