@@ -324,7 +324,7 @@ def load_config(cwd: str | Path = ".", *, strict: bool = False) -> dict[str, Any
             raise
         raw = None
     sec = raw.get("tryout") if isinstance(raw, dict) else None
-    if strict and (not isinstance(raw, dict) or (sec is not None and not isinstance(sec, dict))):
+    if strict and (not isinstance(raw, dict) or ("tryout" in raw and not isinstance(sec, dict))):
         raise ValueError("invalid tryout configuration")
     if isinstance(sec, dict):
         repo_gates = cfg.get("gate_secs")
@@ -332,11 +332,12 @@ def load_config(cwd: str | Path = ".", *, strict: bool = False) -> dict[str, Any
         cfg.update({k: v for k, v in sec.items() if v is not None})
         if isinstance(repo_gates, dict) and isinstance(user_gates, dict):
             cfg["gate_secs"] = {**repo_gates, **user_gates}
-    if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
-        cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
     if strict and (not isinstance(cfg["host"], str) or not isinstance(cfg["hosts"], list)
                    or any(not isinstance(h, str) for h in cfg["hosts"])):
         raise ValueError("expected tryout.host to be a string and tryout.hosts a list of strings")
+    env_host = os.environ.get("GREENLIGHT_TRYOUT_HOST", "").strip()
+    if env_host:
+        cfg["host"] = env_host
     return cfg
 
 

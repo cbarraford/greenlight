@@ -80,8 +80,10 @@ def test_discovery_routes_and_no_host_skip(typecheck, tmp_path):
     repo, _, run = typecheck
     (repo / "app/sdk.sh").write_text("# changed")
     config = tmp_path / "home/config.json"
+    assert run(GREENLIGHT_TRYOUT_HOST="   ")  # whitespace-only override keeps configured host
     config.unlink()
     assert not run()
+    assert not run(GREENLIGHT_TRYOUT_HOST="   ")
     assert run(GREENLIGHT_TRYOUT_HOST="env-only")
     config.write_text('{"tryout":{"host":null,"hosts":["pool"]}}')
     assert run()
@@ -91,7 +93,18 @@ def test_discovery_routes_and_no_host_skip(typecheck, tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         run()
     (repo / "fail-run").unlink()
-    for broken in ("{", '{"tryout":false}', '{"tryout":{"hosts":"mini"}}'):
+    for broken in (
+        "{",
+        "[]",
+        '{"tryout":null}',
+        '{"tryout":false}',
+        '{"tryout":{"host":123}}',
+        '{"tryout":{"hosts":"mini"}}',
+        '{"tryout":{"hosts":[123]}}',
+    ):
         config.write_text(broken)
         with pytest.raises(subprocess.CalledProcessError):
             run()
+    config.write_text('{"tryout":{"host":123}}')
+    with pytest.raises(subprocess.CalledProcessError):
+        run(GREENLIGHT_TRYOUT_HOST="env-only")
