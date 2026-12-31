@@ -103,11 +103,12 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   await p.evaluate(() => stage.chart({ chart: "bar", title: "CI runs", stacked: true, labels: ["Oct 20", "<i>x</i>"], note: "n",
     series: [{ name: "success", values: [44, 30], color: "green" }, { name: "failed", values: [31, "nope"], color: "red" }] }));
   assert.equal(await p.locator("svg.chart rect").count(), 4);
-  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["75", "30"]);  // stack totals; a bad value is 0
-  assert.match(await p.textContent(".legend"), /74 success.*31 failed/);
+  assert.ok((await p.$eval('svg.chart rect[data-missing="1"]', r => +r.getAttribute("height"))) > 0, "missing stacked segment cap is visible");
+  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["75", "30 + ?"]);  // missing series value stays distinct from 0
+  assert.match(await p.textContent(".legend"), /74 success.*31 \+ \? failed/);
   assert.equal(await p.locator("svg.chart i").count(), 0);  // labels are text
   // colours are tokens: green (success) is neutral, red keeps its one meaning (failed); no literal hex reaches the chart
-  assert.deepEqual(await p.$$eval("svg.chart rect", rs => [...new Set(rs.map(r => r.getAttribute("fill")))]), ["var(--c2)", "var(--c-red)"]);  // success is done: neutral
+  assert.deepEqual(await p.$$eval("svg.chart rect:not([data-missing])", rs => [...new Set(rs.map(r => r.getAttribute("fill")))]), ["var(--c2)", "var(--c-red)"]);  // success is done: neutral
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b"], series: [1, 2, 3, 4, 5, 6].map(n => ({ name: "s" + n, values: [n, n] })) }));
   assert.deepEqual(await p.$$eval("svg.chart polyline", ls => ls.map(l => l.getAttribute("stroke"))),
     ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c-rest)", "var(--c-rest)"]);  // fixed order, never cycled
@@ -119,8 +120,8 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["-3", "6"]);  // below zero keeps its number
   assert.equal(await p.$eval(".bar .track i", e => e.style.width), "50%");  // its bar is as long as its size
   assert.match(await p.textContent(".foot"), /total 3 · avg 1\.5 · peak tue/);
-  await p.evaluate(() => stage.chart({ chart: "bar", title: "net", labels: ["mon", "tue"], series: [{ name: "n", values: [-0.04, -1.2] }] }));
-  assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["0", "-1.2"]);  // never "-0"
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "net", labels: ["mon", "tue", "wed"], series: [{ name: "n", values: [-0, -0.04, -1.2] }] }));
+  assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["0", "-0.04", "-1.2"]);  // never "-0", keeps small nonzero precision
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b", "c"], series: [{ name: "x", values: [1, 3, 2] }] }));
   assert.equal(await p.locator("svg.chart polyline").count(), 1);
   // a crowded chart: no text runs into other text or under a bar, and the last column keeps its name
@@ -159,6 +160,60 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.match(await p.textContent(".foot"), /total 10 min · avg 5 min \(2 of 3\) · peak Mon/);
   await p.evaluate(() => stage.chart({ chart: "bar", title: "Partial", partial: true, labels: ["a", "b"], series: [{ name: "x", values: [4, null] }] }));
   assert.match(await p.textContent(".foot"), /partial data/);
+  // #1308 verification regressions: stacked bar missing vs zero, small nonzero precision, limitLabel collision, partial flag on small table/timeline, host-disambiguated links
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Build vs Wait", stacked: true, labels: ["A", "B", "C", "D"],
+    series: [{ name: "Build", values: [10, 10, 10, null] }, { name: "Wait", values: [10, null, 0, null] }] }));
+  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["20", "10 + ?", "10", "Unknown"]);
+  assert.ok((await p.$eval('svg.chart rect[data-missing="1"]', r => +r.getAttribute("height"))) > 0);
+  assert.equal(await p.locator('svg.chart line.gap[data-missing="1"]').count(), 1);
+  assert.match(await p.textContent(".legend"), /30 \+ \? Build.*10 \+ \? Wait/);
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Tiny latency", unit: "min", labels: ["A", "B", "C", "D"], series: [{ name: "lat", values: [0.04, null, 0, 1.2e-10] }] }));
+  assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["0.04 min", "Unknown", "0 min", "1.2e-10 min"]);
+  assert.match(await p.textContent(".foot"), /total 0\.04 min · avg 0\.013 min \(3 of 4\) · peak A/);
+  await p.setViewportSize({ width: 480, height: 560 });
+  for (const [seriesVals, limit, pins] of [
+    [[[10, null, 0]], 5, []],
+    [[[10, null, 5]], 5, []],
+    [[[10, null, 5.75]], 5.75, []],
+    [[[10, -5]], -5, []],
+    [[[7, null, null, null, null, null]], 7, []],
+    [[[10, null, null, null, null, null], [1, 2, 3, 4, 5, 10]], 10, []],
+    [[[10, 2, 3, 4, 5, 4.6]], 5, [{ index: 5, label: "Spike" }]],
+  ]) {
+    await p.evaluate(({ seriesVals, lim, pins }) => stage.chart({ chart: "line", title: "SLO", unit: "min", limit: lim, limitLabel: "SLO target",
+      labels: seriesVals[0].map((_, i) => String.fromCharCode(65 + i)),
+      series: seriesVals.map((values, i) => ({ name: "s" + i, values })), pins }), { seriesVals, lim: limit, pins });
+    const overlaps = await p.$$eval("svg.chart", ([g]) => {
+      const box = e => [e.textContent, e.getBoundingClientRect()], ts = [...g.querySelectorAll("text")].map(box);
+      const hit = ([, a], [, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+      return ts.flatMap((t, i) => ts.slice(i + 1).filter(o => hit(t, o)).map(o => t[0] + " over " + o[0]));
+    });
+    assert.deepEqual(overlaps, [], "line limitLabel must not overlap guide or end label for " + JSON.stringify([seriesVals, limit]));
+  }
+  await p.setViewportSize({ width: 1280, height: 720 });
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Small partial", partial: true, columns: ["WS", "State"], rows: [["a", "ok"], ["b", "ok"]] }));
+  assert.match(await p.textContent(".foot"), /Partial data/);
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Small partial timeline", partial: true, items: [{ at: "10:00", label: "Build" }, { at: "10:05", label: "Test" }] }));
+  assert.match(await p.textContent(".foot"), /Partial data/);
+  await p.evaluate(() => {
+    stage.targets({ "alpha\x1ffeature": 0, "beta\x1ffeature": 1, "local\x1ffeature": 2 });
+    stage.spec({ kind: "table", title: "Multi-host", columns: ["Workspace", "Host"], rows: [["feature", "alpha"], ["feature", "beta"], ["feature", "localhost"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), ["greenlight-ws:0", "greenlight-ws:1", null]);
+  await p.evaluate(() => {
+    stage.spec({ kind: "table", title: "Host conflict", columns: ["Workspace", "Host"], hosts: ["beta"], rows: [["feature", "alpha"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null]);
+  await p.evaluate(() => {
+    stage.spec({ kind: "table", title: "Ambiguous", columns: ["Workspace", "State"], rows: [["feature", "ok"], ["alpha\x1ffeature", "ok"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null, null]);
+  await p.evaluate(() => {
+    stage.targets({ feature: 0 });
+    stage.spec({ kind: "table", title: "Explicit host without host targets", columns: ["Workspace", "Host"], rows: [["feature", "beta"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null]);
+  await p.evaluate(() => stage.targets({}));
   await p.evaluate(() => stage.chart({ chart: "pie", title: "Split", labels: ["ok", "missing", "zero"], series: [{ values: [3, null, 0] }] }));
   assert.match(await p.textContent(".legend"), /Unknown missing/);
   await p.evaluate(() => stage.chart({ chart: "line", title: "build-1 memory", unit: "%", min: 0, max: 100, limit: 80, limitLabel: "80% limit",

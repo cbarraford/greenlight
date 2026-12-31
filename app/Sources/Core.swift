@@ -821,11 +821,13 @@ final class Core: ObservableObject {
     /// A workspace link on the stage or the canvas (#14), by the name the app's own list has at the index you clicked: its page
     /// in Center, the Basement on it, or into Chief's context. A name the snapshot no longer has does nothing.
     func stageAct(_ a: StageWsAction, _ name: String?, host: String? = nil) {
-        guard let name, let p = pucks.first(where: { p in
+        guard let name else { return }
+        let matches = pucks.filter { p in
             guard p["name"] as? String == name else { return false }
             if let host, !host.isEmpty { return puckMatchesHost(p, pingHost: host) }
             return true
-        }) else { return }
+        }
+        guard let p = (host?.isEmpty == false ? matches.first : (matches.count == 1 ? matches.first : nil)) else { return }
         switch a {
         case .open:
             var target = [String: Any]()

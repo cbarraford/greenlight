@@ -220,7 +220,11 @@ struct TableBlock: Codable, Equatable, Sendable {
         if let note = meta.note, !note.isEmpty { o["note"] = note }
         if let src = meta.source, !src.isEmpty { o["source"] = src }
         if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
+        if meta.partial { o["partial"] = true }
         if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
+        if let h = meta.host, !h.isEmpty { o["host"] = h }
+        let rowHosts = rows.indices.map { host(at: $0) ?? "" }
+        if rowHosts.contains(where: { !$0.isEmpty }) { o["hosts"] = rowHosts }
         return o
     }
 
@@ -594,6 +598,7 @@ struct TimelineBlock: Codable, Equatable, Sendable {
         if let note = meta.note, !note.isEmpty { o["note"] = note }
         if let src = meta.source, !src.isEmpty { o["source"] = src }
         if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
+        if meta.partial { o["partial"] = true }
         if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
         return o
     }

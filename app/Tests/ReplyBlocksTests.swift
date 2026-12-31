@@ -607,5 +607,56 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         core.canvas.inspect(.table(id: "t1", block: sortTbl), popout: true)
         check("reply-blocks: Canvas popout does not corrupt docked canvas last/markdown",
               core.canvas.markdown == dockedMd)
+
+        // stageSpecDict preserves partial=true (even without partial_note) and per-row hosts for table/timeline
+        let partialTbl = TableBlock(
+            columns: ["Workspace", "Host"],
+            rows: [["feature", "alpha"], ["feature", "beta"]],
+            meta: ReplyVisualMeta(title: "Hosts", partial: true)
+        )
+        let partialTblSpec = partialTbl.stageSpecDict()
+        let partialTl = TimelineBlock(
+            items: [TimelineEntry(at: "10:00", label: "Build"), TimelineEntry(at: "10:05", label: "Test")],
+            meta: ReplyVisualMeta(title: "Phases", partial: true)
+        )
+        let partialTlSpec = partialTl.stageSpecDict()
+        check("reply-blocks: stageSpecDict preserves partial=true and row hosts for expanded Canvas",
+              (partialTblSpec["partial"] as? Bool) == true
+              && (partialTblSpec["hosts"] as? [String]) == ["alpha", "beta"]
+              && (partialTlSpec["partial"] as? Bool) == true)
+
+        // StageTargets disambiguates same-name workspaces across hosts, ignores non-_runHost `host`, and poisons bare keys past cap
+        var hostTargets = StageTargets()
+        let multiHostPucks: [[String: Any]] = [
+            ["name": "proj/feature", "_runHost": "alpha", "path": "/a/feature"],
+            ["name": "proj/feature", "_runHost": "beta", "path": "/b/feature"],
+            ["name": "proj/onlyhost", "host": "gamma", "path": "/g/only"],
+            ["name": "alpha\u{001F}spoof", "path": "/s/spoof"],
+        ]
+        let hostKeys = hostTargets.update(multiHostPucks)
+        var capTargets = StageTargets()
+        let capPucks: [[String: Any]] = [["name": "proj1/w0", "_runHost": "alpha"]]
+            + (1..<stageTargetCap).map { ["name": "w\($0)", "_runHost": "alpha"] }
+            + [["name": "proj2/w0", "_runHost": "alpha"], ["name": "proj1/w0", "_runHost": "beta"]]
+        let capKeys = capTargets.update(capPucks)
+        check("reply-blocks: StageTargets assigns distinct host-qualified targets, ignores bare host field, rejects separator aliases, and drops ambiguous keys past cap",
+              hostTargets.target(0)?.name == "proj/feature" && hostTargets.target(0)?.host == "alpha"
+              && hostTargets.target(1)?.name == "proj/feature" && hostTargets.target(1)?.host == "beta"
+              && hostTargets.target(2)?.host == nil
+              && hostKeys["proj/feature"] == nil && hostKeys["feature"] == nil
+              && hostKeys["alpha\u{001F}spoof"] == nil
+              && hostKeys["alpha\u{001F}proj/feature"] == 0 && hostKeys["alpha\u{001F}feature"] == 0
+              && hostKeys["beta\u{001F}proj/feature"] == 1 && hostKeys["beta\u{001F}feature"] == 1
+              && capKeys["proj1/w0"] == nil && capKeys["w0"] == nil
+              && capKeys["alpha\u{001F}w0"] == nil && capKeys["alpha\u{001F}proj1/w0"] == 0)
+
+        // Core.stageAct refuses ambiguous nil-host call when multiple hosts share workspace name
+        core.pucks = multiHostPucks
+        openedName = nil; openedTarget = nil
+        core.stageAct(.open, "proj/feature", host: nil)
+        let blockedAmbiguous = openedName == nil
+        core.stageAct(.open, "proj/feature", host: "beta")
+        check("reply-blocks: stageAct ignores ambiguous nil-host workspace and routes host-qualified target",
+              blockedAmbiguous && openedName == "proj/feature" && (openedTarget?["host"] as? String) == "beta")
     }
 }

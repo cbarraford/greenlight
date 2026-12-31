@@ -79,7 +79,7 @@ final class Canvas: ObservableObject {
     private(set) lazy var web: WKWebView = {
         webLoaded = true
         let u = page("stage"), n = Voice.StageNav(u); nav = n
-        n.ws = { [weak self] a, i in guard let self else { return }; self.core?.stageAct(a, self.targets.name(i)) }
+        n.ws = { [weak self] a, i in guard let self, let t = self.targets.target(i) else { return }; self.core?.stageAct(a, t.name, host: t.host) }
         n.loaded = { [weak self] in self?.flush() }
         return StageWebViewFactory.make(url: u, nav: n)
     }()
@@ -217,7 +217,7 @@ final class CanvasPopout: NSObject, NSWindowDelegate {
     }
     private func makeWindow(core c: Core) -> NSPanel {
         let u = page("stage"), n = Voice.StageNav(u)
-        n.ws = { [weak self, weak c] a, i in guard let self else { return }; c?.stageAct(a, self.targets.name(i)) }
+        n.ws = { [weak self, weak c] a, i in guard let self, let t = self.targets.target(i) else { return }; c?.stageAct(a, t.name, host: t.host) }
         let v = StageWebViewFactory.make(url: u, nav: n)
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 460), styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
                         backing: .buffered, defer: false)

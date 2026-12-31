@@ -893,22 +893,62 @@ func stageNavDecision(_ u: URL?, stagePath: String?, clicked: Bool, mainFrame: B
     for a in StageWsAction.allCases { if let i = stageIndex(u, a.rawValue, cap: stageTargetCap) { return .ws(a, i) } }
     return .cancel
 }
-/// The workspaces the stage may link to (#14), held by the app. `names` only grows while a page lives (a new workspace takes the
+/// The workspaces the stage may link to (#14), held by the app. `entries` only grows while a page lives (a new workspace takes the
 /// next index, one that's gone keeps its own), so a link on a card drawn earlier still goes where it said. `keys` is what the
-/// page gets: each workspace's full name, its short name and its MR ref, when only one workspace has it.
+/// page gets: each workspace's full name, its short name and its MR ref (and host-qualified variants when a host is known), when
+/// only one workspace answers to that key.
 struct StageTargets: Equatable {
-    private(set) var names = [String]()
-    func name(_ i: Int) -> String? { names.indices.contains(i) ? names[i] : nil }
+    struct Entry: Equatable {
+        let name: String
+        let host: String?
+    }
+    private(set) var entries = [Entry]()
+    var names: [String] { entries.map(\.name) }
+    func name(_ i: Int) -> String? { entries.indices.contains(i) ? entries[i].name : nil }
+    func target(_ i: Int) -> Entry? { entries.indices.contains(i) ? entries[i] : nil }
+    /// Matches `puckMatchesHost`: only `_runHost` identifies a puck's host.
+    private static func puckHost(_ p: [String: Any]) -> String? {
+        guard let raw = p["_runHost"] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : hostNorm(trimmed)
+    }
     /// The snapshot's workspaces added (in its order, up to the cap) and the page's map for them.
     mutating func update(_ pucks: [[String: Any]]) -> [String: Int] {
-        for p in pucks { if let n = p["name"] as? String, !n.isEmpty, !names.contains(n), names.count < stageTargetCap { names.append(n) } }
-        var keys = [String: Int](), torn = Set<String>()
-        func add(_ k: String, _ i: Int) { guard !k.isEmpty else { return }; if let was = keys[k], was != i { torn.insert(k) } else { keys[k] = i } }
         for p in pucks {
-            guard let n = p["name"] as? String, let i = names.firstIndex(of: n) else { continue }
-            add(n, i)
-            if let short = n.split(separator: "/").last.map(String.init), short != n { add(short, i) }
-            if let ref = (p["mr"] as? [String: Any])?["ref"] as? String { add(ref, i) }
+            guard let n = p["name"] as? String, !n.isEmpty else { continue }
+            let e = Entry(name: n, host: Self.puckHost(p))
+            if !entries.contains(e), entries.count < stageTargetCap { entries.append(e) }
+        }
+        var keys = [String: Int](), torn = Set<String>()
+        func addKey(_ k: String, _ i: Int) { guard !k.isEmpty else { return }; if let was = keys[k], was != i { torn.insert(k) } else { keys[k] = i } }
+        func addBare(_ k: String, _ i: Int) { guard !k.contains("\u{001F}") else { return }; addKey(k, i) }
+        func markAmbiguous(_ k: String) { guard !k.isEmpty else { return }; torn.insert(k) }
+        for p in pucks {
+            guard let n = p["name"] as? String, !n.isEmpty else { continue }
+            let h = Self.puckHost(p)
+            let short = n.split(separator: "/").last.map(String.init)
+            let ref = (p["mr"] as? [String: Any])?["ref"] as? String
+            let hp = h.flatMap { !$0.isEmpty && !$0.contains("\u{001F}") ? $0.lowercased() + "\u{001F}" : nil }
+            guard let i = entries.firstIndex(of: Entry(name: n, host: h)) else {
+                // Past the cap: still poison bare and host-qualified aliases so an unindexed duplicate never routes to the wrong workspace.
+                if !n.contains("\u{001F}") { markAmbiguous(n) }
+                if let short, short != n, !short.contains("\u{001F}") { markAmbiguous(short) }
+                if let ref, !ref.contains("\u{001F}") { markAmbiguous(ref) }
+                if let hp {
+                    if !n.contains("\u{001F}") { markAmbiguous(hp + n) }
+                    if let short, short != n, !short.contains("\u{001F}") { markAmbiguous(hp + short) }
+                    if let ref, !ref.contains("\u{001F}") { markAmbiguous(hp + ref) }
+                }
+                continue
+            }
+            addBare(n, i)
+            if let short, short != n { addBare(short, i) }
+            if let ref { addBare(ref, i) }
+            if let hp {
+                if !n.contains("\u{001F}") { addKey(hp + n, i) }
+                if let short, short != n, !short.contains("\u{001F}") { addKey(hp + short, i) }
+                if let ref, !ref.contains("\u{001F}") { addKey(hp + ref, i) }
+            }
         }
         torn.forEach { keys[$0] = nil }  // two workspaces answer to it: no link, not a guess
         return keys
