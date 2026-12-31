@@ -73,7 +73,8 @@ final class Voice: NSObject, ObservableObject {
     var bargeIn: Bool { ud.object(forKey: "voiceBargeIn") as? Bool ?? true }
     var pause: Double { ud.object(forKey: "voicePause") as? Double ?? 0.75 }  // seconds of quiet that end your turn; hardware and rooms differ
     var engine = AVAudioEngine()  // replaced by freshEngine() after a start that failed
-    let player = AVAudioPlayerNode(), synth = AVSpeechSynthesizer()
+    let player = AVAudioPlayerNode()
+    lazy var appleSpeech = AppleSpeech(format: speechFormat, voice: Voice.best) { [weak self] buf, end, g in self?.play(buf, end: end, g) }
     let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     let audioTap = VoiceAudioTapState()
@@ -99,7 +100,7 @@ final class Voice: NSObject, ObservableObject {
     var echoCancel: Bool { ud.object(forKey: "voiceEcho") as? Bool ?? true }
     var echoOn = true  // echoCancel as this voice mode started: a restart (a headset in or out) mustn't change it under a running unit
     var mutes = 0  // each mute bumps it: a hand-off scheduled before one is dropped
-    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0, synthConv: AVAudioConverter?
+    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0
     var drawSeq = 0, chiefDrew = false, shown = false
     /// The instant card (or one you picked) is up this turn: a gist alone doesn't replace it, only Chief's own detail (#208).
     var instantUp = false
@@ -117,6 +118,8 @@ final class Voice: NSObject, ObservableObject {
     var isLive = false, liveUp = false
     var delegation: String?  // the latest hand-off: GPT-Live reads Chief's lines under it (Gemini Live reads under each turn's own call)
     var liveDrop = false  // you said stop: what it was still saying isn't played
+    var liveTurnOpen = false  // Gemini Live is mid-turn (between first audible chunk and turnDone/interrupted)
+    var livePendingReads = [(seq: Int, call: String)]()  // Gemini Live read batches sent and waiting to open their turn (FIFO)
     var quietFor = 0.0, newCaption = true, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // liveBuf: GPT-Live's lines not yet handed over; awaiting (both voices): the cue of the last batch it hasn't begun
     var awaitCall: String?  // the call that batch went under
@@ -131,6 +134,7 @@ final class Voice: NSObject, ObservableObject {
     var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
     var handOffDelay = 0.10  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
+    var awaitTimeout = 8.0  // how long send() waits for Gemini/GPT-Live's transcript cue before flushing the next batch
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }

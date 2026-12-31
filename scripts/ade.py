@@ -155,6 +155,8 @@ def dispatch(b, *args):
     if noun == "worktree" and verb in ("ps", "list"):
         if f.get("display") and hasattr(b, "display_listing"):
             return b.display_listing()
+        if f.get("with-terminals") and hasattr(b, "scan_listing"):
+            return b.scan_listing()
         return {"worktrees": b.worktrees()}
     if noun == "worktree" and verb == "show" and hasattr(b, "show"):
         return {"worktree": b.show(wid)}

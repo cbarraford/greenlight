@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from chat_core import fast_entry as _cc_fast  # noqa: E402
 
 if __name__ == "__main__":
+    if _cc_fast.wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     _fast_rc = _cc_fast.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])
     if _fast_rc is not None:
         sys.exit(_fast_rc)
@@ -727,6 +730,7 @@ RETRY_PREFIX = "Your previous reply ignored the user's message. Answer it now: "
 from chat_norm import (
     THINKING as THINKING,
     Norm as Norm,
+    _as_dict as _as_dict,
     call as call,
     clip as clip,
     cmd_title as cmd_title,
@@ -1230,10 +1234,11 @@ def session(engine, val=None, subscription=None):
             if scope_current_unlocked():
                 _write_private(f, val)
     try:
-        with open(f) as fh:
-            return fh.read().strip()
-    except FileNotFoundError:
+        with open(f, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
+    return sid if sid and "\x00" not in sid else None
 
 
 def cleanup_run(pid, birth=None):
@@ -1295,7 +1300,7 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
             _write_bg_shells(e["shells"], hiding, needles)
             continue
         if e["e"] == "done" and not e["ok"]:
-            norm.last_failure = str(e["text"] or "")
+            norm.last_failure = "\n".join(filter(None, (str(e["text"] or ""), str(norm.last_error or ""))))
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -1333,12 +1338,12 @@ def _clean_error_event(norm, engine, event):
 def _image_events(norm, engine, event, unread, *, check=False):
     """Only accept an agy answer after a successful image read for each path in this attempt."""
     if unread:
-        step = event.get("step_update") or {}
-        info = step.get("tool_info") or {}
+        step = _as_dict(event.get("step_update"))
+        info = _as_dict(step.get("tool_info"))
         # agy reports the path on DONE, not the pixels. Corrupt files produce ERROR even on a SUCCESS turn.
         if (event.get("event") == "step_update" and step.get("step_type") == "tool" and step.get("state") == "DONE"
                 and (step.get("tool_name") or info.get("name")) in ("read_file", "view_file") and not info.get("error")):
-            args = info.get("parameters") or {}
+            args = _as_dict(info.get("parameters"))
             path = args.get("Path") or args.get("AbsolutePath")
             if isinstance(path, str):
                 with contextlib.suppress(ValueError):  # no file has such a path
@@ -1393,9 +1398,30 @@ def _apply_warm_sentinel(p, d, stderr_buf):
     return False
 
 
+def _record_norm_error(norm, engine, event, exc, state):
+    """Record an unforeseen normalizer crash; fail the turn only when the skipped event was terminal."""
+    diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+    et, ev = event.get("type"), event.get("event")
+    if et not in ("result", "turn.failed", "error", "agent_end") and ev not in ("result", "error"):
+        return
+    state["norm_error"] = True
+    with contextlib.suppress(Exception):
+        res = event.get("result")
+        err_obj = event.get("error") or (res.get("error") if isinstance(res, dict) else None)
+        if not err_obj and (et in ("turn.failed", "error") or ev == "error"):
+            err_obj = event.get("message")
+        elif not err_obj and et == "result" and event.get("is_error"):
+            err_obj = event.get("errors") or res
+        if err_obj:
+            hint = _reason_text(err_obj)
+            if norm.images:
+                hint = attach.without_paths(DIR, hint, norm.stored)
+            norm.note_error(hint)
+
+
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
-    sid, private = None, set[str]()
-    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
+    sid, private = None, set[str | None]()
+    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": "", "norm_error": False}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1435,7 +1461,11 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         state["heard"] = True
         sid = _extract_sid(d, sid)
-        raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        try:
+            raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        except Exception as exc:  # a future CLI schema quirk must never abort the turn or skip fallbacks
+            _record_norm_error(norm, engine, d, exc, state)
+            continue
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
         if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
@@ -1482,6 +1512,8 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and not p.returncode and engine in LOST_SESSION_RES and heard and not norm.text.strip():
         norm.plain_exit = True
         return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
+    if not done and not p.returncode and state.get("norm_error"):
+        return sid, cli_error or f"{engine} stream error"
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -1532,20 +1564,14 @@ def _cleanup_run_proc(p, birth, old_handlers, kill_child):
     cleanup_run(p.pid, birth)
 
 
-def _start_stderr_drain(p, stderr_buf):
-    def _drain_stderr():
-        if not p.stderr:
-            return
-        total = 0
-        try:
-            while chunk := p.stderr.read(4096):
-                if total < 65536:
-                    stderr_buf.append(chunk[:65536 - total])
-                    total += len(chunk)
-        except (OSError, ValueError):
-            pass
-
-    t = threading.Thread(target=_drain_stderr, daemon=True)
+def _start_stderr_drain(p, stderr_buf, *, abort_on_auth=None):
+    abort_re = harness.AGY_OAUTH_WAIT_RE if abort_on_auth is not None else None
+    t = threading.Thread(
+        target=_cc_warm.drain_stderr,
+        args=(p.stderr, stderr_buf),
+        kwargs={"limit": 65536, "abort_re": abort_re, "on_abort": abort_on_auth},
+        daemon=True,
+    )
     t.start()
     return t
 
@@ -1592,6 +1618,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
     wp = _cc_warm.start_warm_turn(
         DIR, os.path.realpath(__file__), engine, cmd, text,
         sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"), emit_pid=True,
+        abort_stderr_pattern=harness.AGY_OAUTH_WAIT_RE.pattern if engine == "agy" else None,
     )
     if wp is None:
         return None
@@ -1635,6 +1662,10 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
                 return sid, "Stopped"
             if not (stderr_buf and stderr_buf[-1] in ("busy", "request_too_large")):
                 _cc_warm.reset(DIR)
+                if stderr_buf and harness.fallback_reason("".join(stderr_buf)):
+                    if wp.returncode is None:
+                        wp.returncode = 1
+                    return _finalize_run(wp, sid, state, engine, norm, defer_done, stderr_buf)
             return None  # warm child failed before output: fall back cleanly to cold Popen
         if wp.returncode is None:
             wp.returncode = 0 if state["done"] else 1
@@ -1661,11 +1692,17 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
         return None, spawn_err
     TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
     stderr_buf: list[str] = []
-    err_thread = _start_stderr_drain(p, stderr_buf)
 
     def _kill_child():
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(p.pid, signal.SIGTERM)
+
+    def _abort_auth():
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(p.pid, signal.SIGKILL)  # distinct from SIGTERM (`chat.py stop`) so _finalize_run falls back
+
+    err_thread = _start_stderr_drain(p, stderr_buf, abort_on_auth=_abort_auth if engine == "agy" else None)
 
     old_handlers = _install_run_signals(_kill_child)
     assert p.stdin is not None and p.stdout is not None
@@ -2156,6 +2193,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("approval_login", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
+            TURN.pop("skip_reasons", None)
             pending_denials = TURN.pop("pending_denials", None)
             _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason,
                                     text=text)
@@ -2546,9 +2584,12 @@ def _session_stamp(engine, path=None):
     """Native session files are rewritten on success. A failed cache update must never enable a stale Compact."""
     path = path or session_path(engine)
     try:
-        with open(path) as fh:
-            return _session_digest(fh.read().strip(), os.stat(path).st_mtime_ns)
-    except FileNotFoundError:
+        with open(path, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+        if not sid or "\x00" in sid:
+            return None
+        return _session_digest(sid, os.stat(path).st_mtime_ns)
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
 
 
@@ -2806,7 +2847,7 @@ def _chat_candidates(model, effort, compact):
         one = (primary_engine, primary_model, None if compact else effort)
         if owner := TURN.get("approval_login") or session_owner(primary_engine):
             return [(subscriptions.key(primary_engine, owner), *one[1:])], False
-        ready = harness.subscription_fallbacks([one])
+        ready, _ = harness.headless_eligible([one])
         listed = [(subscriptions.key(primary_engine, e["id"]), *one[1:]) for e in subscriptions.for_harness(primary_engine)]
         if compact and primary_engine == "claude":  # no owner (taken off the list, or none yet): a login with a session,
             held = (c for c in (*ready, *listed) if session(primary_engine, subscription=subscriptions.split(c[0])[1]))
@@ -2815,12 +2856,16 @@ def _chat_candidates(model, effort, compact):
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     if phone_origin.here():
         chain = [c for c in chain if c[0] in phone_origin.ENGINES] or [("claude", None, effort)]
-    ordered = harness.subscription_fallbacks(chain)
+    ordered, skips = harness.headless_eligible(chain, record=True)
+    if ordered:
+        TURN.pop("skip_reasons", None)
+    else:
+        TURN["skip_reasons"] = skips
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
     proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
         to = subscriptions.split(ordered[0][0])[0]
-        why = harness.is_capped(first, chain[0][1]) or "unavailable"
+        why = harness.skip_reason(skips, first, chain[0][1]) or harness.is_capped(first, chain[0][1]) or "unavailable"
         emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
@@ -2838,17 +2883,13 @@ def _reset_stream_for_fallback(norm):
 def _clean_image_error(result, err_text, why):
     """Say an image was rejected in our words, then the provider's: they can name a limit to stay under. No error keeps the attachments' paths."""
     norm = result.norm
-    done = norm.pending_done if result.err == "model failed" else None
-    said = _said(done["text"] if done else result.err)
+    said = _shown_error(result)
     text = attach.without_paths(DIR, said, norm.stored)
     if text != said and text in [n for f in norm.stored for n in (f["name"], os.path.basename(f["path"]))]:  # only a path
         text = attach.IMAGE_ERROR
     elif not why and text != attach.IMAGE_ERROR and IMAGE_REJECTION.search(err_text):
         text = f"{attach.IMAGE_ERROR} {text}".strip()
-    if done:
-        done["text"] = text
-    else:
-        result.err = text
+    _set_shown_error(result, text)
 
 
 def _tidy_image_attempt(result):
@@ -2866,18 +2907,33 @@ def _tidy_image_attempt(result):
             d["tool_name"] = "run_command"
 
 
+_AGY_AUTH_ERR = "Antigravity isn't signed in or its login expired. Run `agy` once in a terminal on that machine to sign in."
+
+
 def _shown_error(result):
     done = result.norm.pending_done if result.err == "model failed" else None
     return _said(done["text"] if done else result.err)
 
 
-def _name_both_failures(result, first):
-    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
-    text = f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}"
+def _set_shown_error(result, text):
     if result.err == "model failed" and result.norm.pending_done:
         result.norm.pending_done["text"] = text
     else:
         result.err = text
+
+
+def _clean_auth_error(result, err_text, why):
+    """Replace a stale/killed agy OAuth browser-login prompt (and its query URL) with a clean sign-in instruction."""
+    if result.engine != "agy":
+        return
+    if not (harness.AGY_OAUTH_WAIT_RE.search(err_text) or (why == "auth" and ("http://" in err_text or "https://" in err_text))):
+        return
+    _set_shown_error(result, _AGY_AUTH_ERR)
+
+
+def _name_both_failures(result, first):
+    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
+    _set_shown_error(result, f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}")
 
 
 def _run_chat_candidates(ordered, proactive, request):
@@ -2890,6 +2946,7 @@ def _run_chat_candidates(ordered, proactive, request):
                     t=time.monotonic())
         _require_reservation(request.reservation)
         started = time.time()
+        agy_sig = harness._agy_token_sig(TURN.get("run_env")) if engine == "agy" else None
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
                    "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
         result = _run_chat_attempt(engine, model, effort, session(engine), request, handoff)
@@ -2897,6 +2954,7 @@ def _run_chat_candidates(ordered, proactive, request):
             _tidy_image_attempt(result)
         if not result.err:
             harness.clear_limit(keyed, model, started=started)
+            harness.clear_auth_failure(keyed, started=started)
             return result
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
@@ -2907,8 +2965,13 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
+        elif why == "auth":
+            harness.note_auth_failure(keyed, env=TURN.get("run_env"), token_sig=agy_sig)
+            if engine == "agy":
+                ordered[idx + 1:] = [c for c in ordered[idx + 1:] if harness.canonical(subscriptions.split(c[0])[0]) != "agy"]
         if result.norm.images:
             _clean_image_error(result, err_text, why)
+        _clean_auth_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             if first and first[0] != engine:
                 _name_both_failures(result, first)
@@ -3258,6 +3321,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     except subscriptions.ConfigError as exc:
         return _turn_failure(str(exc))
     if not ordered:
+        skips = TURN.pop("skip_reasons", ())
+        if skips and not harness.all_quota_skips(skips):
+            return _turn_failure(harness.none_ready(skips))
         return _turn_failure("All configured chat models are at their usage limits.")
     keyed, model, _ = ordered[0]
     engine, sub = subscriptions.split(keyed)
@@ -3448,8 +3514,11 @@ def run_turn(tid, args):
 
 
 def main():
-    _ensure_chat_dir()
     args = sys.argv[1:]
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
+    _ensure_chat_dir()
     cmd = args[0] if args else "send"
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
@@ -3562,6 +3631,9 @@ def allow_cmd(args):
 
 
 def dispatch(args):
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
     _ensure_chat_dir()
     cmd = args[0] if args else "send"
     opt = lambda k: args[i + 1] if k in args and (i := args.index(k)) + 1 < len(args) else None

@@ -79,6 +79,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 NOW_MS = time.time() * 1000
 MR_REF = re.compile(r"^(?:Review|Merge) [!#](\d+)\b")  # greenlight's workspace comments: "Review !1768: ..." / "Merge #12: ..."
+REVIEW_REF = re.compile(r"^Review ([!#])(\d+)\b")  # detached-HEAD review checkout comment
 MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: `mr-1768`
 GH_FORCE_PUSH_QUERY = (
     "query($owner:String!,$name:String!,$n:Int!,$after:String){"
@@ -108,7 +109,14 @@ GH_BRANCH_PR_FIELDS = ("number state headRefOid headRefName author{login} merged
 GH_BRANCH_PRS = (f"pullRequests(first:30,headRefName:$%s,orderBy:{{field:CREATED_AT,direction:DESC}}){{"
                  f"pageInfo{{hasNextPage}} nodes{{{GH_BRANCH_PR_FIELDS}}}}}")
 PR_HISTORY, PR_HISTORY_MAX = "pr_history.json", 500  # merged GitHub PRs' commit ids, the newest 500 PRs
+NOT_FOUND_FILE, NOT_FOUND_TTL, NOT_FOUND_MAX = "cleanup_not_found.json", 6 * 3600, 500
 GH_BRANCHES_PER_QUERY = 50  # a query costs one point per 100 lists in it, rounded up
+GL_PREFETCH_BATCH = 20
+GL_CLEANUP_MR_FIELDS = (
+    "iid state diffHeadSha title webUrl mergedAt closedAt sourceBranch targetBranch "
+    "sourceProjectId targetProjectId author { username } "
+    "approvedBy { pageInfo { hasNextPage } nodes { username } }"
+)
 
 _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
@@ -116,16 +124,46 @@ _TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
 _LAST_ROWS_CACHE: tuple[tuple[str, int, int, int, int] | None, list] = (None, [])
 _LAST_DATA_CACHE: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
 _MR_CACHE_DATA: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
+_NOT_FOUND_DATA: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
+
+
+_GH_USER_RE = re.compile(r"\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:_[A-Za-z0-9]{3,8}|\[bot\])?\Z")
+_GH_APP_BOT_RE = re.compile(r"\Aapp/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\Z")
+_GL_USER_RE = re.compile(r"\A[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*\Z")
+
+
+def _valid_forge_user(value, *, forge="gitlab", allow_app_bot=False):
+    """Return `value` when it is a valid forge login/username, else None."""
+    if not isinstance(value, str) or not value:
+        return None
+    if forge == "github":
+        if len(value) > 39:
+            return None
+        if _GH_USER_RE.fullmatch(value) or (allow_app_bot and _GH_APP_BOT_RE.fullmatch(value)):
+            return value
+        return None
+    if forge == "gitlab":
+        if len(value) > 255 or value.lower().endswith((".git", ".atom")):
+            return None
+        return value if _GL_USER_RE.fullmatch(value) else None
+    return None
+
+
+def _canon_forge_user(value, forge):
+    """Canonical comparison key for a validated forge username (maps GitHub `app/<slug>` to `<slug>[bot]`)."""
+    low = value.casefold()
+    return f"{low[4:]}[bot]" if forge == "github" and low.startswith("app/") else low
 
 
 def clear_caches():
     """Reset stat-keyed file caches (used by tests and callers needing fresh reads)."""
-    global _LAST_ROWS_CACHE, _LAST_DATA_CACHE, _MR_CACHE_DATA
+    global _LAST_ROWS_CACHE, _LAST_DATA_CACHE, _MR_CACHE_DATA, _NOT_FOUND_DATA
     with _CACHE_LOCK:
         _TURN_MS_CACHE.clear()
         _LAST_ROWS_CACHE = (None, [])
         _LAST_DATA_CACHE = (None, {})
         _MR_CACHE_DATA = (None, {})
+        _NOT_FOUND_DATA = (None, {})
 
 
 def run(cmd, cwd=None, timeout=60, check=True):
@@ -135,7 +173,11 @@ def run(cmd, cwd=None, timeout=60, check=True):
         except RuntimeError as e:
             err = (getattr(e, "_gl_err", None) or str(e)).strip()
             if check:
-                raise RuntimeError(f"{' '.join(cmd)}: {err[:300]}") from None
+                wrapped = RuntimeError(f"{' '.join(cmd)}: {err[:300]}")
+                for attr in ("_gl_tool", "_gl_class", "_gl_rc", "_gl_err"):
+                    if (val := getattr(e, attr, None)) is not None:
+                        setattr(wrapped, attr, val)
+                raise wrapped from None
             return subprocess.CompletedProcess(cmd, getattr(e, "_gl_rc", None) or 1, "", err)
         return subprocess.CompletedProcess(cmd, 0, out, "")
     p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -197,12 +239,29 @@ class Repo:
     def forge(self):
         return self._forge if hasattr(self, "_forge") else greenlight.forge_for_host(getattr(self, "host", ""))
 
+    def _glab_host_flags(self):
+        if self.host and (self.host != "gitlab.com" or any(os.environ.get(v) for v in ("GITLAB_HOST", "GITLAB_URI", "GL_HOST"))):
+            return ["--hostname", self.host]
+        return []
+
     def _glab(self, endpoint):
-        cmd = ["glab", "api"]
-        if self.host and self.host != "gitlab.com":
-            cmd += ["--hostname", self.host]
-        cmd.append(endpoint)
-        return json.loads(run(cmd).stdout)
+        return json.loads(run(["glab", "api", *self._glab_host_flags(), endpoint]).stdout)
+
+    def _glab_graphql(self, query, raw=()):
+        """Run a read-only GitLab GraphQL query for this repo; returns `data` dict or None on failure."""
+        if self.forge != "gitlab" or not self.project:
+            return None
+        cmd = ["glab", "api", *self._glab_host_flags(), "graphql", "-f", f"path={self.project}", "-f", f"query={query}"]
+        for k, v in raw:
+            cmd += ["-f", f"{k}={v}"]
+        try:
+            payload = json.loads(run(cmd).stdout)
+        except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
 
     def _gh_repo(self):
         return f"{self.host}/{self.project}" if self.host and self.host != "github.com" else self.project
@@ -214,10 +273,35 @@ class Repo:
         cmd.extend(args)
         return cmd
 
-    def prefetch(self, branches):
-        """Read every PR of these branches in one query per 50, for mrs() to answer from. One `gh pr list` and one `gh pr
-        view` per workspace, each pass, was the most of this host's GraphQL use. A query that fails leaves mrs() to ask."""
-        if self.error or self.forge != "github":
+    def _prefetch_gitlab(self, branches, iids=()):
+        """Batch-fetch GitLab MRs for multiple branches/iids in one GraphQL query per batch."""
+        bnames = sorted(set(filter(None, branches)))
+        inums = sorted({int(n) for n in iids if n})
+        if len(bnames) + len(inums) < 2:
+            return
+        found_b: dict[str, list] = {}
+        found_i: dict[int, dict | None] = {}
+        for i in range(0, max(len(bnames), len(inums)), GL_PREFETCH_BATCH):
+            b_part = bnames[i:i + GL_PREFETCH_BATCH]
+            i_part = inums[i:i + GL_PREFETCH_BATCH]
+            parts = _gl_prefetch_parts(b_part, i_part)
+            query = f"query($path: ID!) {{ project(fullPath: $path) {{ {' '.join(parts)} }} }}"
+            proj = (self._glab_graphql(query) or {}).get("project")
+            if not isinstance(proj, dict):
+                continue
+            _collect_gl_prefetched_branches(proj, b_part, found_b)
+            _collect_gl_prefetched_iids(proj, i_part, found_i)
+        self._gl_found_branches = found_b
+        self._gl_found_iids = found_i
+
+    def prefetch(self, branches, iids=()):
+        """Read every PR/MR of these branches in one batched GraphQL query per repo, for mrs() to answer from."""
+        if self.error:
+            return
+        if self.forge == "gitlab":
+            self._prefetch_gitlab(branches, iids)
+            return
+        if self.forge != "github":
             return
         found: dict[str, list] = {}
         truncated: set[str] = set()
@@ -239,6 +323,62 @@ class Repo:
                 found[b] = nodes
         self._gh_found = found
         self._gh_truncated = truncated
+
+    def _repo_me_lock(self):
+        lock = getattr(self, "_me_lock", None)
+        if lock is None:
+            with _GH_ME_LOCK:
+                lock = getattr(self, "_me_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._me_lock = lock
+        return lock
+
+    def github_me(self):
+        with self._repo_me_lock():
+            if (err := getattr(self, "_gh_me_err", None)) is not None:
+                raise RuntimeError(err)
+            if getattr(self, "_gh_me", None) is None:
+                try:
+                    data = json.loads(run(self._gh_api_cmd("user")).stdout)
+                    login = _valid_forge_user(data.get("login") if isinstance(data, dict) else None, forge="github")
+                    if login is None:
+                        raise RuntimeError("missing GitHub login")
+                except Exception as e:
+                    self._gh_me_err: str | None = str(e) or type(e).__name__
+                    raise
+                self._gh_me = login
+            return self._gh_me
+
+    def gitlab_me(self):
+        with self._repo_me_lock():
+            if (err := getattr(self, "_gl_me_err", None)) is not None:
+                raise RuntimeError(err)
+            if getattr(self, "_gl_me", None) is None:
+                try:
+                    data = self._glab("user")
+                    username = _valid_forge_user(data.get("username") if isinstance(data, dict) else None, forge="gitlab")
+                    if username is None:
+                        raise RuntimeError("missing GitLab username")
+                except Exception as e:
+                    self._gl_me_err: str | None = str(e) or type(e).__name__
+                    raise
+                self._gl_me = username
+            return self._gl_me
+
+    def is_others_mr(self, mr):
+        """True when `mr` is known to be authored by someone else on this repo's forge (fails closed on error)."""
+        if not isinstance(mr, dict) or self.forge not in ("gitlab", "github"):
+            return False
+        author = _valid_forge_user(mr.get("author"), forge=self.forge, allow_app_bot=self.forge == "github")
+        if author is None:
+            return False
+        try:
+            me = self.gitlab_me() if self.forge == "gitlab" else self.github_me()
+        except Exception:  # noqa: BLE001 - fail closed when forge login can't be verified
+            return False
+        me = _valid_forge_user(me, forge=self.forge)
+        return me is not None and _canon_forge_user(author, self.forge) != _canon_forge_user(me, self.forge)
 
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
@@ -266,61 +406,97 @@ class Repo:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
                                         "--json", fields]).stdout)
         ps += by_branch
-        me = None
-        if any(p["state"] == "OPEN" for p in ps):
-            with _GH_ME_LOCK:
-                if getattr(self, "_gh_me", None) is None:
-                    self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
-                me = self._gh_me
+        me = self.github_me() if any(p["state"] == "OPEN" for p in ps) else None
         # prefetch() leaves out the reviews: they matter only on someone else's open PR, which my approval finishes
         return [view(p["number"]) if "latestReviews" not in p and p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                 else p for p in ps], me
 
-    def mrs(self, branch, iids=()):
+    def _gl_mr_state(self, m, pid, branch):
+        norm = {"opened": "open", "locked": "open", "merged": "merged", "closed": "closed"}
+        state = norm[m["state"]]
+        if state != "open" or m["author"]["username"] == ME:
+            return state
+        blk = blocking.cached()
+        if blk is None or f"{self.project}!{m['iid']}" in blk:
+            return state  # still blocked on me, or blocking roster cache unavailable (fail closed): keep it
+        if isinstance(ab := m.get("_prefetched_approved_by"), list) and ME in ab:
+            return "approved by me"
+        # Review checkout: my approval finishes my part, same as a merge would.
+        ap = self._glab(f"projects/{pid}/merge_requests/{m['iid']}/approvals")
+        if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
+            return "approved by me"
+        if not ap.get("user_can_approve", True) and m["source_branch"] != branch:
+            return "not mine to approve"  # review checkout, my commits are in it: nothing left for me
+        return state
+
+    def _gl_resolve_iid(self, pid, iid, allow_seed, found_i):
+        if allow_seed and iid in found_i:
+            if found_i[iid] is None:
+                _record_not_found(self.host, self.project, iid)
+            else:
+                _clear_not_found(self.host, self.project, iid)
+            return found_i[iid]
+        if allow_seed and (cached := _cached_merged_gitlab_mr(self.host, self.project, iid)) is not None:
+            _clear_not_found(self.host, self.project, iid)
+            return cached
+        if allow_seed and _is_not_found(self.host, self.project, iid):
+            return None
+        try:
+            got = self._glab(f"projects/{pid}/merge_requests/{iid}")
+            _clear_not_found(self.host, self.project, iid)
+            return got
+        except RuntimeError as e:
+            cls = getattr(e, "_gl_class", None)
+            is_404 = cls == "not_found" or (cls is None and greenlight.forge_class(str(e)) == "not_found")
+            if is_404:  # a comment can name an MR that isn't in this project
+                _record_not_found(self.host, self.project, iid)
+                return None
+            raise
+
+    def _gl_mrs(self, branch, iids, *, allow_seed=True):
+        pid = urllib.parse.quote(self.project, safe="")
+        found_b = getattr(self, "_gl_found_branches", None) or {}
+        found_i = getattr(self, "_gl_found_iids", None) or {}
+        ms = []
+        if branch:
+            if allow_seed and branch in found_b:
+                ms = list(found_b[branch])
+            else:
+                q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
+                ms = self._glab(f"projects/{pid}/merge_requests?{q}")
+        listed = {m["iid"] for m in ms if m.get("sha") and m.get("state") == "opened"}
+        listed_all = {m["iid"] for m in ms if m.get("iid") is not None}
+        for iid in dict.fromkeys(iids):
+            if iid in listed_all:
+                _clear_not_found(self.host, self.project, iid)
+            if iid not in listed and (got := self._gl_resolve_iid(pid, iid, allow_seed, found_i)) is not None:
+                ms.insert(0, got)
+        out = {}
+        for m in ms:
+            if m["iid"] in out:
+                continue
+            state = self._gl_mr_state(m, pid, branch)
+            out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
+                             "author": m["author"].get("username") if isinstance(m.get("author"), dict) else None,
+                             "source_branch": m.get("source_branch"),
+                             "title": m.get("title"), "web_url": m.get("web_url"),
+                             "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
+                             "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
+                             "strangers": greenlight.strangers_fork(m)}
+        return sorted(out.values(), key=lambda m: -m["iid"])
+
+    def mrs(self, branch, iids=(), *, allow_seed=True):
         """[{label, iid, state, sha}] for the given MR/PR numbers plus every MR/PR whose source branch is
         `branch` (skipped when None), deduped, newest first; state normalised to open/merged/closed."""
         if self.forge == "gitlab":
-            pid = urllib.parse.quote(self.project, safe="")
-            ms = []
-            if branch:
-                q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
-                ms = self._glab(f"projects/{pid}/merge_requests?{q}")
-            listed = {m["iid"] for m in ms if m.get("sha") and m.get("state") == "opened"}
-            for iid in dict.fromkeys(iids):
-                if iid in listed:
-                    continue
-                try:
-                    ms.insert(0, self._glab(f"projects/{pid}/merge_requests/{iid}"))
-                except RuntimeError as e:
-                    if "404" not in str(e):  # a comment can name an MR that isn't in this project
-                        raise
-            norm = {"opened": "open", "locked": "open", "merged": "merged", "closed": "closed"}
-            out = {}
-            for m in ms:
-                if m["iid"] in out:
-                    continue
-                state = norm[m["state"]]
-                if state == "open" and m["author"]["username"] != ME:
-                    # Review checkout: my approval finishes my part, same as a merge would.
-                    ap = self._glab(f"projects/{pid}/merge_requests/{m['iid']}/approvals")
-                    blk = blocking.cached()
-                    if blk is None or f"{self.project}!{m['iid']}" in blk:
-                        pass  # still blocked on me, or blocking roster cache unavailable (fail closed): keep it
-                    elif any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
-                        state = "approved by me"
-                    elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
-                        state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
-                out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
-                                 "title": m.get("title"), "web_url": m.get("web_url"),
-                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
-                                 "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
-                                 "strangers": greenlight.strangers_fork(m)}
-            return sorted(out.values(), key=lambda m: -m["iid"])
+            return self._gl_mrs(branch, iids, allow_seed=allow_seed)
         ps, me = self._gh_prs(branch, iids)
         head_repo = getattr(self, "head_repo", "")
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
+                             "author": p["author"].get("login") if isinstance(p.get("author"), dict) else None,
+                             "source_branch": p.get("headRefName"),
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
@@ -449,6 +625,19 @@ def _save_pr_history(key, oids):
         state_io.write_private_atomic(f, json.dumps(dict(list(known.items())[-PR_HISTORY_MAX:])))
 
 
+def _gl_pushed_heads(repo, m):
+    """GitLab MR diff-version heads, reusing pr_history.json for immutable merged MRs."""
+    if repo.forge != "gitlab":
+        return repo.pushed_heads(m["iid"])
+    key = f"{getattr(repo, 'host', '')}/{repo.project}!{m['iid']}"
+    if m["state"] == "merged" and isinstance(known := _load_pr_history().get(key), list):
+        return known
+    heads = repo.pushed_heads(m["iid"])
+    if m["state"] == "merged" and heads:
+        _save_pr_history(key, list(dict.fromkeys(heads)))
+    return heads
+
+
 def _pushed_head_safe(repo, tip, finished, contains):
     """Whether `tip` matches an earlier pushed head or commit of a finished MR/PR.
     GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push and squash-merged PR commits
@@ -460,7 +649,7 @@ def _pushed_head_safe(repo, tip, finished, contains):
             any(repo.pushed_with(m, tip) for m in eligible)
             and repo.commit_recoverable(tip)
         )
-    return any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"]))
+    return any(contains(sha) for m in finished for sha in _gl_pushed_heads(repo, m))
 
 
 def _ms(iso):
@@ -697,6 +886,191 @@ def _seed_head_repo_matches(repo, row, mr, head_repo):
     return not (mr.get("fork") or (mr_hr and mr_hr != (repo.project or "").lower()))
 
 
+def _gl_prefetch_parts(b_part, i_part):
+    parts = []
+    if b_part:
+        bl = ", ".join(json.dumps(b, ensure_ascii=False) for b in b_part)
+        parts.append(f"byBranch: mergeRequests(sourceBranches: [{bl}], first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ {GL_CLEANUP_MR_FIELDS} }} }}")
+    if i_part:
+        il = ", ".join(json.dumps(str(n)) for n in i_part)
+        parts.append(f"byIid: mergeRequests(iids: [{il}], first: {len(i_part)}) {{ pageInfo {{ hasNextPage }} nodes {{ {GL_CLEANUP_MR_FIELDS} }} }}")
+    return parts
+
+
+def _collect_gl_prefetched_branches(proj, b_part, found_b):
+    if not b_part:
+        return
+    conn = proj.get("byBranch")
+    pi = conn.get("pageInfo") if isinstance(conn, dict) else None
+    nodes = conn.get("nodes") if isinstance(conn, dict) else None
+    if not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
+        return
+    grouped: dict[str, list] = {b: [] for b in b_part}
+    for n in nodes:
+        m = _gl_gql_to_rest(n)
+        if m is None:
+            return  # fail closed: unparseable node must not turn into an empty branch list
+        if m.get("source_branch") in grouped:
+            grouped[m["source_branch"]].append(m)
+    for b, items in grouped.items():
+        items.sort(key=lambda x: -x["iid"])
+        found_b[b] = items
+
+
+def _collect_gl_prefetched_iids(proj, i_part, found_i):
+    if not i_part:
+        return
+    conn = proj.get("byIid")
+    pi = conn.get("pageInfo") if isinstance(conn, dict) else None
+    nodes = conn.get("nodes") if isinstance(conn, dict) else None
+    if not isinstance(pi, dict) or pi.get("hasNextPage") is not False or not isinstance(nodes, list):
+        return
+    by_id: dict[int, dict] = {}
+    for n in nodes:
+        m = _gl_gql_to_rest(n)
+        if m is None:
+            return  # fail closed: unparseable node must not poison cleanup_not_found.json
+        by_id[m["iid"]] = m
+    for iid in i_part:
+        found_i[iid] = by_id.get(iid)
+
+
+def _pos_ascii_int(raw):
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        val = int(raw)
+        return val if val > 0 else None
+    return None
+
+
+def _gl_gql_to_rest(node):
+    """Normalize a GitLab GraphQL MR node from prefetch() into the REST MR dict shape mrs() reads."""
+    if not isinstance(node, dict):
+        return None
+    iid = _pos_ascii_int(node.get("iid"))
+    state = str(node.get("state") or "").lower()
+    if iid is None or state not in ("opened", "locked", "merged", "closed"):
+        return None
+    author = node.get("author")
+    if not isinstance(author, dict) or _valid_forge_user(author.get("username"), forge="gitlab") is None:
+        return None
+    ab_conn = node.get("approvedBy") if isinstance(node.get("approvedBy"), dict) else None
+    ab_pi = ab_conn.get("pageInfo") if isinstance(ab_conn, dict) else None
+    ab_nodes = ab_conn.get("nodes") if isinstance(ab_conn, dict) else None
+    out = {
+        "iid": iid,
+        "state": state,
+        "sha": node.get("diffHeadSha"),
+        "title": node.get("title"),
+        "web_url": node.get("webUrl"),
+        "merged_at": node.get("mergedAt"),
+        "closed_at": node.get("closedAt"),
+        "source_branch": node.get("sourceBranch"),
+        "target_branch": node.get("targetBranch"),
+        "author": {"username": author["username"]},
+        "source_project_id": node.get("sourceProjectId"),
+        "target_project_id": node.get("targetProjectId"),
+    }
+    if isinstance(ab_pi, dict) and ab_pi.get("hasNextPage") is False and isinstance(ab_nodes, list):
+        users = [u["username"] for u in ab_nodes if isinstance(u, dict) and isinstance(u.get("username"), str) and u["username"]]
+        if len(users) == len(ab_nodes):
+            out["_prefetched_approved_by"] = users
+    return out
+
+
+def _not_found_key(host, project, iid):
+    return f"gitlab:{host or 'gitlab.com'}/{project}#{iid}"
+
+
+def _is_not_found(host, project, iid):
+    data = _load_json_stat_cached(greenlight.STATE / NOT_FOUND_FILE, "_NOT_FOUND_DATA")
+    ts = data.get(_not_found_key(host, project, iid))
+    return isinstance(ts, int | float) and not isinstance(ts, bool) and 0 <= time.time() - float(ts) <= NOT_FOUND_TTL
+
+
+def _update_not_found(key, ts_val):
+    import _gl.state_io as state_io  # noqa: PLC0415
+
+    f = greenlight.STATE / NOT_FOUND_FILE
+    now = time.time()
+    with contextlib.suppress(OSError), state_io.file_lock(f.with_suffix(".lock")):
+        try:
+            raw = json.loads(f.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        data = {
+            k: v for k, v in (raw.items() if isinstance(raw, dict) else ())
+            if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
+            and 0 <= now - float(v) <= NOT_FOUND_TTL
+        }
+        if ts_val is None:
+            if key not in data:
+                return
+            data.pop(key, None)
+        else:
+            data[key] = ts_val
+        trimmed = dict(sorted(data.items(), key=lambda kv: kv[1])[-NOT_FOUND_MAX:])
+        state_io.write_private_atomic(f, json.dumps(trimmed))
+
+
+def _record_not_found(host, project, iid):
+    _update_not_found(_not_found_key(host, project, iid), int(time.time()))
+
+
+def _clear_not_found(host, project, iid):
+    data = _load_json_stat_cached(greenlight.STATE / NOT_FOUND_FILE, "_NOT_FOUND_DATA")
+    key = _not_found_key(host, project, iid)
+    if key in data:
+        _update_not_found(key, None)
+
+
+def _gl_endpoint(host):
+    h = (host or "gitlab.com").strip().lower()
+    if "://" not in h:
+        h = f"https://{h}"
+    try:
+        p = urllib.parse.urlsplit(h)
+        port = p.port
+    except ValueError:
+        return ""
+    if not p.hostname or port == 0:
+        return ""
+    eff_port = port if port is not None else (80 if p.scheme == "http" else 443)
+    return f"{p.hostname}:{eff_port}"
+
+
+def _gl_url_endpoint(url):
+    if not isinstance(url, str) or "://" not in url:
+        return ""
+    return _gl_endpoint(url)
+
+
+def _cached_merged_gitlab_mr(host, project, iid):
+    """Reuse an immutable merged GitLab MR from mr_cache.json when its host:port matches `host`."""
+    cache = _load_json_stat_cached(greenlight.STATE / greenlight.MR_CACHE, "_MR_CACHE_DATA")
+    ent = (cache.get("mrs") or {}).get(f"gitlab:{project}#{iid}") if isinstance(cache, dict) else None
+    mr = ent.get("mr") if isinstance(ent, dict) else None
+    if not (isinstance(mr, dict) and mr.get("state") == "merged" and mr.get("iid") == iid
+            and mr.get("sha") and isinstance(mr.get("author"), dict) and _valid_forge_user(mr["author"].get("username"), forge="gitlab")):
+        return None
+    want_ep = _gl_endpoint(host)
+    mr_ep = _gl_url_endpoint(mr.get("web_url"))
+    if not want_ep or not mr_ep or mr_ep != want_ep:
+        return None
+    return dict(mr)
+
+
+def _gl_open_review_keep(mr, branch, *, from_cache=False):
+    """True when an open GitLab review MR is definitely not approved-by-me or unapprovable."""
+    approved = mr.get("_approved_by" if from_cache else "approved_by") or ()
+    me_names = {u for u in (ME, greenlight._me()) if u}
+    if approved and (not me_names or any(u in approved for u in me_names)):
+        return False
+    can_approve = mr.get("_can_approve", True) if from_cache else mr.get("can_approve")
+    return can_approve is True or bool(branch and mr.get("source_branch") == branch)
+
+
 def _seed_from_last(repo, path, branch, iids, tip, now):
     last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
     ts = float(last.get("ts") or 0)
@@ -725,7 +1099,9 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
     label = f"#{iid}" if repo.forge == "github" else f"!{iid}"
     state = mr.get("state")
     if state == "opened":
-        if mr.get("role") == "author" or (repo.forge == "github" and not mr.get("approved_by")):
+        if (mr.get("role") == "author"
+                or (repo.forge == "github" and not mr.get("approved_by"))
+                or (repo.forge == "gitlab" and _gl_open_review_keep(mr, branch))):
             return [{"label": label, "iid": iid, "state": "open", "sha": mr.get("sha"),
                      "merged_at": None, "target": mr.get("target_branch")}]
         return None
@@ -734,29 +1110,68 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
     return None
 
 
+def _mr_cache_open_keep(repo, mr, branch):
+    author = (mr.get("author") or {}).get("username")
+    return (
+        author == greenlight._me()
+        or (repo.forge == "github" and not mr.get("_approved_by"))
+        or (repo.forge == "gitlab" and _gl_open_review_keep(mr, branch, from_cache=True))
+    )
+
+
 def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
     cache = _load_json_stat_cached(greenlight.STATE / greenlight.MR_CACHE, "_MR_CACHE_DATA")
     if not cache:
         return None
+    mrs_map = cache.get("mrs") or {}
+    want_ep = _gl_endpoint(repo.host) if repo.forge == "gitlab" else ""
+    if repo.forge == "gitlab" and not want_ep:
+        return None
     if iids:
         top_iid = max(iids)
-        ent = (cache.get("mrs") or {}).get(f"{repo.forge}:{repo.project}#{top_iid}")
+        ent = mrs_map.get(f"{repo.forge}:{repo.project}#{top_iid}")
         if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE:
             mr = ent.get("mr")
             if (isinstance(mr, dict) and mr.get("state") == "opened"
-                    and (not lookup or mr.get("source_branch") == lookup)):
-                author = (mr.get("author") or {}).get("username")
-                if author == greenlight._me() or (repo.forge == "github" and not mr.get("_approved_by")):
-                    label = f"#{top_iid}" if repo.forge == "github" else f"!{top_iid}"
-                    return [{"label": label, "iid": top_iid, "state": "open", "sha": mr.get("sha"),
-                             "merged_at": None, "target": mr.get("target_branch")}]
+                    and (repo.forge != "gitlab" or _gl_url_endpoint(mr.get("web_url")) == want_ep)
+                    and (not lookup or mr.get("source_branch") in {branch, lookup})
+                    and _mr_cache_open_keep(repo, mr, branch)):
+                label = f"#{top_iid}" if repo.forge == "github" else f"!{top_iid}"
+                return [{"label": label, "iid": top_iid, "state": "open", "sha": mr.get("sha"),
+                         "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        bkey = greenlight.branch_cache_key(lookup, getattr(repo, "head_repo", ""))
-        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{bkey}")
-        if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
-                and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
-                and not is_ancestor(path, tip, repo.base)):
+        if repo.forge == "gitlab":
+            prefix = f"gitlab:{repo.project}#"
+            for src_branch in dict.fromkeys((branch, lookup)):
+                newest_mr = None
+                newest_fresh = False
+                for k, ent in mrs_map.items():
+                    if not k.startswith(prefix) or not isinstance(ent, dict):
+                        continue
+                    mr = ent.get("mr")
+                    if not (isinstance(mr, dict) and mr.get("source_branch") == src_branch and _is_int(mr.get("iid"))):
+                        continue
+                    if greenlight.strangers_fork(mr) or _gl_url_endpoint(mr.get("web_url")) != want_ep:
+                        continue
+                    if newest_mr is None or mr["iid"] > newest_mr["iid"]:
+                        newest_mr = mr
+                        newest_fresh = 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE
+                if (newest_mr is not None and newest_fresh and newest_mr.get("state") == "opened"
+                        and _mr_cache_open_keep(repo, newest_mr, branch)):
+                    return [{"label": f"!{newest_mr['iid']}", "iid": newest_mr["iid"], "state": "open",
+                             "sha": newest_mr.get("sha"), "merged_at": None, "target": newest_mr.get("target_branch")}]
+                if newest_mr is not None:
+                    break
+        branches_cache = cache.get("branches") or {}
+        head_repo = getattr(repo, "head_repo", "")
+
+        def _fresh_miss(b):
+            bent = branches_cache.get(f"{repo.forge}:{repo.project}:{greenlight.branch_cache_key(b, head_repo)}")
+            return (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
+                    and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE)
+
+        if all(_fresh_miss(b) for b in dict.fromkeys((branch, lookup))) and not is_ancestor(path, tip, repo.base):
             return []
     return None
 
@@ -818,10 +1233,17 @@ def post_merge_left(path, project, forge=None, mr=None):
     return nxt["step"] if nxt.get("step") in post else ", ".join(post)
 
 
+def _linked_mr_number(wt, repo):
+    if not isinstance(wt, dict):
+        return None
+    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
+    num = link.get("number") if isinstance(link, dict) else link
+    return num if isinstance(num, int) and not isinstance(num, bool) and num > 0 else None
+
+
 def mr_numbers(wt, branch, repo):
     """MR/PR numbers the workspace itself names: Orca's link, then its comment or an mr-N branch."""
-    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
-    ns = [link.get("number") if isinstance(link, dict) else link,  # newer Orca links a PR as {"number": 39, ...}
+    ns = [_linked_mr_number(wt, repo),
           *(int(m[1]) for m in [MR_REF.match(wt.get("comment") or ""), MR_BRANCH.match(branch)] if m)]
     return list(dict.fromkeys(n for n in ns if n))
 
@@ -851,30 +1273,79 @@ def _precheck_worktree(wt, repo, path, branch):
     return None
 
 
-def _evaluate_with_mrs(mrs, repo, path, tip):
+def _target_base(repo, path, m):
+    target = m.get("target")
+    t_remote = getattr(repo, "remote", "origin")
+    if target and git(path, "rev-parse", "--verify", "--quiet", f"refs/remotes/{t_remote}/{target}", check=False):
+        return f"{t_remote}/{target}"
+    return repo.base
+
+
+def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_squash=True):
+    """True when `tip` is accounted for by `finished` MRs (and any remote unless `strict_mr` is True).
+    `strict_mr` (used for matches via a different upstream name) rejects tips ahead of the MR head, never accepts
+    unrelated remotes, and guards `squash_landed` against tips already in base (or skips it when `allow_squash=False`)."""
+    contains = lambda sha: bool(sha) and (tip == sha or is_ancestor(path, tip, sha))
+    if any(contains(m.get("sha")) for m in finished):
+        return True
+    if strict_mr and any(m.get("sha") and is_ancestor(path, m["sha"], tip) for m in finished):
+        return False  # tip is strictly ahead of this MR's head: commits added after the MR
+    if not strict_mr and not git(path, "rev-list", "-1", tip, "--not", "--remotes"):
+        return True
+    newest = finished[0] if finished else None
+    if allow_squash and newest and newest["state"] == "merged":
+        base = _target_base(repo, path, newest)
+        if (not strict_mr or not is_ancestor(path, tip, base)) and squash_landed(path, tip, base):
+            return True
+    return _pushed_head_safe(repo, tip, finished, contains)
+
+
+def _is_detached_review(wt, branch, repo, mr, *, linked=None):
+    """True for a detached-HEAD review checkout whose comment names `mr` without a conflicting explicit link."""
+    if branch or not isinstance(mr, dict):
+        return False
+    iid = mr.get("iid")
+    if not _is_int(iid) or (linked is not None and linked != iid):
+        return False
+    comment = (wt.get("comment") or "").strip() if isinstance(wt, dict) else ""
+    m = REVIEW_REF.match(comment)
+    if not m:
+        return False
+    expected_prefix = "!" if repo.forge == "gitlab" else "#" if repo.forge == "github" else None
+    return m.group(1) == expected_prefix and int(m.group(2)) == iid
+
+
+def _post_merge_block(mrs, repo, path, branch, wt):
+    """Return `(mr, left)` when a merged MR still has unfinished post-merge steps for this workspace."""
+    newest = mrs[0]
+    linked = _linked_mr_number(wt, repo)
+    targets = [m for m in mrs if linked is not None and m["iid"] == linked and m["state"] == "merged"]
+    if newest["state"] == "merged" and newest not in targets:
+        targets.append(newest)
+    for mr in targets:
+        if _is_detached_review(wt, branch, repo, mr, linked=linked):
+            continue
+        if (left := post_merge_left(path, repo.project, repo.forge, mr)) and not repo.is_others_mr(mr):
+            return mr, left
+    return None
+
+
+def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
     newest = mrs[0]  # an open MR older than a merged one for the same work is stale; a closed duplicate never supersedes an open MR
     open_mrs = [m for m in mrs if m["state"] == "open"]
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project, repo.forge, newest)):
-        return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
+    if blocked := _post_merge_block(mrs, repo, path, branch, wt):
+        mr, left = blocked
+        return ("keep", f"MR {mr['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
         reason += f" (older {', '.join(m['label'] for m in open_mrs)} open, stale)"
     # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
     # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
     finished = [m for m in mrs if m["state"] != "open"]
-    contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
-    target = newest.get("target")
-    t_remote = getattr(repo, "remote", "origin")
-    base = (f"{t_remote}/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
-                                                     f"refs/remotes/{t_remote}/{target}", check=False) else repo.base)
-    safe = (any(contains(m["sha"]) for m in finished)
-            or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
-            or (newest["state"] == "merged" and squash_landed(path, tip, base))
-            or _pushed_head_safe(repo, tip, finished, contains))
-    if not safe:
+    if not _tip_in_finished_mrs(repo, path, tip, finished):
         return ("skip", f"{reason}, but local commits aren't in the MR head or any remote"), None
     return None, reason
 
@@ -922,42 +1393,92 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
-def _is_ours(repo, path, branch, m):
+def _is_ours(repo, path, branch, m, *, tip=None, via_upstream=None):
     """An MR/PR found only by the branch's name is this workspace's (greenlight.RowScanner.is_ours): an older one whose name
-    was reused, or a stranger's from a fork, never deletes it."""
+    was reused, a stranger's from a fork, or a stacked parent's PR never deletes it."""
     if m.get("strangers") and not greenlight.holds_tip({"path": path, "branch": branch, "forge": repo.forge,
                                                         "project": repo.project, "_base_branch": repo.default}, m):
         return False
-    return m["state"] == "open" or not greenlight.born_after(path, branch, m.get("ended_at"), repo.default)
+    if m["state"] == "open":
+        return True
+    if greenlight.born_after(path, branch, m.get("ended_at")):
+        return False
+    if via_upstream and via_upstream != branch:
+        allowed, stacked_cut = greenlight.upstream_reflog_info(path, branch, via_upstream, repo.default)
+        if not allowed:
+            return False
+        if tip and not _tip_in_finished_mrs(repo, path, tip, [m], strict_mr=True, allow_squash=not stacked_cut):
+            return False
+    return True
 
 
 def _lookup_branch(path, branch, repo):
     """(the branch name to look this workspace's MRs/PRs up by, whether it was pushed under its own name)."""
-    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
-    lookup = remote_name if remote_name and remote_name not in (repo.default, *greenlight.BASE_NAMES) else branch
-    return lookup, bool(branch) and remote_name == branch
+    if not branch:
+        return branch, False
+    remote_name = git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
+    lookup, kind = greenlight.resolve_upstream(
+        path, branch, repo.default, base_remote=getattr(repo, "remote", "origin"), upstream=remote_name,
+    )
+    return lookup, kind == "self"
+
+
+def _lookup_mrs(repo, path, branch, lookup, iids, tip, *, allow_seed=True):
+    """Find this workspace's MRs/PRs, preferring its own branch name before falling back to a different upstream."""
+    # Keep 2-arg call when seeding is enabled: tests stub repo.mrs as a 2-arg lambda.
+    call_mrs = (lambda b, ids: repo.mrs(b, ids)) if allow_seed else (lambda b, ids: repo.mrs(b, ids, allow_seed=False))
+    if not lookup or lookup == branch:
+        return [m for m in call_mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
+    own = [m for m in call_mrs(branch, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
+    # Only skip the upstream lookup when `branch` itself has an own-branch MR (not merely an explicit iid).
+    if any(m.get("source_branch") == branch for m in own):
+        return own
+    up = [m for m in call_mrs(lookup, ()) if _is_ours(repo, path, branch, m, tip=tip, via_upstream=lookup)]
+    if not own:
+        return up
+    # Let `up` win on duplicate iids: `repo.mrs(lookup, ...)` sees the real source branch (e.g. GitLab open vs "not mine to approve").
+    by_iid = {m["iid"]: m for m in own} | {m["iid"]: m for m in up}
+    return sorted(by_iid.values(), key=lambda m: -m["iid"])
 
 
 def _prefetch(wts, repos):
-    """Each GitHub repo's PRs for the workspaces scan() is about to judge, in one go."""
+    """Each repo's PRs/MRs for the workspaces scan() is about to judge, in one batched GraphQL call per repo."""
+    fresh_paths = _fresh_paths_from_env()
     for rid, repo in repos.items():
-        if repo.error or repo.forge != "github":
+        if repo.error or repo.forge not in ("github", "gitlab"):
             continue
-        names = []
+        names: list = []
+        extra_iids: list = []
         for w in wts:
             path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
-            if w.get("repoId") != rid or not branch:
+            if w.get("repoId") != rid:
+                continue
+            if repo.forge == "github" and not branch:
                 continue
             with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
+                if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
+                    continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
                 if _precheck_worktree(w, repo, path, branch):
                     continue
                 lookup = _lookup_branch(path, branch, repo)[0]
                 tip = git(path, "rev-parse", "HEAD")
-                if _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip) is not None:
+                iids = mr_numbers(w, branch, repo)
+                if _seeded_mrs(repo, path, branch, lookup, iids, tip) is not None:
                     continue
-                names.append(lookup)
+                if lookup:
+                    names.append(lookup)
+                if branch and lookup != branch:
+                    names.append(branch)
+                if repo.forge == "gitlab":
+                    extra_iids.extend(
+                        n for n in iids
+                        if _cached_merged_gitlab_mr(repo.host, repo.project, n) is None and not _is_not_found(repo.host, repo.project, n)
+                    )
         with contextlib.suppress(Exception):  # it only saves calls: evaluate() asks for each workspace without it
-            repo.prefetch(names)
+            if repo.forge == "gitlab":
+                repo.prefetch(names, extra_iids)
+            else:
+                repo.prefetch(names)
 
 
 def evaluate(wt, repo, busy, *, allow_seed=True):
@@ -969,18 +1490,19 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
     tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
     iids = mr_numbers(wt, branch, repo)
-    seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
+    eff_seed = allow_seed and os.path.normpath(path) not in _fresh_paths_from_env()
+    seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=eff_seed)
     if seeded is not None:
         if not seeded:
             return "keep", "no MR/PR, branch not merged"
         mrs = seeded
     else:
         try:
-            mrs = [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
+            mrs = _lookup_mrs(repo, path, branch, lookup, iids, tip, allow_seed=eff_seed)
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 
-    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip) if mrs
+    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip, branch=branch, wt=wt) if mrs
                     else _evaluate_without_mrs(wt, repo, path, branch, tip, pushed_as_self))
     if done is not None:
         return done
@@ -1134,7 +1656,7 @@ def _skip_code(reason):
 
 
 def _actionable_skips(rows):
-    return [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"]
+    return [r for r in rows if r["verdict"] == "skip" and not _lookup_failed(r) and ", but " in r["reason"]
             and "terminal was active" not in r["reason"] and "background shells" not in r["reason"]]
 
 
@@ -1158,8 +1680,7 @@ def _skip_entry(r):
     return entry
 
 
-def _write_skipped_file(data):
-    path = _skipped_path()
+def _write_state_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1173,9 +1694,121 @@ def _write_skipped_file(data):
         raise
 
 
-def save_skipped(rows):
-    """Persist actionable skipped workspaces for dashboard/sidebar display."""
+def _write_skipped_file(data):
+    _write_state_json(_skipped_path(), data)
+
+
+def _chief_state_path():
+    return greenlight.STATE / "cleanup_chief.json"
+
+
+def _chief_row_key(r):
+    path = r.get("path")
+    if isinstance(path, str) and path:
+        return f"path:{os.path.normpath(path)}"
+    name = r.get("name")
+    return f"name:{name}" if isinstance(name, str) and name else None
+
+
+def _open_chief_event():
+    """Latest unresolved @cleanup outbox event dict, or None."""
+    for ev in reversed(greenlight.outbox_events()):
+        if ev.get("resolve") == CHIEF_KEY:
+            return None
+        if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
+            return ev
+    return None
+
+
+def _chief_fallback(open_ev):
+    ws = open_ev.get("ws") if isinstance(open_ev, dict) else None
+    if not isinstance(ws, list):
+        return {}
+    return {
+        f"name:{w}": {"name": w, "line": f"- {w}: previously skipped (could not re-check)"}
+        for w in ws if isinstance(w, str) and w
+    }
+
+
+def _parse_chief_entries(entries):
+    if not isinstance(entries, dict):
+        return None
+    out = {}
+    for k, v in entries.items():
+        if not isinstance(k, str) or not k or not isinstance(v, dict):
+            continue
+        name, line = v.get("name"), v.get("line")
+        if isinstance(name, str) and name and isinstance(line, str) and line:
+            out[k] = {"name": name, "line": line}
+    return out
+
+
+def _read_chief_state(chief_open, open_ev):
+    """Read unresolved @cleanup entries synced to `open_ev`. Returns `(entries, unreadable)`."""
+    if not chief_open or open_ev is None:
+        return {}, False
+    fallback = _chief_fallback(open_ev)
+    try:
+        raw = json.loads(_chief_state_path().read_text())
+    except FileNotFoundError:
+        return fallback, False
+    except OSError:
+        return fallback, True
+    except ValueError:
+        return fallback, False
+    if not isinstance(raw, dict):
+        return fallback, False
+    if raw.get("event_ts") != open_ev.get("ts") or raw.get("record") != open_ev.get("record"):
+        return fallback, False
+    parsed = _parse_chief_entries(raw.get("entries"))
+    return (fallback, False) if parsed is None else (parsed, False)
+
+
+def _save_chief_state(entries):
+    open_ev = _open_chief_event() if entries else None
+    payload = {
+        "event_ts": open_ev.get("ts") if isinstance(open_ev, dict) else None,
+        "record": open_ev.get("record") if isinstance(open_ev, dict) else None,
+        "entries": entries,
+    }
+    _write_state_json(_chief_state_path(), payload)
+
+
+def _lookup_failed(r):
+    """True when cleanup couldn't evaluate the workspace (forge/repo/unexpected error) rather than judging it clear."""
+    if r.get("verdict") != "skip":
+        return False
+    reason = r.get("reason") or ""
+    return reason.startswith(("MR lookup failed:", "repo:", "error:")) or reason == "unknown repo"
+
+
+def _read_skipped_file():
+    """Read cleanup_skipped.json. Returns {} when missing/corrupt; raises OSError on transient read failures."""
+    try:
+        raw = json.loads(_skipped_path().read_text())
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _merge_skipped(rows, prev):
     data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
+    has_preserved = False
+    for r in rows:
+        if _lookup_failed(r) and r.get("path"):
+            key = os.path.normpath(r["path"])
+            if key in prev and key not in data:
+                data[key] = prev[key]
+                has_preserved = True
+    return data, has_preserved
+
+
+def save_skipped(rows):
+    """Persist actionable skipped workspaces for dashboard/sidebar display, preserving prior entries on lookup errors."""
+    prev = _read_skipped_file()
+    data, _ = _merge_skipped(rows, prev)
     _write_skipped_file(data)
     return data
 
@@ -1213,20 +1846,72 @@ def _skip_detail(r):
     return ""
 
 
+def _open_chief_workspaces():
+    """Workspace names named in the latest open @cleanup outbox question, or empty set."""
+    ev = _open_chief_event()
+    ws = ev.get("ws") if isinstance(ev, dict) else None
+    return {w for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
+
+
+def _merge_chief_lines(rows, left, prev_chief):
+    """Build `{row_key: {"name": name, "line": bullet_line}}` for active skips plus carried lookup failures."""
+    entries = {}
+    for r in left:
+        key = _chief_row_key(r)
+        name = r.get("name")
+        if key and isinstance(name, str) and name:
+            entries[key] = {"name": name, "line": f"- {name}: {r['reason']}{_skip_detail(r)}"}
+    for r in rows:
+        if not _lookup_failed(r):
+            continue
+        key = _chief_row_key(r)
+        name = r.get("name")
+        if not key or not isinstance(name, str) or not name or key in entries:
+            continue
+        prev = prev_chief.get(key)
+        if prev is None and key.startswith("path:"):
+            prev = prev_chief.get(f"name:{name}")
+        if prev is not None:
+            entries[key] = prev
+    return entries
+
+
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
     left = _actionable_skips(rows)
-    with contextlib.suppress(OSError):
-        save_skipped(rows)
+    chief_open = CHIEF_KEY in greenlight.pinged()
+    open_ev = _open_chief_event() if chief_open else None
+    prev_unreadable = False
+    try:
+        prev = _read_skipped_file()
+    except OSError:
+        prev, prev_unreadable = {}, True
+    if prev_unreadable:
+        has_preserved = False
+    else:
+        data, has_preserved = _merge_skipped(rows, prev)
+        with contextlib.suppress(OSError):
+            _write_skipped_file(data)
+    prev_chief, chief_unreadable = _read_chief_state(chief_open, open_ev)
+    next_chief = _merge_chief_lines(rows, left, prev_chief)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
-                            + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
+                            + "\n".join(e["line"] for e in next_chief.values())
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
-                            key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
-        elif CHIEF_KEY in greenlight.pinged():
-            greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
+                            key=CHIEF_KEY, ws=list(dict.fromkeys(e["name"] for e in next_chief.values())), kind="cleanup")
+            if not chief_unreadable:
+                with contextlib.suppress(OSError):
+                    _save_chief_state(next_chief)
+        elif chief_open:
+            has_failed = any(_lookup_failed(r) for r in rows)
+            blocked = has_preserved or bool(next_chief) or ((prev_unreadable or chief_unreadable) and has_failed)
+            if not blocked:
+                greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
+            if not chief_unreadable:
+                with contextlib.suppress(OSError):
+                    _save_chief_state(next_chief if blocked else {})
 
 
 def reap_candidates_count():

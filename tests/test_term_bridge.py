@@ -104,8 +104,8 @@ def test_validation_env_and_tmux_cmd_splitting(tmp_path):
     assert term_bridge._run_shell_cmd("/usr/bin/fish", "$1", "echo hi").startswith("exec /bin/sh -c ")
     assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec env DISABLE_AUTO_UPDATE=true /bin/zsh -lic ")
 
-    env = term_bridge.build_env({"PATH": "/usr/bin:/bin", "GREENLIGHT_RUN": "leaked-run-id", "TMUX": "outer-client"})
-    assert "GREENLIGHT_RUN" not in env and "TMUX" not in env
+    env = term_bridge.build_env({"PATH": "/usr/bin:/bin", "GREENLIGHT_RUN": "leaked-run-id", "GREENLIGHT_SESSION": "mc-outer", "TMUX": "outer-client"})
+    assert "GREENLIGHT_RUN" not in env and "GREENLIGHT_SESSION" not in env and "TMUX" not in env
     assert env["TERM"] == "xterm-256color"
     assert env["COLORTERM"] == "truecolor"
     assert env["TERM_PROGRAM"] == "Greenlight"
@@ -185,16 +185,21 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
             self.terminated = True
             self.rc = -15
 
-    # Rename succeeds: session is claimed and retired proc is reaped without spawning kill-session.
+    # Pre-assigned warm_session == session: single rename-session (no respawn) and retired proc reaped cleanly.
     pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-test", {})
     name = "gl-warm-123-deadbeef"
     proc = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed"
     pool.warm_proc = proc  # type: ignore[assignment]
     quick_calls: list[list[str]] = []
     monkeypatch.setattr(pool, "has_session", lambda session: session == name)
     monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 0)[1])
+
+    # Mismatched pre-assigned session leaves standby untouched and returns False.
+    assert pool.claim(str(tmp_path), "mc-other") is False
+    assert pool.warm_name == name and pool.warm_session == "mc-claimed" and quick_calls == []
 
     assert pool.claim(str(tmp_path), "mc-claimed") is True
     assert pool._retired == [(proc, "")] and proc in pool._retired_at
@@ -203,10 +208,11 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     pool.tick()
     assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 1
 
-    # Hung claimed-and-retired proc past WARM_DEADLINE is SIGKILLed and reaped by tick() without kill-session.
+    # Legacy warm_session == "": single atomic command configures/respawns private `={name}` before renaming.
     proc_hung = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = ""
     pool.warm_proc = proc_hung  # type: ignore[assignment]
     pool.warm_at = time.monotonic() - term_bridge.WARM_DEADLINE - 1.0
     quick_calls.clear()
@@ -214,12 +220,16 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     assert pool._retired == [(proc_hung, "")]
     pool.tick()
     assert proc_hung.killed and pool._retired == [] and not pool._retired_at
-    assert quick_calls == [["rename-session", "-t", f"={name}", "mc-claimed-hung"]]
+    assert len(quick_calls) == 1
+    assert quick_calls[0][:5] == ["set-environment", "-t", f"={name}", "GREENLIGHT_SESSION", "mc-claimed-hung"]
+    assert "GREENLIGHT_SESSION=mc-claimed-hung" in quick_calls[0] and "GREENLIGHT_TMUX_SOCKET=gl-test" in quick_calls[0]
+    assert quick_calls[0][-4:] == ["rename-session", "-t", f"={name}", "mc-claimed-hung"]
 
     # If the client finishes before rename completes, claim() does not append a dead proc to _retired.
     proc_done = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed-fast"
     pool.warm_proc = proc_done  # type: ignore[assignment]
     pool.warm_at = time.monotonic()
 
@@ -242,10 +252,11 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     pool.cleanup()
     assert proc_clean.terminated and pool._retired == [] and not pool._retired_at and quick_calls == []
 
-    # Rename fails: retired proc is SIGKILLed, retired with empty name, session killed once, and tick() reaps cleanly.
+    # Claim fails (pre-assigned or legacy): retired proc is SIGKILLed, only private `={name}` is killed, never `={session}`.
     proc2 = _FinishingProc()
     pool.warm_name = name
     pool.warm_cwd = str(tmp_path)
+    pool.warm_session = "mc-claimed"
     pool.warm_proc = proc2  # type: ignore[assignment]
     pool.warm_at = time.monotonic()
     quick_calls.clear()
@@ -259,6 +270,22 @@ def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeyp
     ]
     pool.tick()
     assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 2
+
+    # Legacy claim failure: only private `={name}` is cleaned up, never `={session}`.
+    proc3 = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_session = ""
+    pool.warm_proc = proc3  # type: ignore[assignment]
+    pool.warm_at = time.monotonic()
+    quick_calls.clear()
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 1)[1])
+    assert pool.claim(str(tmp_path), "mc-env-fail") is False
+    assert proc3.killed and pool._retired == [(proc3, "")]
+    assert len(quick_calls) == 2 and quick_calls[0][0] == "set-environment"
+    assert quick_calls[1] == ["kill-session", "-t", f"={name}"]
+    pool.tick()
+    assert pool._retired == [] and not pool._retired_at
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
@@ -331,6 +358,7 @@ def test_term_bridge_multiplex_standby_claim_run_and_cleanup(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         env=env,
     )
     try:
@@ -743,6 +771,7 @@ def test_term_bridge_kill_op_live_reattach_and_sigterm(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         env=env,
     )
     try:
@@ -973,6 +1002,10 @@ def test_a_deaf_server_gets_a_plain_shell_that_says_why_and_no_tmux(monkeypatch,
     assert "/usr/bin/tmux" not in argv and not any("new-session" in a or "start-server" in a for a in argv)
     out = subprocess.run(argv[:4] + [argv[4], "/bin/true"], capture_output=True, text=True, timeout=10).stdout
     assert out == "greenlight: a tmux server holds -L gl-x but isn't answering\n"
+    deaf_env = bridge._pane_env("mc-x", argv)
+    assert deaf_env["GREENLIGHT_SESSION"] == "mc-x" and deaf_env["GREENLIGHT_TMUX_SOCKET"] == "gl-x"
+    tmux_env = bridge._pane_env("mc-x", ["/usr/bin/tmux", "-L", "gl-x", "attach-session"])
+    assert "GREENLIGHT_SESSION" not in tmux_env and tmux_env["GREENLIGHT_TMUX_SOCKET"] == "gl-x"
     pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-x", {})
     pool.warm(str(tmp_path))
     assert pool.warm_proc is None and pool.warm_name is None  # nothing warmed on it either
@@ -1240,6 +1273,39 @@ def test_large_paste_paused_reader_and_overflow(monkeypatch):
     assert written == paste + b"x" + paste
 
 
+def test_pause_stops_one_pane_and_loses_nothing():
+    r_in, w_in = os.pipe()
+    r_out, w_out = os.pipe()
+    a_r, a_w = os.pipe()
+    b_r, b_w = os.pipe()
+    try:
+        bridge = term_bridge.TermBridge(socket=f"gl-pause-{os.getpid()}", in_fd=r_in, out_fd=w_out)
+        for name, fd in (("0:1", a_r), ("0:2", b_r)):
+            os.set_blocking(fd, False)
+            bridge.panes[name] = term_bridge.PaneProc(name, "mc-1", fd, SimpleNamespace(pid=999999))  # type: ignore[arg-type]
+            bridge._update_pane_events(bridge.panes[name])
+
+        def readable() -> set[str]:
+            return {k.data.pane_id for k, _ in bridge.sel.select(timeout=0) if isinstance(k.data, term_bridge.PaneProc)}
+
+        os.write(a_w, b"one")
+        os.write(b_w, b"two")
+        bridge._handle_message({"op": "pause", "id": "0:1", "on": True})
+        assert readable() == {"0:2"}
+        # The shared output buffer filling and draining must not start a paused pane again
+        bridge._set_read_pause(True)
+        bridge._set_read_pause(False)
+        assert readable() == {"0:2"}
+        bridge._handle_message({"op": "pause", "id": "0:1", "on": False})
+        assert readable() == {"0:1", "0:2"}
+        bridge._handle_message({"op": "pause", "id": "gone", "on": True})
+        bridge._read_pane(bridge.panes["0:1"])
+        assert json.loads(os.read(r_out, 65536))["d"] == base64.b64encode(b"one").decode()
+    finally:
+        for fd in (r_in, w_in, r_out, w_out, a_r, a_w, b_r, b_w):
+            os.close(fd)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 def test_term_bridge_configures_tmux_opts_once_per_server_pid(tmp_path):
     """#201: StandbyPool.ensure_opts_prefix leaves cold sockets untouched (returns inline prefix),
@@ -1388,3 +1454,295 @@ def test_ensure_opts_prefix_edge_cases(tmp_path, monkeypatch):
     bridge.fresh_mark = term_bridge.DEFAULT_FRESH_MARK
     bridge._handle_config({"tmux_opts": ["set -g status off"], "hooks": [], "fresh_mark": "FM"})
     assert bridge.fresh_mark == "FM"
+
+
+def _tmux_show_env(sock: str, target: str | None = None) -> dict[str, str]:
+    args = ["tmux", "-L", sock, "show-environment"]
+    if target is None:
+        args.append("-g")
+    else:
+        args.extend(["-t", f"={target}"])
+    r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+    if r.returncode != 0:
+        return {}
+    return dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln and not ln.startswith("-"))
+
+
+def _read_until(proc: subprocess.Popen[bytes], pane_id: str, needle: bytes, timeout: float = 5.0) -> bytes:
+    buf = b""
+    deadline = time.monotonic() + timeout
+    while needle not in buf and time.monotonic() < deadline:
+        ev = _read_event(proc, timeout=min(0.5, max(0.05, deadline - time.monotonic())))
+        if ev and ev.get("e") == "out" and ev.get("id") == pane_id:
+            buf += base64.b64decode(ev["d"])
+    return buf
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_term_bridge_sets_session_and_socket_env_on_cold_warm_and_run_panes(tmp_path):
+    """Cold, warm-claimed, and `run` panes all receive GREENLIGHT_SESSION and GREENLIGHT_TMUX_SOCKET
+    even when the tmux server started without GREENLIGHT_TMUX_SOCKET (as launchd does)."""
+    sock = f"gl-tb-env-{os.getpid()}"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    gl_home = tmp_path / "gl-home"
+    gl_home.mkdir()
+    tmux_bin = shutil.which("tmux")
+    assert tmux_bin
+    # Start tmux server without GREENLIGHT_TMUX_SOCKET or GREENLIGHT_SESSION (like launchd / bare server).
+    bare_env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_TMUX_SOCKET", "GREENLIGHT_SESSION", "TMUX")}
+    bare_env.update(SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    bridge_env = {**bare_env, "GREENLIGHT_HOME": str(gl_home), "GREENLIGHT_TMUX_SOCKET": sock, "GREENLIGHT_SESSION": "mc-outer"}
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        subprocess.run(
+            [tmux_bin, "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "seed", "/bin/sh"],
+            check=True,
+            env=bare_env,
+            timeout=5,
+        )
+        g_before = _tmux_show_env(sock)
+        assert "GREENLIGHT_TMUX_SOCKET" not in g_before and "GREENLIGHT_SESSION" not in g_before
+
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts/term_bridge.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            env=bridge_env,
+        )
+        ready = _read_event(proc)
+        assert ready and ready["e"] == "ready" and ready["tmux"] is True
+        _send_cmd(proc, {"op": "config", "tmux_opts": ["set -g status off"], "hooks": []})
+
+        # 1. Cold open
+        assert _open_and_wait(proc, {"id": "0:1", "session": "mc-cold1", "cwd": str(ws)}) is False
+        time.sleep(0.15)
+        probe = b"printf 'S=<%s> T=<%s>\\n' \"$GREENLIGHT_SESSION\" \"$GREENLIGHT_TMUX_SOCKET\"\r"
+        _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(probe).decode()})
+        cold_want = f"S=<mc-cold1> T=<{sock}>".encode()
+        assert cold_want in _read_until(proc, "0:1", cold_want)
+        cold_env = _tmux_show_env(sock, "mc-cold1")
+        assert cold_env.get("GREENLIGHT_SESSION") == "mc-cold1"
+        assert cold_env.get("GREENLIGHT_TMUX_SOCKET") == sock
+        assert "GREENLIGHT_SESSION" not in _tmux_show_env(sock)
+
+        # 2. Wait for standby replenishment (legacy unnamed warm), then warm-claim it
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)):
+                break
+            time.sleep(0.05)
+        assert any(s.startswith("gl-warm-") for s in _tmux_sessions(sock))
+        assert _open_and_wait(proc, {"id": "0:2", "session": "mc-warm2", "cwd": str(ws), "next_session": "mc-pre3"}) is True
+        time.sleep(0.15)
+        _send_cmd(proc, {"op": "in", "id": "0:2", "d": base64.b64encode(probe).decode()})
+        warm_want = f"S=<mc-warm2> T=<{sock}>".encode()
+        assert warm_want in _read_until(proc, "0:2", warm_want)
+        warm_env = _tmux_show_env(sock, "mc-warm2")
+        assert warm_env.get("GREENLIGHT_SESSION") == "mc-warm2"
+        assert warm_env.get("GREENLIGHT_TMUX_SOCKET") == sock
+
+        # 2b. Pre-assigned standby (next_session="mc-pre3") claims with ZERO respawn (same login shell PID)
+        deadline = time.monotonic() + 4.0
+        warm_name = ""
+        while time.monotonic() < deadline:
+            warms = [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]
+            if warms:
+                warm_name = warms[0]
+                break
+            time.sleep(0.05)
+        assert warm_name
+        pre_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", f"={warm_name}:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert pre_pid.isdigit()
+        assert _open_and_wait(proc, {"id": "0:2b", "session": "mc-pre3", "cwd": str(ws), "next_session": "mc-pre4"}) is True
+        post_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-pre3:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert post_pid == pre_pid, "pre-assigned warm claim must preserve the pre-warmed shell PID without respawning"
+        time.sleep(0.15)
+        _send_cmd(proc, {"op": "in", "id": "0:2b", "d": base64.b64encode(probe).decode()})
+        pre_want = f"S=<mc-pre3> T=<{sock}>".encode()
+        assert pre_want in _read_until(proc, "0:2b", pre_want)
+        pre_env = _tmux_show_env(sock, "mc-pre3")
+        assert pre_env.get("GREENLIGHT_SESSION") == "mc-pre3"
+        assert pre_env.get("GREENLIGHT_TMUX_SOCKET") == sock
+
+        # 2c. Explicit `op: "warm"` with `next_session` (focusWs wire path) replaces prior standby and claims with zero respawn
+        _send_cmd(proc, {"op": "warm", "cwd": str(ws), "next_session": "mc-warm-exp"})
+        deadline = time.monotonic() + 4.0
+        exp_warm = ""
+        while time.monotonic() < deadline:
+            for cand in [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]:
+                if _tmux_show_env(sock, cand).get("GREENLIGHT_SESSION") == "mc-warm-exp":
+                    exp_warm = cand
+                    break
+            if exp_warm:
+                break
+            time.sleep(0.05)
+        assert exp_warm
+        exp_pre_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", f"={exp_warm}:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert exp_pre_pid.isdigit()
+        assert _open_and_wait(proc, {"id": "0:2c", "session": "mc-warm-exp", "cwd": str(ws)}) is True
+        exp_post_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-warm-exp:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert exp_post_pid == exp_pre_pid
+        time.sleep(0.15)
+        _send_cmd(proc, {"op": "in", "id": "0:2c", "d": base64.b64encode(probe).decode()})
+        exp_want = f"S=<mc-warm-exp> T=<{sock}>".encode()
+        assert exp_want in _read_until(proc, "0:2c", exp_want)
+        exp_env = _tmux_show_env(sock, "mc-warm-exp")
+        assert exp_env.get("GREENLIGHT_SESSION") == "mc-warm-exp"
+        assert exp_env.get("GREENLIGHT_TMUX_SOCKET") == sock
+
+        # 3. Cold open with `run` command
+        run_out = ws / "run_env.txt"
+        run_cmd = f"printf 'S=<%s> T=<%s>' \"$GREENLIGHT_SESSION\" \"$GREENLIGHT_TMUX_SOCKET\" > {shlex.quote(str(run_out))}"
+        assert _open_and_wait(proc, {"id": "0:3", "session": "mc-run3", "cwd": str(ws), "run": run_cmd}) is False
+        deadline = time.monotonic() + 5.0
+        while not (run_out.is_file() and run_out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert run_out.read_text() == f"S=<mc-run3> T=<{sock}>"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+
+def test_term_bridge_no_tmux_fallback_sets_session_and_socket_env(tmp_path):
+    """When tmux is unavailable, both plain shell and `run` fallback panes receive GREENLIGHT_SESSION and GREENLIGHT_TMUX_SOCKET."""
+    sock = f"gl-tb-notmux-{os.getpid()}"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    gl_home = tmp_path / "gl-home"
+    gl_home.mkdir()
+    not_tmux = tmp_path / "not-tmux-dir"
+    not_tmux.mkdir()
+    (gl_home / "config.json").write_text(json.dumps({"bins": {"tmux": str(not_tmux)}}))
+    env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_SESSION", "TMUX")}
+    env.update(GREENLIGHT_HOME=str(gl_home), GREENLIGHT_TMUX_SOCKET=sock, SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts/term_bridge.py")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env=env,
+    )
+    try:
+        ready = _read_event(proc)
+        assert ready and ready["e"] == "ready" and ready["tmux"] is False
+
+        # 1. Plain shell without tmux
+        assert _open_and_wait(proc, {"id": "0:1", "session": "mc-plain1", "cwd": str(ws)}) is False
+        time.sleep(0.15)
+        probe = b"printf 'S=<%s> T=<%s>\\n' \"$GREENLIGHT_SESSION\" \"$GREENLIGHT_TMUX_SOCKET\"\r"
+        _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(probe).decode()})
+        want = f"S=<mc-plain1> T=<{sock}>".encode()
+        assert want in _read_until(proc, "0:1", want)
+
+        # 2. `run` without tmux
+        run_out = ws / "notmux_run.txt"
+        run_cmd = f"printf 'S=<%s> T=<%s>' \"$GREENLIGHT_SESSION\" \"$GREENLIGHT_TMUX_SOCKET\" > {shlex.quote(str(run_out))}"
+        assert _open_and_wait(proc, {"id": "0:2", "session": "mc-plain2", "cwd": str(ws), "run": run_cmd}) is False
+        deadline = time.monotonic() + 5.0
+        while not (run_out.is_file() and run_out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert run_out.read_text() == f"S=<mc-plain2> T=<{sock}>"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_standby_claim_collision_preserves_live_session_and_cold_bridge_never_leaks_global(tmp_path):
+    """Real tmux: claiming into an existing live session name never respawns or kills that session,
+    and a cold tmux server started by term_bridge.py never leaks outer GREENLIGHT_SESSION into -g."""
+    sock = f"gl-tb-collide-{os.getpid()}"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    gl_home = tmp_path / "gl-home"
+    gl_home.mkdir()
+    tmux_bin = shutil.which("tmux")
+    assert tmux_bin
+    env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_TMUX_SOCKET", "GREENLIGHT_SESSION", "TMUX")}
+    env.update(GREENLIGHT_HOME=str(gl_home), GREENLIGHT_TMUX_SOCKET=sock, GREENLIGHT_SESSION="mc-outer",
+               SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        # 1. Cold server started directly by term_bridge.py must never leak GREENLIGHT_SESSION into -g.
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts/term_bridge.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            env=env,
+        )
+        ready = _read_event(proc)
+        assert ready and ready["e"] == "ready" and ready["tmux"] is True
+        # Open with `run` so automatic standby replenishment never calls tmux_server.scrub() before we inspect -g.
+        assert _open_and_wait(proc, {"id": "0:1", "session": "mc-cold-only", "cwd": str(ws), "run": "sleep 5"}) is False
+        deadline = time.monotonic() + 5.0
+        while "mc-cold-only" not in _tmux_sessions(sock) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert "mc-cold-only" in _tmux_sessions(sock)
+        g_res = subprocess.run([tmux_bin, "-L", sock, "show-environment", "-g"], capture_output=True, text=True, timeout=5)
+        assert g_res.returncode == 0
+        g_env = dict(ln.split("=", 1) for ln in g_res.stdout.splitlines() if "=" in ln and not ln.startswith("-"))
+        assert g_env.get("GREENLIGHT_TMUX_SOCKET") == sock and "GREENLIGHT_SESSION" not in g_env
+
+        # 2. Existing live session survives colliding StandbyPool.claim() untouched (both legacy and pre-assigned).
+        subprocess.run(
+            [tmux_bin, "-L", sock, "new-session", "-d", "-s", "mc-live", "-e", "SENTINEL=keep", "/bin/sh", "-c", "sleep 30"],
+            check=True, timeout=5,
+        )
+        live_pid = subprocess.run(
+            [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-live:", "#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        assert live_pid.isdigit()
+        pool = term_bridge.StandbyPool(tmux_bin, sock, term_bridge.build_env(env))
+        for target_session in ("", "mc-live"):
+            pool.warm(str(ws), target_session=target_session)
+            assert pool.warm_proc is not None and pool.warm_name
+            pool.warm_proc.wait(timeout=5)
+            warm_name = pool.warm_name
+            assert pool.claim(str(ws), "mc-live") is False
+            assert warm_name not in _tmux_sessions(sock)
+            assert "mc-live" in _tmux_sessions(sock)
+            after_pid = subprocess.run(
+                [tmux_bin, "-L", sock, "display-message", "-p", "-t", "=mc-live:", "#{pane_pid}"],
+                capture_output=True, text=True, check=True, timeout=5,
+            ).stdout.strip()
+            assert after_pid == live_pid
+            assert _tmux_show_env(sock, "mc-live").get("SENTINEL") == "keep"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)

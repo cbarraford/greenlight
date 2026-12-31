@@ -13,15 +13,21 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   9. Design-token zero-drift check: no literal colours, font sizes, radii or shadows in app/*.html (outside the
      generated `ds-tokens` block and `drift-ok` exemptions) or in Swift (outside ThemeBridge.swift and Tokens.swift).
  10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
+ 11. Pure-core effect boundaries: every module in `scripts/_gl/`, `scripts/gl_core/` and `scripts/orch/` not listed in
+     EFFECT_MODULES may not import process, network or file-lock modules, start or signal a process through `os`, or
+     import an effect module or a top-level script.
 """
 import ast
 import os
 import re
 import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import js_lint  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -240,42 +246,37 @@ def check_html_csp_and_handlers(root=ROOT):
 
 
 def check_js_syntax(root=ROOT):
-    """Verify inline <script> blocks in app/*.html and JS test files parse cleanly with `node --check`."""
+    """Verify inline <script> blocks in app/*.html and JS test files parse cleanly in a single Node pass."""
     node = shutil.which("node")
     if not node:
         return ["node is required in CI to check JS syntax"] if os.environ.get("CI") == "true" else []
-    errs = []
     root = Path(root)
     script_re = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
-    with tempfile.TemporaryDirectory(prefix="gl-js-check-") as tmp:
-        tmp_dir = Path(tmp)
-        for name in ("dashboard.html", "terminal.html", "stage.html"):
-            path = root / "app" / name
-            if not path.is_file():
+    items = []
+    for name in ("dashboard.html", "terminal.html", "stage.html"):
+        path = root / "app" / name
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        rel = str(path.relative_to(root))
+        for m in script_re.finditer(text):
+            attrs, body = m.group(1), m.group(2)
+            if re.search(r"\bsrc\s*=", attrs, re.I) or not body.strip():
                 continue
-            text = path.read_text()
-            for idx, m in enumerate(script_re.finditer(text), 1):
-                attrs, body = m.group(1), m.group(2)
-                if re.search(r"\bsrc\s*=", attrs, re.I) or not body.strip():
-                    continue
-                is_module = bool(re.search(r'\btype\s*=\s*["\']module["\']', attrs, re.I))
-                line_offset = text[:m.start(2)].count("\n")
-                probe = tmp_dir / f"{path.stem}_{idx}.{'mjs' if is_module else 'js'}"
-                probe.write_text("\n" * line_offset + body)
-                p = subprocess.run([node, "--check", str(probe)], capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    detail = (p.stderr or p.stdout).strip().replace(str(probe), str(path.relative_to(root)))
-                    errs.append(f"{path.relative_to(root)}: JS syntax error:\n{detail[:400]}")
-        tests_dir, scripts_dir = root / "tests", root / "scripts"
-        js_files = [*tests_dir.glob("*.cjs"), *tests_dir.glob("*.js")] if tests_dir.is_dir() else []
-        js_files += list(scripts_dir.glob("*.cjs")) if scripts_dir.is_dir() else []
-        if js_files:
-            for js_path in sorted(js_files):
-                p = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    detail = (p.stderr or p.stdout).strip()
-                    errs.append(f"{js_path.relative_to(root)}: JS syntax error:\n{detail[:400]}")
-    return errs
+            is_module = bool(re.search(r'\btype\s*=\s*["\']module["\']', attrs, re.I))
+            line_offset = text[:m.start(2)].count("\n")
+            items.append(js_lint.SyntaxItem(rel, path, source=body, line_offset=line_offset, is_module=is_module, is_html=True))
+    tests_dir, scripts_dir = root / "tests", root / "scripts"
+    js_files = [*tests_dir.glob("*.cjs"), *tests_dir.glob("*.js")] if tests_dir.is_dir() else []
+    js_files += list(scripts_dir.glob("*.cjs")) if scripts_dir.is_dir() else []
+    items.extend(
+        js_lint.SyntaxItem(str(js_path.relative_to(root)), js_path, is_module=js_path.suffix == ".mjs")
+        for js_path in sorted(js_files)
+    )
+    return [
+        f"{item.label}: JS syntax error:\n{detail[:400]}"
+        for item, detail in js_lint.batch_check_js_syntax(items, node)
+    ]
 
 
 def check_js_unsafe_patterns(root=ROOT):
@@ -378,6 +379,116 @@ def check_gl_layering(root=ROOT):
     return errs
 
 
+IMPURE_IO_MODULES: frozenset[str] = frozenset({
+    "asyncio", "fcntl", "ftplib", "http", "imaplib", "multiprocessing", "nntplib", "poplib", "posix", "pty", "smtplib", "socket",
+    "socketserver", "ssl", "subprocess", "telnetlib", "urllib", "webbrowser", "wsgiref", "xmlrpc",
+})
+IMPURE_OS_CALL = re.compile(r"(system|popen|lockf|kill|killpg|fork|forkpty|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?)")
+PROCESS_POOL = "must not use `ProcessPoolExecutor`"
+
+PURE_CORE_PACKAGES: tuple[str, ...] = ("_gl", "gl_core", "orch")
+# The packages' imperative shell: everything else in them is pure core, so a new module is checked unless it's added here.
+EFFECT_MODULES: frozenset[str] = frozenset({
+    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.glab_http", "_gl.proc",
+    "_gl.quick_http", "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
+    "gl_core.forge", "gl_core.verify_store",
+    "orch.phases",
+})
+# Top-level scripts a pure module may still import, for pure helpers that haven't moved.
+PURE_CORE_IMPORT_EXEMPT: frozenset[tuple[str, str]] = frozenset({("orch.planner", "verify_grade")})
+
+
+def _import_from_targets(node: ast.ImportFrom, package: str) -> list[str]:
+    """Dotted names a `from … import …` may load, relative ones resolved against `package` (dotted when nested)."""
+    base = node.module or ""
+    if node.level:
+        parents = package.split(".")
+        base = ".".join([*parents[:len(parents) - node.level + 1], *([base] if base else [])])
+    return [base, *(f"{base}.{a.name}".lstrip(".") for a in node.names)]
+
+
+def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Local names bound to the `os` module, and to `importlib.import_module` / `__import__` (as source text)."""
+    os_names: set[str] = set()
+    importers = {"__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "os" or (a.name.startswith("os.") and not a.asname):
+                    os_names.add(a.asname or "os")
+                elif a.name == "importlib" or (a.name.startswith("importlib.") and not a.asname):
+                    importers.add(f"{a.asname or 'importlib'}.import_module")
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            importers.update(a.asname or a.name for a in node.names if a.name == "import_module")
+    return os_names, importers
+
+
+def _target_problem(module: str, target: str, scripts: set[str]) -> str:
+    """Why pure-core `module` may not load the dotted name `target`; '' when it may."""
+    parts = target.removeprefix("scripts.").split(".")
+    top = parts[0]
+    if ".".join(parts[:3]) in ("concurrent.futures.ProcessPoolExecutor", "concurrent.futures.process"):
+        return PROCESS_POOL  # threads are fine: `concurrent.futures` itself stays allowed
+    if top in IMPURE_IO_MODULES:
+        return f"must not import I/O module `{top}`"
+    if effect := next((e for i in range(2, len(parts) + 1) if (e := ".".join(parts[:i])) in EFFECT_MODULES), ""):
+        return f"must not import effect module `{effect}`"
+    if top in scripts and (module, top) not in PURE_CORE_IMPORT_EXEMPT:
+        return f"must not import top-level script `{top}`"
+    return ""
+
+
+def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tuple[int, str]]:
+    """(line, problem) for each effect a pure-core module reaches directly."""
+    os_names, importers = _pure_core_bindings(tree)
+    errs: set[tuple[int, str]] = set()
+    pool_uses: set[tuple[int, str]] = set()  # `x.ProcessPoolExecutor`: an effect once the module loads `concurrent` in any form
+    loads_concurrent = False
+    for node in ast.walk(tree):
+        targets: list[str] = []
+        os_attr = ""
+        if isinstance(node, ast.Import):
+            targets = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            targets = _import_from_targets(node, module.rpartition(".")[0])
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names:
+            os_attr = node.attr
+        elif isinstance(node, ast.Attribute) and node.attr == "ProcessPoolExecutor":
+            pool_uses.add((node.lineno, PROCESS_POOL))
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) in importers and node.args:
+            arg = node.args[0]
+            targets = [arg.value] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else []
+        line = getattr(node, "lineno", 0)
+        for name in [*(t[3:] for t in targets if t.startswith("os.")), os_attr]:
+            if IMPURE_OS_CALL.fullmatch(name):
+                errs.add((line, f"must not use `os.{name}`"))
+        loads_concurrent = loads_concurrent or any(t.split(".")[0] == "concurrent" for t in targets)
+        for t in targets:
+            if why := _target_problem(module, t, scripts):
+                errs.add((line, why))
+    return sorted(errs | pool_uses if loads_concurrent else errs)
+
+
+def check_pure_core_effects(root=ROOT):
+    """Keep the shared packages' pure modules free of process, network and lock effects, direct or through an import."""
+    scripts_dir = Path(root) / "scripts"
+    scripts = {p.stem for p in scripts_dir.glob("*.py")}
+    errs = []
+    for package in PURE_CORE_PACKAGES:
+        for path in sorted((scripts_dir / package).rglob("*.py")):
+            module = ".".join(path.relative_to(scripts_dir).with_suffix("").parts)
+            if module in EFFECT_MODULES:
+                continue
+            rel = path.relative_to(root)
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError as exc:
+                errs.append(f"{rel}:{exc.lineno or 1}: syntax error in pure-core module: {exc.msg}")
+                continue
+            errs.extend(f"{rel}:{line}: pure-core module {why}" for line, why in _pure_core_errors(module, tree, scripts))
+    return errs
+
+
 def run_all(root=ROOT):
     errs = []
     errs.extend(check_swift_eval_js(root))
@@ -386,6 +497,7 @@ def run_all(root=ROOT):
     errs.extend(check_stage_web_isolated(root))
     errs.extend(check_python_shell_true(root))
     errs.extend(check_gl_layering(root))
+    errs.extend(check_pure_core_effects(root))
     errs.extend(check_html_csp_and_handlers(root))
     errs.extend(check_js_syntax(root))
     errs.extend(check_js_unsafe_patterns(root))

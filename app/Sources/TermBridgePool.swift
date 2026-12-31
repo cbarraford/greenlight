@@ -90,11 +90,19 @@ final class TermBridgePool {
     }
 
     /// Warm hint to replenish immediately after `open()` consumes a standby shell on a host.
-    static func warmHintAfterOpen(cwd: String, from: String, existing: [String: String]?) -> [String: String] {
+    static func warmHintAfterOpen(cwd: String, from: String, nextSession: String = "", existing: [String: String]?) -> [String: String] {
+        var hint: [String: String]
         if !cwd.isEmpty || !from.isEmpty || existing == nil {
-            return ["op": "warm", "cwd": cwd, "from": from]
+            hint = ["op": "warm", "cwd": cwd, "from": from]
+        } else {
+            hint = existing ?? ["op": "warm", "cwd": cwd, "from": from]
         }
-        return existing ?? ["op": "warm", "cwd": cwd, "from": from]
+        if !nextSession.isEmpty {
+            hint["next_session"] = nextSession
+        } else {
+            hint.removeValue(forKey: "next_session")
+        }
+        return hint
     }
 
     /// A `pane_open` `why` token: why a pane can't open on its host's bridge right now.
@@ -278,10 +286,11 @@ final class TermBridgePool {
         bridges[Self.hostKey(targetHost)]?.panes.count ?? 0
     }
 
-    func warm(host targetHost: String, cwd: String, from: String) {
+    func warm(host targetHost: String, cwd: String, from: String, nextSession: String = "") {
         guard !stopping, !uitest, !unittest else { return }
         let key = Self.hostKey(targetHost)
-        let hint = ["op": "warm", "cwd": cwd, "from": from]
+        var hint = ["op": "warm", "cwd": cwd, "from": from]
+        if !nextSession.isEmpty { hint["next_session"] = nextSession }
         lastWarm[key] = hint
         if let b = bridges[key], b.ready {
             b.send(hint)
@@ -291,7 +300,7 @@ final class TermBridgePool {
     }
 
     func open(id: String, host targetHost: String, session: String, cwd: String, cols: Int, rows: Int, run: String,
-              from: String = "", hooks: PaneHooks) -> Bool {
+              from: String = "", nextSession: String = "", hooks: PaneHooks) -> Bool {
         let key = Self.hostKey(targetHost)
         guard let b = bridges[key], b.ready else {
             ensure(targetHost)
@@ -299,8 +308,12 @@ final class TermBridgePool {
         }
         b.panes[id] = hooks
         paneBridge[id] = b
-        b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from])
-        let replenish = Self.warmHintAfterOpen(cwd: cwd, from: from, existing: lastWarm[key])
+        var msg: [String: Any] = ["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from]
+        if !nextSession.isEmpty { msg["next_session"] = nextSession }
+        b.send(msg)
+        let existingNext = lastWarm[key]?["next_session"] ?? ""
+        let replenishNext = !nextSession.isEmpty ? nextSession : (existingNext == session ? "" : existingNext)
+        let replenish = Self.warmHintAfterOpen(cwd: cwd, from: from, nextSession: replenishNext, existing: lastWarm[key])
         lastWarm[key] = replenish
         b.send(replenish)
         return true
@@ -334,6 +347,13 @@ final class TermBridgePool {
     func resize(id: String, cols: Int, rows: Int) -> Bool {
         guard let b = paneBridge[id], b.ready, !b.closed else { return false }
         b.send(["op": "size", "id": id, "cols": cols, "rows": rows])
+        return true
+    }
+
+    /// Stops or goes on reading one pane's output. A bridge from before this op ignores it.
+    func pause(id: String, _ on: Bool) -> Bool {
+        guard let b = paneBridge[id], !b.closed else { return false }
+        b.send(["op": "pause", "id": id, "on": on])
         return true
     }
 
@@ -461,89 +481,186 @@ final class TermBridgePool {
 
 /// Coalesces terminal PTY/bridge output per WKWebView to cut WebContent IPC calls during bursts while keeping
 /// interactive keystroke echo latency at ~0ms (main-thread only).
+///
+/// One batch is with the page at a time: the next goes when the page has answered. Sent without waiting, a flood the page
+/// can't keep up with queues inside WebKit without limit, and the page runs nothing else until it's through (it looks
+/// frozen, for hours). What waits here is bounded instead: a pane that gets ahead is paused (`onPause`), and tmux then
+/// drops what a slow client can't take and repaints it.
 final class TermFeedBatcher {
-    struct Entry {
+    final class Entry {
         weak var web: WKWebView?
+        let gen: Int  // an answer from before a `clear(web:)` must not count for the entry made after it
         var chunks: [(Int, String)] = []
         var bytes: Int = 0
+        var held = [Int: Int]()  // the bytes waiting here, by pane
+        var paused = Set<Int>()
         var lastFlushAt: TimeInterval = 0
         var work: DispatchWorkItem?
+        var inFlight = 0, answered = 0
+        var seenAnswered = -1, silentTicks = 0  // for `silent()`
+        init(web: WKWebView, gen: Int) { self.web = web; self.gen = gen }
     }
 
     static let flushInterval: TimeInterval = 0.006  // 6ms (~166Hz ceiling, well inside a 16ms frame)
     static let immediateEchoGap: TimeInterval = 0.008  // idle for >=8ms: small interactive echoes flush immediately
     static let immediateEchoMaxB64 = 10_924  // 8 KiB raw: a wide terminal's redraw can be several KiB
     static let maxBatchB64Bytes = 44_000  // ~32KB raw bytes
+    static let pauseB64Bytes = 512 * 1024, resumeB64Bytes = 128 * 1024  // per pane: under a second of a heavy flood
 
     private var entries = [ObjectIdentifier: Entry]()
+    private var gen = 0
     /// Test/injection seam for dispatching a flushed batch; production defaults to `web.callJSTermFeedBatch`.
-    var dispatch: (WKWebView, [(Int, String)]) -> Void = { web, chunks in web.callJSTermFeedBatch(chunks) }
+    /// Its last argument must be called once the page has taken the batch, or failed to.
+    var dispatch: (WKWebView, [(Int, String)], @escaping () -> Void) -> Void = { web, chunks, done in web.callJSTermFeedBatch(chunks, done: done) }
+    /// Stop (true) or go on (false) reading one pane's output.
+    var onPause: (WKWebView, Int, Bool) -> Void = { _, _, _ in }
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     func enqueue(web: WKWebView, tid: Int, b64: String) {
         guard !b64.isEmpty else { return }
-        let key = ObjectIdentifier(web)
-        let t = now()
-        var e = entries[key] ?? Entry(web: web)
-        e.web = web
-        if e.chunks.isEmpty && b64.utf8.count <= Self.immediateEchoMaxB64 && (t - e.lastFlushAt) >= Self.immediateEchoGap {
-            e.lastFlushAt = t
-            entries[key] = e
-            dispatch(web, [(tid, b64)])
+        let key = ObjectIdentifier(web), n = b64.utf8.count
+        let e = entry(web)
+        if e.chunks.isEmpty && e.inFlight == 0 && n <= Self.immediateEchoMaxB64 && (now() - e.lastFlushAt) >= Self.immediateEchoGap {
+            send(key, web, [(tid, b64)])
             return
         }
         e.chunks.append((tid, b64))
-        e.bytes += b64.utf8.count
-        if e.bytes >= Self.maxBatchB64Bytes {
-            e.work?.cancel(); e.work = nil
-            let batch = e.chunks
-            e.chunks = []; e.bytes = 0; e.lastFlushAt = t
-            entries[key] = e
-            dispatch(web, batch)
-            return
-        }
-        if e.work == nil {
-            let item = DispatchWorkItem { [weak self] in self?.flush(key: key) }
+        e.bytes += n
+        e.held[tid, default: 0] += n
+        let pause = e.held[tid, default: 0] >= Self.pauseB64Bytes && e.paused.insert(tid).inserted
+        if e.inFlight == 0 && e.bytes < Self.maxBatchB64Bytes && e.work == nil {
+            let item = DispatchWorkItem { [weak self] in self?.pump(key) }
             e.work = item
-            entries[key] = e
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.flushInterval, execute: item)
-        } else {
-            entries[key] = e
         }
+        if pause { onPause(web, tid, true) }
+        if entries[key]?.inFlight == 0 && (entries[key]?.bytes ?? 0) >= Self.maxBatchB64Bytes { pump(key) }
     }
 
-    /// Flushes all pending chunks for `web` immediately (e.g., before delivering `term.exited`).
-    func flush(web: WKWebView) {
-        flush(key: ObjectIdentifier(web))
+    /// Sends pending chunks immediately, whatever the page still has (e.g., before delivering `term.exited`).
+    /// When `tid` is given, only that pane's buffered chunks are sent so a flooding sibling stays paused and bounded.
+    func flush(web: WKWebView, tid: Int? = nil) {
+        let key = ObjectIdentifier(web)
+        guard let tid else { take(key, upTo: .max); return }
+        guard let e = entries[key] else { return }
+        guard let web = e.web else { entries[key] = nil; return }
+        let (batch, resume) = removePane(e, tid: tid)
+        if !batch.isEmpty { send(key, web, batch) }
+        if resume { onPause(web, tid, false) }
     }
 
-    private func flush(key: ObjectIdentifier) {
-        guard var e = entries[key] else { return }
+    private func removePane(_ e: Entry, tid: Int) -> ([(Int, String)], Bool) {
+        let heldBytes = e.held.removeValue(forKey: tid) ?? 0
+        let resume = e.paused.remove(tid) != nil
+        guard heldBytes > 0 else { return ([], resume) }
+        var removed = [(Int, String)](), kept = [(Int, String)]()
+        kept.reserveCapacity(e.chunks.count)
+        for chunk in e.chunks {
+            if chunk.0 == tid { removed.append(chunk) } else { kept.append(chunk) }
+        }
+        e.chunks = kept
+        e.bytes -= heldBytes
+        if e.chunks.isEmpty { e.work?.cancel(); e.work = nil }
+        return (removed, resume)
+    }
+
+    private func entry(_ web: WKWebView) -> Entry {
+        let key = ObjectIdentifier(web)
+        if let e = entries[key], e.web != nil { return e }
+        gen += 1
+        let e = Entry(web: web, gen: gen)
+        entries[key] = e
+        return e
+    }
+
+    /// The next batch, unless the page still has one.
+    private func pump(_ key: ObjectIdentifier) {
+        entries[key]?.work?.cancel(); entries[key]?.work = nil
+        if entries[key]?.inFlight == 0 { take(key, upTo: Self.maxBatchB64Bytes) }
+    }
+
+    private func take(_ key: ObjectIdentifier, upTo cap: Int) {
+        guard let e = entries[key] else { return }
         e.work?.cancel(); e.work = nil
-        let batch = e.chunks
-        e.chunks = []; e.bytes = 0; e.lastFlushAt = now()
-        if let web = e.web {
-            entries[key] = e
-            if !batch.isEmpty { dispatch(web, batch) }
-        } else {
-            entries.removeValue(forKey: key)
+        guard let web = e.web else { entries[key] = nil; return }
+        var n = 0, size = 0
+        while n < e.chunks.count && size < cap { size += e.chunks[n].1.utf8.count; n += 1 }
+        let batch = Array(e.chunks.prefix(n))
+        e.chunks.removeFirst(n)
+        e.bytes -= size
+        for (tid, b64) in batch {
+            let left = e.held[tid, default: 0] - b64.utf8.count
+            if left > 0 { e.held[tid] = left } else { e.held[tid] = nil }
         }
+        let resume = e.paused.filter { e.held[$0, default: 0] <= Self.resumeB64Bytes }
+        e.paused.subtract(resume)
+        if !batch.isEmpty { send(key, web, batch) }
+        for tid in resume { onPause(web, tid, false) }
+    }
+
+    private func send(_ key: ObjectIdentifier, _ web: WKWebView, _ batch: [(Int, String)]) {
+        guard let e = entries[key] else { return }
+        let gen = e.gen
+        e.lastFlushAt = now()
+        e.inFlight += 1
+        dispatch(web, batch) { [weak self] in
+            guard let self, let e = self.entries[key], e.gen == gen else { return }
+            e.inFlight -= 1
+            e.answered += 1
+            if e.inFlight == 0 && !e.chunks.isEmpty && e.work == nil { self.pump(key) }
+        }
+    }
+
+    /// Resets every page's consecutive silence counter (called on backgrounding, display sleep, or wake).
+    func resetSilent() {
+        for e in entries.values {
+            e.silentTicks = 0
+            e.seenAnswered = e.answered
+        }
+    }
+
+    /// The pages that have answered nothing for `ticks` calls in a row. Each call also asks an idle page for an answer, so
+    /// one that hangs with no output on its way is found too. When `watching` is given, only those pages are probed and
+    /// checked (even if they haven't produced output yet); all other tracked pages have their silence counter reset.
+    func silent(ticks: Int, watching: [WKWebView]? = nil) -> [WKWebView] {
+        let watchKeys: Set<ObjectIdentifier>?
+        if let watching {
+            var keys = Set<ObjectIdentifier>()
+            for web in watching {
+                keys.insert(ObjectIdentifier(web))
+                _ = entry(web)
+            }
+            watchKeys = keys
+        } else {
+            watchKeys = nil
+        }
+        var out = [WKWebView]()
+        for (key, e) in Array(entries) {
+            guard let web = e.web else { entries[key] = nil; continue }
+            if let watchKeys, !watchKeys.contains(key) {
+                e.silentTicks = 0
+                e.seenAnswered = e.answered
+                continue
+            }
+            e.silentTicks = e.inFlight > 0 && e.seenAnswered == e.answered ? e.silentTicks + 1 : 0
+            e.seenAnswered = e.answered
+            if e.silentTicks >= ticks { out.append(web); e.silentTicks = 0 }
+            if e.inFlight == 0 { send(key, web, []) }
+        }
+        return out
     }
 
     /// Drops buffered chunks for one closed pane without affecting sibling panes in the same window.
     func clear(web: WKWebView, tid: Int) {
-        let key = ObjectIdentifier(web)
-        guard var e = entries[key] else { return }
-        e.chunks.removeAll { $0.0 == tid }
-        e.bytes = e.chunks.reduce(0) { $0 + $1.1.utf8.count }
-        if e.chunks.isEmpty { e.work?.cancel(); e.work = nil }
-        entries[key] = e
+        guard let e = entries[ObjectIdentifier(web)] else { return }
+        let (_, resume) = removePane(e, tid: tid)
+        if resume { onPause(web, tid, false) }
     }
 
     /// Drops all buffered chunks for a reloading or closing webview.
     func clear(web: WKWebView) {
-        let key = ObjectIdentifier(web)
-        entries[key]?.work?.cancel()
-        entries.removeValue(forKey: key)
+        guard let e = entries.removeValue(forKey: ObjectIdentifier(web)) else { return }
+        e.work?.cancel()
+        for tid in e.paused { onPause(web, tid, false) }
     }
 }

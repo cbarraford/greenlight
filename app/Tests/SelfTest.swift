@@ -168,6 +168,7 @@ func unitTest() {
         ("settings-accessibility", { runSettingsChoiceAccessibilityTest(check: check) }),
         ("theme-choice-render", { runThemeChoiceRenderTests(check: check) }),
         ("self-clearing-notifications", { runSelfClearingNotificationUnitTests(check: check) }),
+        ("secondary-host-metrics", { runSecondaryHostMetricsTests(check: check) }),
     ]
     let plan = selectUnitTestSuites(suites, filter: filter)
     filterChecks = plan.filterChecks
@@ -208,7 +209,7 @@ func selfTest() {
         }
     }
     runOfflineUnitTests(check: check)
-    let syn = AVSpeechSynthesizer(), pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
+    let pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         // a real preview session (a fraction of a cent): it must speak the line, and its audio must play back through the output
         let lp = LivePreview(), t0 = Date()
@@ -243,13 +244,12 @@ func selfTest() {
     // would; it must hand the turn off, then read a line exactly under that hand-off, as audible audio, which plays through a player node.
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         let l = LiveVoice(), line = "Three merge requests are ready for review, and the CI on greenlight is green."
-        var q = [AVAudioPCMBuffer](), qc: AVAudioConverter?, qdone = false
-        syn.write(AVSpeechUtterance(string: "Hey, what is the status of my merge requests?")) { b in
-            guard let b = b as? AVAudioPCMBuffer else { return }
-            if b.frameLength == 0 { qdone = true; return }
-            if qc?.inputFormat != b.format { qc = AVAudioConverter(from: b.format, to: l.fmt) }
-            if let o = qc.flatMap({ convert(b, $0, l.fmt) }) { q.append(o) }
+        var q = [AVAudioPCMBuffer](), qdone = false
+        let syn = AppleSpeech(format: l.fmt, voice: nil) { b, end, _ in
+            if let b { q.append(b) }
+            if end { qdone = true }
         }
+        syn.speak("Hey, what is the status of my merge requests?")
         let qu = Date() + 15
         while !qdone && Date() < qu { RunLoop.main.run(until: Date() + 0.05) }
         var started = false, did: String?, heardT = "", saidT = "", got = Data(), errs = [String](), t0 = Date(), firstLoud: Double?

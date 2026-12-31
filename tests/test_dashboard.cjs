@@ -3541,6 +3541,374 @@ test("Runway: a relaunch opens the goal you had open, whichever host's board com
     } finally { await g.close() }
   }
 });
+test("Runway: hovering each track dot explains the workspace state and what its colour and shape mean, without guessing", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 5400, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const evil = "<img src=x onerror=window.__pwned=1>";
+    const s = {ts: 1, scanned: 1, pucks: [
+      mk("on-track", "Build cache", 10, "mr_open", {full_send_status: "Writing tests", activity: [{ts: now - 300, kind: "stage", summary: "(new) → 1.1 mr_open/agent", ok: true}]}),
+      mk("wait-pr", "Stacked fix", 11, "threads", {auto_parked: true, owner: "dependency", action: "parked until #12 merges", agent: {state: "idle", type: ""}}),
+      mk("sent-back", "Fix parser", 12, "threads", {full_send_since: 0, agent: {state: "working", type: "codex"}, activity: [{ts: now - 120, kind: "stage", summary: "3.4 verified/agent → 2.2 threads/agent", ok: true}, {ts: now - 7200, kind: "stage", summary: "(new) → 3.4 verified/agent", ok: true}]}),
+      mk("needs-ask", "Pick store", 13, "ci_green", {state: "needs", agent: {state: "idle", type: "claude"}}),
+      mk("needs-park", "Paused job", 14, "ci_green", {state: "queued", hidden: true, agent: {state: "idle", type: ""}}),
+      mk("your-move", "Ready ship", 15, "merge", {state: "raised", why: "Ready for you", agent: {state: "idle", type: "claude"}}),
+      mk("off-track", "Broken run", 16, "verified", {state: "crashed", why: "Worker exited 1", agent: {state: "crashed", type: "claude"}}),
+    ]};
+    await p.evaluate(([s, since, evil]) => {
+      localStorage.setItem("runway", JSON.stringify({since, seen: since + 1800, at: Date.now()}));
+      mc.update(s);
+      mc.decisions({pings: [{id: "q-ask", text: `Which store? ${evil}`, options: ["SQLite", "Postgres"], ws: ["needs-ask"], ts: since + 600}]});
+    }, [s, now - 3600, evil]);
+    const dotFor = name => `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`;
+    const sizes = await p.$$eval("li.rwytrack .rwydot", es => es.map(e => { const r = e.getBoundingClientRect(); return r.width >= 24 && r.height >= 24 }));
+    assert.ok(sizes.length === 7 && sizes.every(Boolean), "every Runway dot has at least a 24px hit target");
+
+    const tTrack = await hoverTip(p, dotFor("Build cache"));
+    assert.equal(tTrack.title, "Build cache");
+    assert.equal(tTrack.status, "On track");
+    assert.match(tTrack.text, /Being built\. Writing tests/);
+    assert.match(tTrack.rows.Dot, /^Grey dot:.*nothing needs you/i);
+    assert.equal(tTrack.rows.Stage, "Build (1 of 5)");
+    assert.equal(tTrack.rows.Agent, "Claude Code, working");
+    assert.match(tTrack.rows.Moved, /^Forward since /);
+    assert.match(tTrack.rows["With Chief"], /since /);
+    assert.ok(tTrack.inside && !tTrack.scrolls);
+    assert.equal(await p.locator("#fstip button, #fstip a").count(), 0);
+    // pointer can move onto the tip without closing it (WCAG 1.4.13)
+    await p.mouse.move(tTrack.box[0] + 24, tTrack.box[1] + 24, {steps: 3}); await p.waitForTimeout(350);
+    assert.ok(await tipOf(p), "moving pointer onto the Runway dot tip kept it open");
+
+    const tWait = await hoverTip(p, dotFor("Stacked fix"));
+    assert.equal(tWait.status, "Waiting");
+    assert.match(tWait.text, /Waiting on #12 to merge/);
+    assert.match(tWait.rows.Dot, /^Grey dot: waiting calmly/i);
+    assert.equal(tWait.rows.Agent, undefined, "does not invent an agent when none is known");
+
+    const tBack = await hoverTip(p, dotFor("Fix parser"));
+    assert.equal(tBack.status, "Sent back");
+    assert.match(tBack.text, /^Sent back to Review\. Working through review comments/);
+    assert.match(tBack.rows.Dot, /^Hollow grey circle: sent back to an earlier step/i);
+    assert.equal(tBack.rows.Stage, "Review (2 of 5)");
+    assert.equal(tBack.rows.Agent, "Codex, working");
+    assert.match(tBack.rows.Moved, /^Back since /);
+    assert.equal(tBack.rows["With Chief"], undefined, "does not invent With Chief time when unknown");
+
+    const tAsk = await hoverTip(p, dotFor("Pick store"));
+    assert.equal(tAsk.status, "Needs you");
+    assert.match(tAsk.text, /Waiting on your answer: Which store\?/);
+    assert.ok(tAsk.text.includes(evil), "raw text stays escaped text");
+    assert.equal(await p.evaluate(() => window.__pwned || document.querySelectorAll("#fstip img").length), 0);
+    assert.match(tAsk.rows.Dot, /^Amber diamond: needs your answer/i);
+    assert.equal(tAsk.rows.Stage, "Check (3 of 5)");
+
+    const tPark = await hoverTip(p, dotFor("Paused job"));
+    assert.equal(tPark.status, "Needs you");
+    assert.match(tPark.text, /Parked\. Nothing happens until you unpark it/);
+    assert.match(tPark.rows.Dot, /^Amber diamond: needs you\. Unpark it/i);
+
+    const tMove = await hoverTip(p, dotFor("Ready ship"));
+    assert.equal(tMove.status, "Your move");
+    assert.match(tMove.text, /Ready for you/);
+    assert.match(tMove.rows.Dot, /^Yellow diamond: ready for your move/i);
+    assert.equal(tMove.rows.Stage, "Merge (5 of 5)");
+
+    const tOff = await hoverTip(p, dotFor("Broken run"));
+    assert.equal(tOff.status, "Off track");
+    assert.match(tOff.text, /Its agent stopped unexpectedly\. Worker exited 1/);
+    assert.match(tOff.rows.Dot, /^Red dot: off track/i);
+    assert.equal(tOff.rows.Stage, "Try it out (4 of 5)");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: track dot tooltip opens on keyboard focus, Escape dismisses only the tip, and board refreshes update it in place", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 3600, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const base = {ts: 1, scanned: 1, pucks: [
+      mk("alpha", "Alpha work", 999, "mr_open"),  // the highest PR: still in view, first of its step, once it moves on
+      ...Array.from({length: 25}, (_, i) => mk("fill-" + i, "Filler " + i, 100 + i, "ci_green")),
+      mk("omega", "Omega work", 22, "merge"),
+    ]};
+    await p.evaluate(s => mc.update(s), base);
+    // open Alpha's row, then Tab from its name button onto its dot
+    await p.click('li.rwytrack .rwyname:text-is("Alpha work")');
+    await p.focus('li.rwytrack .rwyname:text-is("Alpha work")');
+    await p.keyboard.press("Tab");
+    const focused = await p.evaluate(() => [document.activeElement.id, document.activeElement.className, document.activeElement.getAttribute("aria-describedby"), getComputedStyle(document.activeElement).boxShadow]);
+    assert.equal(focused[1], "rwydot", "Tab reaches the track dot");
+    assert.equal(focused[2], "fstip");
+    assert.notEqual(focused[3], "none", "focused dot shows focus ring");
+    const t1 = await tipOf(p);
+    assert.ok(t1 && t1.inside && t1.title === "Alpha work" && t1.status === "On track");
+
+    // Escape closes only the tooltip, keeps focus on the dot and leaves the row open
+    await p.keyboard.press("Escape");
+    assert.equal(await tipOf(p), null);
+    assert.equal(await p.evaluate(() => document.activeElement.id), focused[0]);
+    assert.equal(await p.locator("li.rwytrack.open").count(), 1, "Escape did not close the open row");
+
+    // Tab away then Shift+Tab back reopens the tooltip (on macOS WebKit, Option includes buttons so Tab doesn't jump to the next .rwydot).
+    const macWebkit = ENGINE === "webkit" && process.platform === "darwin";
+    await p.keyboard.press(macWebkit ? "Alt+Tab" : "Tab");
+    assert.equal(await tipOf(p), null);
+    await p.keyboard.press(macWebkit ? "Shift+Alt+Tab" : "Shift+Tab");
+    assert.equal((await tipOf(p))?.title, "Alpha work");
+
+    // Board refresh while focused updates the tooltip in place and keeps focus on the dot
+    const next = structuredClone(base);
+    next.ts = 2; next.scanned = 2;
+    Object.assign(next.pucks[0], {state: "needs", step: "ci_green", step_index: 2, agent: {state: "waiting", type: "claude", last: "Run slow tests?"}, why: "Run slow tests?"});
+    await p.evaluate(s => mc.update(s), next);
+    const t2 = await tipOf(p);
+    assert.equal(await p.evaluate(() => document.activeElement.id), focused[0], "refresh kept keyboard focus on the dot");
+    assert.equal(await p.getAttribute("#" + focused[0], "aria-describedby"), "fstip");
+    assert.equal(t2?.status, "Needs you");
+    assert.match(t2?.rows.Dot || "", /^Amber diamond:/);
+    assert.match(t2?.text || "", /Run slow tests\?/);
+
+    // Refresh while hovered and scrolled down keeps tip aligned near the scrolled dot and updates facts
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 600 });
+    const tOmega = await hoverTip(p, 'li.rwytrack:has(.rwyname:text-is("Omega work")) .rwydot');
+    assert.equal(tOmega.status, "On track");
+    const omegaNext = structuredClone(next);
+    omegaNext.ts = 3; omegaNext.scanned = 3;
+    const om = omegaNext.pucks.find(x => x.name === "omega");
+    Object.assign(om, {state: "crashed", why: "Tests timed out", agent: {state: "crashed", type: "claude"}});
+    await p.evaluate(s => mc.update(s), omegaNext);
+    const tOmega2 = await tipOf(p);
+    const dotBox = await p.locator('li.rwytrack:has(.rwyname:text-is("Omega work")) .rwydot').boundingBox();
+    assert.equal(tOmega2?.status, "Off track");
+    assert.match(tOmega2?.rows.Dot || "", /^Red dot:/);
+    assert.ok(tOmega2.inside && Math.abs(tOmega2.box[1] - dotBox.y) < 260, `tip stayed near scrolled dot: tip=${tOmega2.box[1]}, dot=${dotBox.y}`);
+
+    // Workspace leaving Runway closes its tooltip cleanly
+    const gone = structuredClone(omegaNext);
+    gone.ts = 4; gone.scanned = 4;
+    gone.pucks = gone.pucks.filter(x => x.name !== "omega");
+    await p.evaluate(s => mc.update(s), gone);
+    assert.equal(await tipOf(p), null, "tip closed when its workspace left Runway");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: track dot tooltips stay whole inside narrow and wide windows in light and dark mode, including snoozed questions", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 1800, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const s = {ts: 1, scanned: 1, pucks: [
+      mk("left-edge", "Early build", 30, "mr_open"),
+      mk("snoozed-ws", "Snoozed ask", 31, "ci_green", {state: "needs", agent: {state: "idle", type: "claude"}}),
+      mk("right-edge", "Final merge", 32, "merge", {state: "raised", why: "Ready to merge"}),
+    ]};
+    await p.evaluate(s => {
+      mc.update(s);
+      mc.decisions({pings: [{id: "q-snz", text: "Deploy to prod?", options: ["Yes", "No"], ws: ["snoozed-ws"], ts: 100}]});
+    }, s);
+    await p.click(".rwycard button:has-text('Details…')");
+    await p.keyboard.press("z");
+    await p.keyboard.press("Escape");
+    for (const [width, height] of [[480, 760], [1280, 800]]) {
+      await resizeTo(p, width, height);
+      for (const colorScheme of ["light", "dark"]) {
+        await p.emulateMedia({colorScheme});
+        for (const name of ["Early build", "Snoozed ask", "Final merge"]) {
+          const t = await hoverTip(p, `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`);
+          assert.ok(t && t.inside && !t.scrolls, `${name} cut off at ${width}x${height} ${colorScheme}: ${JSON.stringify(t?.box)}`);
+          if (name === "Snoozed ask") {
+            assert.match(t.text, /\(snoozed\): Deploy to prod\?/);
+            assert.match(t.rows.Dot, /^Amber diamond:/);
+          }
+        }
+      }
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+const dotPuck = (name, title, iid, step, over = {}) => { const steps = ["mr_open", "reviewed", "threads", "ci_green", "no_conflicts", "verified", "merge"], now = Math.floor(Date.now() / 1000);
+  return {...puck(name, title, "working"), full_send: true, full_send_since: now - 36000, steps, step, step_index: steps.indexOf(step), mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over} };
+const dotOf = name => `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`;
+test("Runway: a dot's tip tells its own part's question, never another live part's, and a merged part's only when nothing else waits", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), idle = {state: "idle", type: "claude"}, needs = {state: "needs", agent: idle};
+    const store = dotPuck("store", "Store part", 41, "threads", needs), deploy = dotPuck("deploy", "Deploy part", 42, "threads", needs);
+    deploy.mr.target_branch = "b-store";
+    const qDeploy = {id: "q-deploy", text: "Deploy to prod?", options: ["Yes", "No"], ws: ["deploy"], ts: now - 300}, qStore = {id: "q-store", text: "Which store?", options: ["Redis", "SQLite"], ws: ["store"], ts: now - 3000};
+    const show = (pucks, pings, n) => p.evaluate(([pucks, pings, n]) => { mc.update({ts: n, scanned: n, pucks}); mc.decisions({pings}) }, [pucks, pings, n]);
+    const heldOf = name => p.locator(`li.rwytrack:has(.rwyname:text-is("${name}")) .rwysay`).textContent();
+    // no question in the queue, but it does wait on you: nothing to quote, and never its sibling's
+    await show([store, deploy], [qStore], 1);
+    let t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.status, t.text, t.when, t.took], ["Needs you", "Waiting on your answer", "In Review", undefined]);
+    // its own, snoozed
+    await show([store, deploy], [qDeploy], 2);
+    await p.click(".rwycard button:has-text('Details…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    await show([store, deploy], [qDeploy, qStore], 3);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.text, t.when, t.took], ["Waiting on your answer (snoozed): Deploy to prod?", "In Review", undefined]);
+    assert.equal(await heldOf("Deploy part"), "Waiting on your answer", "the row doesn't borrow the other question's wait either");
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.match(t.text, /^Waiting on your answer: Which store\?$/); assert.match(t.when, /^Asked /); assert.equal(t.took, "50m");
+    assert.equal(await heldOf("Store part"), "Waiting on your answer, 50m");
+    // two questions: the time is the one it quotes, the row still counts from the oldest
+    await show([store], [{...qStore, text: "Rename the flag?", ts: now - 7200}, {...qStore, id: "q-merge", kind: "merge-held", text: "Merge it now?", ts: now - 300}], 31);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.deepEqual([t.text, t.took], ["Waiting on your answer: Merge it now?", "5m"]);
+    assert.equal(await heldOf("Store part"), "Waiting on your answer, 2h");
+    // two go-aheads, one put off: never the other's words
+    const raised = (x, why) => ({...x, state: "raised", why}), upA = raised(store, "Approve the migration"), upB = raised(deploy, "Merge when ready");
+    await show([{...store, state: "working"}, upB], [], 32);
+    await p.evaluate(() => mc.queue(true)); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    await show([upA, upB], [], 33);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.status, t.text], ["Your move", "Merge when ready"]);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.deepEqual([t.status, t.text], ["Your move", "Approve the migration"]);
+    // a question asked from another workspace with the same PR open is this part's
+    const copy = {...puck("copy", "Copy", "idle"), mr: {...store.mr}}, qCopy = {id: "q-copy", text: "Copy asks?", options: ["Yes", "No"], ws: ["copy"], ts: now - 600};
+    await show([store, copy], [qCopy], 4);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.equal(t.text, "Waiting on your answer: Copy asks?"); assert.equal(t.took, "10m");
+    // about a part that merged, which has no track: the live one says it, snoozed too
+    const merged = {...store, state: "done", mr: {...store.mr, state: "merged"}}, live = {...deploy, state: "working"};
+    await show([merged, live], [{...qStore, id: "q-old", text: "Keep the flag?"}], 5);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.equal(t.text, "Waiting on your answer: Keep the flag?");
+    await p.click(".rwycard button:has-text('Details…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.equal(t.text, "Waiting on your answer (snoozed): Keep the flag?");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a dot's tip says the agent waits on Chief while Chief decides, and times the step, not the stage", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), mv = (ago, from, to) => ({ts: now - ago, kind: "stage", summary: `${from} → ${to}`, ok: true});
+    await p.evaluate(([pucks, since]) => { localStorage.setItem("runway", JSON.stringify({since, seen: Date.now() / 1000, at: Date.now()})); mc.update({ts: 1, scanned: 1, pucks}) }, [[
+      dotPuck("dec", "Chief decides", 51, "threads", {state: "queued", deciding: true, full_send_status: "Chief is deciding", agent: {state: "waiting", type: "claude", last: "Rebase?"}}),
+      dotPuck("fwd", "Long review", 52, "threads", {activity: [mv(600, "2.1 reviewed/agent", "2.2 threads/agent"), mv(18000, "1.1 mr_open/agent", "2.1 reviewed/agent")]}),
+      dotPuck("bck", "Back a step", 53, "ci_green", {activity: [mv(300, "3.2 no_conflicts/agent", "3.1 ci_green/ci"), mv(18000, "2.2 threads/agent", "3.2 no_conflicts/agent")]}),
+    ], now - 3600]);
+    let t = await hoverTip(p, dotOf("Chief decides"));
+    assert.deepEqual([t.status, t.text, t.rows.Agent], ["On track", "Chief is deciding", "Claude Code, waiting on Chief"]);
+    assert.match(t.rows.Dot, /nothing needs you/i);
+    t = await hoverTip(p, dotOf("Long review"));
+    assert.match(t.when, /^Last moved /, "in Review for five hours, on this step for ten minutes"); assert.equal(t.took, "10m"); assert.equal(t.rows.Stage, "Review (2 of 5)");
+    t = await hoverTip(p, dotOf("Back a step"));
+    assert.equal(t.status, "Sent back"); assert.match(t.rows.Dot, /sent back to an earlier step/, "both steps are in Check"); assert.equal(t.rows.Stage, "Check (3 of 5)");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a dot's tip put away with Escape stays away through a refresh, an unchanged one isn't rebuilt, and one whose dot leaves the view goes", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const pucks = [dotPuck("first", "First work", 1, "mr_open"), ...Array.from({length: 40}, (_, i) => dotPuck("f" + i, "Filler " + i, 100 + i, "ci_green"))];
+    const show = (pucks, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [pucks, n]);
+    await show(pucks, 1);
+    await p.click('li.rwytrack .rwyname:text-is("First work")');  // the keys stay on its name
+    await hoverTip(p, dotOf("First work"));
+    await p.evaluate(() => { document.getElementById("fstip")._mine = true });
+    await show([...pucks.slice(0, -1), {...pucks.at(-1), step: "merge", step_index: 6}], 2);
+    assert.equal(await p.evaluate(() => document.getElementById("fstip")?._mine), true, "another row changed: the same tip");
+    await p.keyboard.press("Escape"); assert.equal(await tipOf(p), null);
+    await show(pucks, 3);
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "First work", "the refresh gave the keys back");
+    await p.waitForTimeout(600);  // longer than the 350ms a tip takes to open
+    assert.equal(await tipOf(p), null, "a refresh under a still pointer brought it back");
+    // the pointer still on it: the keys reaching it is a new ask, so the tip opens
+    await p.keyboard.press("Tab"); assert.equal((await tipOf(p))?.title, "First work", "Tab onto the dot you'd put away with the pointer explained nothing");
+    // the keys on one dot, another's tip put away under a still pointer: it stays away however many refreshes come
+    await p.hover(dotOf("Filler 39")); await p.waitForFunction(() => document.querySelector("#fstip .fsth b")?.textContent === "Filler 39"); await p.keyboard.press("Escape"); assert.equal(await tipOf(p), null);
+    for (const n of [4, 5, 6]) { await show(pucks, n); await p.waitForTimeout(450); assert.equal(await tipOf(p), null, `refresh ${n - 3} brought it back`) }
+    await p.focus('li.rwytrack .rwyname:text-is("First work")'); await p.mouse.move(4, 4);
+    await p.keyboard.press("Tab"); await p.waitForSelector("#fstip");
+    if (!await p.evaluate(() => document.activeElement.matches(".rwydot"))) throw new Error("Tab didn't reach the dot");
+    await show([{...pucks[0], step: "ci_green", step_index: 3}, ...pucks.slice(1)], 7);
+    const [dotTop, mainEnd] = await p.evaluate(() => [document.activeElement.getBoundingClientRect().top, document.getElementById("main").getBoundingClientRect().bottom]);
+    assert.ok(dotTop >= mainEnd, "its row moved below the window");
+    assert.equal(await tipOf(p), null, "no tip over other rows for a dot out of view");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a closed row's dot tip follows facts only the tip shows, under a still pointer and on the next hover, and an unchanged board isn't redrawn", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), at = {activity: [{ts: now - 600, kind: "stage", summary: "2.1 reviewed/agent → 2.2 threads/agent", ok: true}]};
+    const one = dotPuck("one", "First work", 1, "threads", at), show = (over, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [[{...one, ...over}], n]);
+    const working = {full_send_status: "Writing tests", agent: {state: "working", type: "claude"}}, idle = {full_send_status: "Writing docs", agent: {state: "idle", type: "claude"}};
+    const say = () => p.textContent("li.rwytrack .rwysay");
+    await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
+    await show(working, 1);
+    let t = await hoverTip(p, dotOf("First work"));
+    assert.match(t.text, /Writing tests$/); assert.equal(t.rows.Agent, "Claude Code, working");
+    const row = await say();
+    await p.evaluate(() => { window.__rwy = document.querySelector("#main > .rwy") });
+    await show(working, 2);
+    assert.equal(await p.evaluate(() => document.querySelector("#main > .rwy") === window.__rwy), true, "nothing changed: not redrawn");
+    await show(idle, 3);
+    t = await tipOf(p);
+    assert.match(t.text, /Writing docs$/, "the open tip kept the old status"); assert.equal(t.rows.Agent, "Claude Code, idle");
+    assert.equal(await say(), row, "the row itself says the same words, so only the tip could show it");
+    assert.equal(await p.evaluate(() => document.querySelector("#main > .rwy") === window.__rwy), true, "only the tip's words changed: the page isn't redrawn for them");
+    await p.mouse.move(4, 4); await p.waitForFunction(() => !document.getElementById("fstip"));
+    await show(working, 4);
+    t = await hoverTip(p, dotOf("First work"));
+    assert.match(t.text, /Writing tests$/, "a tip opened after the refresh told the old status"); assert.equal(t.rows.Agent, "Claude Code, working");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a row's wait follows its own question, with several others ahead of it in the queue", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), needs = {state: "needs", agent: {state: "idle", type: "claude"}};
+    const store = dotPuck("store", "Store part", 41, "threads", needs), deploy = dotPuck("deploy", "Deploy part", 42, "threads", needs);
+    deploy.mr.target_branch = "b-store";  // two parts of one goal
+    const others = Array.from({length: 4}, (_, i) => dotPuck("o" + i, "Other " + i, 50 + i, "threads", needs));
+    const ask = (id, ws, ts) => ({id, text: `Pick for ${id}?`, options: ["Yes", "No"], ws: [ws], ts});
+    const show = (ws, n) => p.evaluate(([pucks, pings, n]) => { mc.update({ts: n, scanned: n, pucks}); mc.decisions({pings}) }, [[store, deploy, ...others], [...others.map((o, i) => ask("q-" + o.name, o.name, now - 9000 + i)), ask("q-" + ws, ws, now - 3000)], n]);
+    const say = name => p.textContent(`li.rwytrack:has(.rwyname:text-is("${name}")) .rwysay`);
+    await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
+    await show("store", 1);
+    assert.deepEqual([await say("Store part"), await say("Deploy part")], ["Waiting on your answer, 50m", "Waiting on your answer"]);
+    await show("deploy", 2);  // the same time, the same place in the queue, about the other part
+    assert.deepEqual([await say("Store part"), await say("Deploy part")], ["Waiting on your answer", "Waiting on your answer, 50m"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: an open row's timeline follows its agent stopping, and when the host Chief drives took it, though the row says the same", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), agent = state => ({state, type: "claude"});
+    const mine = {...dotPuck("one", "First work", 1, "threads", {agent: agent("working"), full_send_since: now - 36000, activity: [{ts: now - 600, kind: "stage", summary: "2.1 reviewed/agent → 2.2 threads/agent", ok: true}],
+      full_send_flow: {state: "working", at: now - 1200, start: now - 3600, windows: [[now - 3600, "working"]]}}), _runHost: "box1"};
+    const show = (pucks, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [pucks, n]);
+    const seen = () => p.evaluate(() => { const r = document.querySelector("#main > .rwy"), was = window.__rwy; window.__rwy = r; return [r !== was, r.querySelector("li.rwytrack .rwysay").textContent] });
+    await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
+    await show([mine], 1);
+    await p.click('li.rwytrack .rwyname:text-is("First work")');
+    const [, say] = await seen(), timeline = () => p.evaluate(() => [document.querySelector(".rwytrail").innerText.match(/^.* observed/m)?.[0], document.querySelector(".rwytrail .fsstripc span").textContent]);
+    const start = secs => p.evaluate(t => fsDayClock(t), now - secs);
+    assert.deepEqual(await timeline(), ["1h observed", await start(36000)]);
+    await show([mine], 2); assert.deepEqual(await seen(), [false, say], "nothing changed: not redrawn");
+    await show([{...mine, agent: agent("idle")}], 3); assert.deepEqual(await seen(), [true, say], "its timeline still counts an agent that stopped");
+    assert.deepEqual(await timeline(), ["40m observed", await start(36000)]);
+    // the copy on another host stands for the row; the timeline is the driven copy's
+    const other = {...mine, _runHost: "box2", state: "needs", full_send: false, full_send_since: 0};
+    await show([mine, other], 4);
+    assert.equal(await p.evaluate(() => { const g = runwayGoals().goals[0], q = g.chief[0]; return q._runHost + " " + chiefCopy(q)._runHost }), "box2 box1", "the fixture: the other host's copy stands for it");
+    const [, both] = await seen();
+    await show([{...mine, full_send_since: now - 7200}, other], 5); assert.deepEqual(await seen(), [true, both], "its timeline still starts when Chief had it before");
+    assert.deepEqual(await timeline(), ["1h observed", await start(7200)]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
   const s = JSON.parse(JSON.stringify(SNAP));
@@ -13036,6 +13404,320 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
     assert.equal(afterAsked.tipText, "Need approval on schema", "open row swimlane tip shows updated why immediately");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
+});
+
+test("List view: closePage restores prior scrollTop within 2px and focuses clicked row without jumping", async page => {
+  const p = await boot(page.context().browser(), {view: "list"});
+  try {
+    await p.setViewportSize({width: 1200, height: 828});
+    const longGoal = Array.from({length: 60}, (_, j) => `Line ${j + 1}: keep workspace page tall enough to scroll internally.`).join("\n");
+    const makePucks = (promote = null) => Array.from({length: 44}, (_, i) => {
+      const name = `ws-${i}`;
+      return {
+        ...puck(name, i === 0 ? longGoal : `Goal for workspace ${i}`, "idle"),
+        state: i < 4 || name === promote ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks: makePucks()});
+    const scrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 1200;
+      const mRect = m.getBoundingClientRect();
+      const row = [...m.querySelectorAll("article.lrow[data-name]")].find(r => {
+        const b = r.getBoundingClientRect();
+        return b.top >= mRect.top + 80 && b.bottom <= mRect.top + 320;
+      });
+      return {
+        scrollHeight: m.scrollHeight,
+        clientHeight: m.clientHeight,
+        scrollTop: m.scrollTop,
+        name: row?.dataset.name || null,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+      };
+    });
+    assert.ok(scrolled.scrollHeight > scrolled.clientHeight + 1200, "list must be tall enough to scroll to 1200");
+    assert.equal(Math.round(scrolled.scrollTop), 1200);
+    assert.ok(scrolled.name, "must find a visible row near the top of the scrolled viewport");
+
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    assert.equal(await p.evaluate(() => ui.page?.name), scrolled.name, "clicked row opens its workspace page");
+    await p.keyboard.press("Escape");
+    const after = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      return {
+        page: ui.page,
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focused: document.activeElement?.dataset?.name || null,
+      };
+    }, scrolled.name);
+    assert.equal(after.page, null, "Escape closes workspace page");
+    assert.ok(Math.abs(after.scrollTop - 1200) <= 2, `closePage must restore List scrollTop=1200, got ${after.scrollTop}`);
+    assert.ok(Math.abs(after.rowTop - scrolled.rowTop) <= 2, `clicked row must stay at y=${scrolled.rowTop}, jumped to ${after.rowTop}`);
+    assert.equal(after.focused, scrolled.name, "focus returns to the clicked row");
+
+    // Calling closePage() when no page is open must be a no-op and keep List scrollTop intact.
+    await p.evaluate(() => window.mc.paletteAction("closePage"));
+    assert.ok(Math.abs((await p.evaluate(() => document.getElementById("main").scrollTop)) - 1200) <= 2, "no-op closePage must not reset List scrollTop");
+
+    // If a rescan moves the open workspace out of the saved viewport (Queued -> Needs you), closing scrolls it into view.
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    await p.evaluate(s => mc.update(s), {ts: 20, scanned: 20, pucks: makePucks(scrolled.name)});
+    await p.keyboard.press("Escape");
+    const moved = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const mr = m.getBoundingClientRect();
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      const rr = row?.getBoundingClientRect();
+      return {
+        focused: document.activeElement?.dataset?.name || null,
+        inView: !!(rr && rr.top >= mr.top - 1 && rr.bottom <= mr.bottom + 1),
+      };
+    }, scrolled.name);
+    assert.equal(moved.focused, scrolled.name, "focus returns to the moved row");
+    assert.equal(moved.inView, true, "moved row must be scrolled into view on closePage instead of staying focused off-screen");
+
+    // Same-name workspaces across repos/hosts: closing the lower twin must restore its scrollTop and focus, not jump to the upper twin.
+    const dupPucks = Array.from({length: 44}, (_, i) => {
+      const isUpper = i === 1, isLower = i === 34;
+      const name = isUpper || isLower ? "dup-ws" : `ws-${i}`;
+      return {
+        ...puck(name, `Goal for ${name} ${i}`, "idle"),
+        path: isUpper ? "/repo-a/dup-ws" : isLower ? "/repo-b/dup-ws" : `/w/ws-${i}`,
+        state: i < 4 ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 25, scanned: 25, pucks: dupPucks});
+    const dupBefore = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      row.scrollIntoView({block: "center"});
+      return {scrollTop: m.scrollTop, rowTop: row.getBoundingClientRect().top};
+    });
+    assert.ok(dupBefore.scrollTop > 500, `lower duplicate twin must be scrolled deep in List (got ${dupBefore.scrollTop})`);
+    await p.click('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+    assert.equal(await p.evaluate(() => pagePuck()?.path), "/repo-b/dup-ws", "clicking lower twin opens lower twin's page");
+    await p.keyboard.press("Escape");
+    const dupAfter = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      return {
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focusedPath: document.activeElement?.dataset?.path || null,
+      };
+    });
+    assert.ok(Math.abs(dupAfter.scrollTop - dupBefore.scrollTop) <= 2, `closing lower twin must keep scrollTop=${dupBefore.scrollTop}, jumped to ${dupAfter.scrollTop}`);
+    assert.ok(Math.abs(dupAfter.rowTop - dupBefore.rowTop) <= 2, `lower twin must stay at y=${dupBefore.rowTop}, jumped to ${dupAfter.rowTop}`);
+    assert.equal(dupAfter.focusedPath, "/repo-b/dup-ws", "focus must return to the clicked lower twin, not the upper twin");
+
+    // Also verify closing from a genuinely overflowing page scrolled internally returns to prior List scrollTop=0.
+    await p.evaluate(s => { mc.update(s); document.getElementById("main").scrollTop = 0 }, {ts: 30, scanned: 30, pucks: makePucks()});
+    await p.click(`article.lrow[data-name="ws-0"]`);
+    const pageScrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 180;
+      return {scrollTop: m.scrollTop, scrollHeight: m.scrollHeight, clientHeight: m.clientHeight};
+    });
+    assert.ok(pageScrolled.scrollTop >= 150, `ws-0 page must actually scroll before Escape (got ${pageScrolled.scrollTop}, h=${pageScrolled.scrollHeight}/${pageScrolled.clientHeight})`);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 0, "closing page resets to prior top=0, not page scroll");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+
+test("Workspace page: rescan landing with unchanged puck clears footer indicator without replacing #main DOM or detaching textarea", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const mrA = {iid: 10, ref: "#10", forge: "github", title: "Alpha PR", state: "opened", draft: true};
+  const mrB = {iid: 11, ref: "#11", forge: "github", title: "Beta PR", state: "opened", draft: true};
+  const baseSnap = (ts, scanned, extra = {}, snapExtra = {}) => ({
+    ts, scanned, ...snapExtra,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), state: "queued", step: "mr_open", why: "Ready to open MR", mr: mrA, moves: [{kind: "ready"}], ...extra},
+      {...puck("plan-b", "Beta", "idle"), state: "needs", step: "ready", why: "Ready to mark", mr: mrB, moves: [{kind: "ready"}]},
+    ],
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now - 60, now - 60));
+
+  // Open plan-a, click the real #rescan-btn while on the page, then focus & edit Goal while Refreshing… is active.
+  await page.click(".cell[data-name='plan-a']");
+  await page.click("#rescan-btn");
+  assert.match(await page.textContent("#foot .scan"), /Refreshing/);
+  assert.equal(await page.$eval("#rescan-btn", b => b.disabled), true);
+  await page.click("#wp-goal");
+  await page.fill("#wp-goaltext", "my unsaved draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(3, 10);
+    window.__wpNode = document.querySelector("#main > .wp");
+    window.__txNode = tx;
+    window.__interactive = [...document.querySelectorAll("#main button, #main textarea, #main input, #main a[href]")];
+  });
+
+  // Rescan lands with bumped ts/scanned and identical plan-a -> must NOT tear down #main.
+  await page.evaluate(s => mc.update(s), baseSnap(now, now));
+  const afterRescan = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      scanText: document.querySelector("#foot .scan")?.textContent || "",
+      rescanDisabled: document.getElementById("rescan-btn")?.disabled,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode,
+      sameTx: tx === window.__txNode,
+      txConnected: window.__txNode?.isConnected,
+      txActive: document.activeElement === window.__txNode,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+      detachedCount: window.__interactive.filter(el => !el.isConnected).length,
+      totalInteractive: window.__interactive.length,
+    };
+  });
+  assert.match(afterRescan.scanText, /Scanned just now/, "footer clears Refreshing after rescan lands");
+  assert.equal(afterRescan.rescanDisabled, false, "rescan button re-enabled after rescan lands");
+  assert.equal(afterRescan.sameWp, true, "#main > .wp must not be replaced when open workspace is unchanged");
+  assert.equal(afterRescan.sameTx, true, "Goal textarea DOM node must stay intact across unchanged rescan");
+  assert.equal(afterRescan.txConnected, true, "Goal textarea must stay connected");
+  assert.equal(afterRescan.txActive, true, "Goal textarea must keep focus");
+  assert.equal(afterRescan.txValue, "my unsaved draft");
+  assert.equal(afterRescan.selStart, 3, "selectionStart preserved");
+  assert.equal(afterRescan.selEnd, 10, "selectionEnd preserved");
+  assert.ok(afterRescan.totalInteractive > 0);
+  assert.equal(afterRescan.detachedCount, 0, "0 interactive #main nodes should detach on unchanged rescan");
+
+  // Rescan error clearing on a subsequent good scan also updates footer without replacing #main.
+  await page.evaluate(() => { window.mc.paletteAction("rescan"); window.mc.rescanned(255) });
+  assert.ok(await page.$("#foot .scanerr"), "SSH rescan error shown in footer");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 5, now + 5));
+  assert.equal(await page.$("#foot .scanerr"), null, "good scan clears rescanErr in footer");
+  assert.equal(await page.evaluate(() => document.querySelector("#main > .wp") === window.__wpNode), true, "clearing rescanErr must not tear down #main");
+
+  // Another workspace's ui.acting settling while plan-a is open and unchanged must NOT tear down plan-a's page DOM.
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-b']");
+  await page.click("#wp-ready");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-b", ref: "#11"}));
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-a']");
+  await page.fill("#wp-goaltext", "other acting draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(0, 5);
+    window.__wpNode2 = document.querySelector("#main > .wp");
+    window.__txNode2 = tx;
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {}, {scan_started: now + 10}));
+  const afterOtherAct = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      actingLeft: Object.keys(ui.acting).length,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode2,
+      sameTx: tx === window.__txNode2,
+      txActive: document.activeElement === window.__txNode2,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+    };
+  });
+  assert.equal(afterOtherAct.actingLeft, 0, "other workspace's ui.acting must settle");
+  assert.equal(afterOtherAct.sameWp, true, "other workspace settling must not tear down open #main > .wp");
+  assert.equal(afterOtherAct.sameTx, true, "other workspace settling must not detach Goal textarea");
+  assert.equal(afterOtherAct.txActive, true, "other workspace settling must keep Goal textarea focus");
+  assert.equal(afterOtherAct.txValue, "other acting draft", "other workspace settling must keep Goal draft text");
+  assert.equal(afterOtherAct.selStart, 0, "other workspace settling must preserve selectionStart");
+  assert.equal(afterOtherAct.selEnd, 5, "other workspace settling must preserve selectionEnd");
+
+  // 1) Open workspace's OWN ui.acting settling with unchanged puck JSON must re-render to re-enable #wp-ready.
+  await page.click("#wp-ready");
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), true, "clicking #wp-ready disables it while acting");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-a", ref: "#10"}));
+  await page.evaluate(s => mc.update(s), baseSnap(now + 20, now + 20, {}, {scan_started: now + 20}));
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), false, "settling open workspace's own ui.acting must re-render #wp-ready");
+
+  // 2) Open workspace's OWN optimistic ui.parking cleared by rescan with unchanged puck JSON must re-render #wp-park.
+  await page.click("#wp-park");
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "true", "optimistic park toggles #wp-park on");
+  await page.click("#rescan-btn");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 30, now + 30));
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "false", "dropped optimistic park on rescan must re-render #wp-park");
+
+  // 3) Cross-host twin flipping full_send while open page's puck JSON stays identical must re-render #wp-fullsend.
+  const twinSnap = (ts, scanned, localFs) => ({
+    ts, scanned,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), path: "/local/plan-a", _runHost: "", full_send: localFs},
+      {...puck("plan-a", "Alpha", "idle"), path: "/devbox/plan-a", _runHost: "devbox", full_send: false},
+    ],
+  });
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 40, now + 40, false));
+  await page.click(".cell[data-name='plan-a'][data-host='devbox']");
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "twin Full send starts off");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 45, now + 45, true));
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "twin flipping full_send with unchanged page puck must re-render #wp-fullsend");
+
+  // When the open workspace itself DOES change on rescan, #main re-renders with the updated facts.
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 50, now + 50));
+  await page.click(".cell[data-name='plan-a']");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 55, now + 55, {why: "Needs rebase on main"}));
+  assert.match(await page.textContent("#main"), /Needs rebase on main/, "changed open workspace must still re-render");
+});
+
+test("Overview drill-in: large 44-workspace stack wraps within narrow pane width with zero horizontal overflow or clipped hexes", async page => {
+  const buildScaleSnap = n => {
+    const stacked = Array.from({length: n}, (_, i) => ({
+      ...puck(`ws-${i}`, `Stacked task ${i}`, "idle"),
+      state: "queued", step: "mr_open", owner: "parked", why: "Queued",
+    }));
+    const active = Array.from({length: 3}, (_, i) => ({
+      ...puck(`act-${i}`, `Active task ${i}`, "working"),
+      state: "working", step: `active_step_${i}`, owner: "working", why: "Running",
+    }));
+    const done = Array.from({length: 6}, (_, i) => ({
+      ...puck(`done-${i}`, `Done task ${i}`, "idle"),
+      state: "done", step: "done", owner: "parked", why: "Merged",
+      mr: {iid: 500 + i, ref: `#${500 + i}`, forge: "github", title: `Done ${i}`, state: "merged"},
+    }));
+    return {ts: 100, scanned: 100, pucks: [...stacked, ...active, ...done]};
+  };
+
+  for (const [n, width] of [[44, 662], [44, 728], [44, 580], [100, 580]]) {
+    const p = await boot(page.context().browser(), {view: "overview"});
+    try {
+      await p.setViewportSize({width, height: 800});
+      await p.evaluate(s => mc.update(s), buildScaleSnap(n));
+      await p.click(".fieldwrap .hub");
+      assert.ok(await p.evaluate(() => !!ui.drill), `${n}@${width}: clicking stacked hub must drill into stack`);
+      const geom = await p.evaluate(() => {
+        const m = document.getElementById("main");
+        const mr = m.getBoundingClientRect();
+        const cells = [...m.querySelectorAll(".fieldwrap > .cell")];
+        const clipped = cells.filter(c => {
+          const r = c.getBoundingClientRect();
+          return r.left < mr.left - 0.5 || r.right > mr.right + 0.5;
+        }).map(c => ({name: c.dataset.name, left: Math.round(c.getBoundingClientRect().left), right: Math.round(c.getBoundingClientRect().right)}));
+        return {
+          count: cells.length,
+          scrollW: m.scrollWidth,
+          clientW: m.clientWidth,
+          mainLeft: Math.round(mr.left),
+          mainRight: Math.round(mr.right),
+          clipped,
+        };
+      });
+      assert.equal(geom.count, n, `${n}@${width}: all ${n} drilled hexes must render`);
+      assert.ok(geom.scrollW <= geom.clientW, `${n}@${width}: drilled honeycomb overflowed sideways (${geom.scrollW} > ${geom.clientW})`);
+      assert.deepEqual(geom.clipped, [], `${n}@${width}: hexes clipped outside [${geom.mainLeft}, ${geom.mainRight}]: ${JSON.stringify(geom.clipped.slice(0, 5))}`);
+      assert.deepEqual(p._errs, []);
+    } finally { await p.close() }
+  }
 });
 
 (async () => {

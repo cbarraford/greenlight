@@ -55,6 +55,22 @@ def key(forge, project, iid):
     return f"{forge}:{project}#{iid}"
 
 
+def parse_key(k):
+    """Parse `forge:project#iid` -> `(forge, project, iid)`, or None if malformed."""
+    if not isinstance(k, str) or ":" not in k:
+        return None
+    forge, rest = k.split(":", 1)
+    if "#" not in rest:
+        return None
+    project, iid_s = rest.rsplit("#", 1)
+    if not forge or not project or not (iid_s.isascii() and iid_s.isdigit()):
+        return None
+    try:
+        return forge, project, int(iid_s)
+    except ValueError:
+        return None
+
+
 def load():
     try:
         data = json.loads(_file().read_text())
@@ -139,6 +155,44 @@ def cycle_of(graph, start):
     return seen[seen.index(k):] if k in seen else seen
 
 
+def _cycle_loop_matches(loop, members):
+    """Whether `members` is the same >=2-node directed cycle as `loop` (in any rotation)."""
+    if len(loop) < 2 or len(members) != len(loop) or loop[0] not in members:
+        return False
+    i = members.index(loop[0])
+    return members[i:] + members[:i] == loop
+
+
+def verify_cycle(k, target_branch, default, edges, members, lookup):
+    """Verify a scanned stack cycle (including MRs hanging off the cycle) against live forge state; fail closed."""
+    parsed_k = parse_key(k)
+    if not parsed_k or (default and target_branch == default) or not isinstance(members, list) or len(members) < 2:
+        return None
+    if not all(isinstance(m, str) for m in members):
+        return None
+    forge, project, _ = parsed_k
+    seen: list[str] = []
+    chain: list[tuple[int, str]] = []
+    cur = k
+    while cur not in seen:
+        parsed = parse_key(cur)
+        edge = edges.get(cur)
+        if not parsed or parsed[:2] != (forge, project) or not edge or not edge.get("parent_branch") or not edge.get("parent"):
+            return None
+        if cur == k and target_branch != edge["parent_branch"]:
+            return None
+        seen.append(cur)
+        chain.append((parsed[2], edge["parent_branch"]))
+        cur = key(forge, project, edge["parent"])
+    if not _cycle_loop_matches(seen[seen.index(cur):], members):
+        return None
+    for m_iid, parent_branch in chain[1:]:
+        hit = lookup(m_iid) or {}
+        if hit.get("state") != "opened" or hit.get("target") != parent_branch:
+            return None
+    return {"phase": "cycle", "members": list(members)}
+
+
 def resolve_target(branch, default, is_open, lookup):
     """Where a child goes once the MR/PR from `branch` merged into it: `branch` itself if it's the default branch or an
     open MR/PR's source, else up through merged ancestors. lookup(branch) -> {state, target} of the newest MR/PR from
@@ -178,13 +232,11 @@ def observe(data, listing, scanned_projects, now=None):
 
 def _fill_meta(edge, k):
     """Ensure a cascade-only edge still carries forge/project/iid so observe() can prune it once the child closes."""
-    if "project" not in edge and ":" in k and "#" in k:
-        forge, rest = k.split(":", 1)
-        project, iid_s = rest.rsplit("#", 1)
+    if "project" not in edge and (parsed := parse_key(k)):
+        forge, project, iid = parsed
         edge.setdefault("forge", forge)
         edge.setdefault("project", project)
-        if iid_s.isdigit():
-            edge.setdefault("iid", int(iid_s))
+        edge.setdefault("iid", iid)
 
 
 def apply(data, changes, now=None):
@@ -221,9 +273,10 @@ def human_hold(mr, me, bot):
 
 def needs_rebase(mr, merge_method):
     """After a retarget: the parent's commits are already in the target only by a plain merge; squash or rebase rewrote
-    them, so the child carries duplicates until it's rebased. A conflict or a forge-asked rebase needs one either way."""
+    them, so the child carries duplicates until it's rebased (empty string means no allowed method was confirmed, so keep
+    the rebase). A conflict or a forge-asked rebase needs one either way."""
     return bool(mr.get("has_conflicts") or mr.get("detailed_merge_status") in ("need_rebase", "conflict")
-                or merge_method in ("squash", "rebase"))
+                or merge_method in ("squash", "rebase", ""))
 
 
 def phase(mr, edge, cycle, lookup):

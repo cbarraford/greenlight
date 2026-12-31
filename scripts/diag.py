@@ -23,25 +23,50 @@ A bundle or report re-checks every string against audit.py's secret and personal
 that hits is left out, and if that check can't run, nothing is exported.
 Stdlib only, and no greenlight import, so every script can use it. Writing never raises.
 """
+from __future__ import annotations
+
 import contextlib
 import errno
 import fcntl
-import hashlib
-import hmac
 import json
 import math
 import os
-import platform
 import re
-import secrets
-import shutil
-import subprocess
 import sys
 import time
-import traceback
-import zlib
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+    CLASS_RES: list[tuple[str, re.Pattern[str]]]
+
+_LAZY_MODS = frozenset({"shutil", "subprocess"})
+
+
+def _mod(name: str) -> Any:
+    m = globals().get(name)
+    if m is None:
+        m = __import__(name)
+        globals()[name] = m
+    return m
+
+
+def _class_res() -> list[tuple[str, re.Pattern[str]]]:
+    res = globals().get("CLASS_RES")
+    if res is None:
+        res = [(c, re.compile(p, re.I)) for c, p in CLASSES]
+        globals()["CLASS_RES"] = res
+    return res
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODS:
+        return _mod(name)
+    if name == "CLASS_RES":
+        return _class_res()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 try:
     import bins
@@ -108,7 +133,6 @@ KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; 
     }
 )
 # </generated:telemetry>
-CLASS_RES = [(c, re.compile(p, re.I)) for c, p in CLASSES]
 _comp = None
 _ver = None
 _leak: Any = False
@@ -159,18 +183,102 @@ def app_path():
     return Path.home() / "Library" / "Logs" / "Greenlight" / "app.jsonl"
 
 
+_GIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
+
+
+def _git_dirs(root: Path) -> tuple[Path, Path] | None:
+    dot_git = root / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if not dot_git.is_file():
+            return None
+        line = dot_git.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    raw = line[7:].strip()
+    if not raw:
+        return None
+    gitdir = Path(raw) if Path(raw).is_absolute() else (root / raw)
+    commondir = gitdir
+    common_file = gitdir / "commondir"
+    with contextlib.suppress(OSError, ValueError):
+        if common_file.is_file():
+            cd_raw = common_file.read_text(encoding="utf-8").strip()
+            if cd_raw:
+                commondir = Path(cd_raw) if Path(cd_raw).is_absolute() else (gitdir / cd_raw)
+    return gitdir, commondir
+
+
+def _read_packed_ref(commondir: Path, ref: str) -> str:
+    packed = commondir / "packed-refs"
+    try:
+        ref_b = ref.encode("utf-8")
+        with packed.open("rb") as fh:
+            for line in fh:
+                if not line or line[0] in (35, 94):  # '#' or '^'
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == ref_b:
+                    return parts[0].decode("ascii")
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def _git_head_short(root: Path) -> str:
+    dirs = _git_dirs(root)
+    if dirs is None:
+        return ""
+    gitdir, commondir = dirs
+    try:
+        target = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return ""
+    for _ in range(5):
+        if _GIT_SHA_RE.fullmatch(target):
+            return target[:9].lower()
+        if not target.startswith("ref:"):
+            return ""
+        ref = target[4:].strip()
+        if not ref or ref.startswith("/") or ".." in ref.split("/"):
+            return ""
+        resolved = ""
+        found_loose = False
+        for base in (gitdir, commondir) if commondir != gitdir else (gitdir,):
+            try:
+                resolved = (base / ref).read_text(encoding="utf-8").strip()
+                found_loose = True
+                break
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return ""
+        if not found_loose:
+            resolved = _read_packed_ref(commondir, ref)
+        if not resolved:
+            return ""
+        target = resolved
+    return ""
+
+
 def version():
     global _ver
     if _ver is None:
         root = HERE.parent
-        try:
-            _ver = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True,
-                                  text=True, timeout=3).stdout.strip() if (root / ".git").exists() else ""
-        except (OSError, subprocess.SubprocessError):
-            _ver = ""
+        _ver = _git_head_short(root)
+        if not _ver and (root / ".git").exists():
+            sub = _mod("subprocess")
+            try:
+                _ver = sub.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True,
+                               text=True, timeout=3).stdout.strip()
+            except (OSError, sub.SubprocessError):
+                _ver = ""
         if not _ver:
             with contextlib.suppress(OSError):
-                _ver = (root / "VERSION").read_text().strip()
+                _ver = (root / "VERSION").read_text(errors="replace").strip()
         _ver = _ver if TOKEN.fullmatch(_ver or "") else "unknown"
     return _ver
 
@@ -183,10 +291,10 @@ def salt():
             return s
     # written whole, then linked in: a reader never sees it half-written, and two first runs agree on one salt
     f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_name(f"salt.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    tmp = f.with_name(f"salt.{os.getpid()}.{os.urandom(6).hex()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as w:
-        w.write(secrets.token_bytes(32))
+        w.write(os.urandom(32))
     try:
         os.link(tmp, f)
     except FileExistsError:  # another process won, or an empty one is left from a crash mid-write
@@ -202,6 +310,8 @@ def stat_key(path, st):
     a checksum of its head: a same-size rewrite in place within one mtime tick (coarse on Linux) leaves the stat as it was."""
     tag = 0  # ponytail: checksums the first 64 KB only; a same-size in-place rewrite past that within one tick still hits
     if time.time_ns() - st.st_mtime_ns < 2_000_000_000:
+        import zlib
+
         with contextlib.suppress(OSError), open(path, "rb") as fh:
             tag = zlib.crc32(fh.read(65536)) | 1 << 32  # never 0: a fresh entry never matches the settled key
     return (st.st_ino, st.st_mtime_ns, st.st_size, tag)
@@ -211,6 +321,9 @@ def h(value):
     """A name as a 10-hex salted hash: the same name matches across events, and the name itself is never written."""
     if value is None or value == "":
         return None
+    import hashlib
+    import hmac
+
     try:
         d = hmac.new(salt(), str(value).encode(), hashlib.sha256).hexdigest()
         # never all digits: ten of them read as a phone number to the export check, which would leave the events out
@@ -234,9 +347,10 @@ def repo_of(path):
     so a repo_h from here matches one from a row. None when it isn't a git checkout or has no origin."""
     if not path:
         return None
+    sub = _mod("subprocess")
     try:
-        p = subprocess.run(["git", "-C", str(path), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        p = sub.run(["git", "-C", str(path), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5)
+    except (OSError, sub.SubprocessError):
         return None
     m = REMOTE_RE.search(p.stdout.strip()) if p.returncode == 0 else None
     return m[1] if m else None
@@ -244,9 +358,10 @@ def repo_of(path):
 
 def toplevel(path="."):
     """The checkout's root, resolved: the worktree a wt_h names (orchestrate.py hashes a row's path the same way)."""
+    sub = _mod("subprocess")
     try:
-        p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        p = sub.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+    except (OSError, sub.SubprocessError):
         return None
     return os.path.realpath(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
@@ -267,11 +382,13 @@ def classify(text):
     if isinstance(text, OSError) and text.errno in (errno.ENOSPC, errno.EDQUOT):
         return "disk_full"
     text = str(text or "")
-    return next((c for c, r in CLASS_RES if r.search(text)), "other")
+    return next((c for c, r in _class_res() if r.search(text)), "other")
 
 
 def where(tb):
     """This codebase's frames in a traceback, innermost last: ["greenlight.py:112:run", ...]. Library frames are dropped."""
+    import traceback
+
     tests_dir = HERE.parent / "tests"
     out = []
     for f in traceback.extract_tb(tb):
@@ -371,7 +488,10 @@ def event(kind, **fields):
 
 def failure(e, tb=None):
     """An exception's recordable fields: type, class and frames, never its message."""
-    return {"ok": False, "err": type(e).__name__, "msg_class": "timeout" if isinstance(e, subprocess.TimeoutExpired)
+    sub = sys.modules.get("subprocess")
+    timeout_exc = getattr(sub, "TimeoutExpired", None) if sub is not None else None
+    is_timeout = isinstance(timeout_exc, type) and isinstance(e, timeout_exc)
+    return {"ok": False, "err": type(e).__name__, "msg_class": "timeout" if is_timeout
             else classify(e), "where": where(tb or e.__traceback__)}
 
 
@@ -420,7 +540,7 @@ def install(comp):
     _comp = comp
     if comp not in STATELESS:
         check_state()
-    os.environ.setdefault("GREENLIGHT_RUN", secrets.token_hex(4))  # children inherit it: one run id across processes
+    os.environ.setdefault("GREENLIGHT_RUN", os.urandom(4).hex())  # children inherit it: one run id across processes
     if bins:
         bins.ensure_path()  # ssh, launchd and systemd start us without the profile's PATH (~/.local/bin's wt, claude, …)
     prev = sys.excepthook
@@ -452,18 +572,47 @@ def since(s):
 _TS_RE = re.compile(r'"ts"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[,\s}])')
 
 
+def _matching_lines(raw, needles):
+    """Yield lines from `raw` bytes containing any needle, scanning in C without splitting non-matching lines."""
+    found = [raw.find(nb) for nb in needles]
+    pos, n = 0, len(raw)
+    while pos < n:
+        nxt = -1
+        for i, nb in enumerate(needles):
+            idx = found[i]
+            if idx != -1 and idx < pos:
+                idx = raw.find(nb, pos)
+                found[i] = idx
+            if idx != -1 and (nxt == -1 or idx < nxt):
+                nxt = idx
+        if nxt == -1:
+            break
+        nl = raw.rfind(b"\n", pos, nxt)
+        start = pos if nl == -1 else nl + 1
+        stop = raw.find(b"\n", nxt)
+        if stop == -1:
+            stop = n
+        yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
+        pos = stop + 1
+
+
+def _read_lines(f, needles):
+    return _matching_lines(f.read_bytes(), needles) if needles is not None else f.read_text(errors="replace").splitlines()
+
+
 def read(after=0, *, include_flow=False, kinds=()):
     """Every event (or only these kinds), backend and (when it's on this machine) app, oldest first."""
     out = []
     fast_filter = after > 0 and not include_flow
     mtime_filter = fast_filter and after <= time.time() + 60
+    needles = tuple(f'"{k}"'.encode() for k in kinds) if kinds and all(isinstance(k, str) and "\ufffd" not in k for k in kinds) else None
     for base in (path(), app_path()):
         for f in [Path(f"{base}.{i}") for i in range(KEEP, 0, -1)] + [base]:
             with contextlib.suppress(OSError):
                 if mtime_filter and f != base and f.stat().st_mtime < after - 60:
                     continue
-                for line in f.read_text(errors="replace").splitlines():
-                    if kinds and not any(f'"{k}"' in line for k in kinds):
+                for line in _read_lines(f, needles):
+                    if kinds and needles is None and not any(f'"{k}"' in line for k in kinds):
                         continue
                     if fast_filter:
                         m = _TS_RE.search(line)
@@ -471,7 +620,7 @@ def read(after=0, *, include_flow=False, kinds=()):
                             continue
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
-                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float) and (not kinds or e.get("kind") in kinds)
+                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), (int, float)) and (not kinds or e.get("kind") in kinds)  # noqa: UP038 - diag runs on Python 3.9
                                 and (e.get("ts", 0) >= after or include_flow and e.get("kind") in ("flow", "full_send"))):
                             out.append(e)
     return sorted(out, key=lambda e: e.get("ts", 0))
@@ -539,7 +688,7 @@ def config_shape():
 def automations(n=10):
     out = []
     with contextlib.suppress(OSError):
-        for line in (home() / "auto" / "runs.jsonl").read_text().splitlines()[-n:]:
+        for line in (home() / "auto" / "runs.jsonl").read_text(errors="replace").splitlines()[-n:]:
             with contextlib.suppress(ValueError):
                 r = json.loads(line)
                 if not isinstance(r, dict):
@@ -622,12 +771,12 @@ def _cli(name):
     if bins:
         p = bins.find(name, env="WORKTRUNK_BIN" if name == "wt" else None, override=ov)
     else:
-        p = (os.path.expanduser(ov.strip()) if isinstance(ov, str) and ov.strip() else None) or shutil.which(name)
+        p = (os.path.expanduser(ov.strip()) if isinstance(ov, str) and ov.strip() else None) or _mod("shutil").which(name)
     if not p and name in _AGENT_CLIS:
         alt = os.path.expanduser(f"~/.{name}/bin/{name}")
         if _is_exec(alt):
             return True
-    return bool(p) and (_is_exec(p) if os.sep in p else bool(shutil.which(p)))
+    return bool(p) and (_is_exec(p) if os.sep in p else bool(_mod("shutil").which(p)))
 
 
 def _claude_set_up(env):
@@ -725,9 +874,17 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
     "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
     "automations_json": "fix automations.json in ~/.greenlight (or $GREENLIGHT_HOME), or move it aside and add your automations again: none run until then",
-    "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
+    "tick_driver": "run python3 scripts/auto.py watch (or python3 scripts/microtick.py watch); or turn on (or add) an automation and run python3 scripts/auto.py install",
     "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
     "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
+    "stale_pids": "run python3 scripts/auto.py tick (or remove dead *.pid files in ~/.greenlight/auto and ~/.greenlight/orchestrator-phase-*.pid)",
+    "ade": "unset GREENLIGHT_ADE (or set GREENLIGHT_ADE=native); live ADE backends are retired — use python3 scripts/greenlight.py import for legacy sources",
+    "ade_config": 'set "ade": "native" or remove "ade" from ~/.greenlight/config.json',
+    "playbook_files": "run python3 scripts/trust.py status <repo> to see which committed .greenlight/ files were rejected (too big, invalid JSON, bad name, or symlink outside the repo) and fix them",
+    "tmux_server": "the greenlight tmux server is running outside launchd (a Force Quit of the app would end its agents): when agents are idle, run tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_fds": "the greenlight tmux server is near its open-file limit: close idle panes/sessions, or when safe restart it under launchd with tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_servers": "multiple or unresponsive tmux servers hold the greenlight socket: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, stop the unresponsive/duplicate server, then run python3 scripts/tmux_server.py ensure",
+    "ios_mac_bridge": "check SSH access to ios.mac_host in ~/.greenlight/config.json with python3 scripts/ios_bridge.py status <mac_host> (or remove ios.mac_host if you don't use the remote Mac bridge)",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
@@ -784,10 +941,18 @@ _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read fr
 }
 
 
+_TMUX_CUSTOM_FIX = {  # fixed text when GREENLIGHT_TMUX_SOCKET overrides the default socket (launchd only manages "greenlight")
+    "tmux_server": "the tmux server on $GREENLIGHT_TMUX_SOCKET is running outside launchd (only the default greenlight socket uses launchd): unset GREENLIGHT_TMUX_SOCKET to use the launchd-managed server",
+    "tmux_fds": 'the tmux server on $GREENLIGHT_TMUX_SOCKET is near its open-file limit: close idle panes/sessions, or when agents are idle stop it with tmux -L "$GREENLIGHT_TMUX_SOCKET" kill-server (ends all sessions on that socket; a fresh server starts on next use)',
+    "tmux_servers": "multiple or unresponsive tmux servers hold $GREENLIGHT_TMUX_SOCKET: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, then stop the unresponsive/duplicate server",
+}
+
+
 def with_fixes(d):
     """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
     bundle carries doctor()'s tokens and nothing else."""
     fixes = {}
+    custom_tmux = (os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight") != "greenlight"
     for c in d["checks"]:
         if c.get("ok") is not False:  # a note has no ok: clean() drops a None
             continue
@@ -799,6 +964,10 @@ def with_fixes(d):
             fix = _agent_fix(name, state, d["checks"])
         elif name == "self_update":
             fix = _SELF_UPDATE_FIX.get(state)
+        elif name == "tick_driver" and state == "timer":
+            fix = _FIX["auto_timer"]
+        elif custom_tmux and name in _TMUX_CUSTOM_FIX:
+            fix = _TMUX_CUSTOM_FIX[name]
         else:
             fix = _FIX.get(name)
         if fix:
@@ -892,8 +1061,9 @@ def _doctor_saved_login(add, tool, exe):
     if not any(os.environ.get(v) for v in _TOKEN_VARS[tool]):
         return
     env = {k: v for k, v in os.environ.items() if k not in _TOKEN_VARS[tool]}
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL, env=env)
+    sub = _mod("subprocess")
+    with contextlib.suppress(OSError, sub.SubprocessError):
+        p = sub.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=sub.DEVNULL, env=env)
         if p.returncode and classify(p.stderr + p.stdout) == "auth":
             add(f"{tool}_saved", False, state="env_only")
 
@@ -903,8 +1073,9 @@ _OLDEST = {"gh": (2, 48), "glab": (1, 37), "worktrunk": (0, 35)}  # `gh api --sl
 
 def _doctor_tool_version(add, tool, exe):
     """Fail on a gh, glab or wt too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    sub = _mod("subprocess")
+    with contextlib.suppress(OSError, sub.SubprocessError):
+        p = sub.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=sub.DEVNULL)
         m = re.search(r"(\d+)\.(\d+)", p.stdout + p.stderr)  # an old wt says it on stderr
         if m and (int(m[1]), int(m[2])) < _OLDEST[tool]:
             add(f"{tool}_version", False, state="old", version=m[0])
@@ -965,8 +1136,9 @@ def _awake_secs():
     """Seconds this machine has been awake since it last started or, on a Mac, last woke."""
     up = time.monotonic()  # it stands still in sleep
     if sys.platform == "darwin":
-        with contextlib.suppress(OSError, subprocess.SubprocessError, AttributeError):
-            out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.waketime"], capture_output=True, text=True, timeout=2).stdout
+        sub = _mod("subprocess")
+        with contextlib.suppress(OSError, sub.SubprocessError, AttributeError):
+            out = sub.run(["/usr/sbin/sysctl", "-n", "kern.waketime"], capture_output=True, text=True, timeout=2).stdout
             if woke := int(re.search(r"sec = (\d+)", out)[1]):  # 0: never slept
                 up = min(up, max(0.0, time.time() - woke))
     return up
@@ -995,6 +1167,15 @@ def _doctor_self_update(add):
         add("self_update", None, err=type(e).__name__)
 
 
+def _existing_ancestor(p):
+    """Nearest existing path at or above `p` (without lexically collapsing `..` or following a broken leaf symlink)."""
+    raw = Path(os.path.expanduser(str(p)))
+    cur = raw if raw.is_absolute() else Path(os.getcwd()) / raw
+    while not os.path.lexists(cur) and cur.parent != cur:
+        cur = cur.parent
+    return cur if os.path.lexists(cur) else None
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -1003,19 +1184,20 @@ def doctor(quick=False):
     def add(check, ok, **kw):
         out.append(clean({"check": check, "ok": ok, **kw}))
     for tool in () if quick else ("glab", "gh"):
-        if not (exe := bins.find(tool) if bins else shutil.which(tool)):
+        if not (exe := bins.find(tool) if bins else _mod("shutil").which(tool)):
             add(f"{tool}_auth", None, state="missing")
             continue
+        sub = _mod("subprocess")
         try:
             with span("cmd", tool=tool, sub="auth") as d:
-                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)  # a signed-out glab can take 30 s
+                p = sub.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=sub.DEVNULL)  # a signed-out glab can take 30 s
                 cls = classify(p.stderr + p.stdout) if p.returncode else None
                 d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
             if p.returncode == 0:
                 _doctor_tool_version(add, tool, exe)
                 _doctor_saved_login(add, tool, exe)
-        except (OSError, subprocess.SubprocessError) as e:
+        except (OSError, sub.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
     add("python", sys.version_info >= (3, 12), version=f"{sys.version_info.major}.{sys.version_info.minor}")
     cfg_path = home() / "config.json"
@@ -1039,10 +1221,11 @@ def doctor(quick=False):
     aud = aud_raw if isinstance(aud_raw, dict) else {}
     if s1_prov == "local" and aud.get("require_model", True):
         add("system_one", None, state="local")
+    anc = _existing_ancestor(home())
     with contextlib.suppress(OSError):
-        free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
+        free = _mod("shutil").disk_usage(anc if anc and anc.exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
-    add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
+    add("home_writable", bool(anc and anc.is_dir() and os.access(anc, os.W_OK | os.X_OK)))
     autos = _doctor_timer(add, cfg_raw.get("self_update"))
     if not quick:
         _doctor_self_update(add)
@@ -1064,16 +1247,54 @@ def _etime_secs(t):
     return secs + int(days or 0) * 86400
 
 
+_PY_BIN_RE = re.compile(r"(?:\S*/)?python[\w.]*", re.I)
+
+
+def _is_watch_cmd(cmd):
+    """True when `ps` command string `cmd` is a Python process running `auto.py watch` or `microtick.py watch`."""
+    low = cmd.lower()
+    if "auto.py" not in low and "microtick.py" not in low:
+        return False
+    toks = cmd.split()
+    if len(toks) < 3:
+        return False
+    if _PY_BIN_RE.fullmatch(toks[0]):
+        k = 0
+    elif toks[0].startswith(("/", "./", "../", "~/")) and toks[0].rsplit("/", 2)[-2] not in ("bin", "sbin"):
+        k = -1
+        for j in range(1, len(toks) - 2):
+            if toks[j].startswith(("-", "/", "./", "../", "~/")):
+                return False
+            if "/" in toks[j] and _PY_BIN_RE.fullmatch(toks[j]):
+                k = j
+                break
+        if k < 0:
+            return False
+    else:
+        return False
+    i = k + 1
+    while i < len(toks) - 2 and toks[i].startswith("-") and not toks[i].startswith(("-c", "-m")):
+        i += 1
+    return toks[i].rsplit("/", 1)[-1].lower() in ("auto.py", "microtick.py") and toks[i + 1].lower() == "watch"
+
+
 def _doctor_driver(add, autos, now=None, quick=False):
     """What moves work along with nobody at the keyboard, and what can stop it: a tick driver (an automation's timer
-    or `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
+    or `auto.py watch` / `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
     Force Quit of that app ends every agent: tmux_server.py) and --uitest apps left running (each a Dock icon to quit)."""
     now = time.time() if now is None else now
     ps = ""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
-            ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
-    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
+    if not quick:
+        sub = _mod("subprocess")
+        with contextlib.suppress(OSError, sub.SubprocessError):
+            if exe := _mod("shutil").which("ps"):  # quick: no commands at all (update.py's smoke test)
+                ps = sub.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
+    watch, stray = False, 0
+    for ln in ps.splitlines():
+        with contextlib.suppress(ValueError):
+            _pid, etime, cmd = ln.split(None, 2)
+            watch = watch or _is_watch_cmd(cmd)
+            stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
     timed = any(automation_on(a) for a in autos.values())  # ponytail: any automation
     late, pending = 0, 0
     for f in (home() / "microticks").glob("*.json"):
@@ -1083,18 +1304,13 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 pending += 1
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
-        need_driver = bool(autos) or pending > 0
-        ok_driver: bool | None = True if watch else (False if need_driver else None)
         if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
             beat = home() / "auto" / "last_tick"
-            ok_driver = beat.exists() and time.time() - beat.stat().st_mtime < 600
+            ok_driver: bool | None = beat.exists() and time.time() - beat.stat().st_mtime < 600
+        else:
+            ok_driver = True if watch else (False if pending > 0 else None)
         add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
-    stray = 0
-    for ln in ps.splitlines():
-        with contextlib.suppress(ValueError):
-            _pid, etime, cmd = ln.split(None, 2)
-            stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
     if ps:
         add("stray_uitest_apps", stray == 0, n=stray)
     if sys.platform == "darwin" and not quick:
@@ -1115,16 +1331,17 @@ def _doctor_ios(add, quick=False):
     if quick:
         return
     if sys.platform == "darwin":
-        exe = shutil.which("xcode-select")
+        exe = _mod("shutil").which("xcode-select")
         if not exe:
             add("ios_xcode", None, state="missing")
             return
+        sub = _mod("subprocess")
         try:
-            p = subprocess.run([exe, "-p"], capture_output=True, text=True, timeout=10)
+            p = sub.run([exe, "-p"], capture_output=True, text=True, timeout=10)
             dev_dir = p.stdout.strip()
             has_xcode = p.returncode == 0 and ".app/Contents/Developer" in dev_dir
             add("ios_xcode", True if has_xcode else None, state="xcode" if has_xcode else "clt_only" if p.returncode == 0 else "missing")
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, sub.SubprocessError):
             add("ios_xcode", None, state="missing")
         return
     try:
@@ -1199,7 +1416,7 @@ def app_health(events):
     hangs = [e for e in events if e.get("kind") == "hang"]
 
     def nums(xs, k):
-        return [e[k] for e in xs if isinstance(e.get(k), int | float) and not isinstance(e.get(k), bool)]
+        return [e[k] for e in xs if isinstance(e.get(k), (int, float)) and not isinstance(e.get(k), bool)]  # noqa: UP038 - diag runs on Python 3.9
 
     def tally(xs, k):
         out: dict[str, int] = {}
@@ -1223,7 +1440,7 @@ def app_health(events):
 
 def _is_real(x):
     """True for a finite int or float representable as a finite float (never bool)."""
-    if isinstance(x, bool) or not isinstance(x, int | float):
+    if isinstance(x, bool) or not isinstance(x, (int, float)):  # noqa: UP038 - diag runs on Python 3.9
         return False
     try:
         return math.isfinite(float(x))
@@ -1357,6 +1574,8 @@ def ade_name():
 def summary(after, events=None):
     """`spans` leaves out unversioned app builds' events (unversioned_app), so ssh_exit.chat.send is real use;
     `spans_unversioned_app` has theirs on their own."""
+    import platform
+
     events = read(after) if events is None else events
     now = time.time()
     return {
@@ -1468,8 +1687,9 @@ def issue_body(text, b):
 
 def find_gh():
     """gh's path, or None when it isn't installed here."""
-    gh = bins.find("gh") if bins else shutil.which("gh")
-    return gh if gh and (_is_exec(gh) if os.sep in gh else bool(shutil.which(gh))) else None
+    sh = _mod("shutil")
+    gh = bins.find("gh") if bins else sh.which("gh")
+    return gh if gh and (_is_exec(gh) if os.sep in gh else bool(sh.which(gh))) else None
 
 
 ATTACH_RE = re.compile(r"(?:screenshot|recording)-\d{1,2}\.(png|jpg|gif|webp|svg|mp4|mov|webm)")  # neutral names only: gh publishes them
@@ -1488,13 +1708,14 @@ def attach(token, name, size, src):
     d, m = attach_dir(token), ATTACH_RE.fullmatch(name)
     if not m or not 0 < size <= (100 if m[1] in VIDEO else 10) << 20:
         raise SystemExit("diag: GitHub doesn't take that file")
+    sh = _mod("shutil")
     for old in d.parent.glob("attach-*"):  # a report whose app went away before it filed
         if time.time() - old.stat().st_mtime > 86400:
-            shutil.rmtree(old, ignore_errors=True)
+            sh.rmtree(old, ignore_errors=True)
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(d / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as w:
-        shutil.copyfileobj(src, w)
+        sh.copyfileobj(src, w)
         got = w.tell()
     if got != size:  # the connection dropped part way
         (d / name).unlink()
@@ -1503,7 +1724,7 @@ def attach(token, name, size, src):
 
 def gh_run(gh, *args, text="", cwd=None, timeout=60):
     with span("report", tool="gh", sub=args[0]) as d:
-        p = subprocess.run([gh, *args], input=text, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        p = _mod("subprocess").run([gh, *args], input=text, capture_output=True, text=True, timeout=timeout, cwd=cwd)
         d.update(rc=p.returncode, msg_class=classify(p.stderr) if p.returncode else None)
     return p
 
@@ -1530,9 +1751,10 @@ def file_issue(gh, title, body, files=()):
     args = ["issue", "create", "--repo", REPO, "--title", title, "--body-file", "-"]
     for f in files:  # an image needs alt text, or gh uses its filename; a video can't have any
         args += ["--attach", f.name if f.suffix[1:] in VIDEO else f"{f.name}#{f.stem.replace('-', ' ').capitalize()}"]
+    sub = _mod("subprocess")
     try:
         p = gh_run(gh, *args, text=body, cwd=files[0].parent if files else None, timeout=1500 if files else 60)
-    except subprocess.TimeoutExpired:
+    except sub.TimeoutExpired:
         return {"ok": False, "filed": False, "unsure": True, "reason": "GitHub took too long to answer, so the issue may or may not be there"}
     out = p.stdout.strip().splitlines()
     url = out[-1] if out else ""
@@ -1613,7 +1835,7 @@ def report_json(raw, execute):
                       shown=shown if isinstance(shown, str) else None, diagnostics=j.get("diagnostics") is not False, files=[d / n for n in names] if d else ())
     finally:
         if d and execute:
-            shutil.rmtree(d, ignore_errors=True)
+            _mod("shutil").rmtree(d, ignore_errors=True)
 
 
 def _maybe_run_other(raw_args):
@@ -1678,7 +1900,7 @@ def main(argv=None):
     at.add_argument("size", type=int)
     a = ap.parse_args(raw_args)
     if a.cmd == "tail":
-        ev = [e for e in read(since(a.since)) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
+        ev = [e for e in read(since(a.since), kinds=(a.kind,) if a.kind else ()) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
         for e in (ev[-a.n:] if a.n > 0 else []):
             print(json.dumps(e))
     elif a.cmd == "errors":
@@ -1708,7 +1930,7 @@ def main(argv=None):
             if a.json:
                 res = report_json(sys.stdin.read(), a.execute)
             else:
-                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text() if a.body_file else ""
+                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text(errors="replace") if a.body_file else ""
                 res = report(a.title, text, execute=a.execute)
         except OSError as e:
             res = {"ok": False, "reason": f"can't read the description: {e.strerror or type(e).__name__}"}

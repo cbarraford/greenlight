@@ -1151,3 +1151,88 @@ def test_a_worker_job_is_waited_for_past_the_suites_ahead_of_it(env, tmp_path, m
         tryout._run_worker_tryout("worker:macbook", tmp_path, tmp_path / "out", ["test-ui"], "swift",
                                   {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24, **cfg}, False, True)
     assert start + wait <= poll.call_args.args[-1] <= time.monotonic() + wait
+
+
+def test_worker_eligibility_caps_by_worker_max_slots_and_prefers_daytime_worker_for_windowless(env, monkeypatch):
+    _, tryout, tw = env
+    now = time.time()
+    # Server cfg says host_slots=2, but worker itself advertises max_slots=1 with 1 active job -> must report busy and active>=1.
+    st_cap1 = {
+        "enabled": True, "ac_power": True, "disk_ok": True, "in_gui_window": False, "screen_locked": False,
+        "pools": {"flat": 0, "cpu": 0, "ios": 1, "gui": 0}, "active_jobs": ["j1"], "max_slots": 1, "server_ts": now,
+    }
+    el1 = tw.evaluate_worker_eligibility(st_cap1, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
+    assert el1["busy"] is True and el1["windowed_ok"] is False and el1["active"] == 1
+
+    # Worker advertises max_slots=2 and server allows 2: cpu pool is free alongside 1 ios job.
+    st_cap2 = {**st_cap1, "max_slots": 2}
+    el2 = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
+    assert el2["busy"] is False and el2["any_busy"] is True and el2["windowed_ok"] is False and el2["active"] == 0
+    el_ios = tw.evaluate_worker_eligibility(
+        st_cap2, now=now, pool="ios", needs_window_flag=False, max_slots=2,
+        job_load={"pending_total": 2, "pending_pool": 2, "claimed_total": 0, "claimed_pool": 0},
+    )
+    assert el_ios["busy"] is True and el_ios["active"] == 3
+
+    # job_pool matches tryout._pool_for_gates: test-swift has needs_window=True for daytime policy, yet belongs to cpu pool.
+    assert tw.job_pool({"gates": ["test-swift"], "needs_window": True}) == "cpu"
+    assert tw.job_pool({"gates": ["test-swift", "test-ios"], "needs_window": True}) == "ios"
+    assert tw.job_pool({"gates": ["test-ui"], "needs_window": True}) == "gui"
+    assert tw.job_pool({"gates": ["test-swift"], "want_screenshots": True, "needs_window": True}) == "gui"
+    assert tw.job_pool({"gates": [], "want_fuzz": True}) == "gui"
+    assert tw.job_pool({"gates": ["test-webkit"], "needs_window": False}) == "cpu"
+    assert tw.job_pool({}) == ""
+
+    # Real pull-worker probe path: pending test-swift job (needs_window=True) charges cpu pool, not gui pool.
+    root = tryout.tryout_root()
+    tw.server_enqueue_job(root, "swiftmac", {"job_id": "sw-1", "gates": ["test-swift"], "needs_window": True}, b"s")
+    _heartbeat(tryout, tw, "swiftmac", enabled=True, ac_power=True, in_gui_window=True, screen_locked=False,
+               gui_secs_remaining=600.0, max_slots=2, ram_gb=16.0, pools={"flat": 0, "cpu": 0, "ios": 0, "gui": 0}, active_jobs=[])
+    p_sw_cpu = tryout._probe_host_slot("worker:swiftmac", "~/.greenlight-tryout", "cpu", max_slots=2, needs_window_flag=True)
+    p_sw_gui = tryout._probe_host_slot("worker:swiftmac", "~/.greenlight-tryout", "gui", max_slots=1, needs_window_flag=True)
+    assert (p_sw_cpu["busy"], p_sw_cpu["active"]) == (False, 1)
+    assert (p_sw_gui["busy"], p_sw_gui["active"]) == (True, 1)  # gui max_slots=1 is saturated by overall pending_total=1
+    # With max_slots=2 on gui probe (testing pool isolation directly): pending test-swift adds 0 to gui pool_n.
+    assert tw.server_job_load(root, "swiftmac", pool="cpu") == {"pending_total": 1, "pending_pool": 1, "claimed_total": 0, "claimed_pool": 0}
+    assert tw.server_job_load(root, "swiftmac", pool="gui") == {"pending_total": 1, "pending_pool": 0, "claimed_total": 0, "claimed_pool": 0}
+
+    # Real pull-worker probe path: claimed running ios job is NOT double-counted and does not leak into cpu pool load.
+    tw.server_enqueue_job(root, "mbp32", {"job_id": "ios-run", "gates": ["test-ios"], "needs_window": False}, b"s")
+    assert tw.server_claim_job(root, "mbp32", "ios-run")["ok"] is True
+    _heartbeat(tryout, tw, "mbp32", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False,
+               max_slots=2, ram_gb=32.0, pools={"flat": 0, "cpu": 0, "ios": 1, "gui": 0}, active_jobs=["ios-run"])
+    p_ios = tryout._probe_host_slot("worker:mbp32", "~/.greenlight-tryout", "ios", max_slots=2)
+    p_cpu = tryout._probe_host_slot("worker:mbp32", "~/.greenlight-tryout", "cpu", max_slots=2)
+    assert (p_ios["busy"], p_ios["any_busy"], p_ios["active"]) == (False, True, 1)
+    assert (p_cpu["busy"], p_cpu["any_busy"], p_cpu["active"]) == (False, True, 0)
+    # 32 GiB worker with 1 claimed ios job ties an SSH 16 GiB host with 1 active ios job -> 32 GiB wins by RAM.
+    ssh16 = {"host": "mgmt", "reachable": True, "eligible": True, "busy": False, "any_busy": True, "active": 1, "ram_gb": 16.0}
+    real_probe_fn = tryout._probe_host_slot
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a, **kw: ssh16 if h == "mgmt" else real_probe_fn(h, *a, **kw)):
+        assert tryout.select_remote_host(["mgmt", "worker:mbp32"], {"max_slots": 2}, pool="ios", needs_window=False) == "worker:mbp32"
+        # Enqueue 2 genuinely pending ios jobs on worker:mbp32 -> active becomes 3 (1 claimed + 2 pending) and busy=True -> mgmt wins.
+        tw.server_enqueue_job(root, "mbp32", {"job_id": "ios-q1", "gates": ["test-ios"], "needs_window": False}, b"s")
+        tw.server_enqueue_job(root, "mbp32", {"job_id": "ios-q2", "gates": ["test-ios"], "needs_window": False}, b"s")
+        p_ios_q = real_probe_fn("worker:mbp32", "~/.greenlight-tryout", "ios", max_slots=2)
+        assert (p_ios_q["busy"], p_ios_q["active"]) == (True, 3)
+        assert tryout.select_remote_host(["mgmt", "worker:mbp32"], {"max_slots": 2}, pool="ios", needs_window=False) == "mgmt"
+
+    # Daytime idle worker is preferred over idle desktop mini for windowless jobs.
+    _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False, max_slots=2)
+    mini_idle = {"host": "mini", "reachable": True, "eligible": True, "busy": False, "any_busy": False}
+    real_probe = tryout._probe_host_slot
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a, **kw: mini_idle if h == "mini" else real_probe(h, *a, **kw)):
+        assert tryout.select_remote_host(["mini", "worker:macbook"], {"max_slots": 1}, pool="cpu", needs_window=False) == "worker:macbook"
+
+    # default_worker_max_slots scales to 2 on >=16 GiB / >=8-core Macs and stays 1 on 8 GiB or fewer cores.
+    monkeypatch.setattr(tw.sys, "platform", "darwin")
+    monkeypatch.setattr(tw.os, "cpu_count", lambda: 12)
+    with mock.patch("subprocess.check_output", return_value=str(32 << 30)):
+        assert tw.default_worker_max_slots() == 2
+    with mock.patch("subprocess.check_output", return_value=str(8 << 30)):
+        assert tw.default_worker_max_slots() == 1
+    monkeypatch.setattr(tw.os, "cpu_count", lambda: 4)
+    with mock.patch("subprocess.check_output", return_value=str(32 << 30)):
+        assert tw.default_worker_max_slots() == 1

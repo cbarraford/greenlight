@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE_LOGIC_FILES = frozenset({
     "Config.swift",
     "HostRouting.swift",
+    "SecondaryHostMetrics.swift",
     "ModelCatalog.swift",
     "RulesStore.swift",
     "Diag.swift",

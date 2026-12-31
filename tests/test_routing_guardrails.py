@@ -509,12 +509,15 @@ class Pane:
 
 @pytest.fixture()
 def watch(gl_home, monkeypatch):
+    import decisions
+
     pane, pings, resolved, git = Pane(), [], [], {"HEAD": "a" * 40, "diff": ""}
     monkeypatch.setattr(greenlight, "orca", pane.orca)
-    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: pings.append((text, key, kind)) or {})
+    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: pings.append((text, key, kind)) or {"asked": key})
     monkeypatch.setattr(greenlight, "resolve", lambda key, why: resolved.append(key))
     monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
-    monkeypatch.setattr(greenlight, "pinged", lambda: {key for _, key, _ in pings} - set(resolved))
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {key: 1 for _, key, _ in pings if key not in resolved} if update is None else None)
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": key, "answer": None, "closed": "resolved: test" if key in resolved else None} for _, key, _ in pings])
     monkeypatch.setattr(guardrails.diag, "event", lambda *a, **k: None)
     monkeypatch.setattr(ade_common, "git", lambda path, *a: git["HEAD"] if a[0] == "rev-parse" else git["diff"] if a[0] == "diff" else "")
     return pane, pings, resolved, git
@@ -1386,6 +1389,7 @@ def stock_agents(gl_home, monkeypatch):
     """Real executable lookup and local sign-in files, independent of this host."""
     monkeypatch.setenv("HOME", str(gl_home))
     monkeypatch.setenv("CODEX_HOME", str(gl_home / ".codex"))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     for name in greenlight.DEFAULT_AGENTS:
@@ -1495,7 +1499,7 @@ def test_excluded_author_and_broken_auth_probe(stock_agents, monkeypatch):
 
 
 def test_local_login_status_and_blank_environment(stock_agents, monkeypatch):
-    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+    for key in ("CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         monkeypatch.setenv(key, "   ")
     (stock_agents / "claude").write_text("""#!/bin/sh
 echo '{"loggedIn":false}'
@@ -1509,6 +1513,34 @@ echo "Warning: update available" >&2
 echo "Logged in using ChatGPT" >&2
 """)
     assert harness.unavailable("codex") is None
+
+
+def test_codex_api_key_allows_headless_but_not_interactive_launches(stock_agents, synthetic_controls, monkeypatch):
+    import auto
+    import bughunt
+    import bughunt_quality
+
+    (stock_agents / "claude").unlink()
+    (stock_agents / ".codex/auth.json").unlink()
+    (stock_agents / "codex").write_text("""#!/bin/sh
+[ "$*" = "login status" ] && exit 1
+echo "codex exec ok"
+""")
+    monkeypatch.setenv("CODEX_API_KEY", "sk-codex-headless")
+    # Headless callers (auto, bughunt, review) accept CODEX_API_KEY without auth.json
+    assert bughunt._probe_agent_auth("codex") == (True, "installed+auth")
+    assert bughunt.agent_candidates(["codex"], "bughunt") == [("codex", None, None)]
+    assert bughunt_quality.pick_cross_model_reviewer("claude", ["codex"]) == ("codex", True)
+    auto.save({"job": {"schedule": "* * * * *", "prompt": "check", "provider": "codex"}})
+    auto.execute("job")
+    rec = json.loads((auto.DIR / "runs.jsonl").read_text())
+    assert (rec["engine"], rec["status"]) == ("codex", "ok")
+    # Interactive callers (orchestrate dispatch, lifecycle pick-reviewer) still require auth.json or keyring login
+    assert bughunt.agent_candidates(["codex"], "lifecycle") == []
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws")) == ("agy", "")
+    assert launched == [("agy", None)]
 
 
 def test_nightly_reviewer_allows_slow_claude_login(stock_agents, monkeypatch):
@@ -1551,8 +1583,12 @@ def test_fullsend_stall_retries_once_then_asks_in_yolo(watch, cfg, monkeypatch):
     monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {"session": term["session"], "handle": term["handle"]})
     monkeypatch.setattr(orchestrate, "brief", lambda *_: "brief")
     monkeypatch.setattr(orchestrate, "launch", lambda _agent, _id, prompt, **kw: prompts.append(prompt) or {"terminal": term})
+    import decisions
+
     ping = mock.Mock(return_value={"asked": "1"})
     monkeypatch.setattr(greenlight, "ping", ping)
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {"@watchdog:ws": 1} if (update is None and ping.called) else {})
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": "@watchdog:ws", "answer": None, "closed": None}] if ping.called else [])
     start = int(time.time()) - 20000
     sig = orchestrate.sig(idle)
     assignment = orchestrate.record_dispatch(idle, sig)
@@ -1597,6 +1633,288 @@ def test_stall_ping_cannot_be_auto_answered_in_yolo(gl_home, monkeypatch):
     key = "@watchdog:test"
     greenlight.ping("Agent stalled", key, ["ws"], "agent-stalled", ask=True, never_auto=True, verbatim=True)
     assert not automatic.called and key in greenlight.pinged()
+
+
+def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_waiting(watch, monkeypatch):
+    import dashboard_rows
+    from orch import planner
+    import fullsend
+
+    pane, _, _, _ = watch
+    t0 = time.time()
+    r = _working()
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    attempts = []
+    open_keys: set[str] = set()
+
+    def fake_ping(text, key=None, ws=(), kind=None, **kw):
+        attempts.append((key, kind, kw))
+        return None
+
+    import decisions
+
+    monkeypatch.setattr(greenlight, "ping", fake_ping)
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {k: 1 for k in open_keys} if update is None else None)
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": k, "answer": None, "closed": None} for k in open_keys])
+
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0) == []
+    r1 = _working()
+    assert guardrails.watchdog([r1], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
+    assert len(attempts) == 1 and attempts[0][2]["never_auto"] and attempts[0][2]["verbatim"]
+    assert not guardrails._load_watch()[r1["id"]].get("pinged")
+    assert r1["next"]["owner"] == "me" and r1["_watchdog"]
+    # While unresolved, the PR counts as waiting/human, not working.
+    assert planner.wait_state(r1, {"do": "skip"}, publication_wait=None, agent_waits=False)[0] == "human"
+    assert dashboard_rows.state_of(r1)[0] == "raised"
+    card = ws_state.load("ws")
+    ws_state.record_flow(card, {**r1, "_fs_generation": gen}, "human", int(t0 + 31 * 60))
+    assert card["flow"]["state"] == "human"
+    from dash_rpc import snapshot
+    wait_card = {"full_send_wait": {"sha": "", "step": r1["next"]["step"], "why": "Decision required · agent stalled", "state": "human"}}
+    assert snapshot._full_send_status(r1 | {"mr": {"sha": ""}}, wait_card, r1["agent"]) == "Decision required · agent stalled"
+    # Next watchdog pass must ask again because no question is open, without reporting the same stall twice.
+    r2 = _working()
+    assert guardrails.watchdog([r2], {}, OPTS_W, now=t0 + 40 * 60) == [] and r2["_watchdog"]
+    assert len(attempts) == 2
+    # Once a question actually opens, further passes stay quiet.
+    def open_ping(text, key=None, ws=(), kind=None, **kw):
+        attempts.append((key, kind, kw))
+        open_keys.add(key)
+        return {"asked": "q1"}
+
+    monkeypatch.setattr(greenlight, "ping", open_ping)
+    r3 = _working()
+    assert guardrails.watchdog([r3], {}, OPTS_W, now=t0 + 50 * 60) == []
+    assert guardrails._load_watch()[r3["id"]].get("pinged") == "@watchdog:ws"
+    r4 = _working()
+    assert guardrails.watchdog([r4], {}, OPTS_W, now=t0 + 60 * 60) == []
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize("how", ["resolved", "answered", "dismissed"])
+def test_watchdog_asks_again_only_when_nobody_answered(gl_home, monkeypatch, how):
+    """The real question, closed while the agent is still stalled."""
+    import decisions
+
+    pane, notes, t0 = Pane(), [], time.time()
+    monkeypatch.setattr(greenlight, "orca", pane.orca)
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: notes.append(a))
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    key = "@watchdog:ws"
+
+    killed = []
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+
+    def look(mins, opts=OPTS_W):
+        r = _working()
+        said = guardrails.watchdog([r], {}, opts, now=t0 + mins * 60)
+        assert bool(guardrails.stalls()) == bool(r.get("_watchdog"))  # what every other view reads
+        return said, bool(r.get("_watchdog")), sum(decisions.is_open(d) for d in decisions.load() if d.get("key") == key)
+
+    assert look(0) == ([], False, 0)
+    assert look(31) == (["escalated stalled agent on ws"], True, 1)
+    if how == "resolved":
+        greenlight.resolve(key, "head moved")
+        assert look(32) == ([], True, 1) and len(notes) == 1  # asked again at once, reported once
+        greenlight.resolve(key, "head moved")
+        assert look(33, OPTS_W | {"watchdog_action": "kill"})[0] == ["killed stalled agent on ws"] and len(killed) == 1  # nobody answered it
+        return
+    question = decisions.load()[-1]["question"]
+    if how == "answered":
+        with decisions.book() as recs:
+            decisions.settle(recs[-1], "leave it", "inbox", enqueue=False)
+    else:
+        decisions.dismiss(question, key)
+    assert look(32) == look(60) == ([], False, 0)  # you saw it: quiet for another full stall
+    rec = guardrails._load_watch()[_working()["id"]]
+    assert not guardrails._restart(_working(), rec | {"job": {"root": 1, "waits": [], "cpu": {}}, "root": 1}, {}, {})
+    said, stalled, n = look(63, OPTS_W | {"watchdog_action": "kill"})  # turned on since: you've seen this one, so it isn't ended
+    assert not killed
+    assert (said, stalled, n) == (["escalated stalled agent on ws"], True, how == "answered")
+    assert look(64) == look(70) == ([], True, n) and len(notes) == 2  # a dismissed question stays muted, and unreported
+
+
+def test_watchdog_asks_when_the_question_it_recorded_never_opened(gl_home, monkeypatch):
+    """What an older greenlight left for an untracked Full send stall: `pinged`, and no question anywhere."""
+    import decisions
+
+    t0 = time.time()
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    state = guardrails._load_watch()
+    state[_working()["id"]]["pinged"] = "@watchdog:ws"
+    guardrails._save_watch(state)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60)
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@watchdog:ws"]
+
+
+def test_an_unreadable_question_never_ends_the_session(gl_home, monkeypatch):
+    """You answered, then one read of the decisions fails: the watchdog asks again, and must not take that for nobody answering."""
+    import decisions
+
+    t0, kill = time.time(), OPTS_W | {"watchdog_action": "kill"}
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    killed = []
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60)
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "leave it", "inbox", enqueue=False)
+    greenlight.release_closed_key("@watchdog:ws")  # as every way of answering does
+    with monkeypatch.context() as m:
+        m.setattr(decisions, "load", list)  # what it returns when the file can't be read
+        guardrails.watchdog([_working()], {}, kill, now=t0 + 32 * 60)
+    for mins in (33, 34):
+        guardrails.watchdog([_working()], {}, kill, now=t0 + mins * 60)
+    assert killed == []
+
+
+def test_watchdog_reconciles_orphan_pinged_marker_without_killing_session(gl_home, monkeypatch):
+    """Losing the decisions.jsonl record while pinged.json and watchdog.json keep the key must ask a replacement and never kill."""
+    import decisions
+
+    t0, key = time.time(), "@watchdog:ws"
+    killed = []
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0) == []
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
+    assert key in greenlight.pinged() and guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == [key]
+
+    # Lose decisions.jsonl while keeping pinged.json and watchdog.json, then run close_stale and watchdog 3 times.
+    (gl_home / "decisions.jsonl").unlink()
+    assert decisions.load() == [] and key in greenlight.pinged()
+    for step in range(1, 4):
+        r = _working()
+        greenlight.close_stale([r])
+        guardrails.watchdog([r], {}, OPTS_W | {"watchdog_action": "kill"}, now=t0 + (31 + step) * 60)
+        assert r["_watchdog"] and r["next"]["owner"] == "me"
+    open_decs = [d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]
+    assert len(open_decs) == 1 and key in greenlight.pinged()
+    assert guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert killed == []
+
+    # If the replacement ping fails to open a decision, the orphan marker is cleared from both pinged.json and watchdog.json.
+    (gl_home / "decisions.jsonl").unlink()
+    with monkeypatch.context() as m:
+        m.setattr(greenlight, "ping", lambda *_a, **_kw: None)
+        guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 35 * 60)
+    assert key not in greenlight.pinged()
+    assert not guardrails._load_watch()[_working()["id"]].get("pinged")
+
+    # _hold_killed keeps a killed workspace held when decisions.jsonl loses its record, returns [], or raises OSError.
+    greenlight.pinged({key: int(t0)})
+    guardrails._save_watch({_working()["id"]: {"since": t0, "changed": t0, "killed": True, "pinged": key}})
+    (gl_home / "decisions.jsonl").unlink(missing_ok=True)
+    after = row("ws", owner="agent")
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 36 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    assert len([d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]) == 1
+    assert guardrails._load_watch()[_working()["id"]].get("killed") is True
+
+    # Transient load() returning [] or raising OSError keeps the hold and watch record intact.
+    for fake_load in (list, mock.Mock(side_effect=OSError("io blip"))):
+        after = row("ws", owner="agent")
+        with monkeypatch.context() as m:
+            m.setattr(decisions, "load", fake_load)
+            guardrails.watchdog([after], {}, OPTS_W, now=t0 + 37 * 60)
+        assert after["next"]["owner"] == "me" and after["_watchdog"]
+        assert guardrails._load_watch()[_working()["id"]].get("killed") is True
+
+    # Once the store is healthy and the question is answered, the hold releases cleanly (unless a concurrent question reopened).
+    with decisions.book() as recs:
+        for rec in recs:
+            if rec.get("key") == key and decisions.is_open(rec):
+                decisions.settle(rec, "looked", "inbox", enqueue=False)
+    after = row("ws", owner="agent")
+    with monkeypatch.context() as m:
+        m.setattr(greenlight, "release_closed_key", lambda _k: False)
+        guardrails.watchdog([after], {}, OPTS_W, now=t0 + 38 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    after = row("ws", owner="agent")
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 39 * 60)
+    assert after["next"]["owner"] == "agent" and key not in greenlight.pinged() and guardrails._load_watch() == {}
+
+    # If the initial kill succeeds but opening its question fails, _hold_killed still holds and retries asking.
+    (gl_home / "decisions.jsonl").unlink(missing_ok=True)
+    guardrails._save_watch({_working()["id"]: {"since": t0, "changed": t0, "killed": True}})
+    after = row("ws", owner="agent") | {"card": "ws"}
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 40 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    assert guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert len([d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]) == 1
+
+
+@pytest.mark.parametrize(("step", "cmd", "kind"), [("legal", ["greenlight.py", "signoff", "you/x", "7", "legal"], "signoff"), ("review", [], "review")])
+def test_a_stall_offers_no_signoff_or_review_that_isnt_yours_yet(gl_home, monkeypatch, step, cmd, kind):
+    import prompt_store
+
+    doc = greenlight.lifecycle_doc("you/x") | {"stages": [{"key": "legal", "done": "signoff", "run": ""}]}
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda _repo: doc)
+    r = _working() | {"project": "you/x", "mr": {"iid": 7, "sha": "a" * 40, "role": "author", "state": "opened"}}
+    r["next"] = {"step": step, "owner": "me", "action": "your turn", "cmd": cmd}
+    assert [m["kind"] for m in prompt_store.moves(r, {})] == [kind]
+    r["next"]["owner"] = "working"  # the scan's own: an agent is still on it
+    guardrails.mark_stalled(r, {r["id"]: {"pane": r["agent"]["pane_key"], "stalled": "agent stalled"}})
+    assert r["next"]["owner"] == "me" and prompt_store.moves(r, {}) == []
+
+
+@pytest.mark.parametrize(("state", "says"), [("working", "stop it or tell it"), ("none", "Greenlight ended the stalled agent")])
+def test_a_stall_on_the_ready_step_offers_no_mark_ready(gl_home, state, says):
+    import dashboard_rows
+    import prompt_store
+
+    r = _working() | {"project": "you/x", "mr": {"iid": 7, "sha": "a" * 40, "role": "author", "state": "opened"}}
+    r["agent"] = r["agent"] | {"state": state}
+    r["next"] = {"step": "ready", "owner": "me", "action": "mark it ready", "cmd": ["gh", "pr", "ready", "7"]}
+    assert [m["kind"] for m in prompt_store.moves(r, {})] == ["ready"]
+    r["next"]["owner"] = "working"  # the scan's own: an agent is still on it
+    guardrails.mark_stalled(r, {r["id"]: {"pane": r["agent"].get("pane_key"), "stalled": "agent stalled", "killed": state == "none"}})
+    assert r["next"]["owner"] == "me" and says in dashboard_rows.advice(r)
+    assert prompt_store.moves(r, {}) == []
+
+
+def test_a_stalled_agent_reads_the_same_in_every_view(gl_home, monkeypatch):
+    import dashboard_rows
+    import parking
+    from dash_rpc import snapshot, trees
+
+    pane = "basement:%7"
+    saved = _working() | {"repo": "x", "branch": "ws", "goal": "g"}
+    saved["next"] = {"step": "freeform", "owner": "agent", "action": "fix CI"}
+    saved["life"] = {"at": "2.1", "pile": "agents", "by": "agent", "holder": "agent", "sub": "build", "why": "", "do": ""}
+    (gl_home / "last.json").write_text(json.dumps({"ts": time.time(), "rows": [saved]}))
+    guardrails._save_watch({saved["id"]: {"pane": pane, "since": 0, "changed": 0, "stalled": "agent stalled in %7"}})
+
+    def views(state="working", at=pane):
+        ag = {"state": state, "agentType": "claude", "paneKey": at}
+        w = {"id": saved["id"], "displayName": "ws", "path": saved["path"], "repo": "x", "branch": "ws", "comment": "g", "agents": [ag]}
+        live = {saved["id"]: (w, ag)}
+        monkeypatch.setattr(snapshot, "live_agents", lambda *_a, **_k: live)
+        rows = snapshot._read_board_rows()[0]
+        board = snapshot.board_json()["rows"][0]
+        puck = snapshot.snapshot(live=live)["pucks"][0]
+        item = {"name": "ws", "agent": state, "path": saved["path"]}
+        trees._apply_sidebar_scan(item, json.loads(json.dumps(saved)), w, ag, snapshot.DisplayFrame(), {})
+        text = snapshot.board()
+        assert ("stalled" in text) == (board["state"] == "raised"), text
+        for life in (puck["life"], item["life"]):  # Chief's idle board and "what needs me" go by the pile
+            assert (life["pile"], life["by"]) == ("yours", "you") if puck["state"] == "raised" else life["pile"] != "yours", life
+        return rows[0], [(board["state"], board["owner"], board["detail"]), (puck["state"], puck["owner"], puck["why"]),
+                         (item["state"], item["owner"], item["why"])]
+
+    r, got = views()
+    assert got == [("raised", owner, "agent stalled in %7") for owner in ("agent", "me", "me")]  # the board sends other hosts the scan's owner
+    assert dashboard_rows.advice(r).startswith("Look at the agent")
+    assert parking.needs(r, {}, {}, {}) == {}  # its question is the need: a stall doesn't bring back what you parked
+    for other in (views(at="basement:%9"), views(state="done")):  # another agent took over, or it stopped by itself
+        assert all(st != "raised" for st, *_ in other[1])
+    guardrails._save_watch({saved["id"]: {"pane": pane, "stalled": "agent stalled in %7", "killed": True}})
+    assert views(state="done")[1][1][0] == "raised"  # greenlight ended it: yours until you look
 
 
 @pytest.mark.parametrize("reason", ["held", "peer", "question", "rebase", "attached", "generation", "head", "diff", "vanished",

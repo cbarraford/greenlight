@@ -239,16 +239,16 @@ extension WKWebView {
 
     /// Dispatches one or more validated `(tid, base64)` terminal output chunks in a single IPC call.
     /// Uses `term.feedBatch` when available with transparent fallback to `term.feed`.
-    func callJSTermFeedBatch(_ chunks: [(Int, String)]) {
+    /// `done` runs once the page has taken them (or can't: its process ended). No chunks just asks for that answer.
+    func callJSTermFeedBatch(_ chunks: [(Int, String)], done: @escaping () -> Void) {
         let valid = chunks.filter { TermBridgePool.isBase64($0.1) }
-        guard !valid.isEmpty else { return }
-        if valid.count == 1 {
-            let c = valid[0]
-            evaluateJavaScript("window.term && term.feed(\(c.0),'\(c.1)')")  // safety-ok: Int tid + validated base64 alphabet only
+        if valid.count <= 1 {
+            let js = valid.first.map { "window.term && term.feed(\($0.0),'\($0.1)'); 0" } ?? "0"
+            evaluateJavaScript(js) { _, _ in done() }  // safety-ok: Int tid + validated base64 alphabet only
             return
         }
         let body = valid.map { "[\($0.0),'\($0.1)']" }.joined(separator: ",")
-        evaluateJavaScript("(() => { if (!window.term) return; const b = [\(body)]; if (term.feedBatch) term.feedBatch(b); else for (const [t, d] of b) term.feed(t, d); })()")  // safety-ok: Int tid + validated base64 alphabet only
+        evaluateJavaScript("(() => { if (!window.term) return; const b = [\(body)]; if (term.feedBatch) term.feedBatch(b); else for (const [t, d] of b) term.feed(t, d); })()") { _, _ in done() }  // safety-ok: Int tid + validated base64 alphabet only
     }
 }
 
@@ -322,8 +322,8 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
     // The way out when a shared connection is broken, so never through the user's own ControlMaster either (as SshMux.directArgs)
-    return (sshBin, ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                     "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    return (sshBin, ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
+                    + SshMux.rpcKeepaliveArgs + devSsh(host) + ["--", host, remote])
 }
 
 private let sshHostsLock = NSLock()

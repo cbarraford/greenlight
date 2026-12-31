@@ -314,7 +314,8 @@ def test_doctor_fixes_match_the_failure():
     assert fix("glab_auth", msg_class="auth").startswith("glab auth login")
     assert fix("glab_auth", msg_class="timeout") == "run glab auth status to see what's wrong"  # not a sign-in problem
     assert "brew install worktrunk" in fix("worktrunk", state="missing") and "brew install tmux" in fix("tmux", state="missing")
-    assert fix("stale_pids") is None
+    assert "auto.py tick" in fix("stale_pids")
+    assert fix("unknown_check") is None
     # signed-out agent_cli without matching agent_* notes falls back cleanly instead of emitting a dangling "do one: "
     assert fix("agent_cli", state="signed_out").startswith("install a coding agent")
     # bare agent names without the "agent_" prefix do not trigger the agent fix branch
@@ -619,7 +620,7 @@ def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
     monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex"])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("CODEX_API_KEY", "test")
     (diag_env / "automations.json").write_text(json.dumps({"t": {"schedule": "0 3 * * *", "prompt": "hi", "provider": "claude", "model": "opus"}}))
 
     auto.execute("t")
@@ -1598,3 +1599,387 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     assert "fetch" in diverged_fix and "fast-forward" in diverged_fix and "push" not in diverged_fix.lower()
     branch_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "branch"}]})["fixes"]["self_update"]
     assert branch_fix.index("save any commits") < branch_fix.index("switch back")  # switching away from a detached HEAD strands them
+
+
+def test_automations_and_report_tolerate_invalid_utf8_in_runs_jsonl(diag_env, monkeypatch, capsys):
+    """command-line-5: a stray non-UTF-8 byte in auto/runs.jsonl must not crash automations(), summary(), bundle(), or report."""
+    auto_dir = diag_env / "auto"
+    auto_dir.mkdir(exist_ok=True)
+    runs_path = auto_dir / "runs.jsonl"
+    runs_path.write_bytes(
+        b'{"ts":1700000000,"name":"nightly","status":"ok","engine":"claude","secs":1.5}\n'
+        b"\xff\xfe\n"
+        b'{"ts":1700000060,"name":"nightly","status":"ok","engine":"claude","secs":2.0}\n'
+    )
+
+    rows = diag.automations()
+    assert len(rows) == 2 and [r["ts"] for r in rows] == [1700000000, 1700000060]
+
+    summ = diag.summary(0)
+    assert len(summ["automations"]) == 2
+
+    monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
+    monkeypatch.setattr(diag, "find_gh", lambda: None)
+    bd = diag.bundle(0)
+    assert len(bd["summary"]["automations"]) == 2
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"title": "test bug", "body": "steps to repro"})))
+    with pytest.raises(SystemExit) as exc:
+        diag.main(["report", "--json"])
+    assert exc.value.code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["preview"] is True
+
+    # Also tolerate non-UTF-8 bytes in --body-file
+    bad_body = diag_env / "bad_body.txt"
+    bad_body.write_bytes(b"steps\xffto repro\n")
+    with pytest.raises(SystemExit) as exc2:
+        diag.main(["report", "--title", "test bug", "--body-file", str(bad_body)])
+    assert exc2.value.code == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is True
+
+
+def test_read_kinds_fast_scan_matches_unfiltered_read(diag_env):
+    """diag.read(..., kinds=...) fast-scans lines without losing edge cases (EOF, CRLF, bad UTF-8, multiple matches)."""
+    p = diag.path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Write rotated .1 with zero matching kinds and current file with mixed lines + bad UTF-8 + CRLF + no trailing newline
+    p1 = Path(f"{p}.1")
+    p1.write_bytes(b'{"ts":100,"kind":"cmd","ok":true}\n' * 20)
+    lines = [
+        b'{"ts":101,"kind":"uncaught","err":"KeyError","where":["a.py:1:f"]}',
+        b'{"ts":102,"kind":"cmd","ok":true}\xff\xfe',
+        b'{"ts":103,"kind":"js_error","name":"TypeError","page":"terminal","line":5,"v":"abc1234"}\r',
+        b'{"ts":104,"kind":"uncaught","err":"ValueError","extra":"uncaught","where":["b.py:2:g"]}',
+        b'{"ts":105,"kind":"cmd","note":"mentions \\"uncaught\\" in text"}',
+        b'{"ts":106,"kind":"uncaught","err":"RuntimeError","where":["c.py:3:h"]}',  # no trailing newline
+    ]
+    p.write_bytes(b"\n".join(lines))
+
+    got = diag.read(after=102, kinds=("uncaught", "js_error"))
+    all_ev = [e for e in diag.read(after=102) if e.get("kind") in ("uncaught", "js_error")]
+    assert got == all_ev
+    assert [e["ts"] for e in got] == [103, 104, 106]
+
+    got_all = diag.read(after=0, kinds=("uncaught", "js_error"))
+    assert [e["ts"] for e in got_all] == [101, 103, 104, 106]
+
+
+def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, monkeypatch):
+    """setup-3: tick_driver recognizes README's `auto.py watch` and stays informational when all automations are disabled."""
+    monkeypatch.setattr(diag.sys, "platform", "linux")
+    disabled = {"greenlight": {"schedule": "*/30 * * * *", "enabled": False, "engine": "orchestrator"}}
+    (diag_env / "microticks").mkdir()
+
+    # 1. All automations disabled, 0 pending microticks, no watcher -> informational (ok=None), not a failure
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "  1 01:00 /bin/zsh\n", ""))
+    out = []
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": None, "state": "none"}
+
+    # 2. Pending microtick with no watcher (and only disabled automations) -> fails tick_driver
+    (diag_env / "microticks" / "a.json").write_text(json.dumps({"path": "/w", "pending": True, "due": 1350.0}))
+    out.clear()
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}
+
+    # 3. `auto.py watch` (including flags like `-u`, `--interval 60`, apostrophes, or interpreter paths with spaces) satisfies tick_driver
+    for line in (
+        "  9 01:00 python3 /h/scripts/auto.py watch --interval 60\n",
+        " 10 01:00 /usr/bin/python3 -u scripts/auto.py watch\n",
+        " 11 01:00 /Volumes/Work Drive/venv/bin/python3 -u scripts/auto.py watch\n",
+        " 12 01:00 python3 /opt/O'Brien/scripts/auto.py watch\n",
+    ):
+        monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=line, **k: subprocess.CompletedProcess(a, 0, _l, ""))
+        out.clear()
+        diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+        assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": True, "state": "watch"}, line
+
+    # 4. Non-watcher processes mentioning auto.py watch (pgrep/grep, wrapper scripts, or similarly named scripts) do not falsely match
+    for fake in (
+        " 11 01:00 pgrep -fl auto.py watch\n",
+        " 12 01:00 python3 scripts/auto.py watchtower\n",
+        " 13 01:00 python3 /tmp/notauto.py watch\n",
+        " 14 01:00 python3 /tmp/worker.py scripts/auto.py watch\n",
+        " 15 01:00 python3 -c auto.py watch\n",
+        " 16 01:00 python3 -m auto.py watch\n",
+        " 17 01:00 python3 -cprint(123) auto.py watch\n",
+        " 18 01:00 grep python3 scripts/auto.py watch\n",
+        " 19 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
+        " 20 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
+        " 21 01:00 /usr/bin/grep foo/bar/python3 scripts/auto.py watch\n",
+        " 22 01:00 python3\n 23 01:00 -u scripts/auto.py watch\n",
+    ):
+        monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
+        out.clear()
+        diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+        assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}, fake
+
+    # 5. Linear-time and filesystem-free on long adversarial command lines (no stat calls, no quadratic backtracking)
+    monkeypatch.setattr(diag.os.path, "isfile", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected stat")))
+    t0 = time.monotonic()
+    assert not diag._is_watch_cmd("/bin/x" + " ./x/python3" * 4000 + " no")
+    assert not diag._is_watch_cmd("/opt/x" + " ./x/python3" * 4000 + " auto.py watch")
+    assert not diag._is_watch_cmd("/opt/x" + " dir" * 4000 + " auto.py watch")
+    assert time.monotonic() - t0 < 0.2
+
+
+def test_doctor_with_fixes_covers_all_failing_checks(diag_env, monkeypatch):
+    """setup-4: every failing check in doctor() must include an actionable fix in with_fixes()."""
+    import ast
+
+    expected = {
+        "stale_pids": "auto.py tick",
+        "ade": "GREENLIGHT_ADE",
+        "ade_config": "config.json",
+        "playbook_files": "trust.py status",
+        "tmux_server": "tmux_server.py ensure",
+        "tmux_fds": "tmux_server.py ensure",
+        "tmux_servers": "tmux_server.py status",
+        "ios_mac_bridge": "ios_bridge.py status",
+    }
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
+    checks = [{"check": name, "ok": False, "state": "invalid"} for name in expected]
+    fixes = diag.with_fixes({"ok": False, "checks": checks}).get("fixes", {})
+    for name, needle in expected.items():
+        assert name in fixes and needle in fixes[name], (name, fixes.get(name))
+
+    # Custom GREENLIGHT_TMUX_SOCKET must never tell the user to kill `-L greenlight` or run launchd `ensure`
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", "custom-sock")
+    custom_fixes = diag.with_fixes({
+        "ok": False,
+        "checks": [
+            {"check": "tmux_server", "ok": False, "state": "app_coalition"},
+            {"check": "tmux_fds", "ok": False, "n": 250, "limit": 256},
+            {"check": "tmux_servers", "ok": False, "n": 2},
+        ],
+    }).get("fixes", {})
+    for name in ("tmux_server", "tmux_fds", "tmux_servers"):
+        assert "$GREENLIGHT_TMUX_SOCKET" in custom_fixes[name], (name, custom_fixes[name])
+        assert "-L greenlight" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "tmux_server.py ensure" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "custom-sock" not in custom_fixes[name], (name, custom_fixes[name])  # fixed text only: never leak env value
+    assert "unset GREENLIGHT_TMUX_SOCKET" in custom_fixes["tmux_server"] and "restart" not in custom_fixes["tmux_server"]
+    assert "stop it" in custom_fixes["tmux_fds"] and "restart" not in custom_fixes["tmux_fds"]
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
+
+    # Stale timer tick_driver points directly to auto.py install (auto.py watch does not refresh auto/last_tick)
+    timer_fix = diag.with_fixes({
+        "ok": False,
+        "checks": [{"check": "tick_driver", "ok": False, "state": "timer"}],
+    }).get("fixes", {}).get("tick_driver", "")
+    assert "auto.py install" in timer_fix and "auto.py watch" not in timer_fix, timer_fix
+
+    # End-to-end with real failing stale_pids and ade_config in doctor(quick=True)
+    (diag_env / "config.json").write_text(json.dumps({"ade": "bogus"}))
+    (diag_env / "auto").mkdir(exist_ok=True)
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (diag_env / "auto" / "dead.pid").write_text(str(dead.pid))
+    d = diag.with_fixes(diag.doctor(quick=True))
+    assert "stale_pids" in d.get("fixes", {}) and "ade_config" in d.get("fixes", {}), d
+
+    # Guard: every literal check emitted by doctor() / _doctor_*() that can fail has a fix
+    info_only = {"config_schema", "system_one", "ios_xcode"}
+    tree = ast.parse(Path(diag.__file__).read_text(encoding="utf-8"))
+    literal_checks = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and (node.name == "doctor" or node.name.startswith("_doctor_")):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "add"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                ):
+                    literal_checks.add(sub.args[0].value)
+    for name in sorted(literal_checks - info_only):
+        state = "dirty" if name == "self_update" else "missing" if name == "agent_cli" else "invalid"
+        got = diag.with_fixes({"ok": False, "checks": [{"check": name, "ok": False, "state": state}]}).get("fixes", {})
+        assert got.get(name), f"doctor check {name!r} has no fix in diag.with_fixes()"
+
+
+def test_doctor_home_writable_walks_to_nearest_existing_ancestor(tmp_path, monkeypatch):
+    """setup-5: home_writable walks up to the nearest existing ancestor instead of failing on nested non-existent paths."""
+    monkeypatch.setattr(diag, "app_path", lambda: tmp_path / "no-app.jsonl")
+    monkeypatch.setattr(diag, "crash_dir", lambda: tmp_path / "crashes")
+    monkeypatch.setattr(diag, "_leak", False)
+
+    def home_ok(target):
+        monkeypatch.setenv("GREENLIGHT_HOME", str(target))
+        checks = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
+        return checks["home_writable"]["ok"]
+
+    # 1. Nested non-existent path inside a writable ancestor -> ok, without creating the directory
+    nested = tmp_path / "nested" / "does" / "not" / "exist" / "gl"
+    assert home_ok(nested) is True
+    assert not (tmp_path / "nested").exists()
+
+    # 2. Existing regular file blocking a nested path (including via `..` traversal) -> not writable
+    blocker = tmp_path / "blocker_file"
+    blocker.write_text("x")
+    assert home_ok(blocker / "nested" / "gl") is False
+    assert home_ok(blocker / ".." / "gl") is False
+
+    # 3. Broken symlink at GREENLIGHT_HOME -> not writable
+    broken = tmp_path / "broken_gl"
+    broken.symlink_to(tmp_path / "missing_target")
+    assert home_ok(broken) is False
+
+    # 4. Nested non-existent path under a read-only ancestor (direct or via symlink + `..`) -> not writable
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro = tmp_path / "readonly"
+        ro_sub = ro / "sub"
+        ro_sub.mkdir(parents=True)
+        link_to_ro_sub = tmp_path / "link_to_ro_sub"
+        link_to_ro_sub.symlink_to(ro_sub)
+        ro.chmod(0o555)
+        try:
+            assert home_ok(ro / "nested" / "gl") is False
+            assert home_ok(link_to_ro_sub / ".." / "gl") is False
+        finally:
+            ro.chmod(0o755)
+
+
+def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):
+    sha_loose = "19ff206fe3d2966cdef7bcd662e040d6569f82a4"
+    sha_packed = "abcdef1234567890abcdef1234567890abcdef12"
+    sha_detach = "9876543210fedcba9876543210fedcba98765432"
+
+    def no_subprocess(*a, **k):
+        raise AssertionError(f"subprocess.run should not be called: {a}")
+
+    monkeypatch.setattr(diag.subprocess, "run", no_subprocess)
+
+    # 1. Normal .git dir with loose ref
+    repo1 = tmp_path / "repo1"
+    (repo1 / "scripts").mkdir(parents=True)
+    (repo1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo1 / ".git" / "refs" / "heads" / "main").write_text(f"{sha_loose}\n")
+    monkeypatch.setattr(diag, "HERE", repo1 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 2. Normal .git dir with packed-refs
+    repo2 = tmp_path / "repo2"
+    (repo2 / "scripts").mkdir(parents=True)
+    (repo2 / ".git").mkdir(parents=True)
+    (repo2 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo2 / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted\n"
+        f"{sha_packed} refs/heads/main\n"
+    )
+    monkeypatch.setattr(diag, "HERE", repo2 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+    # 3. Detached HEAD
+    repo3 = tmp_path / "repo3"
+    (repo3 / "scripts").mkdir(parents=True)
+    (repo3 / ".git").mkdir(parents=True)
+    (repo3 / ".git" / "HEAD").write_text(f"{sha_detach}\n")
+    monkeypatch.setattr(diag, "HERE", repo3 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_detach[:9]
+
+    # 4. Linked worktree (.git file with gitdir + commondir)
+    wt = tmp_path / "wt"
+    (wt / "scripts").mkdir(parents=True)
+    wt_gitdir = repo1 / ".git" / "worktrees" / "wt"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n")
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+    monkeypatch.setattr(diag, "HERE", wt / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 5. Non-git install with VERSION file
+    pkg = tmp_path / "pkg"
+    (pkg / "scripts").mkdir(parents=True)
+    (pkg / "VERSION").write_text("v1.2.3\n")
+    monkeypatch.setattr(diag, "HERE", pkg / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "v1.2.3"
+
+    # 6. Non-UTF-8 unrelated ref in packed-refs still resolves ASCII HEAD without crashing or spawning git
+    repo_bin = tmp_path / "repo_bin"
+    (repo_bin / "scripts").mkdir(parents=True)
+    (repo_bin / ".git").mkdir(parents=True)
+    (repo_bin / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_bin / ".git" / "packed-refs").write_bytes(
+        b"# pack-refs with: peeled\n"
+        b"0000000000000000000000000000000000000000 refs/heads/feat-\xff\n"
+        + f"{sha_packed} refs/heads/main\n".encode("ascii")
+    )
+    monkeypatch.setattr(diag, "HERE", repo_bin / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+
+def test_version_git_edge_cases_fall_back_safely(tmp_path, monkeypatch):
+    sha_stale = "1111111111111111111111111111111111111111"
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"stdout": "deadbeef1\n"})()
+
+    monkeypatch.setattr(diag.subprocess, "run", fake_run)
+
+    # Empty loose ref must not fall through to stale packed-refs; falls back to git
+    repo_empty = tmp_path / "repo_empty"
+    (repo_empty / "scripts").mkdir(parents=True)
+    (repo_empty / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo_empty / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_empty / ".git" / "refs" / "heads" / "main").write_text("")
+    (repo_empty / ".git" / "packed-refs").write_text(f"{sha_stale} refs/heads/main\n")
+    monkeypatch.setattr(diag, "HERE", repo_empty / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "deadbeef1"
+    assert len(calls) == 1
+
+    # Non-UTF-8 / NUL bytes in HEAD fall back to git instead of raising UnicodeDecodeError/ValueError
+    for raw in (b"ref: refs/heads/\xff\n", b"ref: refs/heads/a\x00b\n", b"ref: ../escape\n", b"ref: /etc/passwd\n"):
+        repo_bad = tmp_path / f"repo_bad_{len(calls)}"
+        (repo_bad / "scripts").mkdir(parents=True)
+        (repo_bad / ".git").mkdir(parents=True)
+        (repo_bad / ".git" / "HEAD").write_bytes(raw)
+        monkeypatch.setattr(diag, "HERE", repo_bad / "scripts")
+        monkeypatch.setattr(diag, "_ver", None)
+        assert diag.version() == "deadbeef1"
+    assert len(calls) == 5
+
+
+def test_failure_tolerates_partially_initialized_subprocess(monkeypatch):
+    monkeypatch.setitem(sys.modules, "subprocess", type(sys)("subprocess"))
+    info = diag.failure(RuntimeError("boom"))
+    assert info["ok"] is False
+    assert info["err"] == "RuntimeError"
+
+
+def test_diag_import_defers_typing_and_class_res(diag_env):
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import diag\n"
+        "before_mods = [m for m in ('typing', 'shutil', 'subprocess') if m in sys.modules]\n"
+        "before_class_res = 'CLASS_RES' in diag.__dict__\n"
+        "cls = diag.classify('HTTP 429 rate limit exceeded')\n"
+        "after_class_res = 'CLASS_RES' in diag.__dict__ and diag.CLASS_RES is diag.__dict__['CLASS_RES']\n"
+        "print(json.dumps({'before_mods': before_mods, 'before_class_res': before_class_res, 'cls': cls, 'after_class_res': after_class_res}))\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("COVERAGE_PROCESS_START", "PYTHONPATH")}
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(ROOT / "scripts")],
+        env=clean_env, capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["before_mods"] == [], res
+    assert res["before_class_res"] is False
+    assert res["cls"] == "rate_limit"
+    assert res["after_class_res"] is True

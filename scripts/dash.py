@@ -5,8 +5,9 @@
     dash.py stream [secs] [--trees]  a snapshot every `secs` (default 10); records state changes as history. --trees: each
                               also carries the Basement's `dash.py trees` payload as `basement` (the app's one feed)
     dash.py page <ws> [--fresh] [--quick] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that
-                              workspace's page. --quick: never waits on the model; a layout due for a redesign comes as
-                              cached with stale: true (ask again without --quick for the new one)
+                              workspace's page. --quick: fast open from cached/local facts (no fleet scan, live forge call,
+                              or model wait); a layout due for a redesign comes as cached with stale: true (ask again without
+                              --quick for live forge facts and the new layout)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> [--path P] < prompt            launch an agent in that workspace with the prompt on stdin
@@ -665,8 +666,18 @@ def _cli_tree(a: list[str]) -> None:
         base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
         return _resolve("tree_new", tmod.tree_new)(arg, o)
 
+    def info() -> Any:
+        import contextvars  # noqa: PLC0415
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        info_fn = _resolve("tree_info", tmod.tree_info)
+        sess_fn = _resolve("tree_session", tmod.tree_session)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            f_sess = pool.submit(contextvars.copy_context().run, sess_fn, arg)
+            return {**info_fn(arg), **f_sess.result()}
+
     dispatch: dict[str, Any] = {
-        "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
+        "info": info,
         "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False, expected=_read_merge_expected()),
         "auto-merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=True),
         "ready": lambda: _resolve("tree_ready", tmod.tree_ready)(arg),
@@ -822,9 +833,11 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
 def _cli_core(a: list[str]) -> bool:
     if a[:1] == ["snapshot"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.snapshot import snapshot as _snapshot  # noqa: PLC0415
 
-        print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
     elif a[:1] == ["stream"]:
         from dash_rpc.stream import _stream as _stream_fn  # noqa: PLC0415
 
@@ -834,9 +847,11 @@ def _cli_core(a: list[str]) -> bool:
             every = 10.0
         _resolve("_stream", _stream_fn)(every, with_trees="--trees" in a)
     elif a[:1] == ["trees"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.trees import trees_payload as _trees_payload  # noqa: PLC0415
 
-        print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
         from dash_rpc.admin import stats as _stats  # noqa: PLC0415
 

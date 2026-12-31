@@ -86,6 +86,8 @@ WAKE_CHECK_CMD = "pmset -g sched"
 # - screenshots (--screenshots): launches --uitest app windows via uitest.py start
 WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios", "test-ios-push"})
 INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-ios-push", "test-webkit"})
+IOS_GATES = frozenset({"test-ios", "test-ios-push"})
+GUI_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 
 
 # ---- Validation & pure policy helpers ----
@@ -138,6 +140,27 @@ def default_worker_id() -> str:
 def needs_window(gates: list[str] | set[str] | tuple[str, ...], want_screenshots: bool = False, want_fuzz: bool = False) -> bool:
     """Fail-closed check: True if any gate is not proven windowless or if screenshots/fuzz are requested."""
     return bool(want_screenshots or want_fuzz or any(g not in WINDOWLESS_GATES for g in gates))
+
+
+def pool_for_gates(gates: list[str] | set[str] | tuple[str, ...], want_screenshots: bool = False, want_fuzz: bool = False) -> str:
+    """Resource pool ('gui', 'ios', or 'cpu') for a gate set; distinct from desktop-window policy (`needs_window`)."""
+    if want_screenshots or want_fuzz or any(g in GUI_GATES for g in gates):
+        return "gui"
+    if IOS_GATES.intersection(gates):
+        return "ios"
+    return "cpu"
+
+
+def job_pool(meta: dict[str, Any]) -> str:
+    """Infer the tryout pool ('gui', 'ios', 'cpu', or '') targeted by a server job spec."""
+    raw_gates = meta.get("gates")
+    gates = [str(g) for g in raw_gates if isinstance(g, str)] if isinstance(raw_gates, list) else []
+    want_shots = meta.get("want_screenshots") is True
+    want_fuzz = meta.get("want_fuzz") is True
+    if gates or want_shots or want_fuzz:
+        return pool_for_gates(gates, want_screenshots=want_shots, want_fuzz=want_fuzz)
+    explicit = meta.get("pool")
+    return explicit if explicit in ("cpu", "ios", "gui") else ""
 
 
 def parse_hhmm(raw: str | None, default: tuple[int, int]) -> tuple[int, int]:
@@ -296,6 +319,17 @@ def _local_pool_counts(root: Path) -> dict[str, int]:
     return counts
 
 
+def local_ram_gb() -> float | None:
+    """This Mac's memory in GiB; None off a Mac or when it can't be read."""
+    if sys.platform != "darwin":
+        return None
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        p = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
+        if p.returncode == 0 and p.stdout.strip().isdigit():
+            return round(int(p.stdout.strip()) / (1 << 30), 2) or None
+    return None
+
+
 def local_sensors(
     root_dir: Path | None = None,
     policy_file: Path | None = None,
@@ -326,6 +360,7 @@ def local_sensors(
         "ok": True,
         "os": platform.system(),
         "arch": platform.machine(),
+        "ram_gb": local_ram_gb(),
         "cpus": os.cpu_count() or 1,
         "enabled": pol["enabled"],
         "gui_start": pol["gui_start"],
@@ -358,8 +393,9 @@ def _pool_busy_flags(
     status: dict[str, Any],
     pool: str,
     max_slots: int,
-    pending_jobs: int = 0,
-) -> tuple[bool, bool]:
+    *,
+    job_load: dict[str, int] | None = None,
+) -> tuple[bool, bool, int]:
     cap = max(1, safe_int(max_slots, 1))
     raw_pools = status.get("pools")
     pools: dict[str, Any] = raw_pools if isinstance(raw_pools, dict) else {}
@@ -368,11 +404,20 @@ def _pool_busy_flags(
     ios_n = max(0, safe_int(pools.get("ios"), 0))
     gui = max(0, safe_int(pools.get("gui"), 0))
     active_jobs = _active_job_count(status)
-    total = max(flat + cpu + ios_n + gui, active_jobs) + max(0, pending_jobs)
+    load_in = job_load or {}
+    pend_total = max(0, safe_int(load_in.get("pending_total"), 0))
+    pend_pool = max(0, safe_int(load_in.get("pending_pool"), 0))
+    claim_total = max(0, safe_int(load_in.get("claimed_total"), 0))
+    claim_pool = max(0, safe_int(load_in.get("claimed_pool"), 0))
+    total = max(flat + cpu + ios_n + gui, active_jobs, claim_total) + pend_total
     if pool in ("cpu", "ios", "gui"):
-        pool_n = max(0, safe_int(pools.get(pool), 0)) + flat + max(0, pending_jobs)
-        return pool_n >= cap or active_jobs >= cap, total > 0
-    return total >= cap, total > 0
+        pool_n = max(max(0, safe_int(pools.get(pool), 0)) + flat, claim_pool) + pend_pool
+        overall_busy = max(active_jobs, claim_total) + pend_total >= cap
+        busy = pool_n >= cap or overall_busy
+        # When overall worker concurrency is full, report total load so a saturated worker never reads active=0.
+        load = max(pool_n, total) if overall_busy else pool_n
+        return busy, total > 0, load
+    return total >= cap, total > 0, total
 
 
 def _server_ts_fresh(status: dict[str, Any], cur: float, stale_secs: float) -> tuple[bool, float]:
@@ -385,6 +430,16 @@ def _server_ts_fresh(status: dict[str, Any], cur: float, stale_secs: float) -> t
     return age <= stale_secs, age
 
 
+def default_worker_max_slots() -> int:
+    """Default worker concurrency: 2 on >=16 GiB / >=8-core Macs so fast cpu gates run beside long iOS suites."""
+    if sys.platform == "darwin" and (os.cpu_count() or 1) >= 8:
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            mem = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=3))
+            if mem >= 16 * (1 << 30):
+                return 2
+    return 1
+
+
 def evaluate_worker_eligibility(
     status: dict[str, Any] | None,
     *,
@@ -392,7 +447,7 @@ def evaluate_worker_eligibility(
     pool: str = "",
     needs_window_flag: bool = False,
     max_slots: int = 1,
-    pending_jobs: int = 0,
+    job_load: dict[str, int] | None = None,
     stale_secs: float = WORKER_STALE_SECS,
     min_gui_headroom: float = MIN_GUI_HEADROOM_SECS,
 ) -> dict[str, Any]:
@@ -403,8 +458,14 @@ def evaluate_worker_eligibility(
     fresh, age = _server_ts_fresh(status, cur, stale_secs)
     if not fresh:
         return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(age, 1)}
-    busy, any_busy = _pool_busy_flags(status, pool, max_slots, pending_jobs=pending_jobs)
-    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "age_secs": round(age, 1)}
+    worker_cap = safe_int(status.get("max_slots"), 0)
+    eff_slots = min(max(1, safe_int(max_slots, 1)), worker_cap) if worker_cap > 0 else max(1, safe_int(max_slots, 1))
+    busy, any_busy, pool_load = _pool_busy_flags(status, pool, eff_slots, job_load=job_load)
+    end_ts = safe_float(status.get("gui_end_ts"), None)
+    rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
+    windowed_ok = status.get("in_gui_window") is True and rem >= min_gui_headroom and status.get("screen_locked") is False
+    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "active": pool_load,
+            "windowed_ok": windowed_ok, "age_secs": round(age, 1)}
     if status.get("enabled") is not True:
         return {**base, "eligible": False, "reason": "disabled"}
     if status.get("ac_power") is not True:
@@ -414,8 +475,6 @@ def evaluate_worker_eligibility(
     if needs_window_flag:
         if status.get("in_gui_window") is not True:
             return {**base, "eligible": False, "reason": "daytime_windowless_only"}
-        end_ts = safe_float(status.get("gui_end_ts"), None)
-        rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
         if rem < min_gui_headroom:
             return {**base, "eligible": False, "reason": "window_ending"}
         if status.get("screen_locked") is not False:
@@ -648,18 +707,32 @@ def server_read_status(tryout_dir: Path, worker_id: str) -> dict[str, Any] | Non
     return raw if isinstance(raw, dict) else None
 
 
-def server_pending_count(tryout_dir: Path, worker_id: str) -> int:
+def server_job_load(tryout_dir: Path, worker_id: str, pool: str = "") -> dict[str, int]:
+    """Count non-cancelled server jobs split into queued (`pending`) and in-flight (`claimed`), overall and for `pool`."""
+    counts = {"pending_total": 0, "pending_pool": 0, "claimed_total": 0, "claimed_pool": 0}
     jobs_base = worker_dir(tryout_dir, worker_id) / "jobs"
     if not jobs_base.is_dir():
-        return 0
-    count = 0
+        return counts
     for d in jobs_base.iterdir():
-        if not d.is_dir():
+        if not d.is_dir() or (d / "cancel").exists():
             continue
         meta = state_io.read_json(d / "job.json", {})
-        if isinstance(meta, dict) and meta.get("status") in ("pending", "claimed") and not (d / "cancel").exists():
-            count += 1
-    return count
+        if not isinstance(meta, dict):
+            continue
+        st = meta.get("status")
+        if st not in ("pending", "claimed"):
+            continue
+        jp = job_pool(meta)
+        in_pool = pool not in ("cpu", "ios", "gui") or jp in ("", pool)
+        if st == "pending":
+            counts["pending_total"] += 1
+            if in_pool:
+                counts["pending_pool"] += 1
+        else:
+            counts["claimed_total"] += 1
+            if in_pool:
+                counts["claimed_pool"] += 1
+    return counts
 
 
 def discover_workers(tryout_dir: Path, *, now: float | None = None, stale_secs: float = WORKER_STALE_SECS) -> list[str]:
@@ -1498,7 +1571,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--remote-code", default=DEFAULT_REMOTE_CODE)
     p_run.add_argument("--policy", default="", help="Override local host-policy.json path")
     p_run.add_argument("--heartbeat-secs", type=float, default=WORKER_HEARTBEAT_SECS)
-    p_run.add_argument("--max-slots", type=int, default=1)
+    p_run.add_argument("--max-slots", type=int, default=0, help="Concurrent jobs (0: auto by RAM/CPUs)")
 
     p_st = sub.add_parser("status", help="Inspect this Mac's policy, power, screen lock, and GUI window state")
     p_st.add_argument("--policy", default="")
@@ -1522,9 +1595,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "run":
             pol = Path(a.policy).expanduser() if a.policy else None
+            slots = a.max_slots if a.max_slots > 0 else default_worker_max_slots()
             client = WorkerClient(
                 a.server, a.worker_id, remote_home=a.remote_home, remote_code=a.remote_code,
-                policy_file=pol, heartbeat_secs=a.heartbeat_secs, max_slots=a.max_slots,
+                policy_file=pol, heartbeat_secs=a.heartbeat_secs, max_slots=slots,
             )
             return client.run_forever()
         if a.cmd == "status":

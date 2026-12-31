@@ -1304,3 +1304,33 @@ def test_stop_revoke_and_clear_in_either_order_still_reopens_untaken_answer(srv,
     phone_chief.relay(phone_api._paired_lock)
     rec = rec_of(q["id"])
     assert rec["answer"] is None and "chief" not in rec
+
+
+def test_revoking_untaken_failed_answer_reopens_immediately_and_unblocks_next(srv, chief):  # noqa: F811
+    q1 = ask(question="First job failed. Run it again?", key="@t:1")
+    q2 = ask(question="Second job failed. Run it again?", key="@t:2")
+    lost, kept = paired(srv, "Lost"), paired(srv, "Kept")
+    shown = {q["id"]: q for q in listed(srv, lost)}
+    assert send(srv, lost, shown[q1["id"]], "Only the lint job").code == 200
+    assert send(srv, kept, shown[q2["id"]], "Run unit tests").code == 200
+    (chief / "limit").touch()
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "failed")
+    msg = phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+    assert msg["reply"]["state"] == "failed" and msg["reply"]["took"] is False and not msg.get("stopped")
+    before_heard = len(heard(chief))
+    unlimited(chief)
+    # While the authoring phone is still paired, the untaken failure stays in retry backoff.
+    phone_chief.relay(phone_api._paired_lock)
+    assert not decisions.is_open(rec_of(q1["id"])) and rec_of(q1["id"])["chief"] == {"state": "waiting"}
+    assert rec_of(q2["id"])["chief"] == {"state": "waiting"} and len(heard(chief)) == before_heard
+    # Once revoked, relay reopens rec1 immediately instead of waiting out the backoff, unblocking rec2.
+    phone_api.revoke(device_of(lost))
+    phone_chief.relay(phone_api._paired_lock)
+    rec1 = rec_of(q1["id"])
+    assert decisions.is_open(rec1) and rec1["answer"] is None and "chief" not in rec1
+    assert [q["id"] for q in listed(srv, kept)] == [q1["id"]]
+    assert len(heard(chief)) == before_heard
+    relayed(q2)
+    assert settled(srv, kept)["text"] == "Run unit tests" and rec_of(q2["id"])["chief"] == {"state": "sent"}
+    assert len(heard(chief)) == before_heard + 1 and "Run unit tests" in heard(chief)[-1][0]

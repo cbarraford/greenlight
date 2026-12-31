@@ -50,7 +50,7 @@ def _set(wid: str, rec: dict[str, Any] | None, *was: dict[str, Any] | None) -> N
 
 
 def says_parked(goal: Any) -> bool:
-    return bool(PARKED_RE.search(goal or ""))
+    return isinstance(goal, str) and bool(PARKED_RE.search(goal))
 
 
 def open_questions() -> dict[str, dict[str, bool]]:
@@ -90,7 +90,7 @@ def needs(r: dict[str, Any], blocks: Any, card: dict[str, Any], asked: dict[str,
         what.append(("drift", drift.get("kind") if isinstance(drift, dict) else ""))
     if b := lifestage.block_of(r, blocks):
         what.append(("block", b.get("reason")))
-    if (state := dashboard_rows.state_of(r, blocks)[0]) in NEEDS:
+    if (state := dashboard_rows.state_of(r, blocks)[0]) in NEEDS and not r.get("_watchdog"):  # a stall needs you through its question
         what.append((state, f"{nxt.get('step')} {nxt.get('action')}"))
     out = {ws_state.digest(f"{k}:{v}"): k for k, v in what}
     return out | {_asked(d): OWN if own else "asked" for d, own in asked.get(r["id"], {}).items()}
