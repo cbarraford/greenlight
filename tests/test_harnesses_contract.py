@@ -79,6 +79,27 @@ def test_contracts_load_validation_errors(tmp_path: Path) -> None:
         contracts.load_contract(tmp_path)
 
 
+@pytest.mark.parametrize("args,template", [
+    (["--resume", "{id}"], "claude --other {id}"),
+    (["--resume"], "claude --resume"),
+    (["--resume={id}"], "claude --resume={id}"),
+    (["--resume extra", "{id}"], "claude --resume extra {id}"),
+])
+def test_rejects_resume_drift(tmp_path, args, template):
+    path = _copy_contract_root(tmp_path) / contracts.CONTRACT_REL
+    data = contracts.load_contract(tmp_path)
+    entry = next(h for h in data["harnesses"] if h["id"] == "claude")
+    entry.update(resume_args=args, resume_template=template)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="resume"):
+        contracts.load_contract(tmp_path)
+
+
+def test_resume_uses_generated_tokens(monkeypatch):
+    monkeypatch.setitem(harnesses_gen.RESUME_ARGS, "agy", ("open", "{id}", "--existing"))
+    assert harness.resume_cmd("antigravity", "session-1", "/my cli") == ["/my cli", "open", "session-1", "--existing"]
+
+
 def test_harnesses_gen_parity_with_python_swift_and_js() -> None:
     data = contracts.load_contract(ROOT)
     assert tuple(h["id"] for h in data["harnesses"]) == harnesses_gen.HARNESS_IDS

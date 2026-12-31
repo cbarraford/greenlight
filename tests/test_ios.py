@@ -686,6 +686,68 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
         ios.build_app(ws)
 
 
+def test_build_for_testing_and_xctestrun(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "swiftapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))
+
+    devices = [{"udid": "SIM-1", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Shutdown", "isAvailable": True}]
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        seen.append(argv)
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[0] == "xcodebuild" and "-list" in argv:
+            return _cp(argv, 0, json.dumps({"project": {"schemes": ["Demo"]}}))
+        if argv[0] == "xcodebuild" and "build-for-testing" in argv:
+            dd_path = Path(argv[argv.index("-derivedDataPath") + 1])
+            products = dd_path / "Build" / "Products"
+            products.mkdir(parents=True, exist_ok=True)
+            (products / "Demo_iphonesimulator.xctestrun").write_text("<plist/>")
+            return _cp(argv, 0, "** TEST BUILD SUCCEEDED **\n")
+        if argv[0] == "xcodebuild" and "test-without-building" in argv:
+            return _cp(argv, 0, "Executed 1 test, with 0 failures (0 unexpected) in 0.10 (0.12) seconds\n** TEST SUCCEEDED **\n")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    # Default build_for_testing preserves info["spm_cache"] when --derived-data is omitted.
+    custom_spm = str(tmp_path / "custom-spm")
+    orig_inspect = ios.inspect_project
+    monkeypatch.setattr(ios, "inspect_project", lambda p: {**orig_inspect(p), "spm_cache": custom_spm})
+    default_bft = ios.build_for_testing(ws)
+    assert default_bft["ok"] is True
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == custom_spm
+    monkeypatch.setattr(ios, "inspect_project", orig_inspect)
+
+    # Explicit --derived-data uses generic simulator destination and discovers the generated .xctestrun.
+    bft_dd = tmp_path / "bft-dd"
+    bft = ios.build_for_testing(ws, derived_data=str(bft_dd))
+    assert bft["ok"] is True and bft["xctestrun"].endswith("Demo_iphonesimulator.xctestrun")
+    assert "-destination" in seen[-1] and "generic/platform=iOS Simulator" in seen[-1]
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == str(bft_dd / "SourcePackages")
+    assert seen[-1][-1] == "build-for-testing"
+
+    # test_app with xctestrun skips compilation and runs test-without-building.
+    twb = ios.test_app(ws, only="DemoTests/testA", xctestrun=bft["xctestrun"])
+    assert twb["ok"] is True and seen[-1][-1] == "test-without-building"
+    assert "-xctestrun" in seen[-1] and "-only-testing:DemoTests/testA" in seen[-1]
+    with pytest.raises(ValueError, match="xctestrun file not found"):
+        ios.test_app(ws, xctestrun=str(tmp_path / "missing.xctestrun"))
+
+    # parse_xcodebuild_output recognizes ** TEST BUILD FAILED ** as failure.
+    assert ios.parse_xcodebuild_output("** TEST BUILD FAILED **\n")["succeeded"] is False
+    assert ios.parse_xcodebuild_output("** TEST BUILD SUCCEEDED **\n** TEST BUILD FAILED **\n")["succeeded"] is False
+
+    # CLI parser does not accept --device on build-for-testing.
+    with pytest.raises(SystemExit):
+        ios._build_parser().parse_args(["build-for-testing", "--device", "iPhone 18 Pro"])
+
+
 # ---- UI driving, snap visual evidence, and physical devices
 
 

@@ -451,13 +451,7 @@ def resume_cmd(name, sid, binary_override=None):
     if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
         raise ValueError(f"invalid session id {sid!r}")
     b = binary_override or binary(name)
-    if name == "codex":
-        return [b, "resume", sid]
-    if name == "opencode":
-        return [b, "-s", sid]
-    if name == "pi":
-        return [b, "--session", sid]
-    return [b, "--resume", sid]
+    return [b, *(sid if arg == "{id}" else arg for arg in harnesses_gen.RESUME_ARGS[name])]
 
 
 CONTINUE = {k: list(v) for k, v in harnesses_gen.CONTINUE_ARGS.items()}  # its last session in the folder it starts in: terminal.html's RESUME

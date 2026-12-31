@@ -59,7 +59,7 @@ check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, 
 coverage: coverage-py ## Python tests with combined coverage.xml (>= 85% total / >= 80% per file)
 
 coverage-py: ## Python coverage with subprocess tracking and >= 85% total / >= 80% per-file floor
-	$(PY) scripts/run_py_tests.py --coverage coverage.xml --fail-under 85 --min-file 80
+	$(PY) scripts/coverage_summary.py --python-only
 
 coverage-js: ## Playwright Chromium V8 JS coverage for app/*.html (>= 80% floor)
 	$(PY) scripts/js_coverage.py --fail-under 80 --min-file 80
