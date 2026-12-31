@@ -2772,6 +2772,7 @@ test("Runway: your place holds on a board with only merged changes, and through 
     const put = (s, w = p) => w.evaluate(s => mc.update(s), s);
     const settle = (w = p) => w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     const wheel = async (dy, w = p) => {
+      await settle(w);  // wait for any prior render or viewport resize to commit before measuring #main
       const b = await w.locator("#main").boundingBox();
       await w.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
       await settle(w);  // WebKit scrolls off the last frame it drew: a wheel right behind a redraw can be lost

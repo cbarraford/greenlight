@@ -130,35 +130,67 @@ func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
     return id.flatMap { $0 == 0 ? nil : $0 }
 }
 
+/// Injectable CoreAudio unit/HAL seam for `pinAudio` so unit tests can exercise every routing branch
+/// deterministically without opening a real `AVAudioEngine` I/O unit (which can stall in `coreaudiod` on headless VMs).
+struct AudioRouteOps: @unchecked Sendable {
+    let getCurrent: @Sendable (AudioUnit, AudioUnitElement) -> AudioDeviceID?
+    let setCurrent: @Sendable (AudioUnit, AudioUnitElement, AudioDeviceID) -> Bool
+    let defaultDevice: @Sendable (AudioPick) -> AudioObjectID?
+
+    static let live = AudioRouteOps(
+        getCurrent: { unit, element in
+            var cur = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
+            return AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &cur, &n) == noErr ? cur : nil
+        },
+        setCurrent: { unit, element, id in
+            var id = id
+            return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
+        },
+        defaultDevice: { systemAudioDevice($0) }
+    )
+}
+
 /// Points an I/O unit's `element` at the picked device: element 0 of an input-only or output-only engine's unit, or one side of the
 /// voice-processing unit (1 the mic, 0 the output). With no pick, a unit still on the default is left alone, so it keeps following the
 /// system default as before, and one pinned earlier (a pick since cleared) goes back to the default. A pick that isn't connected, or
 /// one the unit refuses (gone between the listing and the set), gets the system default. Returns the route it took (the tests read it).
-@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick, element: AudioUnitElement = 0) -> AudioRoute {
+@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick, element: AudioUnitElement = 0, ops: AudioRouteOps = .live) -> AudioRoute {
     guard let unit else { return p.uid.isEmpty ? .system : .missing }
-    let size = UInt32(MemoryLayout<AudioDeviceID>.size), picked = p.connected
-    func set(_ id: AudioObjectID) -> Bool { var id = id; return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &id, size) == noErr }
+    let picked = p.connected
     if p.uid.isEmpty {
-        var cur = AudioDeviceID(0), n = size
-        if let def = systemAudioDevice(p), AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &cur, &n) == noErr, cur != def { _ = set(def) }
+        if let def = ops.defaultDevice(p), let cur = ops.getCurrent(unit, element), cur != def { _ = ops.setCurrent(unit, element, def) }
         return .system
     }
-    if let picked, set(picked) { return .picked }
+    if let picked, ops.setCurrent(unit, element, picked) { return .picked }
     if picked != nil { liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device") }
-    if let def = systemAudioDevice(p) { _ = set(def) }
+    if let def = ops.defaultDevice(p) { _ = ops.setCurrent(unit, element, def) }
     return .missing
+}
+
+/// Injectable CoreAudio HAL seam for `duplexDevice` so unit tests can verify aggregate device construction
+/// deterministically without creating a real CoreAudio aggregate in `coreaudiod`.
+struct AudioDuplexOps: @unchecked Sendable {
+    let deviceUID: @Sendable (AudioObjectID) -> String?
+    let createAggregate: @Sendable ([String: Any]) -> AudioObjectID?
+
+    static let live = AudioDuplexOps(
+        deviceUID: { audioString($0, kAudioDevicePropertyDeviceUID) },
+        createAggregate: { desc in
+            var id = AudioObjectID(0)
+            return AudioHardwareCreateAggregateDevice(desc as CFDictionary, &id) == noErr && id != 0 ? id : nil
+        }
+    )
 }
 
 /// A private device (this process only) of a mic and an output, for voice mode without voice processing: macOS runs an engine's
 /// input and output on one unit, so one device has to carry both (as the system's own default aggregate does). The output's clock
 /// leads and the mic's drift is corrected. Destroy it with AudioHardwareDestroyAggregateDevice once the engine is off it.
-func duplexDevice(_ mic: AudioObjectID, _ out: AudioObjectID) -> AudioObjectID? {
-    guard let m = audioString(mic, kAudioDevicePropertyDeviceUID), let o = audioString(out, kAudioDevicePropertyDeviceUID) else { return nil }
+func duplexDevice(_ mic: AudioObjectID, _ out: AudioObjectID, ops: AudioDuplexOps = .live) -> AudioObjectID? {
+    guard let m = ops.deviceUID(mic), let o = ops.deviceUID(out) else { return nil }
     let d: [String: Any] = [kAudioAggregateDeviceUIDKey: "dev.greenlight.voice.\(UUID().uuidString)", kAudioAggregateDeviceNameKey: "Greenlight voice",
                             kAudioAggregateDeviceIsPrivateKey: 1, kAudioAggregateDeviceMainSubDeviceKey: o,
                             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: o], [kAudioSubDeviceUIDKey: m, kAudioSubDeviceDriftCompensationKey: 1]]]
-    var id = AudioObjectID(0)
-    return AudioHardwareCreateAggregateDevice(d as CFDictionary, &id) == noErr && id != 0 ? id : nil
+    return ops.createAggregate(d)
 }
 
 extension AVAudioIONode {

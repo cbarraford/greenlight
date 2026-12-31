@@ -4278,6 +4278,7 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true  // before ordering: a desktop runner's real pointer near (0, 0) must never pre-hover the tile
         window.colorSpace = .sRGB  // not the display's own profile, which bends the colours read back (#833)
         window.contentView = view
         window.orderBack(nil)
@@ -4324,17 +4325,27 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     // The border under the pointer and the keys: the hosting view's own enter and exit events, as AppKit sends them for its
     // tracking area, and the control Tab lands on made first responder.
     let (view, window) = host(night, dark: true)
-    window.ignoresMouseEvents = true  // the real pointer may be over it
     defer { window.orderOut(nil) }
-    let rest = pixels(view), scale = Int(window.backingScaleFactor), rows = 104 * scale, width = max(1, rest.count / rows), corner = Int(DS.Radius.md * 1.5) * scale  // a continuous corner runs on past its radius
+    view.layoutSubtreeIfNeeded()
+    view.updateTrackingAreas()
+    spin(until: { !view.trackingAreas.isEmpty }, secs: 1.0)
     func pointer(_ type: NSEvent.EventType) {
+        view.updateTrackingAreas()
         let at = type == .mouseEntered ? NSPoint(x: view.bounds.midX, y: view.bounds.midY) : NSPoint(x: -5, y: -5)
-        guard let area = view.trackingAreas.first,
-              let e = NSEvent.enterExitEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                                             trackingNumber: Int(bitPattern: Unmanaged.passUnretained(area).toOpaque()), userData: nil) else { return }
-        if type == .mouseEntered { view.mouseEntered(with: e) } else { view.mouseExited(with: e) }
+        for area in view.trackingAreas {
+            guard let e = NSEvent.enterExitEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 trackingNumber: Int(bitPattern: Unmanaged.passUnretained(area).toOpaque()), userData: nil) else { continue }
+            if type == .mouseEntered { view.mouseEntered(with: e) } else { view.mouseExited(with: e) }
+        }
+        if type == .mouseEntered,
+           let move = NSEvent.mouseEvent(with: .mouseMoved, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+            view.mouseMoved(with: move)
+        }
     }
+    pointer(.mouseExited)
+    let rest = pixels(view), scale = Int(window.backingScaleFactor), rows = 104 * scale, width = max(1, rest.count / rows), corner = Int(DS.Radius.md * 1.5) * scale  // a continuous corner runs on past its radius
     /// The tile's pixels that aren't as at rest, once `done` says so (a loaded Mac draws late); nil when it couldn't be drawn.
     func lit(until done: (Set<Int>) -> Bool) -> Set<Int>? {
         var out: Set<Int>?

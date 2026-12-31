@@ -1021,6 +1021,45 @@ def test_ios_fixture_pairs_through_the_real_yes(tmp_path):
         mod._stop_workers([worker])
 
 
+def test_ios_fixture_hold_gate_and_ade_isolation(tmp_path):
+    """Fixture reset isolates throwaway homes from ADE auto-import, and `hold` deterministically parks one or all matching requests."""
+    mod = _load_ios_fixture("ios_fixture_hold_test")
+    owned = mod._make_owned_home(tmp_path, "studio")
+    worker, url = mod._spawn_host_worker("studio", owned)
+
+    def at(address):
+        return SimpleNamespace(server_address=("127.0.0.1", int(address.rsplit(":", 1)[1])))
+
+    def control(what, args=None):
+        r = call(at(url), "POST", f"/{what}", args or {})
+        assert r.code == 200, r.doc
+        return r.doc
+
+    try:
+        c = control("reset")
+        assert json.loads((owned / "repos.json").read_text()) == []
+        assert json.loads((owned / "imported.json").read_text())["pending"] == []
+        paired_doc = call(at(c["url"]), "POST", "/v1/pair", {"code": c["code"], "name": "A"}).doc
+        tok = paired_doc["token"]
+
+        # One-shot hold parks only the first matching request; a second passes immediately.
+        control("hold", {"path": "/v1/host", "once": "yes"})
+        first_res = []
+        t1 = threading.Thread(target=lambda: first_res.append(call(at(c["url"]), "GET", "/v1/host", token=tok).code))
+        t1.start()
+        end = time.monotonic() + 5
+        while control("state")["holding"] < 1 and time.monotonic() < end:
+            time.sleep(0.02)
+        assert control("state")["holding"] == 1
+        assert call(at(c["url"]), "GET", "/v1/host", token=tok).code == 200
+        assert not first_res
+        control("hold", {"on": "no"})
+        t1.join(5)
+        assert first_res == [200] and control("state")["holding"] == 0
+    finally:
+        mod._stop_workers([worker])
+
+
 FAKE_IOS = """
 import json, os, subprocess, sys, time
 from pathlib import Path

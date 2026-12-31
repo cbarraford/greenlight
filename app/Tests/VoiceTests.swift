@@ -866,8 +866,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
     // Audio: unattached player never crashes; attached player starts speaking on loud tone and stops after >0.8s quiet
     let tone = (0..<2400).map { Int16(10000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
     v.liveAudio(tone)  // unattached: must be a safe no-op, not SIGABRT
-    v.engine.attach(v.player)
-    try? v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
+    attachOfflinePlayer(v)
     v.liveAudio(tone)
     let startedSpeaking = v.speaking == 1
     v.liveAudio(Data(count: 48000))  // 1.0 s of silence
@@ -935,7 +934,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
 
     // 6. LivePreview full playback & refusal paths against loopback fake WebSocket server
     do {
-        let lp = LivePreview()
+        let lp = LivePreview(manualRender: true)
         let toneBig = (0..<2400).map { Int16(12000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
         final class PreviewFake {
             let l: NWListener = { let p = NWParameters.tcp; p.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any); return try! NWListener(using: p) }()
@@ -980,7 +979,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         let pf2 = PreviewFake()
         let w1 = Date(); while pf2.l.state != .ready && Date() < w1 + 3 { RunLoop.main.run(until: Date() + 0.02) }
         pf2.reply = { _ in [Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".utf8)] }
-        let lp2 = LivePreview()
+        let lp2 = LivePreview(manualRender: true)
         lp2.testEndpoint = ("127.0.0.1", pf2.l.port?.rawValue ?? 1, false)
         lp2.play("vesper", voiceOn: false, muted: false, settle: 0, key: { "sk-bad" })
         let end2 = Date() + 4
@@ -993,8 +992,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
     // 7. Non-live say/play/fallback, openLive missing key, onLive pre-up failure, run(.stop/.cancel/.undo), Speech.test & warm
     do {
         v.on = true; v.isLive = false; v.muted = false
-        v.engine.attach(v.player)
-        try? v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
+        attachOfflinePlayer(v)
         ud.set("eleven", forKey: "speech"); sp.stuck = "No credits"
         v.say("Fallback test line.", filler: false)
         v.say("Filler line.", filler: true)
@@ -1089,15 +1087,19 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         v.turnAt = nil
         // issue 208 phase 1: the [screen] text streams to the stage while it's written: its first part at once (Chief's, so Haiku's
         // card doesn't land, and once in the trail), later parts coalesced to the newest; the turn's end closes the stream
+        func waitStreamDrain(_ timeout: Double = 2.0) {
+            let end = Date() + timeout
+            while (v.streamDue || v.streamNext != nil) && Date() < end { RunLoop.main.run(until: min(end, Date() + 0.005)) }
+        }
         let sm = Run("stream?"); c.run = sm; v.on = true; v.isLive = false; v.began(sm)
         sm.live = "Two need you.\n[screen]\n- one"; v.live(sm)
         let firstOut = v.streamed && v.chiefDrew && v.streamDue
-        RunLoop.main.run(until: Date() + 0.05)
+        waitStreamDrain()
         sm.live = "Two need you.\n[screen]\n- one\n- two"; v.live(sm)
         sm.live = "Two need you.\n[screen]\n- one\n- two\n- three\nOpt"; v.live(sm)
         let coalesced = (v.streamNext?["md"] as? String) == "- one\n- two\n- three" && v.streamNext?["live"] as? Bool == true
             && v.streamNext?["lead"] as? String == "Two need you."
-        RunLoop.main.run(until: Date() + 0.25)
+        waitStreamDrain()
         let sent = v.streamNext == nil && !v.streamDue
         v.finished(staged(sm.live + "ions: merge | wait"), "Two need you.", detail: "- one\n- two\n- three"); c.run = nil
         Diag.q.sync {}
@@ -1131,7 +1133,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         v.finished(staged(s1.live), "A.", detail: "- a\n- b")
         let s2 = Run("two?"); c.run = s2; v.began(s2); s2.live = "B.\n[screen]\n- c"; v.live(s2)
         let nextTurnOut = v.streamed && v.streamDue && v.streamNext?["md"] as? String == "- c"
-        RunLoop.main.run(until: Date() + 0.05)
+        waitStreamDrain()
         let firstSent = v.streamNext == nil && v.streamed
         c.run = nil; v.hush(); v.endStream()
         check("voice: a replaced text block's stream ends, its turn drawing again at the end (issue 208)", resetEnds)
@@ -1678,48 +1680,67 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
     check("audio devices: a picked output without an audio unit is missing", pinAudio(nil, .output) == .missing)
     AudioPick.output.set(nil)
-    // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
-    // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
-    // Release each engine and its output node before Core Audio reconfigures the next route or aggregate.
-    let def = systemAudioDevice(.output)
-    autoreleasepool {
-        let e = AVAudioEngine()
-        AudioPick.output.set(nil)
-        let none = e.outputNode.pin(.output)
-        ud.set("unplugged-uid", forKey: "audioOut")
-        let gone = e.outputNode.pin(.output)
-        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-        let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
-        check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
-              none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
-    }
-    // With a second real output (not on a CI Mac over SSH): pin to it, check the unit moved, clear the pick, check it's back
-    let fake = AudioDevices.fake
-    AudioDevices.fake = nil
-    defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
-    autoreleasepool {
-        if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
-            let e2 = AVAudioEngine()
-            AudioPick.output.set(other.1)
-            let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
-            AudioPick.output.set(nil)
-            let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
-            AudioPick.output.set(other.1); e2.outputNode.pin(.output)
-            ud.set("unplugged-uid", forKey: "audioOut")
-            let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
-            check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+    // Exercise every pinAudio and duplexDevice routing branch deterministically via AudioRouteOps / AudioDuplexOps without
+    // opening a real hardware AVAudioEngine or CoreAudio aggregate (which can deadlock in coreaudiod on headless CI VMs).
+    do {
+        final class FakeUnit: @unchecked Sendable {
+            var current: AudioDeviceID = 100
+            var sets: [AudioDeviceID] = []
+            var refuse: Set<AudioDeviceID> = []
         }
-    }
-    // Voice mode without voice processing runs mic and output on one unit: a private aggregate joins a separate mic and output
-    if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
-        let agg = duplexDevice(mic, out)
-        // its inputs are the output device's own (a headset's mic) then the mic's: voice mode reads from the mic's first channel
-        let ins = { (d: AudioObjectID) in audioChannels(d, kAudioDevicePropertyScopeInput) }
-        let both = agg.map { ins($0) == ins(out) + ins(mic) && ins($0) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
-        let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
-        agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
+        let unit = AudioUnit.allocate(capacity: 1)
+        defer { unit.deallocate() }
+        let state = FakeUnit(), defaultOut: AudioObjectID = 100
+        let ops = AudioRouteOps(
+            getCurrent: { _, _ in state.current },
+            setCurrent: { _, _, id in
+                if state.refuse.contains(id) { return false }
+                state.current = id; state.sets.append(id); return true
+            },
+            defaultDevice: { _ in defaultOut }
+        )
+        AudioPick.output.set(nil)
+        let none = pinAudio(unit, .output, ops: ops), noneUntouched = state.sets.isEmpty && state.current == defaultOut
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let gone = pinAudio(unit, .output, ops: ops)
+        state.refuse = [9000]
+        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+        let refused = pinAudio(unit, .output, ops: ops), refusedOn = state.current
+        check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+              none == .system && noneUntouched && gone == .missing && refused == .missing && refusedOn == defaultOut && pinAudio(nil, .output, ops: ops) == .missing)
+
+        state.refuse = []
+        let secondOut = AudioDevice(uid: "test-usb", name: "USB Headset")
+        AudioPick.output.set(secondOut)
+        let moved = pinAudio(unit, .output, ops: ops) == .picked && state.current == 9001
+        AudioPick.output.set(nil)
+        let back = pinAudio(unit, .output, ops: ops) == .system && state.current == defaultOut
+        AudioPick.output.set(secondOut); _ = pinAudio(unit, .output, ops: ops)
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let fell = pinAudio(unit, .output, ops: ops) == .missing && state.current == defaultOut
+        check("audio devices: a second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+        AudioPick.output.set(nil)
+
+        final class DuplexBox: @unchecked Sendable { var desc: [String: Any]? }
+        let box = DuplexBox()
+        let dOps = AudioDuplexOps(
+            deviceUID: { id in id == 11 ? "uid-mic" : id == 22 ? "uid-out" : nil },
+            createAggregate: { d in box.desc = d; return 777 }
+        )
+        let agg = duplexDevice(11, 22, ops: dOps)
+        let subs = box.desc?[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]] ?? []
+        let validDesc = agg == 777
+            && (box.desc?[kAudioAggregateDeviceUIDKey] as? String)?.hasPrefix("dev.greenlight.voice.") == true
+            && (box.desc?[kAudioAggregateDeviceIsPrivateKey] as? Int) == 1
+            && (box.desc?[kAudioAggregateDeviceMainSubDeviceKey] as? String) == "uid-out"
+            && subs.count == 2
+            && (subs[0][kAudioSubDeviceUIDKey] as? String) == "uid-out"
+            && (subs[1][kAudioSubDeviceUIDKey] as? String) == "uid-mic"
+            && (subs[1][kAudioSubDeviceDriftCompensationKey] as? Int) == 1
+        let missingUID = duplexDevice(99, 22, ops: dOps) == nil
+        let failedCreate = duplexDevice(11, 22, ops: AudioDuplexOps(deviceUID: dOps.deviceUID, createAggregate: { _ in nil })) == nil
         check("audio devices: a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
-              both == true && listed == false)
+              validDesc && missingUID && failedCreate)
     }
 }
 
@@ -1964,8 +1985,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         let v3a = Voice()
         defer { v3a.stopAll(); v3a.freshEngine() }
         v3a.on = true; v3a.isLive = true; v3a.live.api = .gemini
-        v3a.engine.attach(v3a.player)
-        try? v3a.engine.link(v3a.player, to: v3a.engine.mainMixerNode, format: v3a.speechFormat)
+        attachOfflinePlayer(v3a)
         v3a.liveAudio(tone)
         v3a.liveTurnDone()
         spin(0.1)
@@ -1978,10 +1998,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         let v3b = Voice()
         defer { v3b.stopAll(); v3b.freshEngine() }
         v3b.on = true; v3b.isLive = true; v3b.live.api = .gemini; v3b.vp = false
-        v3b.engine.attach(v3b.player)
-        try? v3b.engine.link(v3b.player, to: v3b.engine.mainMixerNode, format: v3b.speechFormat)
-        v3b.engine.mainMixerNode.outputVolume = 0
-        try? v3b.engine.start()
+        attachOfflinePlayer(v3b, start: true)
         var trailingQuietClear = false
         var nextAudibleKept = false
         if v3b.engine.isRunning {
@@ -1989,17 +2006,20 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             let started = v3b.speaking == 1
             v3b.liveTurnDone()
             v3b.liveAudio(Data(count: 1920))  // trailing 960-frame silent chunk after turnComplete
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
             spin(1.2) { v3b.speaking == 0 }
             trailingQuietClear = started && v3b.speaking == 0 && !v3b.holdsFloor
 
             // Positive case: genuinely audible next turn during the 0.5s tail keeps speaking active until its own turnDone
             v3b.liveAudio(tone)
             v3b.liveTurnDone()
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
             spin(0.20)
             v3b.liveAudio(tone)
             spin(0.85)
             let stayedForAudible = v3b.speaking == 1
             v3b.liveTurnDone()
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
             spin(1.2) { v3b.speaking == 0 }
             nextAudibleKept = stayedForAudible && v3b.speaking == 0
         }
@@ -2032,10 +2052,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             try? FileManager.default.removeItem(at: c4.questionsURL)
         }
         v4.on = true; v4.isLive = true; v4.live.api = .gemini; v4.vp = false
-        v4.engine.attach(v4.player)
-        try? v4.engine.link(v4.player, to: v4.engine.mainMixerNode, format: v4.speechFormat)
-        v4.engine.mainMixerNode.outputVolume = 0
-        try? v4.engine.start()
+        attachOfflinePlayer(v4, start: true)
         var droppedOld = false
         var stayedDroppedOnTypedSay = false
         var spokeAfterTurnDone = false
@@ -2196,6 +2213,29 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         spin(0.5) { !v4.on }  // wait for stubbed openLive() key lookup to finish before restoring geminiEnv
         check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), multiBatch \(multiBatchPendingKept), cancelWhileOpen \(cancelledWhileOpenClean), timeout \(timeoutCleanupWorks), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
               droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && multiBatchPendingKept && cancelledWhileOpenClean && timeoutCleanupWorks && clearedOnHandedSay && clearedOnReopen)
+    }
+}
+
+/// Attach `v.player` in `.offline` manual-rendering mode so unit tests never open a CoreAudio hardware I/O unit
+/// (which can stall inside `ATGetDefaultDeviceAggregateID` / `coreaudiod` on headless CI VMs).
+private func attachOfflinePlayer(_ v: Voice, start: Bool = false) {
+    try? v.engine.enableManualRenderingMode(.offline, format: v.speechFormat, maximumFrameCount: 4096)
+    v.engine.attach(v.player)
+    try? v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
+    if start {
+        v.engine.mainMixerNode.outputVolume = 0
+        try? v.engine.start()
+    }
+}
+
+/// Pull scheduled frames through an offline `AVAudioEngine` so `.dataPlayedBack` callbacks fire without hardware audio.
+private func drainOfflineEngine(_ engine: AVAudioEngine, format: AVAudioFormat, frames: AVAudioFrameCount = 8192) {
+    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { return }
+    var remaining = frames
+    while remaining > 0 {
+        let chunk = min(remaining, out.frameCapacity)
+        guard (try? engine.renderOffline(chunk, to: out)) == .success else { break }
+        remaining -= chunk
     }
 }
 

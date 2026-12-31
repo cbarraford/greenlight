@@ -487,7 +487,8 @@ extension Voice {
         }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
-        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        let cbType: AVAudioPlayerNodeCompletionCallbackType = engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack
+        player.scheduleBuffer(mark, completionCallbackType: cbType) { [weak self] _ in
             let finish = {
                 guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
                 self.quiet()
@@ -526,13 +527,17 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
     enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
     @Published private(set) var phase = Phase.idle
     private(set) var said = "", gen = 0, opened = 0
-    /// Optional loopback endpoint override for offline `--unittest` preview tests.
+    /// Optional loopback endpoint override for offline preview tests.
     var testEndpoint: (host: String, port: UInt16, tls: Bool)?
+    /// Render audio into an offline manual-rendering engine instead of opening a CoreAudio I/O device.
+    let manualRender: Bool
     var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
     private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
     private(set) var scheduled = 0, played = 0
     private var track = PreviewTrack(), closed = false, api = LiveAPI.openAI
     private let out = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
+
+    init(manualRender: Bool = false) { self.manualRender = manualRender }
     var busy: Bool { if case .loading = phase { return true }; if case .playing = phase { return true }; return false }
 
     /// What Settings shows under the voice picker.
@@ -588,7 +593,8 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
         guard g == gen else { return }
         guard let k = key, !k.isEmpty else { return fail(voice, "it needs the \(api.keyName) key (Set key… above, or export \(api.env.name) and relaunch), or the Keychain didn’t let Greenlight read it") }
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
-        if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
+        if manualRender { try? e.enableManualRenderingMode(.offline, format: out, maximumFrameCount: 4096) }
+        else if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
         e.attach(n)
         if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
         do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
@@ -630,11 +636,20 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
             if let c = conv, let o = convert(b, c, out) {
                 if phase == .loading(voice) { phase = .playing(voice) }
                 scheduled += 1
-                n.scheduleBuffer(o, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                let offline = engine?.isInManualRenderingMode == true
+                n.scheduleBuffer(o, completionCallbackType: offline ? .dataRendered : .dataPlayedBack) { [weak self] _ in
                     DispatchQueue.main.async {
                         guard let self, self.gen == g else { return }
                         self.played += 1
                         if self.closed && self.played >= self.scheduled { self.finish(voice) }
+                    }
+                }
+                if offline, let e = engine, let scratch = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: 4096) {
+                    var rem = o.frameLength
+                    while rem > 0 {
+                        let chunk = min(rem, scratch.frameCapacity)
+                        guard (try? e.renderOffline(chunk, to: scratch)) == .success else { break }
+                        rem -= chunk
                     }
                 }
             }

@@ -68,10 +68,15 @@ struct Workspace: View {
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
-            if etag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
+            let wasEtag = etag
+            if wasEtag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
             store.keep(new?.0.kept, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
+            // A concurrent background poll can supersede send()'s post-error refresh; promote a lost-reply choice once the prompt clears.
+            if wasEtag != nil, let u = unsure, u.key != nil, note?.contains("this may not have arrived") == true, page?.ask?.seen != u.seen {
+                (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.")
+            }
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
         }

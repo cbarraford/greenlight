@@ -190,6 +190,7 @@ extension SettingsView {
             Label { Text("Reset appearance") } icon: { Image(ds: "undo", size: iconSize(DS.TypeRole.label.size)) }
                 .font(ds(DS.TypeRole.label)).foregroundColor(sub)
         }.buttonStyle(.plain).help("Restore the theme, accent, text, chat look, fonts and terminal themes")
+            .background(UITestTag(id: "resetAppearance"))
     }
 
     @ViewBuilder var appearance: some View {
