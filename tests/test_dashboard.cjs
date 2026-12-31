@@ -3652,10 +3652,11 @@ test("Runway: track dot tooltip opens on keyboard focus, Escape dismisses only t
     assert.equal(await p.evaluate(() => document.activeElement.id), focused[0]);
     assert.equal(await p.locator("li.rwytrack.open").count(), 1, "Escape did not close the open row");
 
-    // Tab away then Shift+Tab back reopens the tooltip
-    await p.keyboard.press("Tab");
+    // Tab away then Shift+Tab back reopens the tooltip (on macOS WebKit, Option includes buttons so Tab doesn't jump to the next .rwydot).
+    const macWebkit = ENGINE === "webkit" && process.platform === "darwin";
+    await p.keyboard.press(macWebkit ? "Alt+Tab" : "Tab");
     assert.equal(await tipOf(p), null);
-    await p.keyboard.press("Shift+Tab");
+    await p.keyboard.press(macWebkit ? "Shift+Alt+Tab" : "Shift+Tab");
     assert.equal((await tipOf(p))?.title, "Alpha work");
 
     // Board refresh while focused updates the tooltip in place and keeps focus on the dot
@@ -14680,6 +14681,643 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
     assert.equal(afterAsked.tipText, "Need approval on schema", "open row swimlane tip shows updated why immediately");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
+});
+
+test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scroll edge, empty Agents caption, and Increase Contrast legibility", async page => {
+  const {execFileSync} = require("child_process");
+  const shotContrastJs = (theme, on) => execFileSync("python3", ["-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import tryout; print(tryout._shot_state_js(sys.argv[2], sys.argv[3] == '1'))",
+    path.join(__dirname, "../scripts"), theme, on ? "1" : "0"], {encoding: "utf8"});
+  const qPuck = (name, goal, step = "goal", extra = {}) => ({
+    ...puck(name, goal, "idle"),
+    state: "queued", step, owner: "greenlight",
+    why: `work toward goal: ${goal}`,
+    agent: {state: "idle", type: "", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: null, ...extra,
+  });
+  const fsDriver = () => ({
+    ...qPuck("fs-driver", "Background full send task", "mr_open"),
+    full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 600,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "goal"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+
+  // Wide (1280px) and medium (900px): polish-4 (centred seg, search kbd chip, scroll-edge hairline) & polish-5 (empty Agents caption)
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 820});
+    await page.evaluate(s => { window.mc.update(s); render() }, snap);
+    const topGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar"), seg = bar.querySelector(".seg");
+      const br = bar.getBoundingClientRect(), sr = seg.getBoundingClientRect();
+      const qkbd = bar.querySelector(".qwrap .qkbd");
+      const qPadR = parseFloat(getComputedStyle(document.getElementById("q")).paddingRight);
+      return {
+        barMid: (br.left + br.right) / 2,
+        segMid: (sr.left + sr.right) / 2,
+        kbdText: qkbd ? qkbd.textContent : null,
+        kbdVisible: qkbd ? getComputedStyle(qkbd).display !== "none" : false,
+        qPadR,
+        scrolled: bar.classList.contains("scrolled"),
+        barBorder: getComputedStyle(bar).borderBottomColor,
+      };
+    });
+    assert.ok(Math.abs(topGeom.segMid - topGeom.barMid) <= 2, `Overview|List must be centred at ${width}px: ${JSON.stringify(topGeom)}`);
+    assert.equal(topGeom.kbdText, "/", `empty Search shows / shortcut hint chip at ${width}px`);
+    assert.equal(topGeom.kbdVisible, true, `Search shortcut hint chip visible when empty at ${width}px`);
+    assert.equal(topGeom.qPadR, 26, `empty Search reserves right padding for / chip at ${width}px`);
+    assert.equal(topGeom.scrolled, false, `top bar unscrolled at scrollTop=0 (${width}px)`);
+    assert.equal(topGeom.barBorder, "rgba(0, 0, 0, 0)", `top bar bottom hairline transparent at scrollTop=0 (${width}px)`);
+  }
+
+  // Search hint chip hides while Search has text (and right padding releases for native clear button), then returns when cleared
+  await page.fill("#q", "metrics");
+  assert.equal(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint hides while Search has text");
+  assert.ok(await page.$eval("#q", el => parseFloat(getComputedStyle(el).paddingRight)) < 20, "Search releases extra right padding while typing");
+  await page.fill("#q", "");
+  assert.notEqual(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint returns when Search cleared");
+
+  // Scroll-edge hairline appears on real wheel scroll of #main and clears when scrolled back to top
+  await page.setViewportSize({width: 1280, height: 420});
+  await page.click("#bar .seg button[data-view=list]");
+  await page.evaluate(s => {
+    const many = Array.from({length: 20}, (_, i) => ({
+      ...s.pucks[0], name: `q-${i}`, path: `/w/q-${i}`, goal: `Goal item ${i}`, sig: `q-${i}`,
+    }));
+    window.mc.update({...s, pucks: many});
+  }, snap);
+  const mainBox = await page.locator("#main").boundingBox();
+  await page.mouse.move(mainBox.x + mainBox.width / 2, mainBox.y + mainBox.height / 2);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.mouse.wheel(0, 260);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop > 0 && document.getElementById("bar").classList.contains("scrolled"));
+  assert.notEqual(await page.$eval("#bar", el => getComputedStyle(el).borderBottomColor), "rgba(0, 0, 0, 0)", "top bar hairline visible when scrolled");
+  await page.mouse.wheel(0, -600);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop === 0 && !document.getElementById("bar").classList.contains("scrolled"));
+  await page.click("#bar .seg button[data-view=overview]");
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.evaluate(s => { window.mc.update(s); render() }, snap);
+  assert.equal(await page.$eval("#bar", el => el.classList.contains("scrolled")), false, "top bar clears .scrolled back at top");
+
+  // polish-5: 0 running agents collapses Agents strip to a single caption line, and cleanly exits/re-enters quiet mode
+  const agInfo = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      text: sec?.textContent.trim(),
+      hasHead: !!sec?.querySelector(".shead"),
+      hasPop: !!sec?.querySelector(".pop"),
+      borderBottom: sec ? getComputedStyle(sec).borderBottomWidth : "",
+    };
+  });
+  assert.deepEqual(agInfo, {quiet: true, text: "No agents running", hasHead: false, hasPop: false, borderBottom: "0px"},
+    "0 running agents collapses Agents strip to a single caption line");
+  // Transition out of quietEmpty when an agent starts working, then back when idle again
+  const activeSnap = {
+    ...snap, ts: 11,
+    pucks: [...snap.pucks, {...puck("live-worker", "Run benchmarks", "working"), mr: {iid: 42, ref: "!42", pipeline: "pending", title: "Run benchmarks", state: "opened"}}],
+  };
+  await page.evaluate(s => window.mc.update(s), activeSnap);
+  const agActive = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    const nonSg12 = sec?.querySelector(".acard .asig svg[data-icon='queued'][width='12']");
+    const hex16 = document.querySelector("#main .hx.st-queued svg.hg[data-icon='queued'][width='16']");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      hasQuietCaption: !!sec?.querySelector(".aquiet"),
+      hasHead: !!sec?.querySelector(".shead"),
+      cards: sec?.querySelectorAll(".acard").length || 0,
+      nonSg12StrokeW: nonSg12 ? parseFloat(getComputedStyle(nonSg12).strokeWidth) : 0,
+      hex16StrokeW: hex16 ? parseFloat(getComputedStyle(hex16).strokeWidth) : 0,
+    };
+  });
+  assert.equal(agActive.quiet, false, "Agents strip leaves quiet mode when an agent starts");
+  assert.equal(agActive.hasQuietCaption, false, "Agents strip removes .aquiet when an agent starts");
+  assert.equal(agActive.hasHead, true, "Agents strip restores header when an agent starts");
+  assert.equal(agActive.cards, 1, "Agents strip renders live agent card");
+  assert.ok(agActive.nonSg12StrokeW >= 1.9, `12px queued icon outside .sg (.asig) gets 2 viewBox stroke: ${agActive.nonSg12StrokeW}`);
+  assert.ok(agActive.hex16StrokeW > 0 && agActive.hex16StrokeW <= 1.6, `16px queued icon stays at 1.5 viewBox stroke: ${agActive.hex16StrokeW}`);
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main > section.agents", el => el.classList.contains("quiet") && el.textContent.trim() === "No agents running"), true,
+    "Agents strip returns to quiet caption once agents stop");
+
+  // polish-6 & polish-7: Queued icon, Context dashed hex, and Search icon/placeholder in Dark & Increase Contrast
+  for (const theme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+    await page.evaluate(t => { document.documentElement.dataset.appearance = t }, theme);
+    const std = await page.evaluate(() => {
+      const qsvg = document.querySelector(".whead .lg .sg svg[data-icon='queued']");
+      const sock = document.querySelector("#dock .dslot .sock polygon");
+      const qic = document.querySelector("#bar .qwrap .ic");
+      return {
+        qStrokeW: qsvg ? parseFloat(getComputedStyle(qsvg).strokeWidth) : 0,
+        sockStroke: sock ? getComputedStyle(sock).stroke : "",
+        qicColor: qic ? getComputedStyle(qic).color : "",
+      };
+    });
+    assert.ok(std.qStrokeW >= 1.9, `Queued 12px dotted icon uses 2 viewBox stroke (=1.5px on screen) in ${theme}: ${std.qStrokeW}`);
+
+    // Test both real prefers-contrast: more and tryout's _shot_state_js copy path
+    for (const via of ["media", "shot"]) {
+      if (via === "media") await page.emulateMedia({colorScheme: theme, contrast: "more"});
+      else {
+        await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+        await page.evaluate(shotContrastJs(theme, true));
+      }
+      const hi = await page.evaluate(s => {
+        const probe = v => { const el = document.createElement("span"); el.style.color = `var(${v})`; document.body.append(el); const c = getComputedStyle(el).color; el.remove(); return c };
+        const muted = probe("--ds-fg-muted"), faint = probe("--faint");
+        const qsg = document.querySelector(".whead .lg .sg");
+        const sock = document.querySelector("#dock .dslot .sock polygon");
+        const qwrap = document.querySelector("#bar .qwrap");
+        const qinp = document.querySelector("#bar .search");
+        const qic = qwrap.querySelector(".ic");
+        const qkbd = qwrap.querySelector(".qkbd");
+        const out = {
+          muted, faint,
+          qsgColor: qsg ? getComputedStyle(qsg).color : "",
+          sockStroke: sock ? getComputedStyle(sock).stroke : "",
+          qicColor: qic ? getComputedStyle(qic).color : "",
+          phColor: getComputedStyle(qinp, "::placeholder").color,
+        };
+        // Drive real empty-board disabled Search state through mc.update()
+        window.mc.update({...s, ts: s.ts + 1, pucks: []});
+        out.waitClass = qwrap.classList.contains("wait");
+        out.waitReadOnly = qinp.readOnly;
+        out.waitAriaDisabled = qinp.getAttribute("aria-disabled");
+        out.waitIc = getComputedStyle(qic).color;
+        out.waitPh = getComputedStyle(qinp, "::placeholder").color;
+        out.waitKbd = getComputedStyle(qkbd).color;
+        window.mc.update(s);
+        return out;
+      }, snap);
+      assert.equal(hi.qsgColor, hi.muted, `${theme} (${via}): Queued glyph steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.sockStroke, hi.muted, `${theme} (${via}): Context dashed hex steps up to fg.muted in Increase Contrast`);
+      assert.notEqual(hi.sockStroke, std.sockStroke, `${theme} (${via}): Context dashed hex changes in Increase Contrast`);
+      assert.equal(hi.qicColor, hi.muted, `${theme} (${via}): Search icon steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.phColor, hi.muted, `${theme} (${via}): Search placeholder steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.waitClass, true, `${theme} (${via}): empty snapshot puts Search in .wait state`);
+      assert.equal(hi.waitReadOnly, true, `${theme} (${via}): empty snapshot sets Search readOnly`);
+      assert.equal(hi.waitAriaDisabled, "true", `${theme} (${via}): empty snapshot sets Search aria-disabled`);
+      assert.equal(hi.waitIc, hi.faint, `${theme} (${via}): disabled .qwrap.wait icon stays faint in Increase Contrast`);
+      assert.equal(hi.waitPh, hi.faint, `${theme} (${via}): disabled .qwrap.wait placeholder stays faint in Increase Contrast`);
+      assert.equal(hi.waitKbd, hi.faint, `${theme} (${via}): disabled .qwrap.wait kbd chip stays faint in Increase Contrast`);
+      if (via === "shot") await page.evaluate(shotContrastJs(theme, false));
+    }
+  }
+  await page.emulateMedia({colorScheme: "light", contrast: "no-preference"});
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  // polish-1, polish-2, polish-3 at narrow width (480x760)
+  await page.setViewportSize({width: 480, height: 760});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .list .lrow[data-name]").length >= 2 &&
+    document.getElementById("dock").hidden === true &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === true
+  );
+  // Reveal Done rows via real click if collapsed so we verify done/done listPlainSay too
+  const doneToggle = page.locator("#main .lmore");
+  if (await doneToggle.count()) await doneToggle.click();
+  const narrow = await page.evaluate(() => {
+    const goalLagEl = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const doneLagEl = document.querySelector("#main .lrow[data-name='shipped-pr'] .lag");
+    return {
+      listCount: document.querySelectorAll("#main .list .lrow[data-name]").length,
+      ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+      ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+      listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+      dockHidden: document.getElementById("dock").hidden,
+      hasdock: document.body.classList.contains("hasdock"),
+      rowRight: document.querySelector("#main .lrow[data-name='add-metrics']").getBoundingClientRect().right,
+      goalLag: goalLagEl.textContent.trim(),
+      goalLagEmpty: goalLagEl.childElementCount === 0 && getComputedStyle(goalLagEl).display === "none",
+      ciLag: document.querySelector("#main .lrow[data-name='fix-auth'] .lag").textContent.trim(),
+      doneLagEmpty: doneLagEl.childElementCount === 0 && getComputedStyle(doneLagEl).display === "none",
+    };
+  });
+  assert.equal(narrow.listCount, 3, "narrow width renders List rows including Done");
+  assert.equal(narrow.ovPressed, "false", "polish-1: Overview is not highlighted when narrow forces List");
+  assert.equal(narrow.ovDisabled, true, "polish-1: Overview is disabled when narrow forces List");
+  assert.equal(narrow.listPressed, "true", "polish-1: List is highlighted when narrow forces List");
+  assert.equal(narrow.dockHidden, true, "polish-2: empty Context dock auto-hides at narrow width");
+  assert.equal(narrow.hasdock, false, "polish-2: body.hasdock clears when narrow dock hides");
+  assert.ok(narrow.rowRight > 440, `polish-2: List row uses full width without dock gutter: ${narrow.rowRight}`);
+  assert.equal(narrow.goalLag, "", "polish-3: Goal row omits redundant 'Next: Goal'");
+  assert.equal(narrow.goalLagEmpty, true, "polish-3: empty Goal .lag has no child and hides on narrow List");
+  assert.equal(narrow.ciLag, "CI pending", "polish-3: queued step drops 'Next:' prefix while keeping extra detail");
+  assert.equal(narrow.doneLagEmpty, true, "polish-3: Done row omits redundant 'Done' and hides empty .lag");
+
+  // Live patchListRow transitions between empty and non-empty plainLag states on the same workspace
+  const stepSnap1 = {
+    ts: 12, scanned: 12,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "ci_green"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "goal"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap1);
+  const patched1 = await page.evaluate(() => {
+    const mLag = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const fLag = document.querySelector("#main .lrow[data-name='fix-auth'] .lag");
+    return {
+      mText: mLag.textContent.trim(),
+      mDisplay: getComputedStyle(mLag).display,
+      fEmpty: fLag.childElementCount === 0 && getComputedStyle(fLag).display === "none",
+    };
+  });
+  assert.equal(patched1.mText, "CI pending", "patchListRow populates .lag when transitioning empty -> non-empty");
+  assert.notEqual(patched1.mDisplay, "none", "patchListRow reveals .lag when transitioning empty -> non-empty");
+  assert.equal(patched1.fEmpty, true, "patchListRow removes .lsub when transitioning non-empty -> empty so :empty matches");
+
+  // Non-empty -> quiet waiting reason -> empty Done
+  const stepSnap2 = {
+    ts: 13, scanned: 13,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "review", {state: "quiet", why: "Waiting on reviewers"}),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap2);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.textContent.trim()), "Waiting on reviewers",
+    "patchListRow updates .lag text in place between two non-empty plainLag states");
+  // Restore original snap (add-metrics back to queued/goal -> empty)
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.childElementCount === 0 && getComputedStyle(el).display === "none"), true,
+    "patchListRow clears .lag back to :empty when transitioning quiet -> queued/goal");
+
+  // polish-2: real pointer drag at narrow width reveals hidden #dock mid-drag, clears #strip from floating #dock, docks on drop, and × button auto-hides #dock again
+  const rowBox = await page.locator("#main .lrow[data-name='add-metrics']").boundingBox();
+  await page.mouse.move(rowBox.x + 60, rowBox.y + rowBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(rowBox.x + 110, rowBox.y + rowBox.height / 2 + 20, {steps: 4});
+  const midDrag = await page.evaluate(() => {
+    const strip = document.getElementById("strip"), lane = strip?.querySelector(".slane");
+    const dock = document.getElementById("dock");
+    return {
+      dragging: document.body.classList.contains("dragging"),
+      dockHidden: dock.hidden,
+      hasdock: document.body.classList.contains("hasdock"),
+      stripHidden: !strip || strip.hidden,
+      laneRight: lane ? lane.getBoundingClientRect().right : null,
+      dockLeft: dock.getBoundingClientRect().left,
+    };
+  });
+  assert.equal(midDrag.dragging, true, "polish-2: pointer drag enters dragging state at narrow width");
+  assert.equal(midDrag.dockHidden, false, "polish-2: #dock reveals immediately during narrow drag");
+  assert.equal(midDrag.hasdock, false, "polish-2: narrow list stays put (no hasdock reflow) mid-drag");
+  assert.equal(midDrag.stripHidden, false, "polish-2: landing strip #strip reveals during narrow drag");
+  assert.ok(midDrag.laneRight <= midDrag.dockLeft, `polish-2: #strip lane steps clear of floating #dock during drag: ${JSON.stringify(midDrag)}`);
+  const dockBox = await page.locator("#dock").boundingBox();
+  await page.mouse.move(dockBox.x + dockBox.width / 2, dockBox.y + dockBox.height / 2, {steps: 5});
+  await page.mouse.up();
+  assert.equal(await page.$eval("#dock", el => el.hidden), false, "polish-2: #dock stays visible at narrow width after dropping an item");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), true, "polish-2: body.hasdock restores for docked item");
+  assert.equal(await page.locator("#dock .dslot.full").count(), 1, "polish-2: dropped item appears in #dock");
+  await page.hover("#dock .dslot.full");
+  await page.click("#dock .dx");
+  assert.equal(await page.$eval("#dock", el => el.hidden), true, "polish-2: clicking × auto-hides #dock again once emptied at narrow width");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), false, "polish-2: body.hasdock clears after removing last docked item");
+
+  // polish-1 & polish-2: widening back to 1280 restores Overview and #dock
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .cell").length === 2 &&
+    document.getElementById("dock").hidden === false &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === false
+  );
+  const wideAgain = await page.evaluate(() => ({
+    ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+    ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+    listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+    dockHidden: document.getElementById("dock").hidden,
+    cells: document.querySelectorAll("#main .cell").length,
+  }));
+  assert.deepEqual(wideAgain, {ovPressed: "true", ovDisabled: false, listPressed: "false", dockHidden: false, cells: 2},
+    "widening back restores Overview active/enabled and #dock visible");
+});
+
+test("List view: closePage restores prior scrollTop within 2px and focuses clicked row without jumping", async page => {
+  const p = await boot(page.context().browser(), {view: "list"});
+  try {
+    await p.setViewportSize({width: 1200, height: 828});
+    const longGoal = Array.from({length: 60}, (_, j) => `Line ${j + 1}: keep workspace page tall enough to scroll internally.`).join("\n");
+    const makePucks = (promote = null) => Array.from({length: 44}, (_, i) => {
+      const name = `ws-${i}`;
+      return {
+        ...puck(name, i === 0 ? longGoal : `Goal for workspace ${i}`, "idle"),
+        state: i < 4 || name === promote ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks: makePucks()});
+    const scrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 1200;
+      const mRect = m.getBoundingClientRect();
+      const row = [...m.querySelectorAll("article.lrow[data-name]")].find(r => {
+        const b = r.getBoundingClientRect();
+        return b.top >= mRect.top + 80 && b.bottom <= mRect.top + 320;
+      });
+      return {
+        scrollHeight: m.scrollHeight,
+        clientHeight: m.clientHeight,
+        scrollTop: m.scrollTop,
+        name: row?.dataset.name || null,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+      };
+    });
+    assert.ok(scrolled.scrollHeight > scrolled.clientHeight + 1200, "list must be tall enough to scroll to 1200");
+    assert.equal(Math.round(scrolled.scrollTop), 1200);
+    assert.ok(scrolled.name, "must find a visible row near the top of the scrolled viewport");
+
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    assert.equal(await p.evaluate(() => ui.page?.name), scrolled.name, "clicked row opens its workspace page");
+    await p.keyboard.press("Escape");
+    const after = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      return {
+        page: ui.page,
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focused: document.activeElement?.dataset?.name || null,
+      };
+    }, scrolled.name);
+    assert.equal(after.page, null, "Escape closes workspace page");
+    assert.ok(Math.abs(after.scrollTop - 1200) <= 2, `closePage must restore List scrollTop=1200, got ${after.scrollTop}`);
+    assert.ok(Math.abs(after.rowTop - scrolled.rowTop) <= 2, `clicked row must stay at y=${scrolled.rowTop}, jumped to ${after.rowTop}`);
+    assert.equal(after.focused, scrolled.name, "focus returns to the clicked row");
+
+    // Calling closePage() when no page is open must be a no-op and keep List scrollTop intact.
+    await p.evaluate(() => window.mc.paletteAction("closePage"));
+    assert.ok(Math.abs((await p.evaluate(() => document.getElementById("main").scrollTop)) - 1200) <= 2, "no-op closePage must not reset List scrollTop");
+
+    // If a rescan moves the open workspace out of the saved viewport (Queued -> Needs you), closing scrolls it into view.
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    await p.evaluate(s => mc.update(s), {ts: 20, scanned: 20, pucks: makePucks(scrolled.name)});
+    await p.keyboard.press("Escape");
+    const moved = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const mr = m.getBoundingClientRect();
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      const rr = row?.getBoundingClientRect();
+      return {
+        focused: document.activeElement?.dataset?.name || null,
+        inView: !!(rr && rr.top >= mr.top - 1 && rr.bottom <= mr.bottom + 1),
+      };
+    }, scrolled.name);
+    assert.equal(moved.focused, scrolled.name, "focus returns to the moved row");
+    assert.equal(moved.inView, true, "moved row must be scrolled into view on closePage instead of staying focused off-screen");
+
+    // Same-name workspaces across repos/hosts: closing the lower twin must restore its scrollTop and focus, not jump to the upper twin.
+    const dupPucks = Array.from({length: 44}, (_, i) => {
+      const isUpper = i === 1, isLower = i === 34;
+      const name = isUpper || isLower ? "dup-ws" : `ws-${i}`;
+      return {
+        ...puck(name, `Goal for ${name} ${i}`, "idle"),
+        path: isUpper ? "/repo-a/dup-ws" : isLower ? "/repo-b/dup-ws" : `/w/ws-${i}`,
+        state: i < 4 ? "needs" : "queued",
+        step: "mr_open",
+        why: `Waiting on step ${i}`,
+      };
+    });
+    await p.evaluate(s => mc.update(s), {ts: 25, scanned: 25, pucks: dupPucks});
+    const dupBefore = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      row.scrollIntoView({block: "center"});
+      return {scrollTop: m.scrollTop, rowTop: row.getBoundingClientRect().top};
+    });
+    assert.ok(dupBefore.scrollTop > 500, `lower duplicate twin must be scrolled deep in List (got ${dupBefore.scrollTop})`);
+    await p.click('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+    assert.equal(await p.evaluate(() => pagePuck()?.path), "/repo-b/dup-ws", "clicking lower twin opens lower twin's page");
+    await p.keyboard.press("Escape");
+    const dupAfter = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      const row = m.querySelector('article.lrow[data-name="dup-ws"][data-path="/repo-b/dup-ws"]');
+      return {
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focusedPath: document.activeElement?.dataset?.path || null,
+      };
+    });
+    assert.ok(Math.abs(dupAfter.scrollTop - dupBefore.scrollTop) <= 2, `closing lower twin must keep scrollTop=${dupBefore.scrollTop}, jumped to ${dupAfter.scrollTop}`);
+    assert.ok(Math.abs(dupAfter.rowTop - dupBefore.rowTop) <= 2, `lower twin must stay at y=${dupBefore.rowTop}, jumped to ${dupAfter.rowTop}`);
+    assert.equal(dupAfter.focusedPath, "/repo-b/dup-ws", "focus must return to the clicked lower twin, not the upper twin");
+
+    // Also verify closing from a genuinely overflowing page scrolled internally returns to prior List scrollTop=0.
+    await p.evaluate(s => { mc.update(s); document.getElementById("main").scrollTop = 0 }, {ts: 30, scanned: 30, pucks: makePucks()});
+    await p.click(`article.lrow[data-name="ws-0"]`);
+    const pageScrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 180;
+      return {scrollTop: m.scrollTop, scrollHeight: m.scrollHeight, clientHeight: m.clientHeight};
+    });
+    assert.ok(pageScrolled.scrollTop >= 150, `ws-0 page must actually scroll before Escape (got ${pageScrolled.scrollTop}, h=${pageScrolled.scrollHeight}/${pageScrolled.clientHeight})`);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 0, "closing page resets to prior top=0, not page scroll");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+
+test("Workspace page: rescan landing with unchanged puck clears footer indicator without replacing #main DOM or detaching textarea", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const mrA = {iid: 10, ref: "#10", forge: "github", title: "Alpha PR", state: "opened", draft: true};
+  const mrB = {iid: 11, ref: "#11", forge: "github", title: "Beta PR", state: "opened", draft: true};
+  const baseSnap = (ts, scanned, extra = {}, snapExtra = {}) => ({
+    ts, scanned, ...snapExtra,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), state: "queued", step: "mr_open", why: "Ready to open MR", mr: mrA, moves: [{kind: "ready"}], ...extra},
+      {...puck("plan-b", "Beta", "idle"), state: "needs", step: "ready", why: "Ready to mark", mr: mrB, moves: [{kind: "ready"}]},
+    ],
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now - 60, now - 60));
+
+  // Open plan-a, click the real #rescan-btn while on the page, then focus & edit Goal while Refreshing… is active.
+  await page.click(".cell[data-name='plan-a']");
+  await page.click("#rescan-btn");
+  assert.match(await page.textContent("#foot .scan"), /Refreshing/);
+  assert.equal(await page.$eval("#rescan-btn", b => b.disabled), true);
+  await page.click("#wp-goal");
+  await page.fill("#wp-goaltext", "my unsaved draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(3, 10);
+    window.__wpNode = document.querySelector("#main > .wp");
+    window.__txNode = tx;
+    window.__interactive = [...document.querySelectorAll("#main button, #main textarea, #main input, #main a[href]")];
+  });
+
+  // Rescan lands with bumped ts/scanned and identical plan-a -> must NOT tear down #main.
+  await page.evaluate(s => mc.update(s), baseSnap(now, now));
+  const afterRescan = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      scanText: document.querySelector("#foot .scan")?.textContent || "",
+      rescanDisabled: document.getElementById("rescan-btn")?.disabled,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode,
+      sameTx: tx === window.__txNode,
+      txConnected: window.__txNode?.isConnected,
+      txActive: document.activeElement === window.__txNode,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+      detachedCount: window.__interactive.filter(el => !el.isConnected).length,
+      totalInteractive: window.__interactive.length,
+    };
+  });
+  assert.match(afterRescan.scanText, /Scanned just now/, "footer clears Refreshing after rescan lands");
+  assert.equal(afterRescan.rescanDisabled, false, "rescan button re-enabled after rescan lands");
+  assert.equal(afterRescan.sameWp, true, "#main > .wp must not be replaced when open workspace is unchanged");
+  assert.equal(afterRescan.sameTx, true, "Goal textarea DOM node must stay intact across unchanged rescan");
+  assert.equal(afterRescan.txConnected, true, "Goal textarea must stay connected");
+  assert.equal(afterRescan.txActive, true, "Goal textarea must keep focus");
+  assert.equal(afterRescan.txValue, "my unsaved draft");
+  assert.equal(afterRescan.selStart, 3, "selectionStart preserved");
+  assert.equal(afterRescan.selEnd, 10, "selectionEnd preserved");
+  assert.ok(afterRescan.totalInteractive > 0);
+  assert.equal(afterRescan.detachedCount, 0, "0 interactive #main nodes should detach on unchanged rescan");
+
+  // Rescan error clearing on a subsequent good scan also updates footer without replacing #main.
+  await page.evaluate(() => { window.mc.paletteAction("rescan"); window.mc.rescanned(255) });
+  assert.ok(await page.$("#foot .scanerr"), "SSH rescan error shown in footer");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 5, now + 5));
+  assert.equal(await page.$("#foot .scanerr"), null, "good scan clears rescanErr in footer");
+  assert.equal(await page.evaluate(() => document.querySelector("#main > .wp") === window.__wpNode), true, "clearing rescanErr must not tear down #main");
+
+  // Another workspace's ui.acting settling while plan-a is open and unchanged must NOT tear down plan-a's page DOM.
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-b']");
+  await page.click("#wp-ready");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-b", ref: "#11"}));
+  await page.click("#pb-back");
+  await page.click(".cell[data-name='plan-a']");
+  await page.fill("#wp-goaltext", "other acting draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(0, 5);
+    window.__wpNode2 = document.querySelector("#main > .wp");
+    window.__txNode2 = tx;
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {}, {scan_started: now + 10}));
+  const afterOtherAct = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      actingLeft: Object.keys(ui.acting).length,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode2,
+      sameTx: tx === window.__txNode2,
+      txActive: document.activeElement === window.__txNode2,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+    };
+  });
+  assert.equal(afterOtherAct.actingLeft, 0, "other workspace's ui.acting must settle");
+  assert.equal(afterOtherAct.sameWp, true, "other workspace settling must not tear down open #main > .wp");
+  assert.equal(afterOtherAct.sameTx, true, "other workspace settling must not detach Goal textarea");
+  assert.equal(afterOtherAct.txActive, true, "other workspace settling must keep Goal textarea focus");
+  assert.equal(afterOtherAct.txValue, "other acting draft", "other workspace settling must keep Goal draft text");
+  assert.equal(afterOtherAct.selStart, 0, "other workspace settling must preserve selectionStart");
+  assert.equal(afterOtherAct.selEnd, 5, "other workspace settling must preserve selectionEnd");
+
+  // 1) Open workspace's OWN ui.acting settling with unchanged puck JSON must re-render to re-enable #wp-ready.
+  await page.click("#wp-ready");
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), true, "clicking #wp-ready disables it while acting");
+  await page.evaluate(() => mc.merged({op: "ready", path: "/w/plan-a", ref: "#10"}));
+  await page.evaluate(s => mc.update(s), baseSnap(now + 20, now + 20, {}, {scan_started: now + 20}));
+  assert.equal(await page.$eval("#wp-ready", b => b.disabled), false, "settling open workspace's own ui.acting must re-render #wp-ready");
+
+  // 2) Open workspace's OWN optimistic ui.parking cleared by rescan with unchanged puck JSON must re-render #wp-park.
+  await page.click("#wp-park");
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "true", "optimistic park toggles #wp-park on");
+  await page.click("#rescan-btn");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 30, now + 30));
+  assert.equal(await page.getAttribute("#wp-park", "aria-pressed"), "false", "dropped optimistic park on rescan must re-render #wp-park");
+
+  // 3) Cross-host twin flipping full_send while open page's puck JSON stays identical must re-render #wp-fullsend.
+  const twinSnap = (ts, scanned, localFs) => ({
+    ts, scanned,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), path: "/local/plan-a", _runHost: "", full_send: localFs},
+      {...puck("plan-a", "Alpha", "idle"), path: "/devbox/plan-a", _runHost: "devbox", full_send: false},
+    ],
+  });
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 40, now + 40, false));
+  await page.click(".cell[data-name='plan-a'][data-host='devbox']");
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "twin Full send starts off");
+  await page.evaluate(s => mc.update(s), twinSnap(now + 45, now + 45, true));
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "twin flipping full_send with unchanged page puck must re-render #wp-fullsend");
+
+  // When the open workspace itself DOES change on rescan, #main re-renders with the updated facts.
+  await page.click("#pb-back");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 50, now + 50));
+  await page.click(".cell[data-name='plan-a']");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 55, now + 55, {why: "Needs rebase on main"}));
+  assert.match(await page.textContent("#main"), /Needs rebase on main/, "changed open workspace must still re-render");
+});
+
+test("Overview drill-in: large 44-workspace stack wraps within narrow pane width with zero horizontal overflow or clipped hexes", async page => {
+  const buildScaleSnap = n => {
+    const stacked = Array.from({length: n}, (_, i) => ({
+      ...puck(`ws-${i}`, `Stacked task ${i}`, "idle"),
+      state: "queued", step: "mr_open", owner: "parked", why: "Queued",
+    }));
+    const active = Array.from({length: 3}, (_, i) => ({
+      ...puck(`act-${i}`, `Active task ${i}`, "working"),
+      state: "working", step: `active_step_${i}`, owner: "working", why: "Running",
+    }));
+    const done = Array.from({length: 6}, (_, i) => ({
+      ...puck(`done-${i}`, `Done task ${i}`, "idle"),
+      state: "done", step: "done", owner: "parked", why: "Merged",
+      mr: {iid: 500 + i, ref: `#${500 + i}`, forge: "github", title: `Done ${i}`, state: "merged"},
+    }));
+    return {ts: 100, scanned: 100, pucks: [...stacked, ...active, ...done]};
+  };
+
+  for (const [n, width] of [[44, 662], [44, 728], [44, 580], [100, 580]]) {
+    const p = await boot(page.context().browser(), {view: "overview"});
+    try {
+      await p.setViewportSize({width, height: 800});
+      await p.evaluate(s => mc.update(s), buildScaleSnap(n));
+      await p.click(".fieldwrap .hub");
+      assert.ok(await p.evaluate(() => !!ui.drill), `${n}@${width}: clicking stacked hub must drill into stack`);
+      const geom = await p.evaluate(() => {
+        const m = document.getElementById("main");
+        const mr = m.getBoundingClientRect();
+        const cells = [...m.querySelectorAll(".fieldwrap > .cell")];
+        const clipped = cells.filter(c => {
+          const r = c.getBoundingClientRect();
+          return r.left < mr.left - 0.5 || r.right > mr.right + 0.5;
+        }).map(c => ({name: c.dataset.name, left: Math.round(c.getBoundingClientRect().left), right: Math.round(c.getBoundingClientRect().right)}));
+        return {
+          count: cells.length,
+          scrollW: m.scrollWidth,
+          clientW: m.clientWidth,
+          mainLeft: Math.round(mr.left),
+          mainRight: Math.round(mr.right),
+          clipped,
+        };
+      });
+      assert.equal(geom.count, n, `${n}@${width}: all ${n} drilled hexes must render`);
+      assert.ok(geom.scrollW <= geom.clientW, `${n}@${width}: drilled honeycomb overflowed sideways (${geom.scrollW} > ${geom.clientW})`);
+      assert.deepEqual(geom.clipped, [], `${n}@${width}: hexes clipped outside [${geom.mainLeft}, ${geom.mainRight}]: ${JSON.stringify(geom.clipped.slice(0, 5))}`);
+      assert.deepEqual(p._errs, []);
+    } finally { await p.close() }
+  }
 });
 
 (async () => {

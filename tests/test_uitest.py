@@ -2972,6 +2972,9 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         give([one])
         fs_wait(home, one, False, "giving it back again")
         ui.wait_for("dashboard", f"Boolean(document.querySelector('#main .lrow[data-dock={json.dumps(one)}]')) && !document.body.classList.contains('stripon') && !({toast})", timeout=20)  # its row back, and its toast gone for the checks below
+        # Widen off LAYOUTS["min"] before switching back: below 560px of #main, Overview is intentionally disabled.
+        page_width(ui, LAYOUTS["1280"])
+        ui.wait_for("dashboard", "Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=10)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]  # the ? sheet's shots over the overview
         ui.wait_for("dashboard", "ui.view === 'overview'", timeout=5)
 

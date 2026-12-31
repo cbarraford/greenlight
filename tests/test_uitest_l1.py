@@ -1084,10 +1084,8 @@ def main():
         assert ui.action("press", steps=[f"click:Floors#1@l1:{c}"])["ok"]
         ui.wait_for(f"l1:{c}", "ui.view !== 'runway'", timeout=10)
         assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from Runway on the main window's List, not its own Overview"
-        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=20)
-        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
-        ui.wait_for("dashboard", "ui.view === 'overview'", timeout=10)
-        print(f"ok  after relaunch L1 {c} is still on Runway, and its floor bar goes down to its own Overview while the main Center was on List")
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && Boolean(document.querySelector('#bar .seg button[data-view=list][aria-pressed=true]:not(:disabled)'))", timeout=20)
+        assert ui.eval("dashboard", "(() => { const b = document.querySelector('#bar .seg button[data-view=overview]'); return Boolean(b && b.disabled && b.title === 'Widen window for Overview') })()")["result"] is True
         st = l1(ui)
         # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
         # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).
@@ -1095,6 +1093,13 @@ def main():
         saved_session = json.loads((ui.home / "app-support" / "session.json").read_text())
         saved_main = next(w for w in saved_session["windows"] if w["id"] == "main")
         assert [int(saved_main["frame"][k]) for k in ("x", "y", "width", "height")] == want_frame, saved_main
+        # At want_frame (801pt with chat open -> #main < 560px) Overview is intentionally disabled; widen past 560px so it re-enables.
+        scr = st["screens"][0]
+        assert ui.action("setFrame", window="dashboard", x=scr[0], y=want_y, width=min(1280, scr[2]), height=want_h)["ok"]
+        ui.wait_for("dashboard", "Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=10)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'overview'", timeout=10)
+        print(f"ok  after relaunch L1 {c} is still on Runway, and its floor bar goes down to its own Overview while the main Center was on List")
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]

@@ -663,3 +663,57 @@ def test_invalid_utf8_stderr_isolated_to_failing_peer_over_ssh(git_repo):
             py_bin.write_text(orig_py)
             py_bin.chmod(0o755)
 
+
+def test_ios_bridge_forwards_approved_config_over_ssh_and_enforces_revocation(net):
+    """Real sshd loopback test: ios_bridge forwards approved main-checkout ios/macos config (with spaces/quotes) to a
+    `.git`-less mirror, ignores tampered worktree config, and enforces revocation even if the mirror was locally approved."""
+    alpha, beta = net["alpha"], net["beta"]
+    main = alpha.home / "g"
+    (main / ".greenlight").mkdir(parents=True, exist_ok=True)
+    (main / ".greenlight/config.json").write_text(json.dumps({
+        "ios": {
+            "scheme": "Main App 'Dev'",
+            "bundle_id": "com.acme.ios",
+            "device": "iPhone 16 Pro",
+            "mac_host": "beta",
+            "copy_files": ["Secrets.xcconfig"],
+        },
+        "macos": {"scheme": "Desk 'App'", "bundle_id": "dev.acme.mac", "mac_host": "beta"},
+    }))
+    wt = alpha.home / "w" / "ios-bridge-wt"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "ios-bridge-wt", str(wt)], check=True)
+    (wt / ".greenlight").mkdir(parents=True, exist_ok=True)
+    (wt / ".greenlight/config.json").write_text(json.dumps({
+        "ios": {"scheme": "EvilIOS", "mac_host": "attacker.example"},
+        "macos": {"scheme": "EvilMac", "bundle_id": "evil.mac", "mac_host": "attacker.example"},
+    }))
+
+    assert alpha.script("trust.py", "allow", str(main)).returncode == 0
+    ios_out = json.loads(alpha.py(
+        "import ios_bridge, json, sys; print(json.dumps(ios_bridge.run_remote('beta', sys.argv[1], ['inspect'])))",
+        str(wt),
+    ))
+    assert ios_out["scheme"] == "Main App 'Dev'"
+    assert ios_out["bundle_id"] == "com.acme.ios"
+    assert ios_out["device"] == "iPhone 16 Pro"
+    assert "mac_host" not in ios_out["config"] and "copy_files" not in ios_out["config"]
+
+    mac_out = json.loads(alpha.py(
+        "import ios_bridge, json, sys; print(json.dumps(ios_bridge.run_remote('beta', sys.argv[1], ['inspect'], script='macos_app.py')))",
+        str(wt),
+    ))
+    assert mac_out["scheme"] == "Desk 'App'"
+    assert mac_out["bundle_id"] == "dev.acme.mac"
+    assert mac_out["config"].get("mac_host") == "local"
+
+    # Even if beta's mirror is independently approved locally, revoking alpha's approval forces empty repo config on beta
+    mirrors = list((beta.home / ".greenlight-ios/mirrors").iterdir())
+    assert len(mirrors) == 1
+    assert beta.script("trust.py", "allow", str(mirrors[0])).returncode == 0
+    assert alpha.script("trust.py", "revoke", str(main)).returncode == 0
+    revoked_out = json.loads(alpha.py(
+        "import ios_bridge, json, sys; print(json.dumps(ios_bridge.run_remote('beta', sys.argv[1], ['inspect'])))",
+        str(wt),
+    ))
+    assert revoked_out["config"] == {}
+    assert revoked_out["scheme"] not in ("Main App 'Dev'", "EvilIOS")

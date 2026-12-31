@@ -1555,7 +1555,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     var removeErr = false
     responder = { r, _, s in
         if r.contains("task 'repos'") {
-            return ([#"{"repos":[{"name":"widgets","path":"acme/widgets","checkout":"/srv/widgets"}],"registered":["/srv/widgets","/srv/local-only"],"ade":"native"}"#], 0)
+            return ([#"{"repos":[{"name":"widgets","path":"acme/widgets","checkout":"/srv/widgets"}],"registered":["/srv/widgets","/srv/local-only","/srv/bare-app/.bare"],"ade":"native"}"#], 0)
         }
         if r.contains("task 'repo-remove'") {
             removedStdin.append(s)
@@ -1574,6 +1574,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rs.load(); rs.setAuto("ci", 0); rs.reviewOwn = true; rs.review = "Custom"; rs.saveReview()
     rs.save(); rs.reset(); rs.saveInstructions(); rs.note = "n1"; rs.noteText = "body"; rs.saveNote(); rs.deleteNote()
     let loadedBoth = rs.repos.contains("widgets") && rs.repos.contains("local-only") && rs.repoCheckouts["widgets"] == "/srv/widgets" && rs.adeBackend == "native"
+        && rs.repos.contains("bare-app") && !rs.repos.contains(".bare") && rs.repoCheckouts["bare-app"] == "/srv/bare-app/.bare"
     removeErr = true
     var errCallbackHit = false
     rs.removeRepo("local-only") { _ in errCallbackHit = true }
@@ -1585,6 +1586,37 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let removedOk = removedNote == "" && !rs.repos.contains("widgets") && rs.repoPaths["widgets"] == nil
         && rs.repoCheckouts["widgets"] == nil && rs.repo.isEmpty
         && (removedStdin.last?.contains("/srv/widgets") ?? false) && (removedStdin.last?.contains("acme/widgets") ?? false)
+
+    // 11a. RulesStore.gotReview & saveReview preserve read-only inherited prompt/agent metadata without falsely marking them own
+    var inheritedCalls = [(String, String)]()
+    responder = { r, _, s in
+        inheritedCalls.append((r, s))
+        if r.contains("prompt-get") {
+            return ([#"{"kind":"review","text":"","default":"Bundled","own":false,"vars":["mr"],"model":"","effort":"","inherited_from":"app","inherited_text":"Bare review\n","inherited_agent_from":"app","inherited_model":"claude-opus-5-5","inherited_effort":"low"}"#], 0)
+        }
+        if r.contains("prompt-agent-set") || r.contains("prompt-set") {
+            return ([#"{"kind":"review","text":"","default":"Bundled","own":false,"vars":["mr"],"model":"codex:gpt-5.5","effort":"high","inherited_from":"app","inherited_text":"Bare review\n"}"#], 0)
+        }
+        return ([], 0)
+    }
+    let inhStore = RulesStore()
+    inhStore.repo = "acme/app"; inhStore.kind = "review"
+    inhStore.getPrompt()
+    let inhLoaded = !inhStore.reviewOwn && inhStore.review.isEmpty && inhStore.promptModel.isEmpty && !inhStore.promptEdited
+        && inhStore.reviewInheritedFrom == "app" && inhStore.reviewInheritedText == "Bare review\n"
+        && inhStore.promptInheritedAgentFrom == "app" && inhStore.promptInheritedModel == "claude-opus-5-5" && inhStore.promptInheritedEffort == "low"
+    inhStore.promptModel = "codex:gpt-5.5"; inhStore.promptEffort = "high"
+    inhStore.saveReview()
+    let sentPromptSet = inheritedCalls.first { $0.0.contains("prompt-set") }
+    let inhSaved = (sentPromptSet?.0.contains("acme/app/review") ?? false) && sentPromptSet?.1 == ""
+        && !inhStore.reviewOwn && inhStore.reviewInheritedFrom == "app"
+        && inhStore.promptModel == "codex:gpt-5.5" && inhStore.promptInheritedModel.isEmpty
+        && inhStore.status.contains("Saved; still inheriting the prompt from app")
+    inhStore.gotReview(["kind": "review", "text": "Own", "default": "Bundled", "own": true, "vars": ["mr"], "model": "", "effort": ""])
+    inhStore.reviewOwn = false
+    inhStore.saveReview()
+    let inhCleared = !inhStore.reviewOwn && inhStore.status.contains("Cleared this repo’s prompt; still inheriting from app")
+    check("RulesStore preserves inherited prompt/agent metadata separately from own overrides on load, partial save, and reset", inhLoaded && inhSaved && inhCleared)
 
     // 11b. RepoConfigKey decoding/text (CFBoolean vs NSNumber int), RulesStore.gotConfig/setConfig, sequence guard, draft preservation & error/mirror status
     let numKey = RepoConfigKey(["key": "k", "value": NSNumber(value: 1), "source": "repo", "kind": "text"])
@@ -2739,6 +2771,180 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             outboxC.tailOutbox(on: testH, home: outboxDir.path)
             check("core: tailOutbox replaces old tail without leaking and refuses to spawn while quitting",
                   prevEndedOnReplace && stoppedByStopOutbox && !spawnedWhileQuitting)
+
+            // 9. Wake, screen wake, and network roam restart remote outbox immediately, clear caught-up/replayed state, and bypass 15s backoff
+            Core.quitting = false
+            let prevOutboxNow = Core.outboxNow, prevOutboxGrace = Core.outboxGrace
+            let prevQuiet = ud.bool(forKey: "quiet")
+            var wakeCal = Calendar(identifier: .gregorian)
+            wakeCal.timeZone = TimeZone(secondsFromGMT: 0)!
+            let wakeAt: (Int, Int) -> Date = { d, h in
+                wakeCal.date(from: DateComponents(timeZone: wakeCal.timeZone, year: 2026, month: 4, day: d, hour: h))!
+            }
+            var fakeNow = wakeAt(6, 22)
+            var fakeClock = wakeAt(7, 4)
+            Core.outboxNow = { fakeNow }
+            Core.outboxGrace = Core.defaultOutboxGrace
+            ud.set(false, forKey: "quiet")
+            let wakeApp = App()
+            let prevAway = wakeApp.greenlight.settings.awayHoursConfig
+            let prevBudget = wakeApp.greenlight.bannerBudget
+            wakeApp.greenlight.settings.awayHoursEnabled = true
+            wakeApp.greenlight.settings.awayStartMinutes = 180
+            wakeApp.greenlight.settings.awayEndMinutes = 480
+            wakeApp.greenlight.bannerBudget = -1
+            wakeApp.greenlight.awayCalendar = wakeCal
+            wakeApp.greenlight.awayClock = { fakeClock }
+            defer {
+                Core.outboxNow = prevOutboxNow
+                Core.outboxGrace = prevOutboxGrace
+                ud.set(prevQuiet, forKey: "quiet")
+                wakeApp.greenlight.settings.awayHoursEnabled = prevAway.enabled
+                wakeApp.greenlight.settings.awayStartMinutes = prevAway.startMinutes
+                wakeApp.greenlight.settings.awayEndMinutes = prevAway.endMinutes
+                wakeApp.greenlight.bannerBudget = prevBudget
+                wakeApp.greenlight.stopOutbox()
+                wakeApp.greenlight.questions = []
+                wakeApp.dashStream.stopAll()
+                wakeApp.wakeWork?.cancel()
+                wakeApp.timer?.invalidate()
+            }
+            var spawnCount = 0
+            var spawnedProcs = [Process]()
+            var emitLine: ((String) -> Void)?
+            var emitExit: ((Int32) -> Void)?
+            sshOverride = { remote, _, _, onLine, onExit in
+                guard remote.contains("outbox.jsonl") else { return Process() }
+                spawnCount += 1
+                emitLine = onLine
+                emitExit = onExit
+                let sleepP = Process()
+                sleepP.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                sleepP.arguments = ["60"]
+                sleepP.standardOutput = FileHandle.nullDevice
+                sleepP.standardError = FileHandle.nullDevice
+                try? sleepP.run()
+                spawnedProcs.append(sleepP)
+                return sleepP
+            }
+            defer {
+                for sp in spawnedProcs where sp.isRunning { sp.terminate() }
+            }
+            // Local-only tail or unstarted Core: restartRemoteOutbox is a no-op
+            let neverStartedNoOp = !wakeApp.greenlight.restartRemoteOutbox()
+            wakeApp.greenlight.tailOutbox(on: "local", home: outboxDir.path)
+            let localOnlyNoOp = !wakeApp.greenlight.restartRemoteOutbox() && spawnCount == 1
+            wakeApp.greenlight.stopOutbox()
+            spawnCount = 0
+
+            // Remote tail running pre-sleep: #start at day 6 22:00, two away-held pings at day 7 04:00 (one resolved during sleep)
+            wakeApp.greenlight.tailOutbox(on: testH, home: outboxDir.path)
+            let preSleepProc = spawnedProcs.last
+            emitLine?("#start 0 0")
+            fakeNow = wakeAt(7, 4)
+            var staleQ = Question(text: "ws-stale: resolved during sleep?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-stale", kind: "goal")
+            var openQ = Question(text: "ws-open: still waiting?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-open", kind: "goal")
+            staleQ.host = testH; staleQ.awayHeldAt = wakeAt(7, 4)
+            openQ.host = testH; openQ.awayHeldAt = wakeAt(7, 4)
+            wakeApp.greenlight.questions = [staleQ, openQ]
+            wakeApp.greenlight.lastBanner = nil
+            fakeClock = wakeAt(7, 9)
+            fakeNow = wakeAt(7, 9)
+            let caughtUpPreWake = wakeApp.greenlight.outboxCaughtUp(testH)
+
+            // System wake: terminates hung pre-sleep proc immediately, resets caught-up/replayed, spawns fresh tail without 15s delay
+            wakeApp.handleSystemWake()
+            let oldTerminated = spin(until: { preSleepProc?.isRunning == false })
+            let replayedWhileConnecting = wakeApp.greenlight.outboxReplayed(testH)
+            let caughtUpWhileConnecting = wakeApp.greenlight.outboxCaughtUp(testH)
+            // Advance past defaultOutboxGrace (30s): must NOT release stale held ping before new tail sends #start!
+            fakeNow = fakeNow.addingTimeInterval(Core.defaultOutboxGrace + 5)
+            let flushedBeforeStart = wakeApp.greenlight.flushAwayHeld()
+            let stillNotCaughtUp = !wakeApp.greenlight.outboxCaughtUp(testH)
+
+            // New tail connects, replays overnight resolve for ws-stale, waits outboxGrace, then releases only ws-open
+            emitLine?("#start 0 1")
+            emitLine?(#"{"resolve":"ws-stale","why":"merged"}"#)
+            let waitsAfterNewStart = wakeApp.greenlight.flushAwayHeld() == 0
+            fakeNow = fakeNow.addingTimeInterval(Core.defaultOutboxGrace + 1)
+            let flushedAfterReplay = wakeApp.greenlight.flushAwayHeld()
+            let onlyOpenShown = wakeApp.greenlight.lastBanner?["text"] as? String == "ws-open: still waiting?"
+                && wakeApp.greenlight.questions.first { $0.key == "ws-stale" }?.answer == "(resolved: merged)"
+
+            // Screen wake coalescing: within 5s of a live launch does not churn; after >= 5s, backward clock jump, or exit restarts
+            let countBeforeScreenWake = spawnCount
+            fakeNow = fakeNow.addingTimeInterval(10)
+            wakeApp.handleScreenWake()
+            let restartedAfterGap = spawnCount == countBeforeScreenWake + 1
+            fakeNow = fakeNow.addingTimeInterval(1)
+            wakeApp.handleScreenWake()
+            let coalescedBackToBack = spawnCount == countBeforeScreenWake + 1
+            fakeNow = fakeNow.addingTimeInterval(-30)  // backward NTP step must not suppress recovery
+            wakeApp.handleScreenWake()
+            let restartedOnClockBackstep = spawnCount == countBeforeScreenWake + 2
+            fakeNow = fakeNow.addingTimeInterval(1)
+            emitExit?(255)  // failed launch within minAge must not stay trapped in 15s backoff on screen wake
+            wakeApp.handleScreenWake()
+            let restartedAfterEarlyExit = spawnCount == countBeforeScreenWake + 3
+            fakeNow = fakeNow.addingTimeInterval(1)
+            let deadProc = spawnedProcs.last
+            deadProc?.terminate()
+            let deadStopped = spin(until: { deadProc?.isRunning == false })
+            wakeApp.handleScreenWake()  // process died before onFinish: liveness check must bypass minAge
+            let restartedAfterDeadProc = deadStopped && spawnCount == countBeforeScreenWake + 4
+
+            // Network roam & offline recovery: cancels 15s backoff after exit and restarts immediately; initial/unchanged path is a no-op
+            let countBeforeBaseline = spawnCount
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // baseline
+            let ignoredBaseline = spawnCount == countBeforeBaseline
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // unchanged
+            let ignoredUnchanged = spawnCount == countBeforeBaseline
+            emitExit?(255)  // simulate drop entering 15s backoff
+            wakeApp.handleNetworkPathUpdate(satisfied: false, ifaces: [])
+            let ignoredDown = spawnCount == countBeforeBaseline
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // recovered
+            let restartedOnRecovery = spawnCount == countBeforeBaseline + 1
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0", "utun4"])  // VPN / interface handoff
+            let restartedOnRoam = spawnCount == countBeforeBaseline + 2
+
+            // Expired give-up deadline (>5m offline) + network recovery and brief #start (<30s) + VPN roam must hold stale pings
+            emitExit?(255)
+            fakeNow = fakeNow.addingTimeInterval(Core.outboxGiveUp + 60)
+            var staleNetQ = Question(text: "ws-net-stale: resolved while offline?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-net-stale", kind: "goal")
+            var openNetQ = Question(text: "ws-net-open: still waiting after roam?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-net-open", kind: "goal")
+            staleNetQ.host = testH; staleNetQ.awayHeldAt = wakeAt(7, 4)
+            openNetQ.host = testH; openNetQ.awayHeldAt = wakeAt(7, 4)
+            wakeApp.greenlight.questions = [staleNetQ, openNetQ]
+            wakeApp.greenlight.lastBanner = nil
+            let expiredBeforeRecovery = wakeApp.greenlight.outboxCaughtUp(testH)
+            wakeApp.handleNetworkPathUpdate(satisfied: false, ifaces: [])
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // recovers after >5m offline
+            let heldAfterExpiredRecovery = !wakeApp.greenlight.outboxCaughtUp(testH) && wakeApp.greenlight.flushAwayHeld() == 0
+            // Brief #start (<30s) after an expired outboxDown followed by VPN handoff must not snap back to expired outboxDown
+            fakeNow = fakeNow.addingTimeInterval(Core.outboxGiveUp + 60)  // expire outboxDown again before #start arrives
+            emitLine?("#start 0 1")
+            fakeNow = fakeNow.addingTimeInterval(5)
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0", "utun4"])
+            let heldAfterBriefStartRoam = !wakeApp.greenlight.outboxCaughtUp(testH) && wakeApp.greenlight.flushAwayHeld() == 0
+            // New tail connects, replays resolve for ws-net-stale, waits outboxGrace, then releases only ws-net-open
+            emitLine?("#start 0 1")
+            emitLine?(#"{"resolve":"ws-net-stale","why":"merged"}"#)
+            let waitsAfterRoamStart = wakeApp.greenlight.flushAwayHeld() == 0
+            fakeNow = fakeNow.addingTimeInterval(Core.defaultOutboxGrace + 1)
+            let flushedAfterRoamReplay = wakeApp.greenlight.flushAwayHeld()
+            let onlyOpenNetShown = wakeApp.greenlight.lastBanner?["text"] as? String == "ws-net-open: still waiting after roam?"
+                && wakeApp.greenlight.questions.first { $0.key == "ws-net-stale" }?.answer == "(resolved: merged)"
+
+            check("core: wake restarts remote outbox immediately, resets caught-up past 30s grace until new #start, and suppresses resolved stale pings",
+                  neverStartedNoOp && localOnlyNoOp && caughtUpPreWake && spawnCount >= 2 && oldTerminated
+                  && !replayedWhileConnecting && !caughtUpWhileConnecting && flushedBeforeStart == 0 && stillNotCaughtUp
+                  && waitsAfterNewStart && flushedAfterReplay == 1 && onlyOpenShown)
+            check("core: screen wake coalesces back-to-back wakes and NWPathMonitor restarts remote outbox on recovery and interface roam",
+                  restartedAfterGap && coalescedBackToBack && restartedOnClockBackstep && restartedAfterEarlyExit
+                  && restartedAfterDeadProc
+                  && ignoredBaseline && ignoredUnchanged && ignoredDown && restartedOnRecovery && restartedOnRoam
+                  && expiredBeforeRecovery && heldAfterExpiredRecovery && heldAfterBriefStartRoam
+                  && waitsAfterRoamStart && flushedAfterRoamReplay == 1 && onlyOpenNetShown)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }
@@ -2886,6 +3092,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/app..v2"]], typedPath: "/repos/app..v2", hasProject: hasProj)
                   == .failed("Greenlight can’t open /repos/app..v2: paths with “..” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("Greenlight can’t open .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles/.bare"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("Greenlight can’t open .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/.dotfiles"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped .dotfiles: folder names starting with “.” aren’t supported.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/.dotfiles"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
+                  == .failed("There’s no git repository at /code/.dotfiles.")
               && {
                   let longPath = "/" + String(repeating: "a/", count: 150) + "app"
                   return SettingsView.resolveAddRepo(response: ["invalid_repos": [longPath]], typedPath: longPath, hasProject: hasProj)

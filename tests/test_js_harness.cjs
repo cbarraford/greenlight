@@ -1,7 +1,10 @@
 // Tests for shared Playwright harness helpers (WebKit emulateMedia synchronization, media query mapping).
 //   NODE_PATH=…/node_modules node tests/test_js_harness.cjs
 const assert = require("assert");
-const { launchBrowser, ENGINE, emulatedMediaQueries, wrapEmulateMedia } = require("./js_harness.cjs");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { launchBrowser, loadPlaywright, ENGINE, emulatedMediaQueries, wrapEmulateMedia } = require("./js_harness.cjs");
 
 const STYLE_HTML = `<!doctype html><style>
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -12,6 +15,42 @@ const STYLE_HTML = `<!doctype html><style>
 </style><div class="ring"></div>`;
 
 (async () => {
+  // Playwright cache discovery: prefers matching engine and numeric semver, survives broken candidates and unreadable ~/.cache.
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "gl-pw-disc-"));
+  try {
+    const mkStub = (dir, tag, body = null) => {
+      const mod = path.join(dir, "node_modules", "playwright-core");
+      fs.mkdirSync(mod, { recursive: true });
+      fs.writeFileSync(path.join(mod, "index.js"), body ?? `module.exports = { tag: ${JSON.stringify(tag)} };\n`);
+      return mod;
+    };
+    const cache = path.join(tmpHome, ".cache");
+    const reqNoGlobal = id => {
+      if (id === "playwright-core" || id === "playwright") throw new Error("not on NODE_PATH");
+      return require(id);
+    };
+    // Semver ordering (1.65.1 > 1.9.0) and engine preference (chromium over webkit when engine=chromium).
+    mkStub(path.join(cache, "gl-pw-1.9.0-chromium"), "1.9.0-chromium");
+    mkStub(path.join(cache, "gl-pw-1.65.1-chromium"), "1.65.1-chromium");
+    mkStub(path.join(cache, "gl-pw-1.65.1-webkit"), "1.65.1-webkit");
+    assert.equal(loadPlaywright({ home: tmpHome, engine: "chromium", baseCandidates: [], requireFn: reqNoGlobal, noExit: true }).tag, "1.65.1-chromium");
+    assert.equal(loadPlaywright({ home: tmpHome, engine: "webkit", baseCandidates: [], requireFn: reqNoGlobal, noExit: true }).tag, "1.65.1-webkit");
+
+    // Broken/partial first candidate falls through to the next working gl-pw-* directory.
+    mkStub(path.join(cache, "gl-pw-2.0.0-webkit"), "broken", "throw new Error('partial install');\n");
+    assert.equal(loadPlaywright({ home: tmpHome, engine: "webkit", baseCandidates: [], requireFn: reqNoGlobal, noExit: true }).tag, "1.65.1-webkit");
+
+    // Non-directory ~/.cache does not crash; falls through to baseCandidates.
+    const fileHome = path.join(tmpHome, "file-home");
+    fs.mkdirSync(fileHome, { recursive: true });
+    fs.writeFileSync(path.join(fileHome, ".cache"), "not-a-dir");
+    const fallback = mkStub(path.join(tmpHome, "fallback"), "fallback-ok");
+    assert.equal(loadPlaywright({ home: fileHome, engine: "webkit", baseCandidates: [fallback], requireFn: reqNoGlobal, noExit: true }).tag, "fallback-ok");
+    assert.throws(() => loadPlaywright({ home: fileHome, engine: "webkit", baseCandidates: [], requireFn: reqNoGlobal, noExit: true }), /not found/);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
   // Pure query extraction covers all supported options and ignores null/no-override values.
   assert.deepEqual(emulatedMediaQueries(null), []);
   assert.deepEqual(emulatedMediaQueries({ colorScheme: null, reducedMotion: null, contrast: null }), []);

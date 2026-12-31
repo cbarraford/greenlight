@@ -497,6 +497,7 @@ enum TerminalCommand {
     case look(text: String)
     case band(color: String)
     case trees
+    case probeMetrics(host: String)
     case rescan
     case bug
     case usageReset(raw: [String: Any])
@@ -592,6 +593,9 @@ enum TerminalCommand {
             return .band(color: d.string("color") ?? "")
         case "trees":
             return .trees
+        case "probeMetrics":
+            guard let raw = d.strictString("host", maxLength: 64), let target = paneWhere("@" + raw) else { return nil }
+            return .probeMetrics(host: target.host)
         case "rescan":
             return .rescan
         case "bug":

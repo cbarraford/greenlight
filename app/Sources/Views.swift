@@ -770,7 +770,7 @@ struct ChatView: View, Looked {
     /// The name as the look prints it; double-click to rename (Return or click away saves). Only the display changes, never c.name.
     @ViewBuilder func nameView(_ shown: String, _ f: Font) -> some View {
         if c.editingName {
-            TextField("Name", text: $c.name, onEditingChanged: { if !$0 { c.doneNaming() } }).textFieldStyle(.plain).font(f).frame(width: 160).onSubmit(c.doneNaming)
+            ChatNameField(name: $c.name, font: f, onDone: c.doneNaming)
         } else {
             Text(shown).font(f).lineLimit(1).truncationMode(.tail).layoutPriority(1).onTapGesture(count: 2) { c.editingName = true }.help("Double-click to rename")
         }
@@ -1422,5 +1422,39 @@ struct ChatScrollObserver: NSViewRepresentable {
             let atBottom = (maxY - top) <= 24
             c.setChatScroll(top: top, maxY: maxY, atBottom: atBottom)
         }
+    }
+}
+
+/// Inline chat header rename field: allows clearing or typing multi-word names in a local draft
+/// while `Core.name` and persisted `ud` always hold a normalized non-empty assistant name.
+struct ChatNameField: View {
+    @Binding var name: String
+    let font: Font
+    let onDone: () -> Void
+    @StateObject private var draft: AssistantNameDraft  // not @State: see Config.swift
+
+    init(name: Binding<String>, font: Font, onDone: @escaping () -> Void) {
+        self._name = name
+        self.font = font
+        self.onDone = onDone
+        self._draft = StateObject(wrappedValue: AssistantNameDraft(name.wrappedValue))
+    }
+
+    private func commit() {
+        draft.commit(currentName: name) { if name != $0 { name = $0 } }
+        onDone()
+    }
+
+    var body: some View {
+        TextField("Name", text: $draft.text, onEditingChanged: { if !$0 { commit() } })
+            .textFieldStyle(.plain).font(font).frame(width: 160)
+            .onAppear { draft.handleExternalNameChange(name) }
+            .onSubmit(commit)
+            .onChange(of: draft.text) { _, val in
+                draft.handleTextChange(val) { if name != $0 { name = $0 } }
+            }
+            .onChange(of: name) { _, newName in
+                draft.handleExternalNameChange(newName)
+            }
     }
 }

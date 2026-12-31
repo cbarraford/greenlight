@@ -51,7 +51,7 @@
   --orange:var(--ds-status-needs-solid); --yellow:var(--ds-status-your-move-solid); --blue:var(--ds-status-working-solid); --red:var(--ds-status-crashed-solid);
   --green:var(--ds-status-done-solid); --gray:var(--ds-status-queued-solid); --purple:var(--ds-status-waiting-solid); --teal:var(--ds-status-ci-solid);
   --orange-ink:var(--ds-status-needs-fg); --yellow-ink:var(--ds-status-your-move-fg); --blue-ink:var(--ds-status-working-fg); --red-ink:var(--ds-status-crashed-fg);
-  --green-ink:var(--ds-status-done-fg); --gray-ink:var(--ds-status-queued-fg); --purple-ink:var(--ds-status-waiting-fg); --teal-ink:var(--ds-status-ci-fg);
+  --green-ink:var(--ds-fg-muted); --gray-ink:var(--ds-fg-muted); --purple-ink:var(--ds-fg-muted); --teal-ink:var(--ds-status-ci-fg);
   --orange-tint:var(--ds-status-needs-bg); --yellow-tint:var(--ds-status-your-move-bg); --blue-tint:var(--ds-status-working-bg); --red-tint:var(--ds-status-crashed-bg);
   --green-tint:var(--ds-status-done-bg); --gray-tint:var(--ds-status-queued-bg); --purple-tint:var(--ds-status-waiting-bg); --teal-tint:var(--ds-status-ci-bg);
   --red-edge:var(--ds-status-crashed-border); --blue-edge:var(--ds-status-working-border); --yellow-edge:var(--ds-status-your-move-border); --teal-edge:var(--ds-status-ci-border);
@@ -105,7 +105,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .whead h2.sect,.shead h2.sect,h2.sect{margin:0 0 var(--sp-2);font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text3)}
 
 /* top bar */
-.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
+.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid transparent;z-index:5}
+.bar.scrolled{border-bottom-color:var(--hair)}
+.bar.board:not(.runway){display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:var(--sp-3)}
+.bar-l{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
+.bar-r{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-3);min-width:0}
+.bar.runway .bar-l,.bar.runway .bar-r{display:contents}
+@media (max-width:759px){.bar.board:not(.runway){display:flex} .bar-l,.bar-r{display:contents}}
 .title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
 .deskwrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
 .deskwrap:empty{flex-basis:0}
@@ -135,7 +141,14 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
-.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
+.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}.qwrap .search:placeholder-shown{padding-right:26px}
+.qwrap .qkbd{position:absolute;right:6px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs);font:var(--ds-type-caption);color:var(--ds-fg-muted);pointer-events:none}
+.qwrap .search:not(:placeholder-shown)+.qkbd{display:none}
+.qwrap.wait .qkbd{color:var(--faint);border-color:var(--hair)}
+@media (prefers-contrast: more){
+  #bar .qwrap:not(.wait) .search::placeholder,#bar .qwrap:not(.wait) .ic{color:var(--ds-fg-muted)}
+  #dock .dslot .sock polygon,#park .dslot .sock polygon{stroke:var(--ds-fg-muted)}
+}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:760px){.qwrap{min-width:60px}}
 @media (max-width:640px){.bar{gap:var(--sp-2);padding:0 var(--sp-3)} .seg button{padding:0 var(--sp-2)} .qwrap{min-width:40px}}
@@ -262,6 +275,8 @@ body.hasdock main{padding-right:var(--dock-w)}
 main.ov{background:var(--canvas)}
 body.nohex main{display:flex;flex-direction:column;overflow:hidden;background:var(--canvas)}
 .agents{padding:var(--sp-3) var(--sp-4);min-height:40px;justify-content:center;background:var(--strip);border-bottom:1px solid var(--hair);display:flex;flex-direction:column;gap:var(--sp-2)}
+.agents.quiet{min-height:0;padding:var(--sp-2) var(--sp-4) 0;background:none;border-bottom:0;gap:0}
+.aquiet{font:var(--ds-type-caption);letter-spacing:var(--ds-type-caption-track);color:var(--text3)}
 .agents.detached{flex:1;min-height:0;padding:0;gap:0;background:var(--canvas);border-bottom:0;justify-content:flex-start}
 .agents h2.sect{margin:0}
 .shead{display:flex;align-items:center;gap:var(--sp-2);min-height:24px;flex-wrap:wrap}
@@ -585,7 +600,8 @@ button.dslot{border:0;padding:0;background:none;color:inherit;font:inherit;borde
 #dock .dslot.full:hover::after,#park .dslot.full:hover::after,#dock .dslot.full:focus-within::after,#park .dslot.full:focus-within::after{content:attr(data-name);position:fixed;z-index:30;max-width:220px;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-1);background:var(--sheet);box-shadow:var(--elev);font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text);white-space:normal;overflow-wrap:anywhere;pointer-events:none}
 #dock .dslot.full:hover::after,#dock .dslot.full:focus-within::after{right:calc(var(--dock-w) + 4px)} #park .dslot.full:hover::after,#park .dslot.full:focus-within::after{left:calc(var(--park-w) + 4px)}
 .dslot.full:hover .dx,.dslot.full:focus-within .dx,.dx:focus-visible{opacity:1}.dx:hover{color:var(--text);background:var(--fill)}
-.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4;transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
+.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4}
+body.dragging .dslot .sock polygon{transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
 body.dockhot #dock .dslot .sock polygon{stroke:var(--accent)}
 body.dockhot #dock .dslot.target .sock polygon{fill:var(--accent-subtle)}
 .dlab{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;justify-content:center;font-size:var(--fs-1);font-weight:600;color:var(--text);pointer-events:none}
@@ -1090,7 +1106,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .lchip{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:var(--fill);color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lchip:hover{background:var(--fill-hover)}
 .lchip[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent-fg)} .lchip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums} .lchip[aria-pressed=true] b{color:inherit}
-.sg{display:inline-flex;flex-shrink:0}.lsec b{font-weight:600}
+.sg{display:inline-flex;flex-shrink:0}svg[data-icon="queued"][width="12"]{stroke-width:2}.lsec b{font-weight:600}
 .lsec{margin:var(--sp-4) var(--sp-3) var(--sp-1);display:flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-2);font-weight:500;color:var(--text3)}
 .lsec .rule{flex-grow:1}
 .lmore{border:0;background:none;color:var(--accent-fg);font:inherit;font-size:var(--fs-2);font-weight:500}
@@ -1132,6 +1148,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .list.narrow .lmain{grid-area:main;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px var(--ds-space-8)}.list.narrow .lmain .t{grid-column:1/-1}  /* the title, then the name and what it says on one line */
 .list.narrow .lsig{grid-area:sig;display:flex;gap:var(--sp-1) var(--sp-3);flex-wrap:wrap}
 .list.narrow .lag{grid-area:ag;align-self:center}
+.list.narrow .lag:empty{display:none}
 
 .sub{color:var(--text2);font-size:var(--fs-2);line-height:var(--lh-2);margin:0;-webkit-user-select:text;user-select:text}
 
@@ -2789,6 +2806,13 @@ function sharedLead(names){  // how many leading words every name shares (0 for 
 
 /* honeycomb: urgent in the middle, filling an ellipse stretched to the pane; past R=40 it fills the width and scrolls */
 const HONEY_CACHE = new Map();
+function honeyPick(cells, n, R){
+  const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
+  const x0 = minX - R, y0 = minY - R;
+  return {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+}
 function honeyTry(n, W, H, R, maxA){
   const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
   const cols = Math.max(1, Math.floor((W - 32) / cw - .5)), rows = Math.ceil(n * 1.3 / cols) + 2;
@@ -2802,14 +2826,26 @@ function honeyTry(n, W, H, R, maxA){
         cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
       }
     }
-    const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
-    const x0 = minX - R, y0 = minY - R;
-    const out = {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+    const out = honeyPick(cells, n, R);
     if (out.h + 16 <= H && out.w + 32 <= W) return {fit: true, out};
     if (a * 1.5 > maxA) return {fit: false, out};
   }
+}
+function honeyPack(n, W, R, maxA){  // width-constrained fallback at minR: wraps vertically inside W - 32
+  const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
+  const halfW = Math.max(0, (W - 32 - 2 * R) / 2), safeW = Math.max(0, halfW - 1e-6);
+  const evenCols = Math.floor(safeW / cw) * 2 + 1;
+  const oddCols = safeW >= cw / 2 ? Math.floor(safeW / cw + .5) * 2 : 0;
+  const perRow = Math.max(.5, (evenCols + oddCols) / 2);
+  const Mr = Math.ceil(n / perRow / 2) + 3, sa = Math.sqrt(maxA), cells = [];
+  for (let r = -Mr; r <= Mr; r++) {
+    const y = ch * r, q0 = Math.ceil(-halfW / cw - r / 2 - 1e-9), q1 = Math.floor(halfW / cw - r / 2 + 1e-9);
+    for (let q = q0; q <= q1; q++) {
+      const x = cw * (q + r / 2);
+      if (Math.abs(x) <= halfW) cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
+    }
+  }
+  return honeyPick(cells, n, R);
 }
 function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may stretch sideways
   const ck = `${n}|${Math.round(W)}|${Math.round(H)}|${minR}|${maxA}`;
@@ -2818,7 +2854,8 @@ function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may 
   let out = null;
   for (let R = 96; ; R -= 4) {  // top-down: preserves exact largest fitting R across non-monotonic aspect transitions
     const res = honeyTry(n, W, H, R, maxA);
-    if (res.fit || R <= minR) { out = res.out; break }
+    if (res.fit) { out = res.out; break }
+    if (R <= minR) { out = res.out.w + 32 <= W ? res.out : honeyPack(n, W, R, maxA); break }
   }
   if (HONEY_CACHE.size >= 48) HONEY_CACHE.delete(HONEY_CACHE.keys().next().value);
   HONEY_CACHE.set(ck, out);
@@ -3240,10 +3277,11 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   const waiting = live.filter(asking).length;
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
   const showCrash = crashed && !(detached && !live.length && hid);
+  const quietEmpty = !detached && !live.length && !showCrash && !hid;
   const showCards = !!(live.length && !(ui.agentsFolded && !ui.only));
-  const headSig = JSON.stringify([detached, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
+  const headSig = JSON.stringify([detached, quietEmpty, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
   const cardEntries = showCards ? live.map(p => [hexKey(p), agentCardSig(p), p]) : [];
-  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
+  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${quietEmpty}:${hid}:${cand.length}:${idle}`;
   const stripSig = `${headSig}\u0000${bodySig}`;
   if (prevStrip && prevStrip._stripSig === stripSig) {
     if (showCards) {
@@ -3269,9 +3307,17 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
     h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
       : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
     hid ? h("button", {type:"button", id:"ag-clear", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
-  const cls = "agents" + (detached ? " detached" : "");
+  const cls = "agents" + (detached ? " detached" : "") + (quietEmpty ? " quiet" : "");
   const sec = prevStrip && prevStrip.classList.contains("agents") ? prevStrip : h("section", {class: cls});
   if (sec.className !== cls) sec.className = cls;
+  if (quietEmpty) {
+    sec.replaceChildren(h("div", {class:"aquiet"}, "No agents running"));
+    sec._headSig = headSig;
+    sec._stripSig = stripSig;
+    return sec;
+  }
+  const oldQuiet = sec.querySelector(":scope > .aquiet");
+  if (oldQuiet) oldQuiet.remove();
   const oldHead = sec.querySelector(":scope > .shead");
   if (!oldHead || sec._headSig !== headSig) {
     const nextHead = makeHead();
@@ -3333,6 +3379,10 @@ function syncTimers(){
 function counts(rows = shown()){
   const n = {}; for (const p of rows) { const k = faceOf(p); n[k] = (n[k] || 0) + 1 } return n;
 }
+const narrowBoard = () => { const m = document.getElementById("main"); return (m ? m.clientWidth : innerWidth) < 560 };
+function syncBarEdge(main = document.getElementById("main")){
+  document.getElementById("bar")?.classList.toggle("scrolled", !!(main && main.scrollTop > 0));
+}
 function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
@@ -3340,6 +3390,7 @@ function topBar(fsAll){
     const page = ui.page;
     const had = bar._mode === "page" && samePage(bar._page, page) && bar.contains(document.activeElement) && document.activeElement.id;
     bar._mode = "page"; bar._page = page; bar._board = null;
+    bar.classList.remove("board", "runway");
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : "Runway"),
@@ -3377,12 +3428,16 @@ function topBar(fsAll){
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
-    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
+    const qKbd = h("kbd", {class:"qkbd", "aria-hidden":"true"}, "/");
+    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp, qKbd);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
+    const leftEl = h("div", {class:"bar-l"}, titleEl, deskEl);
+    const rightEl = h("div", {class:"bar-r"}, qWrap, tailEl);
+    bar.append(leftEl, segEl, rightEl);
     bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
+  bar.classList.add("board");
   const B = bar._board;
   const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
   if (B.deskSig !== deskSig) {
@@ -3404,10 +3459,13 @@ function topBar(fsAll){
   }
   bar.classList.toggle("runway", ui.view === "runway");
   B.segEl.className = "seg" + (live ? "" : " wait");
+  const narrow = narrowBoard(), narrowOv = onBoard() && narrow, effView = ui.view === "overview" && narrow ? "list" : ui.view;
   for (const v of SEGS) {
     const b = B.segBtns.get(v);
-    b.setAttribute("aria-pressed", String(ui.view === v));
-    b.disabled = !live;
+    b.setAttribute("aria-pressed", String(effView === v));
+    b.disabled = !live || (v === "overview" && narrowOv);
+    if (live && v === "overview" && narrowOv) b.title = "Widen window for Overview";
+    else b.removeAttribute("title");
   }
   const onRunway = ui.view === "runway", mergedOnly = onRunway && !live && !!ui.snap && runwayMerged().length > 0;
   const canSearch = live || !!ui.snap && onRunway && (runwayMerged().length > 0 || searching());
@@ -4378,7 +4436,14 @@ function listSignals(p){
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
-const listPlainSay = p => p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
+const listPlainSay = p => {
+  if (p.state === "queued") {
+    const step = forgeSay(p, STEP_NAMES[p.step] || p.step || "");
+    return step && step !== stepTag(p) ? step : "";
+  }
+  if (p.state === "done") return stepTag(p) === "Done" ? "" : "Done";
+  return short(p.why || "Waiting on others", 60);
+};
 const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
 const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
@@ -4393,7 +4458,8 @@ function listAgent(p){
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     avType ? h("span", {class:"lsub"}, av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
     h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: listRowOpenClick}, askLabel(p)));
-  return h("div", {class:"lag"}, h("span", {class:"lsub"}, listPlainSay(p)));
+  const plain = listPlainSay(p);
+  return h("div", {class:"lag"}, plain ? h("span", {class:"lsub"}, plain) : null);
 }
 // Delegate shared interactions once per list. Action buttons handle their own click
 // and stop propagation. Only the row itself handles Space and Enter.
@@ -4515,7 +4581,7 @@ function patchListRow(row, p){
     els.sig.replaceWith(nextSig); els.sig = nextSig;
   }
   if (prev.lagSig !== pt.lagSig) {
-    if (pt.plainLag && prev.plainLag) {
+    if (pt.plainLag && prev.plainLag && pt.plainSay && prev.plainSay) {
       const sub = els.lag.firstElementChild;
       if (sub && sub.textContent !== pt.plainSay) sub.textContent = pt.plainSay;
     } else {
@@ -8726,6 +8792,7 @@ addEventListener("focusin", e => {
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
+const ringKeyNow = () => navKey(document.activeElement) || (document.activeElement === document.body && ringKeyLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
 const clampScroll = (m, end) => Math.max(0, Math.min(m.scrollTop, end));
@@ -8778,7 +8845,7 @@ function renderMain(){
   const board = ui.snap && !ui.page && shows("hex") && onBoard() ? shown() : [];
   const wasOv = main.classList.contains("ov"), wasFs = main.classList.contains("fsmode");
   main.style.overflowY = "";
-  const narrowList = ui.view === "list" || main.clientWidth < 560;
+  const narrowList = ui.view === "list" || narrowBoard();
   const liveList = board.length && main.firstElementChild?.classList.contains("list") && narrowList ? main.firstElementChild : null;
   const liveOv = board.length && wasOv && !narrowList && main.querySelector(":scope > .whead") ? main : null;
   const liveAgentsOnly = ui.snap && !ui.page && !shows("hex") && shows("agents")
@@ -8825,7 +8892,7 @@ function renderMain(){
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
   if (ui.fsDrag && !fsDragOn(ui.fsDrag)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
-  main.scrollTop = top; rwyKeepPlace(main, top);
+  main.scrollTop = top; rwyKeepPlace(main, top); syncBarEdge(main);
   offerSync(); offerMarks();
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
@@ -9036,6 +9103,7 @@ function applyPendingRestore(){
 }
 document.addEventListener("scroll", e => {
   const t = e.target;
+  if (t?.id === "main") syncBarEdge(t);
   if (t?.id === "main" && ui.rwyTop) {
     const end = scrollEnd(t), y = clampScroll(t, end);
     if (!rwyHeld(t)) ui.rwyTop = null;
@@ -9120,7 +9188,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  topBar(driving); renderDock(true); renderPark(true); renderMain(); footer(); stripSync();
+  renderPark(true); renderDock(true); topBar(driving); renderMain(); footer(); stripSync();
   syncToast();
   nextTok(); syncSheet(); sendNextDrop();
   syncQueue();
@@ -9168,7 +9236,7 @@ function openPage(name, target = {}){
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), backKey: ringKeyNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;
@@ -9189,7 +9257,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name, top = ui.page?.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "runway") { const main = document.getElementById("main"); main.scrollTop = top || 0; if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ if (!ui.page) return; const back = ui.page.back, backKey = ui.page.backKey, name = ui.page.name, top = ui.page.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back, true, backKey) }  // Esc from a page opened off the ring: restore scroll and put the ring back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -9803,7 +9871,8 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, narrowListDock = !!ui.snap && !ui.page && onBoard() && shown().length > 0 && narrowBoard();
+  const on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0) && (!narrowListDock || ui.dock.length > 0 || !!dr);  // wide: always drawn so drops have a target; narrow list: auto-hide when empty to preserve row width
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -10923,6 +10992,7 @@ function pickProjects(list, only, here = true){
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
+const navKey = el => el && el.closest && el.closest("#main") && el.closest(NAV)?._key || null;
 const navEl = (name, key) => {
   if (key) {
     const all = [...document.querySelectorAll(`#main :is(${NAV})`)];
@@ -11119,7 +11189,11 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   const hadSnap = !!ui.snap;
   const prevAct = JSON.stringify(Object.keys(ui.acting)), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
   const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr, prevFsConf = fsMinConf();
-  const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
+  const prevPageP = ui.page ? pagePuck() : null;
+  const prevPagePuck = ui.page ? JSON.stringify(prevPageP || null) : null;
+  const prevPageActing = !!(prevPageP && isActing(prevPageP));
+  const prevPageParked = !!(prevPageP && isParked(prevPageP));
+  const prevPageFs = !!(prevPageP && fsOn(prevPageP));
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores
@@ -11164,9 +11238,10 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       if (recheck) Object.assign(live, {hoverReq: ui.page.req, hoverTarget: cardTarget(raw)});  // Back can leave this check in flight for the card.
       outHead(); orphanCard(); return;
     }
-    // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
+    // Another workspace's tick or a rescan finishing mustn't tear down this page (e.g. its answer box or Goal editor) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(pp || null) === prevPagePuck
-        && JSON.stringify(Object.keys(ui.acting)) === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
+        && !!(pp && isActing(pp)) === prevPageActing && !!(pp && isParked(pp)) === prevPageParked
+        && !!(pp && fsOn(pp)) === prevPageFs))) {
       renderDock(true); renderPark(true); footer(); outHead(); if (stateChanged) { syncCard(); if (ui.dq.open) syncQueue() } return;  // an armed merge over this page still expires with its target
     }
   }
@@ -11633,6 +11708,9 @@ document.addEventListener("pointerdown", e => {
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => afterPress(() => {  // a press right after a resize keeps its click too
+    const driving = ui.page ? [] : fsPucks();
+    renderPark(true); renderDock(true);
+    if (!ui.page) topBar(driving);
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
     else renderMain();
     footer(); stripSync(); syncToast();
