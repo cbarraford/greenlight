@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import types
@@ -858,8 +859,10 @@ def test_scan_worktrees_real_tmux_restart_prunes_closed_and_preserves_live_sibli
 
         # Close wt2 completely, and quit wt4's agent back to a bare shell while keeping wt1 and wt3 live
         ab.tmux("kill-session", "-t", f"={s2}")
-        ab.tmux("respawn-pane", "-k", "-t", f"={s4}:", "-c", str(wt4), "/bin/sh")
-        _wait_cmd(s4, "sh")
+        # macOS /bin/sh execs bash, so tmux can see either name during startup.
+        shell = "/bin/bash" if sys.platform == "darwin" else "/bin/sh"
+        ab.tmux("respawn-pane", "-k", "-t", f"={s4}:", "-c", str(wt4), shell)
+        _wait_cmd(s4, Path(shell).name)
 
         # Targeted scan on wt1 must prune closed wt2 and quit-to-shell wt4 while preserving live wt3
         got_wts, _ = ab.scan_worktrees(str(wt1))

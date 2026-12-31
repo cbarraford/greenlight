@@ -1,6 +1,7 @@
 """Exercise the actual Actions filter and required gate without a GitHub runner."""
 import os
 import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -55,7 +56,7 @@ def test_native_ci(tmp_path):
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # On main every job runs, whatever the commit touched. Only the iPhone matrix is for PRs alone.
+        # By default main still runs every desktop job.
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
         assert out.read_text().endswith("iphone=false\n"), name
@@ -73,6 +74,13 @@ def test_native_ci(tmp_path):
             for result in ("success", "failure", "skipped", "cancelled"):
                 passed = subprocess.run(["bash", "-ec", GATE], env={**env, job: result}, cwd=tmp_path).returncode == 0
                 assert passed == (result == ran), (name, job, result)
+
+    # The proposal for the final dashboard deletion leaves the required checks intact.
+    out.write_text("")
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/ci_matrix.py")],
+                   cwd=tmp_path, env=dict(env, GREENLIGHT_HOME=str(tmp_path / "gl"),
+                                          GREENLIGHT_ME="ci"), check=True)
+    assert out.read_text() == "shadow=floors,multi/board,chief,live,pair-and-answer,remaining\n"
 
     # Each job's `if:` (and the gate) reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
@@ -98,3 +106,71 @@ def test_native_ci(tmp_path):
         subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
         env["GITHUB_RUN_ATTEMPT"] = "2"
         assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
+
+
+def test_main_and_nightly(tmp_path):
+    assert "SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC == 'true' }}" in WORKFLOW
+    iphone = WORKFLOW.split("\n  iphone:\n")[1].split("    steps:")[0]
+    assert "max-parallel: 2" in iphone and "needs.python-and-lint.result == 'success'" in iphone
+    assert iphone.index("shard: remaining") < iphone.index("shard: board")
+    output = tmp_path / "result"
+    for event, cron, attempt, enabled, desktop, ios in [
+        ("push", "", "1", "false", "true", "false"),
+        ("push", "", "", "true", "false", "false"),
+        ("push", "", "1", "true", "false", "false"),
+        ("push", "", "2", "true", "true", "false"),
+        ("schedule", "17 5 * * *", "1", "true", "true", "true"),
+        ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "true", "false"),
+    ]:
+        output.write_text("")
+        env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
+                   GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC=enabled)
+        subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
+        linux = "false" if event == "schedule" else "true"
+        assert dict(line.split("=") for line in output.read_text().splitlines()) == dict(
+            app=desktop, native=desktop, page=linux, perf=linux, iphone=ios)
+        env.update(CHANGES="success", APP=desktop, NATIVE=desktop, PAGE=linux, PERF=linux, IPHONE=ios,
+                   PY="success" if linux == "true" else "skipped", IPHONE_UI="success" if ios == "true" else "skipped",
+                   SWIFT="success" if desktop == "true" else "skipped")
+        env.update(NATIVE_UI=env["SWIFT"], JS=env["PY"], PERF_GATE=env["PY"])
+        subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path, check=True)
+        if ios == "true":
+            assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
+        env["PY"] = "failure"
+        assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0
+
+
+def test_sweeps_require_a_complete_desktop_pass_on_the_same_commit(tmp_path):
+    from test_ci_parity import NATIVE_SHARDS
+
+    output = tmp_path / "out"
+    repo = "/repos/cbarraford/greenlight/actions"
+    query = f"{repo}/workflows/tests.yml/runs?branch=main&event=schedule&head_sha=abc&per_page=8"
+    names = ["macos-swift (swift)", *NATIVE_SHARDS]
+    runs = [{"id": n, "head_sha": "def" if n == 4 else "abc"} for n in (5, 4, 3, 2, 1)]
+
+    def jobs(results):
+        return 200, {"jobs": [dict(name=n, conclusion=c) for n, c in zip(names, results)]}
+
+    def sweep(results, *, attempt="1", cron="17 2,8,11,14,17,20,23 * * *", status=200):
+        routes = {query: (status, {"workflow_runs": runs})}
+        for n in (5, 4, 3, 2, 1):
+            routes[f"{repo}/runs/{n}/jobs?per_page=100"] = jobs(results if n == 2 else ["skipped" if n == 3 else "success"] * 4)
+        with _fake_github_api(routes) as url:
+            env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
+                       GITHUB_REPOSITORY="cbarraford/greenlight", GITHUB_SHA="abc", GITHUB_RUN_ID="5", GITHUB_RUN_NUMBER="5",
+                       GH_TOKEN="test", GITHUB_REF_NAME="main", GITHUB_API_URL=url, GITHUB_OUTPUT=str(output), CRON=cron)
+            output.write_text("")
+            subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
+            flags = dict(line.split("=") for line in output.read_text().splitlines())
+            return flags["app"], flags["native"], flags["iphone"]
+
+    passed = ["success"] * 4
+    full = ("true", "true", "false")
+    assert sweep(passed) == ("false", "false", "false")
+    assert sweep(passed, attempt="2") == full
+    assert sweep(passed, status=503) == full
+    assert sweep(passed, cron="17 5 * * *") == ("true", "true", "true")
+    assert sweep(passed[:-1]) == full
+    for result in ("failure", "cancelled", None):
+        assert sweep([result, *passed[1:]]) == full

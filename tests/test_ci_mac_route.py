@@ -459,7 +459,7 @@ def test_workflow_fork_isolation_and_shard_parity():
         assert runs_on.strip() == expected, (job_name, runs_on)
 
     # 3. Shard names in ci_mac_route.py must stay in lockstep with tests.yml matrices
-    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    needs: changes", 1)[0]
+    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    needs:", 1)[0]
     workflow_iphone = re.findall(r"^\s+-\s+shard:\s+(\S+)", iphone_section, re.M)
     assert set(workflow_iphone) == set(ci_mac_route.IPHONE_SHARDS)
 
