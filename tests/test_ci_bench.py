@@ -41,6 +41,21 @@ def test_score():
     assert b.profile([jobs[0]], b.stamp(at(2)), b.stamp(at(3)))["minutes"]["total"] == 1
 
 
+def test_mac_pool_utilization_and_retry_cost():
+    build = job("iphone (build)", 1) | {"labels": ["xcode-27"]}
+    shard = job("iphone (live)", 2, attempt=2) | {"labels": ["self-hosted", "macOS", "mac-headless"]}
+    run = dict(id=7, event="push", jobs=[build, shard, job("python-and-lint", 3, attempt=2)])
+    report = b.score([run], b.stamp(at(2)), b.stamp(at(12)))
+    assert report["runner_minutes"] == {"hosted": 2, "self_hosted": 2}
+    assert report["minutes"] == {"total": 4, "retry": 2}
+    assert report["retry_minutes_by_job"] == {"iphone (live)": 2}
+    assert report["five_slot_utilization"] == 0.04
+    del build["labels"]
+    report = b.score([run], b.stamp(at(2)), b.stamp(at(12)))
+    assert report["runner_minutes"]["unknown"] == 2
+    assert report["five_slot_utilization"] is None
+
+
 def test_retired_shards_count_as_usage_only():
     run = dict(number=1, id=1, event="pull_request", created_at=at(0), paths=["ios/Greenlight/Answer.swift"],
                jobs=[job("iphone (rest)", 1, "failure"), job("iphone (loft-and-widgets)", 2)])
@@ -85,6 +100,7 @@ def test_history(monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["merges_truncated"]
     assert result["minutes"] == {"total": 3}
+    assert result["retry_minutes_by_job"] == {}
     assert result["merge_latency_min"]["p50"] == 9
     assert result["distinct_green"] == 1 and result["replay"]["runs_with_diff"] == 1
     monkeypatch.setattr(b, "api", lambda _: {"total_count": 1001})

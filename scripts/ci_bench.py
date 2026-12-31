@@ -123,11 +123,20 @@ def replay(run: Row, costs: dict[int, float], start: float, end: float) -> Row:
                               and j["completed_at"] and start <= stamp(j["completed_at"]) < end})}
 
 
+def mac_pool(job: Row) -> str:
+    labels = {label.lower() for label in job.get("labels") or []}
+    if "self-hosted" in labels:
+        return "self_hosted"
+    return "hosted" if "xcode-27" in labels else "unknown"
+
+
 def profile(jobs: list[Row], start: float, end: float) -> Row:
     waits: dict[str, list[float]] = collections.defaultdict(list)
     durations: dict[str, list[float]] = collections.defaultdict(list)
     errors: collections.Counter[str] = collections.Counter()
     spent: dict[str, float] = collections.defaultdict(float)
+    pools: dict[str, float] = collections.defaultdict(float)
+    retries: dict[str, float] = collections.defaultdict(float)
     costs = {}
     for j in jobs:
         if not j["runner_name"] or not j["started_at"]:
@@ -146,13 +155,17 @@ def profile(jobs: list[Row], start: float, end: float) -> Row:
             step = next((s["name"] for s in j["steps"] if s["conclusion"] == "failure"), j["conclusion"])
             errors[f"{name} / {step}"] += 1
         if mac(j):
+            pools[mac_pool(j)] += seconds
             costs[j["id"]] = seconds
             spent["total"] += seconds
             if j["conclusion"] == "cancelled":
                 spent["cancelled"] += seconds
             if j["run_attempt"] > 1:
                 spent["retry"] += seconds
+                retries[name] += seconds
     return {"minutes": {k: round(v/60, 2) for k, v in spent.items()}, "failures": errors,
+            "runner_minutes": {k: round(v/60, 2) for k, v in pools.items()},
+            "retry_minutes_by_job": {k: round(v/60, 2) for k, v in retries.items()},
             "jobs": {k: {"wait_min": quantiles(waits[k]), "run_min": quantiles(durations[k])}
                      for k in sorted(waits.keys() | durations.keys())}, "costs": costs}
 
@@ -211,6 +224,7 @@ def score(history: list[Row], start: float, end: float) -> Row:
                                            for x in r["jobs"] if mac(x))
     hours = (end-start)/3600
     total = report["minutes"].get("total", 0)
+    pools = report["runner_minutes"]
     attempts = first["success"] + first["failure"]
     return {**report, "distinct_green": len(passed), "green_per_hour": round(len(passed)/hours, 3),
             "hourly_utc": {k: len(v) for k, v in hourly.items()}, "superseded_candidates": superseded,
@@ -218,7 +232,7 @@ def score(history: list[Row], start: float, end: float) -> Row:
             "category": collections.Counter("+".join(sorted(k)) for k in passed.values()),
             "unresolved_green_runs": sorted(missing), "first_gate": first,
             "mac_minutes_per_green": round(total/len(passed), 2) if passed else None,
-            "five_slot_utilization": round(total/(hours*300), 3),
+            "five_slot_utilization": None if "unknown" in pools else round(pools.get("hosted", 0)/(hours*300), 3),
             "replay": {"runs_with_diff": replayed, "complete_shadow": shadow,
                        "omitted_first_attempt_demand_min": round(projected, 2), "avoidable_mac_minutes": round(saved/60, 2), "missed_failures": misses}}
 
