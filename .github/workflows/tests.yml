@@ -314,7 +314,8 @@ jobs:
     needs: [changes, iphone-build]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success'
     runs-on: xcode-27
-    timeout-minutes: 45
+    # The catch-all also runs unit tests and has taken 51 minutes on hosted Macs.
+    timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode 27.2
