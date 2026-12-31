@@ -13,14 +13,16 @@ GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 
 
 
 def test_native_ci(tmp_path):
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GREENLIGHT_HOME": str(tmp_path / "gl"),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
            "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
     perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
             "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
-    iphone = {"ios/Greenlight/App.swift", "scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", "tests/ios_fixture.py", ".github/workflows/tests.yml"}
+    iphone = {"ios/Greenlight/App.swift", "scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", "tests/ios_fixture.py",
+              ".github/workflows/tests.yml", "app/Sources/Tokens.swift", "app/Sources/LiveWebSocket.swift", "tests/chief_standin.py"}
     perf |= {"scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", ".github/workflows/tests.yml"}
     env["GITHUB_REPOSITORY"] = "cbarraford/greenlight"
+    iphone_ci_script = str(Path(__file__).resolve().parents[1] / "scripts/iphone_ci.py")
 
     def git(*args):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
@@ -35,7 +37,7 @@ def test_native_ci(tmp_path):
         ("tests/perf_baseline.json", False), ("tests/bench_panes.py", False), ("tests/test_dash.py", False),
         ("tests/answer_probe.js", True), ("tests/ssh_loopback.py", True), ("scripts/tryout.py", False), ("scripts/run_py_tests.py", True),
         ("tests/test_queue.cjs", True), (".github/actions/setup-playwright/action.yml", True),
-        *((path, path == ".github/workflows/tests.yml") for path in sorted(iphone)),
+        *((path, path.startswith("app/") or path == ".github/workflows/tests.yml") for path in sorted(iphone)),
         ("app/dashboard.html", True), ("app/terminal.html", True), ("app/dashboard.html", True),
     ]:
         path = tmp_path / name
@@ -48,22 +50,22 @@ def test_native_ci(tmp_path):
         git("commit", "-qm", name)
         out = Path(env["GITHUB_OUTPUT"])
         out.write_text("")
+        subprocess.run(["python3", iphone_ci_script, "--cwd", str(tmp_path)], env=env, cwd=tmp_path, check=True)
         subprocess.run(["bash", "-ec", FILTER], env=env, cwd=tmp_path, check=True)
-        flag = f"iphone={name in iphone}\n".lower()
-        assert out.read_text().endswith(flag), name
-        out.write_text(out.read_text().removesuffix(flag))
-        *rest, perf_line = out.read_text().splitlines(keepends=True)
-        assert perf_line == f"perf={name in perf}\n".lower(), name
-        out.write_text("".join(rest))
-        assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # By default main still runs every desktop job.
+        got = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        assert got["iphone"] == str(name in iphone).lower(), name
+        assert got["perf"] == str(name in perf).lower(), name
+        assert (got["app"], got["native"], got["page"]) == (str(app).lower(),) * 3, name
+        # By default main still runs every desktop job; only the iPhone matrix is PR/nightly.
         out.write_text("")
-        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
-        assert out.read_text().endswith("iphone=false\n"), name
-        out.write_text(out.read_text().removesuffix("iphone=false\n"))
-        assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\n", name
+        push_env = {**env, "GITHUB_EVENT_NAME": "push"}
+        subprocess.run(["python3", iphone_ci_script, "--cwd", str(tmp_path)], env=push_env, cwd=tmp_path, check=True)
+        subprocess.run(["bash", "-ec", FILTER], env=push_env, cwd=tmp_path, check=True)
+        got_push = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        assert got_push == {"iphone": "false", "iphone_matrix": "[]", "app": "true", "native": "true", "page": "true", "perf": "true"}, name
         ran = "success" if app else "skipped"
-        env.update(IPHONE=str(name in iphone).lower(), IPHONE_UI="success" if name in iphone else "skipped")
+        iphone_ran = "success" if name in iphone else "skipped"
+        env.update(IPHONE=str(name in iphone).lower(), IPHONE_BUILD=iphone_ran, IPHONE_UI=iphone_ran)
         env.update(APP=str(app).lower(), NATIVE=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)
         for result in ("success", "failure", "cancelled", "skipped", ""):
             env["PERF_GATE"] = result
@@ -84,7 +86,7 @@ def test_native_ci(tmp_path):
 
     # Each job's `if:` (and the gate) reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
-    for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone", "iphone")):
+    for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone-build", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
         if_block = section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
         assert f"needs.changes.outputs.{flag} == 'true'" in if_block and if_block.count("needs.changes.outputs.") == 1, name
@@ -92,6 +94,9 @@ def test_native_ci(tmp_path):
         expected = 3 if name in ("macos-swift", "macos-native-ui", "iphone") else 1
         assert section.count("needs.changes.outputs.") == expected, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
+    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    steps:\n", 1)[0]
+    assert "needs.changes.outputs.iphone == 'true'" in iphone_section
+    assert "fromJSON(needs.changes.outputs.iphone_matrix)" in iphone_section
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
             one = {**env, **dict.fromkeys(flags, "success"), **dict.fromkeys(flags.values(), "true"), flag: "false", job: result}
@@ -109,10 +114,15 @@ def test_native_ci(tmp_path):
 
 
 def test_main_and_nightly(tmp_path):
+    import iphone_ci
+
     assert "SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC == 'true' }}" in WORKFLOW
+    iphone_build = WORKFLOW.split("\n  iphone-build:\n")[1].split("    steps:")[0]
     iphone = WORKFLOW.split("\n  iphone:\n")[1].split("    steps:")[0]
-    assert "max-parallel: 2" in iphone and "needs.python-and-lint.result == 'success'" in iphone
-    assert iphone.index("shard: remaining") < iphone.index("shard: board")
+    assert "needs.python-and-lint.result == 'success'" in iphone_build
+    assert "max-parallel: 2" in iphone and "needs.iphone-build.result == 'success'" in iphone
+    assert iphone_ci.ALL_UI_SHARDS.index("remaining") < iphone_ci.ALL_UI_SHARDS.index("board")
+    iphone_ci_script = str(Path(__file__).resolve().parents[1] / "scripts/iphone_ci.py")
     output = tmp_path / "result"
     for event, cron, attempt, enabled, desktop, ios in [
         ("push", "", "1", "false", "true", "false"),
@@ -123,19 +133,24 @@ def test_main_and_nightly(tmp_path):
         ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "true", "false"),
     ]:
         output.write_text("")
-        env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
+        env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GREENLIGHT_HOME=str(tmp_path / "gl"), GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
                    GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC=enabled)
+        subprocess.run(["python3", iphone_ci_script, "--cwd", str(tmp_path)], env=env, cwd=tmp_path, check=True)
         subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
         linux = "false" if event == "schedule" else "true"
-        assert dict(line.split("=") for line in output.read_text().splitlines()) == dict(
+        got = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert {k: got[k] for k in ("app", "native", "page", "perf", "iphone")} == dict(
             app=desktop, native=desktop, page=linux, perf=linux, iphone=ios)
         env.update(CHANGES="success", APP=desktop, NATIVE=desktop, PAGE=linux, PERF=linux, IPHONE=ios,
-                   PY="success" if linux == "true" else "skipped", IPHONE_UI="success" if ios == "true" else "skipped",
+                   PY="success" if linux == "true" else "skipped",
+                   IPHONE_BUILD="success" if ios == "true" else "skipped",
+                   IPHONE_UI="success" if ios == "true" else "skipped",
                    SWIFT="success" if desktop == "true" else "skipped")
         env.update(NATIVE_UI=env["SWIFT"], JS=env["PY"], PERF_GATE=env["PY"])
         subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path, check=True)
         if ios == "true":
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
+            assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_BUILD="skipped"), cwd=tmp_path).returncode != 0
         env["PY"] = "failure"
         assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0
 
@@ -144,6 +159,7 @@ def test_sweeps_require_a_complete_desktop_pass_on_the_same_commit(tmp_path):
     from test_ci_parity import NATIVE_SHARDS
 
     output = tmp_path / "out"
+    iphone_ci_script = str(Path(__file__).resolve().parents[1] / "scripts/iphone_ci.py")
     repo = "/repos/cbarraford/greenlight/actions"
     query = f"{repo}/workflows/tests.yml/runs?branch=main&event=schedule&head_sha=abc&per_page=8"
     names = ["macos-swift (swift)", *NATIVE_SHARDS]
@@ -157,12 +173,13 @@ def test_sweeps_require_a_complete_desktop_pass_on_the_same_commit(tmp_path):
         for n in (5, 4, 3, 2, 1):
             routes[f"{repo}/runs/{n}/jobs?per_page=100"] = jobs(results if n == 2 else ["skipped" if n == 3 else "success"] * 4)
         with _fake_github_api(routes) as url:
-            env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
+            env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GREENLIGHT_HOME=str(tmp_path / "gl"), GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
                        GITHUB_REPOSITORY="cbarraford/greenlight", GITHUB_SHA="abc", GITHUB_RUN_ID="5", GITHUB_RUN_NUMBER="5",
                        GH_TOKEN="test", GITHUB_REF_NAME="main", GITHUB_API_URL=url, GITHUB_OUTPUT=str(output), CRON=cron)
             output.write_text("")
+            subprocess.run(["python3", iphone_ci_script, "--cwd", str(tmp_path)], env=env, cwd=tmp_path, check=True)
             subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
-            flags = dict(line.split("=") for line in output.read_text().splitlines())
+            flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
             return flags["app"], flags["native"], flags["iphone"]
 
     passed = ["success"] * 4

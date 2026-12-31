@@ -50,7 +50,7 @@ def test_default_routes_are_all_hosted():
     assert r["swift"] == "xcode-27"
     assert set(r["native"]) == {"settings", "floors", "multi"}
     assert all(v == "xcode-27" for v in r["native"].values())
-    assert set(r["iphone"]) == {"remaining", "live", "board", "chief", "pair-and-answer"}
+    assert set(r["iphone"]) == {"remaining", "live", "board", "chief", "pair-and-answer", "unit"}
     assert all(v == "xcode-27" for v in r["iphone"].values())
 
 
@@ -458,10 +458,10 @@ def test_workflow_fork_isolation_and_shard_parity():
         expected = f"runs-on: ${{{{ {SAME_REPO_GUARD} && needs.changes.outputs.mac_routes != '' && {expr} || 'xcode-27' }}}}"
         assert runs_on.strip() == expected, (job_name, runs_on)
 
-    # 3. Shard names in ci_mac_route.py must stay in lockstep with tests.yml matrices
-    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    needs:", 1)[0]
-    workflow_iphone = re.findall(r"^\s+-\s+shard:\s+(\S+)", iphone_section, re.M)
-    assert set(workflow_iphone) == set(ci_mac_route.IPHONE_SHARDS)
+    # 3. Shard names in ci_mac_route.py must stay in lockstep with iphone_ci.py and tests.yml matrices
+    import iphone_ci  # noqa: PLC0415
+
+    assert set(iphone_ci.SHARDS) == set(ci_mac_route.IPHONE_SHARDS)
 
     native_section = WORKFLOW.split("\n  macos-native-ui:\n", 1)[1].split("    concurrency:", 1)[0]
     workflow_native = re.findall(r"^\s+-\s+name:\s+(\S+)\n\s+suites:", native_section, re.M)
