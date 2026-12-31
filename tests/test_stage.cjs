@@ -363,6 +363,89 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     const texts = await p.$$eval("svg.chart text", ts => ts.map(t => t.textContent));
     assert.equal(texts.some(t => /e-10|e-9/i.test(t)), false, `floor-derived guide hidden for ${JSON.stringify(vals)}: ${JSON.stringify(texts)}`);
   }
+  // 3. Dense 12-bar stacked & grouped charts with unit "seconds" at width 480 in light & dark:
+  //    guide text ("5 seconds", "10 seconds") must not overlap painted bars or missing caps.
+  for (const stacked of [true, false]) for (const appearance of ["light", "dark"]) {
+    await p.evaluate(({ app, stacked }) => {
+      document.documentElement.dataset.appearance = app;
+      stage.chart({
+        chart: "bar", title: "Dense seconds", stacked, unit: "seconds",
+        labels: Array.from({ length: 12 }, (_, i) => `T${i + 1}`),
+        series: [
+          { name: "Build", values: [10, null, 0, 10, null, 0, 10, null, 0, 10, null, 0] },
+          { name: "Review", values: [null, 4, 0, null, 4, 0, null, 4, 0, null, 4, 0] },
+        ],
+      });
+    }, { app: appearance, stacked });
+    const stackCheck = await p.$$eval("svg.chart", ([g]) => {
+      const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const paintedRect = r => {
+        const b = r.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(r).strokeWidth) || 0) / 2;
+        return { left: b.left - pad, right: b.right + pad, top: b.top - pad, bottom: b.bottom + pad };
+      };
+      const ts = [...g.querySelectorAll("text")].map(e => [e.textContent, e.getBoundingClientRect()]);
+      const rs = [...g.querySelectorAll("rect")].map(r => [r.classList.contains("missing-cap") ? "missing-cap" : "bar", paintedRect(r)]);
+      const textHits = ts.flatMap((t, i) => ts.slice(i + 1).filter(o => hit(t[1], o[1])).map(o => `${t[0]} over ${o[0]}`));
+      const rectHits = ts.flatMap(t => rs.filter(r => hit(t[1], r[1])).map(r => `${t[0]} over ${r[0]}`));
+      return {
+        guides: ts.map(([txt]) => txt).filter(txt => txt.includes("seconds")),
+        bars: g.querySelectorAll("rect:not(.missing-cap)").length,
+        caps: g.querySelectorAll('rect.missing-cap[data-missing="1"]').length,
+        textHits,
+        rectHits,
+      };
+    });
+    assert.ok(stackCheck.guides.includes("5 seconds") && stackCheck.guides.includes("10 seconds"),
+      `unit guides present (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    assert.ok(stackCheck.bars > 0, `bars painted (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    if (stacked) assert.ok(stackCheck.caps > 0, `missing caps painted in ${appearance}: ${JSON.stringify(stackCheck)}`);
+    assert.deepEqual(stackCheck.textHits, [], `no text overlap in dense seconds (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    assert.deepEqual(stackCheck.rectHits, [], `guide text must not overlap painted bars or caps (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+  }
+  await p.evaluate(() => { delete document.documentElement.dataset.appearance; });
+  // 4. Line chart aria-label must identify a missing final bucket as Unknown (never silently announcing a prior value as latest)
+  //    and qualify any last measured value by date and series across single-series, unnamed, multi-series, all-null, and history Back.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "Queue", values: [10, 0, null] }],
+  }));
+  await p.evaluate(() => stage.spec({ kind: "list", title: "Other", items: [{ label: "x" }] }));
+  await p.locator("#hist [data-go=back]").click();
+  const singleAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!singleAria.includes("latest 0 min"), `must not announce stale Tuesday as latest: ${singleAria}`);
+  assert.ok(singleAria.includes("latest Wed Unknown"), `final missing bucket must be Unknown: ${singleAria}`);
+  assert.ok(singleAria.includes("last measured Queue Tue 0 min"), `last measured must name series and date: ${singleAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "", "Wed"],
+    series: [{ values: [10, 0, null] }],
+  }));
+  const unnamedAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!unnamedAria.includes("latest 0 min"), `unnamed series must not announce stale latest: ${unnamedAria}`);
+  assert.ok(unnamedAria.includes("latest Wed Unknown (last measured Queue bucket 2 0 min)"),
+    `unnamed series + blank bucket still qualify series and bucket: ${unnamedAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, 0, null] },
+      { name: "Review", values: [12, 2, 47] },
+    ],
+  }));
+  const multiAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!multiAria.includes("latest 0 min"), `multi-series must not announce stale Tuesday as latest: ${multiAria}`);
+  assert.ok(multiAria.includes("Build latest Wed Unknown (last measured Build Tue 0 min)"), `Build summary qualified: ${multiAria}`);
+  assert.ok(multiAria.includes("Review latest Wed 47 min"), `Review latest included: ${multiAria}`);
+  assert.ok(multiAria.includes("peak 47 min") && multiAria.includes("5 measured"), `peak and measured count intact: ${multiAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Empty queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "Queue", values: [null, null, null] }],
+  }));
+  const nullAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(nullAria.includes("Queue latest Wed Unknown") && !nullAria.includes("last measured") && nullAria.includes("0 measured"),
+    `all-null line announces Unknown without last measured: ${nullAria}`);
   await p.setViewportSize({ width: 1280, height: 720 });
   await p.evaluate(() => stage.spec({ kind: "table", title: "Small partial", partial: true, columns: ["WS", "State"], rows: [["a", "ok"], ["b", "ok"]] }));
   assert.match(await p.textContent(".foot"), /Partial data/);

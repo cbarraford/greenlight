@@ -1471,7 +1471,11 @@ window.stage = {
         .filter(p => { const j = Number(p.index); return Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null; }) : [];
       const pinnedCols = new Set(validPins.map(p => Number(p.index)));
       const guideBoxes = kind === "line" ? guides.map(v => [10, 10 + fmtU(v).length * 7.6 + 8, y(v) - 4]) : [];
-      if (!vals && guides.length) { L += wide(guides.map(fmt)); bw = (W - R - L) / n }  // the guides' numbers get a gutter: bars would cover them
+      if (!vals && guides.length) {
+        const guideW = Math.ceil(Math.max(...guides.map(v => fmtU(v).length)) * 7.6) + 10;
+        L = Math.min(Math.round(W * .42), Math.max(L, 10 + guideW));
+        bw = (W - R - L) / n;
+      }  // the guides' numbers (including units) get a gutter: bars and missing caps would cover them
       const pinHitsGuide = (px, cy) => guideBoxes.find(([, gx2, gy]) => px - 10 < gx2 + 2 && cy - 10 < gy + 2 && cy + 10 > gy - 12);
       if (validPins.length && guideBoxes.length) {
         const baseVals = ser[0]?.v || [];
@@ -1601,8 +1605,21 @@ window.stage = {
             S("circle", {class: "pin-dot", cx: px, cy, r: 8}), S("text", {class: "pin-num", x: px, y: cy + 4, "text-anchor": "middle"}, String(pinNum)));
           g.append(pg);
           pinKey.push({num: pinNum, label: label || labels[j] || `#${pinNum}`, meta}); });
-        const latest = ser[0]?.v?.reduce((acc, v) => v !== null ? v : acc, null), peak = every.length ? Math.max(...every) : null;
-        g.setAttribute("aria-label", [str(o.title) || "Line chart", latest != null && `latest ${fmtU(latest)}`, peak != null && `peak ${fmtU(peak)}`,
+        const titleText = (str(o.title) || "").trim(), titleNorm = titleText.toLowerCase();
+        const lastIdx = labels.length - 1, lastLbl = (labels[lastIdx] || "").trim() || `bucket ${lastIdx + 1}`;
+        const seriesSummaries = ser.map((s, si) => {
+          const sName = s.name.trim() || (ser.length > 1 ? `Series ${si + 1}` : (titleText || "Series 1"));
+          const prefix = ser.length > 1 || sName.toLowerCase() !== titleNorm ? `${sName} ` : "";
+          const cur = s.v[lastIdx];
+          if (cur !== null) return `${prefix}latest ${lastLbl} ${fmtU(cur)}`;
+          const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
+          const unk = `${prefix}latest ${lastLbl} Unknown`;
+          if (lk < 0) return unk;
+          const lkLbl = (labels[lk] || "").trim() || `bucket ${lk + 1}`;
+          return `${unk} (last measured ${sName} ${lkLbl} ${fmtU(s.v[lk])})`;
+        });
+        const peak = every.length ? Math.max(...every) : null;
+        g.setAttribute("aria-label", [titleText || "Line chart", ...seriesSummaries, peak != null && `peak ${fmtU(peak)}`,
           `${every.length} measured`].filter(Boolean).join(", "));
       } else if (kind === "bar" && ser.length) {
         const baseVal = Math.max(lo, Math.min(max, 0)), at0 = y(baseVal);
