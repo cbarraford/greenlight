@@ -154,6 +154,14 @@ def _heartbeat(tryout, tw, wid="macbook", **overrides):
     return tw.server_heartbeat(tryout.tryout_root(), wid, base)
 
 
+def test_configured_finds_fresh_worker(env, monkeypatch):
+    _, tryout, tw = env
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    assert tryout.main(["configured"]) == 3
+    _heartbeat(tryout, tw)
+    assert tryout.main(["configured"]) == 0
+
+
 def test_select_remote_host_respects_day_night_lock_power_and_switch(env):
     _, tryout, tw = env
     cfg = {"host": "mini", "hosts": [], "allow_workers": True, "remote_root": "~/.gl", "max_slots": 1}

@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 # Stands in for python3: the config check is real, every script it's asked for is only named
 PY = """#!/bin/sh
-if [ "$1" = -c ]; then exec "{python}" "$@"; fi
+if [ "$2" = configured ]; then exec "{python}" "{script}" configured; fi
+if [ "$2" = run ] && [ -f fail-run ]; then exit 7; fi
 echo "ran $*"
 """
 
@@ -23,9 +24,9 @@ def typecheck(tmp_path):
     (home / "config.json").write_text('{"tryout": {"host": "test-mac"}}')
     shutil.copy(ROOT / "Makefile", repo / "Makefile")
     (repo / "app/Sources/A.swift").write_text("let a = 1\n")
-    py.write_text(PY.format(python=sys.executable))
+    py.write_text(PY.format(python=sys.executable, script=ROOT / "scripts/tryout.py"))
     py.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "MAKE"))} | {"GREENLIGHT_HOME": str(home)}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "MAKE", "GREENLIGHT_TRYOUT_HOST"))} | {"GREENLIGHT_HOME": str(home)}
 
     def git(*args):
         subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t", *args], check=True,
@@ -36,8 +37,8 @@ def typecheck(tmp_path):
     git("commit", "-qm", "main")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
 
-    def run():
-        out = subprocess.run(["make", "typecheck", "DARWIN=", f"PY={py}"], cwd=repo, env=env, check=True,
+    def run(**overrides):
+        out = subprocess.run(["make", "typecheck", "DARWIN=", f"PY={py}"], cwd=repo, env=env | overrides, check=True,
                              capture_output=True, text=True).stdout
         assert "ran scripts/mypy_ratchet.py" in out  # mypy always runs
         return "ran scripts/tryout.py run --require --gates typecheck" in out
@@ -73,3 +74,24 @@ def test_an_unknown_base_runs_it(typecheck):
     git("checkout", "-q", "--orphan", "unrelated")
     git("commit", "-qm", "no history in common with main")
     assert run()
+
+
+def test_discovery_routes_and_no_host_skip(typecheck, tmp_path):
+    repo, _, run = typecheck
+    (repo / "app/sdk.sh").write_text("# changed")
+    config = tmp_path / "home/config.json"
+    config.unlink()
+    assert not run()
+    assert run(GREENLIGHT_TRYOUT_HOST="env-only")
+    config.write_text('{"tryout":{"host":null,"hosts":["pool"]}}')
+    assert run()
+    with pytest.raises(subprocess.CalledProcessError):
+        run(GREENLIGHT_TRYOUT_HOST="-invalid")
+    (repo / "fail-run").touch()
+    with pytest.raises(subprocess.CalledProcessError):
+        run()
+    (repo / "fail-run").unlink()
+    for broken in ("{", '{"tryout":false}', '{"tryout":{"hosts":"mini"}}'):
+        config.write_text(broken)
+        with pytest.raises(subprocess.CalledProcessError):
+            run()

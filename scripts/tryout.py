@@ -295,7 +295,7 @@ def _parse_env_gate_secs() -> dict[str, int] | None:
     return _sanitize_gate_secs(parsed)
 
 
-def load_config(cwd: str | Path = ".") -> dict[str, Any]:
+def load_config(cwd: str | Path = ".", *, strict: bool = False) -> dict[str, Any]:
     """Merged tryout config: built-ins < repo `.greenlight-tryout.json` (allowlisted keys only) <
     `$GREENLIGHT_HOME/config.json['tryout']` < env (`GREENLIGHT_TRYOUT_HOST`)."""
     cfg: dict[str, Any] = {
@@ -317,9 +317,15 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     cfg.update(_read_repo_tryout_config(Path(cwd).resolve()))
     try:
         raw = json.loads((gl_home() / "config.json").read_text())
+    except FileNotFoundError:
+        raw = {}
     except (OSError, ValueError):
+        if strict:
+            raise
         raw = None
     sec = raw.get("tryout") if isinstance(raw, dict) else None
+    if strict and (not isinstance(raw, dict) or (sec is not None and not isinstance(sec, dict))):
+        raise ValueError("invalid tryout configuration")
     if isinstance(sec, dict):
         repo_gates = cfg.get("gate_secs")
         user_gates = sec.get("gate_secs")
@@ -328,6 +334,9 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
             cfg["gate_secs"] = {**repo_gates, **user_gates}
     if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
         cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
+    if strict and (not isinstance(cfg["host"], str) or not isinstance(cfg["hosts"], list)
+                   or any(not isinstance(h, str) for h in cfg["hosts"])):
+        raise ValueError("expected tryout.host to be a string and tryout.hosts a list of strings")
     return cfg
 
 
@@ -3250,6 +3259,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="tryout.py", description="Remote & local try-out verification runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("configured", help="Exit 0 for a configured remote, 3 for none, 1 on error")
     p_doc = sub.add_parser("doctor")
     p_doc.add_argument("--host", default="")
     p_doc.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB)
@@ -3405,6 +3415,8 @@ def main(argv: list[str] | None = None) -> int:
         import workbench
         return workbench.main(["check", a.name, "--cwd", a.cwd, "--base", a.base])
     try:
+        if a.cmd == "configured":
+            return 0 if configured_hosts(load_config(strict=True)) else 3
         if a.cmd == "_ci-ui":
             return _ci_ui()
         if a.cmd == "_worker":
