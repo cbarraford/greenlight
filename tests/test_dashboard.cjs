@@ -5133,6 +5133,102 @@ test("landing strip: another question's answer doesn't send the one whose own is
   await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]}); await page.waitForSelector(".sheet .abox");
   await heard({id: "q1", ws: ["ws-a", "ws-b"]}); assert.deepEqual(await posts(page, "fullsend"), [], "Greenlight's question was answered, its agent's wasn't");
 });
+test("landing strip: a replacement session cancels a deferred send and refuses a held stale reply, while same-session terminal replies still land", async page => {
+  const sidA = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", sidB = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+  const waitA = (name = "plan-a") => ({...puck(name, "Alpha", "waiting"), agent: {...puck(name, "Alpha", "waiting").agent, session_id: sidA}});
+  const fresh = async () => { await page.reload(); await page.evaluate(() => { __posts.length = 0 }) };
+  // 1. Replacement session (same type or different type) working with unsent draft: must not fullsend
+  for (const kind of ["sessionOnly", "newsession"]) {
+    await fresh();
+    await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+    await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    await page.fill(".sheet .abox textarea", "Do not deploy");
+    const next = puck("plan-a", "Alpha", "working");
+    next.agent.session_id = sidB;
+    if (kind === "newsession") next.agent.type = "codex";
+    await upTo(page, 3, [next, puck("plan-b", "Beta", "working")]);
+    await page.waitForTimeout(150);
+    assert.deepEqual(await posts(page, "answer"), [], `${kind}: posted an answer`);
+    assert.deepEqual(await posts(page, "fullsend"), [], `${kind}: replacement session started fullsend`);
+    assert.deepEqual(await page.locator(".toast").allInnerTexts(), [], `${kind}: showed a Sent toast`);
+    assert.equal(await page.evaluate(() => NEXT.k || null), null, `${kind}: deferred send stayed active`);
+  }
+  // 2. Same-session terminal replies (working or done): must still land on the Runway
+  for (const st of ["working", "done"]) {
+    await fresh();
+    await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+    await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    const next = puck("plan-a", "Alpha", st);
+    next.agent.session_id = sidA;
+    if (st === "done") next.state = "queued";
+    await upTo(page, 3, [next, puck("plan-b", "Beta", "working")]);
+    await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+    assert.deepEqual(await fsOps(page), ["on plan-a"], `${st}: same-session terminal reply did not land`);
+  }
+  // 3. Swap only session_id under a held Send reply with identical prompt and since: must refuse reply and cancel deferred send
+  await fresh();
+  await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Which one?", options: []}));
+  await page.fill(".sheet .abox textarea", "Old answer");
+  await page.hover(".sheet .abox button:has-text('Send reply')");
+  await page.mouse.down();
+  const swapped = waitA();
+  swapped.agent.session_id = sidB;
+  await upTo(page, 3, [swapped, puck("plan-b", "Beta", "working")]);
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  assert.deepEqual(await posts(page, "answer"), [], "held click posted stale draft to replacement session");
+  assert.deepEqual(await posts(page, "fullsend"), [], "held click started fullsend on replacement session");
+  assert.match(await page.textContent(".toast"), /Your answer wasn't sent/, "missing stale-click notice");
+  assert.equal(await page.evaluate(() => NEXT.k || null), null, "deferred send stayed active after session swap");
+  // 4. Batch send: replacement on plan-a drops plan-a while ready plan-b still lands
+  await fresh();
+  await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+  await tell(page, "send plan-a plan-b");
+  await page.waitForSelector(".sheet .abox textarea");
+  const repl = puck("plan-a", "Alpha", "working");
+  repl.agent.session_id = sidB;
+  await upTo(page, 3, [repl, puck("plan-b", "Beta", "working")]);
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on plan-b"], "batch send must drop replaced plan-a and land ready plan-b");
+  // 5. Batch of two waiting workspaces: answer plan-a + ack, then replace plan-a while plan-b is still pending -> only plan-b lands
+  await fresh();
+  const waitB = {...puck("plan-b", "Beta", "waiting"), agent: {...puck("plan-b", "Beta", "waiting").agent, session_id: "cccccccc-cccc-4ccc-cccc-cccccccccccc"}};
+  await upTo(page, 2, [waitA(), waitB]);
+  await tell(page, "send plan-a plan-b");
+  await page.waitForSelector(".sheet .abox textarea");
+  await agentSaid(page, "plan-a");
+  await page.waitForFunction(() => ui.answering === "plan-b");
+  const replAfterAck = puck("plan-a", "Alpha", "working");
+  replAfterAck.agent.session_id = sidB;
+  await upTo(page, 3, [replAfterAck, waitB]);
+  const backToA = puck("plan-a", "Alpha", "working");
+  backToA.agent.session_id = sidA;
+  await upTo(page, 4, [backToA, waitB]);  // persistent s.replaced must survive a later refresh back to session A
+  await agentSaid(page, "plan-b");
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on plan-b"], "replacement after ack while batch is still deferred must not send replaced workspace");
+  // 6. Answer submitted to session A -> agent becomes none before ack -> Runway send requested -> session B appears working -> A's ack arrives -> zero fullsend
+  await fresh();
+  await upTo(page, 2, [waitA(), puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.fill(".sheet .abox textarea", "Go");
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => closeAnswer());
+  const goneA = {...puck("plan-a", "Alpha", "none"), state: "queued"};
+  await upTo(page, 3, [goneA, puck("plan-b", "Beta", "working")]);
+  await tell(page, "send plan-a");
+  const replB = puck("plan-a", "Alpha", "working");
+  replB.agent.session_id = sidB;
+  await upTo(page, 4, [replB, puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
+  await page.waitForTimeout(150);
+  assert.deepEqual(await posts(page, "fullsend"), [], "in-flight answer ack must not release replacement session B after agent disappeared");
+});
 test("landing strip: one question about two workspaces sends both once it's answered", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
   await page.evaluate(() => mc.bell(1, false, [{id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["ws-a", "ws-b"]}]));

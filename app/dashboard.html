@@ -7344,7 +7344,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.type || "", a.session_id || a.sid || "", a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -7392,7 +7392,8 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   const sameHostSending = Object.entries(ui.ask).some(([ok, ost]) => ok !== k && ost?.sending && ost.name === name && (ost.host || "") === (st?.host || ""));
   if (!st || st.sending || sameHostSending || text == null || !String(text).trim()) return false;
   if (!stillAsked(() => askNow(p0), name) || !(st = ui.ask[k]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
-  st.sending = true; st.told = askKey(ui.rawPuckByKey?.get(k) || p0); st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
+  const raw = ui.rawPuckByKey?.get(k) || p0;
+  st.sending = true; st.told = askKey(raw); st.asker = agentAsker(raw); st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
@@ -10460,11 +10461,16 @@ const nextDown = (p, seen) => { const ks = copiesOf(p).map(wsKey); return [...se
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
+const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || ""]) : "" };
+const agentReplaced = (r, s) => { const a = agentAsker(r); return !!s.asker && !!a && a !== s.asker };
+const nextReplaced = (tw, seen) => [...seen.values()].some(s => s.tw === tw && !s.id && (s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)));
 function nextSaw(xs, seen){
-  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); const s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, down: new Set([p, ...copiesOf(p)].map(wsKey).filter(isDown))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
+  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p), s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, asker: id ? "" : ui.ask[k]?.sending && ui.ask[k].asker || agentAsker(ui.rawPuckByKey?.get(k) || p), down: new Set([p, ...copiesOf(p)].map(wsKey).filter(isDown))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
 }
 const agentLost = r => (r?.state ?? "crashed") === "crashed" || (r?.agent?.state ?? "none") === "none";
-const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
+const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id)
+  : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)
+    || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
 const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => nextOk(p, n.o));  // what's still to go: Chief may have it by now, or it may have been parked since
 const asksIn = (ps, tw) => [...new Map(ps.filter(p => fsTwin(p) === tw).flatMap(asksOf).map(x => [`${wsKey(x.p)}\n${x.tok || ""}`, x])).values()];  // all one workspace asks, judged from each copy sent: a parked one sees only itself
 const nextOpen = n => asksIn(nextLive(n), n.tw);
@@ -10479,14 +10485,16 @@ function nextHeard(q){  // word of any answer. q: Greenlight's question, once it
 }
 function nextTok(){  // before its sheet draws: which of its open questions that shows. Its agent's comes first; one that closed makes way
   if (!NEXT.k || NEXT.busy || !sheetOn(NEXT.k)) return;
+  if (nextReplaced(NEXT.tw, NEXT.seen)) return;
   const on = nextOpen(NEXT).filter(x => wsKey(x.p) === NEXT.k && x.tok), own = on.filter(x => !x.out), cur = on.find(x => x.tok === NEXT.tok && !(x.id && x.out));
   const x = own.find(x => !x.id) || cur || own[0]; if (x && x.tok !== NEXT.tok) { NEXT.tok = x.tok; ui.answerAt = Date.now() }
 }
 function nextWatch(){  // at every frame, drawn or not: a page or a pause can hide the one that shows a crash
   if (!NEXT.seen) return;
   for (const p of nextLive()) nextSaw(asksOf(p), NEXT.seen);
-  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, gone agent, or host gone, before its answer is in loses the question, though it's back at work by the next scan
+  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, gone agent, replacement session, or host gone, before its answer is in loses the question, though it's back at work by the next scan
     const r = ui.rawPuckByKey?.get(s.copy);
+    if (agentReplaced(r, s)) { s.replaced = true; continue }
     if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
     else if (((r?.state ?? "crashed") === "crashed" || !ui.ask[s.copy]?.sending && (r?.agent?.state ?? "none") === "none") && !s.told) s.bad = true;
   }
@@ -10497,7 +10505,7 @@ function sendNextDrop(){  // after each draw
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
   if (sheetOn(k)) {
     was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
-    const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && !lost(all);
+    const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && (!lost(all) || nextReplaced(tw, seen));
     if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else { NEXT = {}; if (arr(o.trust).length) queueMicrotask(() => note("Answer its trust prompt first", trustSay(o.trust))) } }  // can't be answered there: the rest go on, and it's to be sent again
     else if (on.some(x => x.out && x.id && x.tok === was.tok)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // answered from the inbox: on to the next
     else if ((!up(all) || lost(all)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
