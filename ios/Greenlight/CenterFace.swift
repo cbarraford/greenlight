@@ -141,8 +141,8 @@ struct CenterGlance: Codable, Hashable, Sendable {
         _ hosts: [Host]?,
         file: URL = defaultFile,
         now: Date = .now,
-        currentHosts: (@Sendable () -> [Host]?)? = nil,
-        fetch: @Sendable ([Host]) async -> [(host: Host, reply: API.BoardReply)] = { await API.boards($0) }
+        fetch: @Sendable ([Host]) async -> [(host: Host, reply: API.BoardReply)] = { await API.boards($0) },
+        currentHosts: (@Sendable () -> [Host]?)? = nil
     ) async -> CenterGlance {
         guard let hosts else { return unread(was: await Cache.shared.read(file: file)) }
         let startTick = await Cache.shared.begin(file: file)

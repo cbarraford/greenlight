@@ -1731,14 +1731,14 @@ private extension Glance.Box {
         defer { try? FileManager.default.removeItem(at: offlineFile) }
         _ = await CenterGlance.ask([a], file: offlineFile, now: t0) { _ in [(a, .ok(boardA))] }
 
-        let offlineGate = AsyncGate()
+        let offlineGate = SyncGate()
         let slowOffline = Task {
             await CenterGlance.ask([a], file: offlineFile, now: t0 + 60) { _ in
                 await offlineGate.arriveAndWait()
                 return [(a, .offline)]
             }
         }
-        await offlineGate.waitUntilStarted()
+        await offlineGate.waitForArrival()
         let revoked1 = await CenterGlance.ask([a], file: offlineFile, now: t0 + 70) { _ in [(a, .revoked)] }
         #expect(!revoked1.paired && revoked1.items.isEmpty)
         await offlineGate.release()
@@ -1752,14 +1752,14 @@ private extension Glance.Box {
         defer { try? FileManager.default.removeItem(at: okFile) }
         _ = await CenterGlance.ask([a], file: okFile, now: t0) { _ in [(a, .ok(boardA))] }
 
-        let okGate = AsyncGate()
+        let okGate = SyncGate()
         let slowOk = Task {
             await CenterGlance.ask([a], file: okFile, now: t0 + 60) { _ in
                 await okGate.arriveAndWait()
                 return [(a, .ok(boardA))]
             }
         }
-        await okGate.waitUntilStarted()
+        await okGate.waitForArrival()
         let revoked2 = await CenterGlance.ask([a], file: okFile, now: t0 + 70) { _ in [(a, .revoked)] }
         #expect(!revoked2.paired && revoked2.items.isEmpty)
         await okGate.release()
@@ -1772,9 +1772,9 @@ private extension Glance.Box {
         let unpairFile = URL.temporaryDirectory.appending(path: "center-race-unpair-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: unpairFile) }
         _ = await CenterGlance.ask([a, b], file: unpairFile, now: t0) { _ in [(a, .ok(boardA)), (b, .ok(boardB))] }
-        let afterUnpair = await CenterGlance.ask([a, b], file: unpairFile, now: t0 + 90, currentHosts: { [a] }) { _ in
+        let afterUnpair = await CenterGlance.ask([a, b], file: unpairFile, now: t0 + 90, fetch: { _ in
             [(a, .ok(boardA)), (b, .ok(boardB))]
-        }
+        }, currentHosts: { [a] })
         #expect(afterUnpair.items.map(\.device) == ["a"])
         let lockedAfterUnpair = await CenterGlance.ask(nil, file: unpairFile, now: t0 + 100)
         #expect(lockedAfterUnpair.items.map(\.device) == ["a"])
@@ -1888,31 +1888,5 @@ private extension Glance.Box {
         let singleR = ImageRenderer(content: single)
         singleR.scale = 3
         Attachment.record(try #require(singleR.uiImage?.pngData()), named: "shot-center-small-single.png")
-    }
-}
-
-private actor AsyncGate {
-    private var started = false
-    private var startedWaiter: CheckedContinuation<Void, Never>?
-    private var released = false
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func arriveAndWait() async {
-        started = true
-        startedWaiter?.resume()
-        startedWaiter = nil
-        guard !released else { return }
-        await withCheckedContinuation { releaseWaiter = $0 }
-    }
-
-    func waitUntilStarted() async {
-        guard !started else { return }
-        await withCheckedContinuation { startedWaiter = $0 }
-    }
-
-    func release() {
-        released = true
-        releaseWaiter?.resume()
-        releaseWaiter = nil
     }
 }
