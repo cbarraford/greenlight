@@ -257,6 +257,25 @@ def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, 
         assert run_py_tests.LOCK_ENV not in os.environ  # CI jobs never queue on each other
 
 
+def test_js_discovery_requires_suites(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+    monkeypatch.setattr(js_coverage, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    args = ["--tests-dir", str(tests), "--node", sys.executable]
+    with mock.patch.object(run_js_tests, "run_jobs", return_value=[]) as run:
+        for directory in (tests, tmp_path):
+            assert run_js_tests.main(["--tests-dir", str(directory)]) == 1
+            assert "no test_*.cjs" in capsys.readouterr().err
+        assert js_coverage._run_js_suites("node", "", tmp_path)
+        run.assert_not_called()
+    tests.mkdir()
+    (tests / "test_one.cjs").write_text("1 + 1")
+    assert run_js_tests.main(args) == 0
+    (tests / "test_terminal.cjs").write_text("")
+    labels = [label for label, _, _ in run_js_tests.js_jobs("node", tests)]
+    assert labels == [str(tests / "test_one.cjs"), *(f"{tests}/test_terminal.cjs [{i}/3]" for i in range(1, 4))]
+
+
 def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
