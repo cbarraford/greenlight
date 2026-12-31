@@ -17,15 +17,24 @@ func hostBadgeName(_ h: String, defaultHost: String = host) -> String {
     isLocalHost(h) ? (isLocalHost(defaultHost) ? (h.isEmpty ? "local" : h) : "Mac") : h
 }
 
-/// Home and code paths for a target host. Tests stay hermetic on greenlightHome/greenlightCode; a remote server's
-/// absolute Linux checkout path isn't used on this Mac when a project runs locally.
-func hostPaths(for targetHost: String, defaultHost: String = host, home: String = greenlightHome, code: String = greenlightCode) -> (home: String, code: String) {
-    if uitest || unittest || !isLocalHost(targetHost) || isLocalHost(defaultHost) { return (home, code) }
+/// Resolves home and code paths for a target host: the primary host keeps its configured paths, secondary remote hosts
+/// use the default remote skill location, and this Mac avoids inheriting a remote server's absolute checkout path.
+func resolveHostPaths(for targetHost: String, defaultHost: String = host, home: String = greenlightHome, code: String = greenlightCode) -> (home: String, code: String) {
+    if sameHost(targetHost, defaultHost) { return (home, code) }
+    if !isLocalHost(targetHost) { return ("~/.greenlight", localSkill) }
     let localHome = ud.string(forKey: "localGreenlightHome") ?? "~/.greenlight"
     let configured = ud.string(forKey: "localGreenlightCode") ?? ""
     if !configured.isEmpty { return (localHome, configured) }
     if FileManager.default.fileExists(atPath: (code as NSString).expandingTildeInPath + "/scripts/chat.py") { return (localHome, code) }
     return (localHome, localSkill)  // the server's path isn't on this Mac: the skill's home, which localBackendPrefix fills
+}
+
+/// Home and code paths for a target host. Tests stay hermetic on greenlightHome/greenlightCode; a remote server's
+/// absolute Linux checkout path isn't used on this Mac when a project runs locally, and a secondary remote host never
+/// inherits the primary host's local checkout path.
+func hostPaths(for targetHost: String, defaultHost: String = host, home: String = greenlightHome, code: String = greenlightCode) -> (home: String, code: String) {
+    if uitest || unittest { return (home, code) }
+    return resolveHostPaths(for: targetHost, defaultHost: defaultHost, home: home, code: code)
 }
 
 /// Where greenlight's scripts live on this Mac when the server holds the main checkout.

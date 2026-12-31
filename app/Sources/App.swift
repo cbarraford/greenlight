@@ -942,6 +942,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) { dashStream.takeTrees(b, server: server, refreshClock: refreshClock) }
     func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) { dashStream.wantTrees(ask, only: only) }
     func pokeStream(_ side: TreesSide) -> Bool { dashStream.pokeStream(side) }
+    func openSecondaryHosts() -> [String] {
+        let active = Set(ptys.keys).union(termBridge.paneIds(prefix: ""))
+        return SecondaryHostMetrics.openSecondaryHosts(ptyWs: ptyWs, activePaneIds: active, primaryHost: host)
+    }
+
+    func secondaryPaneDidStart(host targetHost: String) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        dashStream.clearSecondaryHostError(targetHost)
+    }
+
+    func secondaryPaneDidProduceOutput(host targetHost: String) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host), !termBridge.isReady(on: targetHost) else { return }
+        dashStream.probeSecondaryHostMetrics(targetHost)
+    }
+
+    func secondaryPaneDidExit(host targetHost: String, code: Int32) {
+        guard code == 255, !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        if !openSecondaryHosts().contains(where: { sameHost($0, targetHost) }) {
+            dashStream.markSecondaryHostStale(targetHost)
+        }
+    }
+
     func askBridgeMetrics() { dashStream.askBridgeMetrics() }
     @discardableResult
     func pushTrees(server: Bool = true, local: Bool = true) -> (server: Bool, mac: Bool) {
@@ -2753,6 +2775,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             via = muxSlot != nil ? "mux" : (isRemote ? "direct" : "local")
         }
         let fallback = (isRemote && !allowMux) || (!isRemote && !allowDirectTmux)
+        if isRemote { self.secondaryPaneDidStart(host: at.host) }
         let p = Pty()
         let t0 = Date()
         let gate = directBin != nil ? DirectTmuxGate() : nil
@@ -2780,6 +2803,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if !isRemote && directBin == nil && self.localTmux.isDeaf == false {
                     self.warmLocalTmux()
                 }
+                if isRemote { self.secondaryPaneDidProduceOutput(host: at.host) }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])
             }
@@ -2806,6 +2830,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
+            if isRemote { self.secondaryPaneDidExit(host: at.host, code: code) }
             web?.terminalJS.exited(tid: tid, code: Int(code))
         }
         if let muxSlot {
