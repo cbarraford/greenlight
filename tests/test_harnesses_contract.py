@@ -128,6 +128,7 @@ def test_harnesses_gen_parity_with_python_swift_and_js() -> None:
 def test_adapter_protocol_registry_and_identify_agent() -> None:
     adapters = harnesses.all_adapters()
     assert len(adapters) == len(harnesses_gen.HARNESS_IDS)
+    assert {adapter.name for adapter in adapters} == set(harnesses_gen.HARNESS_IDS)
     for adapter in adapters:
         assert isinstance(adapter, protocol.HarnessAdapter)
 
@@ -225,10 +226,24 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
 
     # All prompts aggregated
     prompts = harnesses.all_prompts()
+    assert list(dict.fromkeys(h for h, _, _ in prompts)) == ["codex", "agy", "claude", "gemini"]
     assert any(h == "claude" for h, _, _ in prompts)
     assert any(h == "codex" for h, _, _ in prompts)
     assert any(h == "agy" for h, _, _ in prompts)
     assert any(h == "gemini" for h, _, _ in prompts)
+
+
+def test_prompt_ask_prefers_later_registered_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    import ade_common
+
+    shared = re.compile(r"^\s*Proceed with shared prompt\?", re.I)
+    monkeypatch.setattr(ade_common, "PROMPT_RES", [("codex", "command", shared), ("claude", "permission", shared)])
+    ask = ade_common.prompt_ask(["Proceed with shared prompt?", "1. Yes", "2. No"])
+    assert ask is not None
+    assert ask["agent"] == "claude"
+    assert ask["kind"] == "permission"
 
 
 def test_screen_parse_primitives() -> None:
