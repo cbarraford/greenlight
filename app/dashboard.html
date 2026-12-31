@@ -565,7 +565,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
 @media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
   .hx .step{animation:none;opacity:.5}
-  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
+  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on svg,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
 #dock,#park{position:fixed;top:var(--bar-h);bottom:var(--foot-h);width:var(--dock-w);z-index:20;background:var(--bar);
@@ -1001,7 +1001,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .rec{display:flex;flex-direction:column;gap:2px;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font-size:var(--fs-3);line-height:var(--lh-3)}
 #hcard .rec.wait{color:var(--text3)} #hcard .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #hcard .hacts{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
-#hcard .hacts .btn{flex:1;height:32px} #hcard .hacts .btn.nx{flex-basis:100%}
+#hcard .hacts .btn{flex:1;height:32px} #hcard .hacts .nx{flex-basis:100%}
 #hcard .hts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 #hcard .ht{display:flex;flex-direction:column;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-2);border-radius:var(--r-1);background:var(--fill)}
 #hcard .goal,#hcard .ms{display:flex;flex-direction:column;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font-size:var(--fs-3);line-height:var(--lh-3)} #hcard .ms{flex-direction:row;justify-content:space-between;font-weight:600}
@@ -1079,8 +1079,9 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
-.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
-.rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
+.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
+.foot .rescan + .scan{margin-left:calc(-1 * var(--sp-2))}
+.rescan:hover{background:var(--fill)}.rescan.on{cursor:default}.rescan.on svg{animation:spin .9s linear infinite}
 
 /* shelf: waiting on others and done, neutral chips under the board */
 .shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) 16px var(--sp-3) var(--sp-4)}
@@ -1219,7 +1220,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wbar .btn.tog.on,.wbar .btn.on{background:var(--ds-element-active)} .wbar .btn.tog.on .ic{color:var(--accent-fg)}
 .btn.danger{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid);font-weight:600} .btn.danger:hover:not(:disabled){background:var(--ds-red-10)}
 .wgoal textarea{box-sizing:border-box;width:100%;resize:vertical;padding:var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body-copy)}
-.wgoal textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
+.wgoal textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
 .wdel .lost{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-2)} .wdel .lost li{display:flex;gap:var(--sp-2);align-items:flex-start;color:var(--ds-status-crashed-fg)}
@@ -1228,7 +1229,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wtabs{display:flex;gap:var(--sp-1);box-shadow:inset 0 -1px 0 var(--hair)}
 .wtabs button{display:inline-flex;align-items:center;gap:var(--sp-1);height:32px;padding:0 var(--sp-3);border:0;background:none;color:var(--text2);font:var(--ds-type-label);cursor:pointer}
 .wtabs button:hover{color:var(--text)} .wtabs button[aria-selected=true]{color:var(--text);box-shadow:inset 0 -2px 0 var(--accent-solid)}
-.wtabs button:focus-visible{outline:2px solid var(--ds-ring);outline-offset:-2px} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
+.wtabs button:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} .wtabs button[aria-selected=true]:focus-visible{box-shadow:inset 0 -2px 0 var(--accent-solid)} @media (prefers-contrast: more){.wtabs button:focus-visible{outline-width:3px;outline-offset:-3px}} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
 #wp-dhint{flex-basis:14em}
 .wdiff{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .wdload .spin,.wdel .spin{width:12px;height:12px;display:inline-block;vertical-align:-1px}
@@ -1402,7 +1403,7 @@ body:has(>main.ov){background:var(--canvas)}
 /* toast: the one inverted surface, so it reads as passing (DESIGN.md §10.14) */
 .toast{position:fixed;left:50%;transform:translateX(-50%);z-index:90;display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);width:max-content;max-width:min(560px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--text);color:var(--bg);box-shadow:var(--elev);font-size:var(--fs-3);animation:tin var(--t-base) var(--ease)}
 @keyframes tin{from{opacity:0;translate:0 8px}}
-@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on{animation:none}}
+@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on svg{animation:none}}
 .toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit}
 .toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toast .btn{flex-shrink:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg) 35%,transparent);color:inherit;font-size:var(--fs-2)} .toast .btn:hover:not(:disabled){background:color-mix(in srgb,var(--bg) 14%,transparent)}
@@ -1485,7 +1486,7 @@ body:has(>main.ov){background:var(--canvas)}
 .sheet textarea.ptext::placeholder{color:var(--faint)}
 
 /* Open projects (L1's chip opens it): the same dialog as the Basement's, on the same tokens */
-#pp{--fg:var(--text);--dim:var(--text3);--r:var(--red-ink);z-index:60!important;font:var(--fs-2)/var(--lh-2) var(--font)} #pp .err{color:var(--r)} #pp .err:empty{display:none} #pp label.tile{flex-direction:row;border:0;min-height:0}
+#pp{--fg:var(--text);--dim:var(--text3);--r:var(--red-ink);z-index:65!important;font:var(--fs-2)/var(--lh-2) var(--font)} #pp .err{color:var(--r)} #pp .err:empty{display:none} #pp label.tile{flex-direction:row;border:0;min-height:0}
 #pp{position:fixed;inset:0;z-index:11;display:flex;justify-content:center;align-items:flex-start;padding-top:18vh;background:var(--scrim)} #pp[hidden]{display:none} #pp:has(form.big){align-items:center;padding-top:0}
 #pp form{width:min(320px,90vw);padding:var(--sp-4);border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);display:grid;gap:var(--sp-3)}
 #pp h3{margin:0 0 var(--sp-1);font-size:var(--fs-3);font-weight:600} #pp p{margin:0;color:var(--dim);line-height:var(--lh-3)} #pp code{color:var(--fg);font:var(--fs-1) var(--mono)}
@@ -1954,7 +1955,9 @@ const GLDiff = (() => {
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
-.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff button:focus-visible,.gldiff input:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
+.gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
+@media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
 .gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
 .gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
@@ -1984,6 +1987,7 @@ const GLDiff = (() => {
 .gldiff .dn{display:flex;gap:var(--ds-space-8);align-items:flex-start;margin:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) 52px;padding:var(--ds-space-8);border-radius:var(--ds-radius-md);background:var(--ds-bg-raised);box-shadow:var(--ds-elevation-1);font:var(--ds-type-body-copy)}
 .gldiff .dn>div{flex:1;display:grid;gap:var(--ds-space-4)} .gldiff .dn .lb{color:var(--ds-fg-muted);font:var(--ds-type-label)}
 .gldiff .dn textarea{flex:1;resize:vertical;font:var(--ds-type-body-copy);color:var(--ds-fg-default);background:var(--ds-bg-surface);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);padding:var(--ds-space-4) var(--ds-space-8)}
+.gldiff textarea:focus-visible,.gldiff .dn textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)}
 .gldiff .dn button.lite{color:var(--ds-diff-remove-fg)}
 .gldiff.page{border-radius:var(--ds-radius-md);overflow:hidden;background:var(--ds-bg-surface);box-shadow:inset 0 0 0 1px var(--ds-border-subtle);height:min(720px,calc(100vh - 220px));min-height:360px}
 @media (max-width:720px){.gldiff .dfb nav{display:none}}`;
@@ -2069,7 +2073,7 @@ const ui = {view: savedView("view"),  // a view no longer offered (the old CI or
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, rwyTop: null, floorTop: {}, rwyPicked: "", runwayAll: false, rwyAsk: null, rwyIn: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, rwyMatchAll: {}, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, your place while the board is empty, each floor's saved scroll, the part picked in a goal, all of Chief's calls shown, the question picked, the one you're answering in an open row, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown, expanded search sections; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
-  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
+  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, parkPath: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
@@ -2187,7 +2191,10 @@ const OverlayStack = (() => {
   }
   function pop(id, restore = false){
     const entry = remove(id);
-    if (entry && restore && entry.restoreFocus && entry.opener?.isConnected) entry.opener.focus({preventScroll: true});
+    const opener = entry && restore && entry.restoreFocus
+      ? (entry.opener?.isConnected ? entry.opener : (entry.opener?.id && document.getElementById(entry.opener.id)))
+      : null;
+    if (opener) opener.focus({preventScroll: true});
     return entry;
   }
   return {push, pop, remove, has: id => stack.some(x => x.id === id), top: () => stack[stack.length - 1] || null, get size(){ return stack.length }};
@@ -2457,7 +2464,14 @@ function askedHere(q, p){
   return !q.host || (p._runHost ? p._runHost === q.host : q.primary !== false);
 }
 const wsHost = p => p?.host || p?._runHost || "";  // the scan's own host when present (survives dual-host merge tagging _runHost), else _runHost
-const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.name || ""]) : "";
+const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.project || p.repo || "", p.name || ""]) : "";
+const repoId = p => p ? (p.project || p.repo || p.path || "") : "";
+const DUP_NEXT_MSG = "Multiple repos share this workspace name. Open its terminal to act on this copy.";
+function livePuck(p){
+  if (!p) return null;
+  const k = wsKey(p);
+  return ui.puckByKey?.get(k) || arr(ui.snap?.pucks).find(x => wsKey(x) === k) || null;
+}
 const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ? ui.ask[wsKey(x)] : undefined };
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
@@ -2471,17 +2485,44 @@ function relift(){
   const questions = questionsByWorkspace(ui.bell.asked || []);
   ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
-  const rm = new Map(), sm = new Map(), rbk = new Map(), sbk = new Map(), tm = new Map(), dup = new Set();
+  const rm = new Map(), sm = new Map(), rbk = new Map(), sbk = new Map(), tm = new Map(), dup = new Set(), nc = new Map(), reposByName = new Map();
+  if (!ui.sugKeyOwners) ui.sugKeyOwners = new Map();
+  if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+  const liveSugKeys = new Set();
   for (const p of ui.raw.pucks) {
     if (!rm.has(p.name)) rm.set(p.name, p);
     const k = wsKey(p); if (!rbk.has(k)) rbk.set(k, p);
   }
   for (const p of ui.snap.pucks) {
     const k = wsKey(p); if (!sbk.has(k)) sbk.set(k, p);
+    nc.set(p.name, (nc.get(p.name) || 0) + 1);
+    const rk = repoId(p);
+    let rs = reposByName.get(p.name);
+    if (!rs) reposByName.set(p.name, rs = new Set());
+    rs.add(rk);
+    const sk = skey(p);
+    if (p.name && sk) {
+      const ok = JSON.stringify([p.name, sk]);
+      liveSugKeys.add(ok);
+      let owners = ui.sugKeyOwners.get(ok);
+      if (owners) { ui.sugKeyOwners.delete(ok); ui.sugKeyOwners.set(ok, owners) }
+      else ui.sugKeyOwners.set(ok, owners = new Map());
+      owners.set(k, {repo: rk, path: p.path || "", host: p._runHost || ""});
+    }
     const q = sm.get(p.name); if (q && fsTwin(p) !== fsTwin(q)) dup.add(p.name); else if (!q || fsStand(p) > fsStand(q)) sm.set(p.name, p);
   }  // a name is its workspace's best copy: the one its row shows
+  if (ui.sugKeyOwners.size > 500) {
+    for (const [ek, ev] of ui.sugKeyOwners) {
+      if (ui.sugKeyOwners.size <= 500) break;
+      if (liveSugKeys.has(ek) || ui.sugPendingKeys.has(ek)) continue;
+      if (new Set([...ev.values()].map(o => o.repo)).size > 1) continue;
+      ui.sugKeyOwners.delete(ek);
+    }
+  }
+  const dupRepo = new Set();
+  for (const [n, rs] of reposByName) if (rs.size > 1) dupRepo.add(n);
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
-  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup;
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup; ui.nameCount = nc; ui.dupRepoNames = dupRepo;
 }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
@@ -2531,6 +2572,7 @@ function fsWorker(row){  // the twin a hand-over goes to: the copy working on th
   return row && isParked(row) && arr(ui.snap?.pucks).find(p => fsTwin(p) === fsTwin(row) && !isParked(p)) || row;
 }
 const onHost = p => p?._runHost ? {host: p._runHost} : {};  // for a command that must reach this copy, not another host's of the same name
+const onTarget = p => ({...(p?.path ? {path: p.path} : {}), ...onHost(p)});  // which host and worktree path, when two repos or two hosts share a name
 const parkKey = p => `${fsTwin(p)}\n${p._runHost || ""}`;  // each host's copy is parked on its own
 function isParked(p){ const k = parkKey(p); return k in ui.parking ? ui.parking[k] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
 /* the parked workspaces, each once. Its copies on every host are judged together: with one on the floor (or Chief's), the workspace
@@ -3060,7 +3102,7 @@ function unStages(e){  // a real leave forgets it; the 5s re-render's removal bl
 }
 // what the agent is doing, as a button: it opens All output over the whole window
 const outLine = (p, act, cls, ...kids) => h("button", {class:"aline" + (cls ? " " + cls : ""), id: `ol-${cssId(p.name)}`, type:"button", "aria-haspopup":"dialog", "aria-label": `Show all output: ${short(act, 160)}`,
-  onclick: () => openOut(p.name)}, ...kids, h("span", {class:"aexp", "aria-hidden":"true"}, icon("expand", 12)));
+  onclick: () => openOut(p)}, ...kids, h("span", {class:"aexp", "aria-hidden":"true"}, icon("expand", 12)));
 // web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
@@ -3221,7 +3263,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(card._p) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: e => wait && !trust ? openAnswer(card._p, e.currentTarget) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : forgeSay(p, DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working")),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -3525,10 +3567,10 @@ function deskStatusNode(st){
   if (st.state === "clear") {
     return h("span", {class: "deskline clear", "data-state": "clear", title: st.detail || st.line, "aria-label": label}, icon(glyph, 12), text);
   }
-  const onClick = () => {
+  const onClick = e => {
     if (st.state === "banner" && st.topKey) { mc.queue(true, st.topKey); return }
-    if (st.round) { dqOpenRound(st.round); return }
-    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
+    if (st.round) { dqOpenRound(st.round, e.currentTarget); return }
+    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen(e.currentTarget);
   };
   return h("button", {type: "button", id: "bar-desk", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
     icon(glyph, 12), text);
@@ -3541,7 +3583,7 @@ function setPathFilter(r, repos, dirs){
 }
 function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
+    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: e => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle(false, e.currentTarget) },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
       bellSvg(16, !!n),
       n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
@@ -4080,10 +4122,11 @@ function footer(){
   if (todo || nb) kids.push(h("span", {title: buildsTitle},
     nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (!buildsPar ? " (background builds off)" : "")));
   if (ui.snap) {
-    kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
-      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
+    kids.push(
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
-        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
+        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null),  // owed first: a snapshot that came before the click isn't its result; before .scan so text changes never shift it under the pointer
+      h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
+        title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText));
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
       kids.push(h("span", {class: "scanerr", title: lead + (se.fix ? `\nFix: ${se.fix}.` : "")},
@@ -4100,9 +4143,9 @@ function footer(){
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
-  if (um) umRestoreFocus(f, fid);
-  if (onBug) bugBtn().focus({preventScroll: true});
-  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
+  if (um && fid) keysHere(() => { if (!inDialog(false)) umRestoreFocus(f, fid) });
+  else if (onBug) keysHere(() => { if (!inDialog(false)) bugBtn()?.focus({preventScroll: true}) });
+  else if (had) keysHere(() => { if (!inDialog(false)) { const el = document.getElementById(had); if (el && !el.disabled) el.focus({preventScroll: true}) } });  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -4116,7 +4159,7 @@ function cellSig(p, R, who){
    One-shots are el.animate(), which outlives the detach and re-insert of a refresh (a CSS animation would restart). */
 const [HEX_OUT, HEX_INOUT] = ["out", "in-out"].map(k => getComputedStyle(document.documentElement).getPropertyValue(`--ds-easing-${k}`).trim()), HEX_FEW = 3;  // more than this arriving or leaving at once: a plain fade
 const lessMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;  // asked each time: WebKit does not refresh a kept query
-const hexKey = p => `${p.name}\u0000${connKey(p)}`;  // two hosts, or two repos on one, can hold the same name
+const hexKey = p => `${p.name}\u0000${connKey(p)}${p.path ? "" : "\u0000" + repoId(p)}`;  // two hosts, or two repos on one, can hold the same name
 const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
 const hexCells = main => new Map([...main.querySelectorAll(HEX_ON)].map(e => [e._key, e]));
 const hexNames = main => new Set([...main.querySelectorAll(".fieldwrap .cell[data-name],.fieldwrap .fp[data-name]")].map(e => e._key));
@@ -4423,7 +4466,7 @@ const listPlainSay = p => {
   return short(p.why || "Waiting on others", 60);
 };
 const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
-const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p) };
+const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p, e.currentTarget) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
 function listAgent(p){
   const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avType = a.type;
@@ -4941,13 +4984,16 @@ function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, p
     if (on && w && isFS(w)) continue;
     if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
     if (k) ws.add(k);
-    const hosts = on ? (w && w._runHost ? [w._runHost] : [])
-      : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];  // isFS: one held on, not yet in a snapshot, too
+    const targets = on ? (w ? [w] : [])
+      : k ? arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p)) : (clicked ? [clicked] : []);
+    const byHost = [], seenH = new Set();
+    for (const tp of targets) if (tp._runHost && !seenH.has(tp._runHost)) { seenH.add(tp._runHost); byHost.push(tp) }
+    const hosts = byHost.map(tp => tp._runHost);  // isFS: one held on, not yet in a snapshot, too
     ui.fsing[n] = on;
     const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
-    if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
-    else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
+    if (byHost.length) for (const tp of byHost) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host: tp._runHost, ...(tp.path ? {path: tp.path} : {})});
+    else { const tp = targets[0] || clicked; post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...(tp?.path ? {path: tp.path} : {})}) }
   }
   if (!on) for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k);
   hideCard(); render();
@@ -5078,15 +5124,15 @@ function fsNow(p){  // what it's on: your answer on its way, its agent's questio
   return e ? fsSay(e, p) : short(sayOf(p), 200);
 }
 const fsByName = p => !ui.dupNames?.has(p.name);  // the answer sheet and dash.py answer know a workspace by its name: one that shares it is answered in its own terminal
-function fsAnswer(p){ if (fsByName(p)) openAnswer(p.name); else if (pingAsks(p) || !p.path) fsSelect(fsId(p)); else toBasement(p) }
+function fsAnswer(p, trigger = null){ if (fsByName(p)) openAnswer(p.name, trigger); else if (pingAsks(p) || !p.path) fsSelect(fsId(p)); else toBasement(p) }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
   const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump", e = p.answerErr;
   if (e) return Object.assign(h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
-    "aria-haspopup": e.state === "stale" && fsByName(p) ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") fsAnswer(p); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry"), {_focusKey: fsTwin(p) + "\0err"});
+    "aria-haspopup": e.state === "stale" && fsByName(p) ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") fsAnswer(p, ev.currentTarget); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry"), {_focusKey: fsTwin(p) + "\0err"});
   if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
   return Object.assign(h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask && fsByName(p) ? "dialog" : null,
-    title: ask && fsByName(p) ? "See what it needs and answer it" : ask && pingAsks(p) ? "Open its log and answer there" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) fsAnswer(p); else toBasement(p) }}, l), {_focusKey: fsTwin(p)});
+    title: ask && fsByName(p) ? "See what it needs and answer it" : ask && pingAsks(p) ? "Open its log and answer there" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) fsAnswer(p, e.currentTarget); else toBasement(p) }}, l), {_focusKey: fsTwin(p)});
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -6124,7 +6170,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
       asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
-      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
+      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: e => fsAnswer(ask, e.currentTarget)}, "Answer…")) : null,
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting to test`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
@@ -6835,7 +6881,7 @@ function agentPanel(p){
   return h("section", {class:"panel"},
     h("div", {class:"shd"}, agentAv(agType, 12, "av sm"),
       h("h2", {style:"flex-grow:1"}, `${who} ${verb}`), h("span", {class:"el", "data-since": t0}, clock(t0)),
-      h("button", {type:"button", class:"btn sm", id:"wp-viewlog", onclick: () => openOut(p.name)}, icon("file-text", 12), "View log")),
+      h("button", {type:"button", class:"btn sm", id:"wp-viewlog", onclick: () => openOut(p)}, icon("file-text", 12), "View log")),
     a.state === "working" && a.tool ? h("div", {class:"aline"}, h("span", {class:"mono"}, `${a.tool}${a.input ? ": " + a.input : ""}`)) : null,
     tail && tail.length <= 900 && a.state !== "waiting" ? h("p", {class:"amsg"}, tail) : null,  // a waiting agent's question is in the answer box  // the message once, as prose; the raw log stays folded
     paras.length > 1 || tail.length > 900 ? h("details", {open: !!ui.msgOpen, ontoggle: e => { if (e.target.isConnected) ui.msgOpen = e.target.open }}, h("summary", {id:"wp-lastmsg"}, "Last message"), W.log({lines: last.split("\n")})) : null,
@@ -7072,7 +7118,7 @@ function pageBar(p){
       h("button", {type:"button", id:"wp-goal", class:"btn sm" + (pg.goal ? " on" : ""), "aria-expanded": String(!!pg.goal), title: "Edit the workspace's goal: what greenlight steers it by",
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", forgeSay(p, open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge"),
-        () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
+        () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name, ...onTarget(p)}), !open && !p.steward),
       tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
         fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
         () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
@@ -7451,9 +7497,21 @@ function batchReview(st, qs, busy){
         h("span", {class: "aval"}, h("span", {class: "aqq"}, String(q.question)), h("b", {class: ok ? null : "miss"}, ok ? val : "Not answered yet")),
         h("button", {type: "button", class: "btn sm", id: `arev-${i}`, disabled: busy, onclick: () => { b.step = i; bNext() }}, ok ? "Change" : "Answer")) })));
 }
+const MODAL_FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+const isTrapTab = e => e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e);
+function trapTab(e, box){
+  if (!isTrapTab(e) || !box) return false;
+  const fs = [...box.querySelectorAll(MODAL_FOCUSABLE)].filter(x => x.tabIndex >= 0 && x.getClientRects().length > 0 && getComputedStyle(x).visibility !== "hidden");
+  e.preventDefault(); e.stopPropagation();
+  if (!fs.length) { box.focus(); return true }
+  const at = fs.indexOf(document.activeElement);
+  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
+  return true;
+}
 /* the sheet's keys, on the sheet itself (never the window): digits pick (a one-question picker or a reply sends at once, as a
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
+  if (isTrapTab(e)) { trapTab(e, e.currentTarget); return }
   const p = answeringPuck(); if (!p || e.altKey) return;
   const st = askOf(p) || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
@@ -7584,7 +7642,15 @@ function pingBox(q, name){
       Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(target){ const p = typeof target === "string" ? null : target, name = p ? p.name : target; fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(target, trigger = null){
+  const p = typeof target === "string" ? null : target, name = p ? p.name : target;
+  if (!ui.answering) {
+    ui.answerBackEl = (trigger instanceof HTMLElement && trigger) || (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
+  }
+  fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
+  const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust");
+  if (i) i.focus();  // options: read the question first, nothing sends by accident
+}
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
 const fsWrites = p => { const a = askOf(p); return fsOn(p) && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
@@ -7625,7 +7691,7 @@ function answerSheet(){
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
   const nx = nextWaiting(p), waiting = waitingQueue().length, ping = pingAsks(p);
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
+    h("div", {class:"sheet", role:"dialog", "aria-modal":"true", tabindex:"-1", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
@@ -7638,8 +7704,13 @@ function answerSheet(){
 }
 function closeAnswer(){
   const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
-  const back = ui.answerBack; ui.answering = ui.answeringKey = ui.answerBack = ui.answerNote = null; render();
-  ringBack(back);  // a (from j/k): back where it was
+  const back = ui.answerBack, backEl = ui.answerBackEl;
+  ui.answering = ui.answeringKey = ui.answerBack = ui.answerBackEl = ui.answerNote = null; render();
+  if (back) ringBack(back);  // a (from j/k): back where it was
+  else {
+    const el = (backEl && backEl.isConnected && backEl) || (backEl?.id && document.getElementById(backEl.id)) || null;
+    if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false }
+  }
 }
 
 /* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
@@ -7655,12 +7726,8 @@ const statsWho = r => r.model && r.model !== "default" ? `${r.harness} · ${r.mo
 function statsTrap(e){
   if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); statsOpen(false); return }
   if (e.key !== "Tab") return;
-  const sh = document.querySelector("#stats .sheet"); if (!sh) return;
-  const fs = [...sh.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])")];
-  if (!fs.length) { e.stopPropagation(); e.preventDefault(); sh.focus(); return }
-  const at = fs.indexOf(document.activeElement);
-  e.stopPropagation(); e.preventDefault();
-  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
+  const sh = document.querySelector("#stats .sheet");
+  if (sh) trapTab(e, sh);
 }
 function statsOpen(open){
   document.getElementById("stats")?.remove();
@@ -7845,14 +7912,18 @@ function saveOutLooked(o){
   if (o.seenTs) setLastLooked(o.name, o.seenTs);
   else if (o.follow && o.loaded && o.source === "pane" && !o.entries.length && !o.tail) setLastLooked(o.name, Date.now());
 }
-function openOut(name){
+const outPuck = o => o && (arr(ui.snap?.pucks).find(x => x.name === o.name && (!o.path || x.path === o.path) && (!o.host || !x._runHost || x._runHost === o.host)) || puckOf(o.name));
+const outTarget = o => ({...(o.path ? {path: o.path} : {}), ...(o.host ? {host: o.host} : {})});
+const outMatches = (o, r) => !!o && !!r && r.name === o.name && (!r.host || !o.host || r.host === o.host) && (!r.path || !o.path || r.path === o.path);
+function openOut(target){
   closeOut(false);
-  ui.out = {name, entries: [], ids: new Set(), byId: new Map(), elById: new Map(), tip: {}, main: null, more: null, loaded: false, older: false, olderErr: null, err: null,
+  const p = (typeof target === "object" && target ? target : ui.page?.name === target ? pagePuck() : puckOf(target)) || {name: target, agent: {}};
+  const name = p.name, host = p._runHost || "", path = p.path || "";
+  ui.out = {name, host, path, entries: [], ids: new Set(), byId: new Map(), elById: new Map(), tip: {}, main: null, more: null, loaded: false, older: false, olderErr: null, err: null,
     unseen: 0, follow: true, inflight: false, timer: 0, source: null, lastOutputTs: null, tool: "", toolInput: "",
     lastLooked: getLastLooked(name), seenTs: null, tail: null,
     q: "", hits: [], hitSet: null, hit: -1, filter: "all", folds: new Set(), unfolds: new Set(), info: new Map(), heads: new Map(),
     extras: null, xtimer: 0, filesOpen: false, file: null, share: null, dismissed: "", warnKey: ""};
-  const p = puckOf(name) || {name, agent: {}};
   const el = h("div", {id:"aout", role:"dialog", "aria-modal":"true", "aria-labelledby":"aout-t", onkeydown: outKeys},
     h("header", {class:"aohd"},
       h("button", {class:"btn back", id:"aout-back", title:"Back to the agents (Esc)", onclick: () => closeOut(true)}, icon("chevron-left"), "Back"),
@@ -7861,8 +7932,8 @@ function openOut(name){
       h("button", {class:"btn sm", id:"aout-files-btn", "aria-label":"Files touched", "aria-pressed":"false", "aria-controls":"aout-files", title:"What this branch changes, beside the log", onclick: () => outFiles(!ui.out.filesOpen)},
         icon("panel", 12), h("span", {class:"lbl"}, "Files"), h("span", {class:"count", id:"aout-files-n", hidden: true})),
       h("button", {class:"btn sm", id:"aout-share-btn", title:"A copy of this log with private details taken out", onclick: () => outShare(true), "aria-label":"Share log…"}, icon("download", 12), h("span", {class:"lbl"}, "Share log…")),
-      p.path ? h("button", {class:"btn sm", id:"aout-basement", title:"Open this workspace's live terminal in the Basement", onclick: () => toBasement(name), "aria-label":"Basement"}, icon("terminal", 12), h("span", {class:"lbl"}, "Basement")) : null,
-      h("button", {class:"btn sm", onclick: () => { closeOut(false); openPage(name) }}, "Open workspace")),
+      p.path ? h("button", {class:"btn sm", id:"aout-basement", title:"Open this workspace's live terminal in the Basement", onclick: () => toBasement(p), "aria-label":"Basement"}, icon("terminal", 12), h("span", {class:"lbl"}, "Basement")) : null,
+      h("button", {class:"btn sm", onclick: () => { closeOut(false); openPuck(p) }}, "Open workspace")),
     h("div", {class:"aostrip", id:"aout-strip", role:"region", "aria-label":"Agent status"}),
     h("div", {id:"aout-warn", hidden: true}),
     outToolbar(),
@@ -7915,19 +7986,19 @@ function pollOut(){
   const o = ui.out; if (!o) return;
   clearTimeout(o.timer);
   if (document.hidden) { o.timer = setTimeout(pollOut, OUT_IDLE); return }  // a hidden window doesn't need it live
-  o.inflight = true; post({cmd: "transcript", name: o.name});
-  o.timer = setTimeout(() => { if (ui.out === o && o.inflight) gotOut({name: o.name, before: null, error: "no answer from the host"}) }, OUT_WAIT);  // a lost reply never stops it for good
+  o.inflight = true; post({cmd: "transcript", name: o.name, ...outTarget(o)});
+  o.timer = setTimeout(() => { if (ui.out === o && o.inflight) gotOut({name: o.name, ...outTarget(o), before: null, error: "no answer from the host"}) }, OUT_WAIT);  // a lost reply never stops it for good
 }
 function nextPoll(){
   const o = ui.out; if (!o) return;
-  const p = puckOf(o.name); clearTimeout(o.timer);
+  const p = outPuck(o); clearTimeout(o.timer);
   o.timer = setTimeout(pollOut, o.err ? OUT_IDLE : OUT_EVERY[p && p.agent.state] || OUT_IDLE);
 }
 function olderOut(){
   const o = ui.out; if (!o || !o.more || o.older) return;
-  o.older = true; o.olderErr = null; outMore(); post({cmd: "transcript", name: o.name, before: o.more});
+  o.older = true; o.olderErr = null; outMore(); post({cmd: "transcript", name: o.name, before: o.more, ...outTarget(o)});
   const cur = o.more, req = o.olderReq = (o.olderReq || 0) + 1;  // a retry gets its own 20s
-  setTimeout(() => { if (ui.out === o && o.older && o.olderReq === req) gotOut({name: o.name, before: cur, error: "no answer"}) }, OUT_WAIT);
+  setTimeout(() => { if (ui.out === o && o.older && o.olderReq === req) gotOut({name: o.name, ...outTarget(o), before: cur, error: "no answer"}) }, OUT_WAIT);
 }
 function lookedDivider(ts){
   return h("div", {class:"aosep aolook", id:"aout-looked", role:"separator", "aria-label":"Since you last looked"},
@@ -7965,7 +8036,7 @@ function syncLookedDivider(){
   list.insertBefore(lookedDivider(o.lastLooked), target);
 }
 function gotOut(r){  // mc.transcript: a refresh (no before) or an earlier page (before: the cursor asked with)
-  const o = ui.out; if (!o || r.name !== o.name) return;
+  const o = ui.out; if (!outMatches(o, r)) return;
   if (r.before) {
     if (!o.older || r.before !== o.more) return;  // an answer for a page it no longer wants
     o.older = false;
@@ -8168,7 +8239,7 @@ function outStrip(o, p){
 }
 function outHead(){  // who and what it's doing now, from the 5s snapshot; any refresh error
   const o = ui.out; if (!o) return;
-  const p = puckOf(o.name), a = p ? p.agent : {}, sub = document.getElementById("aout-sub"), now = document.getElementById("aout-now");
+  const p = outPuck(o), a = p ? p.agent : {}, sub = document.getElementById("aout-sub"), now = document.getElementById("aout-now");
   if (!sub || !now) return;
   outStrip(o, p); outWarn();
   const who = agentMeta(a.type || a.session_harness).name, t0 = p && (a.state === "working" || asking(p)) ? agentSince(p) : null;
@@ -8544,11 +8615,11 @@ function outWarn(){
 function pollExtras(){
   const o = ui.out; if (!o) return;
   clearTimeout(o.xtimer);
-  if (!document.hidden) post({cmd: "logextras", name: o.name});
+  if (!document.hidden) post({cmd: "logextras", name: o.name, ...outTarget(o)});
   o.xtimer = setTimeout(pollExtras, OUT_EXTRAS);
 }
 function gotExtras(r){
-  const o = ui.out; if (!o || !r || r.name !== o.name) return;
+  const o = ui.out; if (!outMatches(o, r)) return;
   o.extras = r; outHead(); outFilesPanel();
   const n = document.getElementById("aout-files-n"), files = r.files && !r.files.error ? arr(r.files.files) : null;
   if (n) { n.hidden = !files; n.textContent = files ? String(files.length) : "" }
@@ -8628,7 +8699,7 @@ function outFilesPanel(){
 /* Share log…: the text is put together here, then the host takes out private details (dash.py logshare); nothing leaves
    this window until that answer comes back, and a failed check shares nothing */
 function outShareText(o, range, looked = o.share ? o.share.looked : o.lastLooked){
-  const p = puckOf(o.name), dflt = p && p.agent.type;
+  const p = outPuck(o), dflt = p && p.agent.type;
   let es = outAll(o).filter(e => e.role !== "sep" || range === "all");
   if (range === "looked") es = looked == null ? [] : es.filter(e => typeof e.ts === "number" && e.ts > looked);  // as it was when the sheet opened
   if (range === "view") es = es.filter(e => { const f = o.info.get(e.id); return f && outVisible(o, e.id, f) && (!o.hitSet || o.hitSet.has(e.id)) });
@@ -8653,11 +8724,11 @@ function outShareAsk(){
   const o = ui.out, sh = o && o.share; if (!sh) return;
   const {text} = outShareText(o, sh.range);
   sh.status = "checking"; sh.sent = sh.range; sh.copied = false; sh.saved = null; sh.req = outShareAsk.seq = (outShareAsk.seq || 0) + 1;  // one count for every sheet: a reply names its ask
-  const req = sh.req; setTimeout(() => { if (ui.out === o && o.share === sh && sh.req === req && sh.status === "checking") gotShare({name: o.name, req, error: "no answer from the host"}) }, OUT_WAIT);
-  post({cmd: "logshare", name: o.name, text, req});
+  const req = sh.req; setTimeout(() => { if (ui.out === o && o.share === sh && sh.req === req && sh.status === "checking") gotShare({name: o.name, ...outTarget(o), req, error: "no answer from the host"}) }, OUT_WAIT);
+  post({cmd: "logshare", name: o.name, text, req, ...outTarget(o)});
 }
 function gotShare(r){
-  const o = ui.out, sh = o && o.share; if (!sh || r.name !== o.name || !["checking", "error"].includes(sh.status) || r.req !== sh.req) return;  // an older ask's answer; "error": this one's, after the wait gave up
+  const o = ui.out, sh = o && o.share; if (!sh || !outMatches(o, r) || !["checking", "error"].includes(sh.status) || r.req !== sh.req) return;  // an older ask's answer; "error": this one's, after the wait gave up
   if (sh.sent !== sh.range) { outShareAsk(); outShareRender(); return }  // the range changed while it was checking: ask again
   if (r.error || typeof r.text !== "string") { sh.status = "error"; sh.err = r.error || "no text came back" }
   else { sh.status = "ready"; sh.text = r.text; sh.removed = Number(r.removed) || 0 }
@@ -9308,23 +9379,18 @@ function hoverCard(p, tab = "overview"){
   const swapTab = next => () => {
     ui.cardTab = next;
     const old = document.getElementById("hcard"); if (!old) return;
-    const fresh = hoverCard(puckOf(p.name) || p, next);
-    fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-    fresh.addEventListener("mouseleave", leaveCard);
-    old.replaceWith(fresh);
-    const r = fresh.getBoundingClientRect();
-    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+    replaceCard(old, hoverCard(cardPuck(old) || p, next));
   };
   const tabs = h("div", {class: "hctabs", role: "tablist", "aria-label": "Card view"},
     h("button", {type: "button", role: "tab", "aria-selected": String(tab !== "log"), onclick: swapTab("overview")}, "Overview"),
     h("button", {type: "button", role: "tab", "aria-selected": String(tab === "log"), onclick: swapTab("log")}, actsLen ? `Log (${actsLen})` : "Log"),
     mr && mr.state === "opened" ? h("button", {type: "button", class: `sttog${p.steward ? " on" : ""}`, title: p.steward ? "Turn off steward mode" : forgeSay(p, "Watch this MR to merge"),
-      onclick: () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name})},
+      onclick: () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name, ...onTarget(p)})},
       icon("flag", 12), p.steward ? "Steward" : "Watch") : null);
   const driftBar = drift ? h("div", {class: "hcdrift", role: "alert"},
     icon("alert", 14),
     h("span", {}, drift.kind === "target_changed" ? `Target changed → ${drift.target || "?"}` : `Head changed → ${(drift.sha || "").slice(0, 8)}`),
-    h("button", {type: "button", class: "btn sm", onclick: () => post({cmd: "steward", op: "confirm", name: p.name})}, "Confirm")) : null;
+    h("button", {type: "button", class: "btn sm", onclick: () => post({cmd: "steward", op: "confirm", name: p.name, ...onTarget(p)})}, "Confirm")) : null;
   const panel = tab === "log" ? [tabs, driftBar, activityLogEl(p)] : [
     driftBar,
     recEl(p),  // what to do about it, when that's you (or an agent step nobody's on)
@@ -9335,7 +9401,7 @@ function hoverCard(p, tab = "overview"){
     verifyThumbsEl(verifyForCard(p)),
     ...body,
   ];
-  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
+  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-path": p.path || "", "data-host": p._runHost || "", "data-tab": tab},
     h("div", {class: "row"}, statusPill(st.color.slice(2), st.label),
       h("span", {class: "hm"}, !sa ? "not scanned yet" : sa === "now" ? "scanned just now" : `scanned ${sa} ago`)),
     h("div", {class: "hhd"}, mr ? h("div", {class: "id"}, h("b", {}, mrRef(mr)), h("span", {class: "hm"}, [p.project, mr.author].filter(Boolean).join(" · "))) : h("span", {class: "hm"}, p.project),
@@ -9348,10 +9414,16 @@ function hoverCard(p, tab = "overview"){
       h("span", {class: "hfx"}, gs === "crashed" ? `${a.type ? who : "Agent"} crashed` : a.type ? `${who} ${{working: "is working", waiting: "is waiting"}[a.state] || "is idle"}` : "No agent",
         a.type && a.state !== "working" && a.idle_h != null ? h("span", {class: "hm"}, ` · ${ago(a.idle_h)}`) : null),
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
+  card._wsKey = wsKey(p);
   card._target = cardTarget(p);
   card._pipeline = mr?.pipeline_url;
   card._syncSig = cardSyncSig(p);
   return card;
+}
+function cardPuck(card){
+  if (!card) return null;
+  if (card._wsKey) return ui.puckByKey?.get(card._wsKey) || arr(ui.snap?.pucks).find(x => wsKey(x) === card._wsKey) || null;
+  return card.dataset.name ? puckOf(card.dataset.name) : null;
 }
 function agentBusy(p){
   const a = p && p.agent;
@@ -9363,26 +9435,51 @@ function agentBusy(p){
 function cardSyncSig(p){
   const busy = !!(agentBusy(p) || isActing(p));
   const stuck = !!(p.attempts && p.attempts.stuck && !busy);
-  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}`;
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}|${dupSuggest(p)}`;
+}
+function matchFocusIn(focused, root){
+  const list = [...(root.matches?.("button:not([disabled]),a[href]") ? [root] : []), ...root.querySelectorAll("button:not([disabled]),a[href]")];
+  return list.find(el => focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent)
+    || (focused.getAttribute?.("role") === "tab" && list.find(el => el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") === "true"))
+    || (focused.classList?.contains("sttog") && list.find(el => el.classList.contains("sttog")))
+    || (focused.closest?.(".nx") && list.find(el => el.closest?.(".nx")))
+    || list[0] || null;
+}
+function replaceCard(old, fresh, reposition = false){
+  const focused = document.activeElement, hadFocus = !!focused && old.contains(focused);
+  const match = hadFocus ? matchFocusIn(focused, fresh) : null;
+  fresh.style.animation = "none";
+  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
+  fresh.addEventListener("mouseleave", leaveCard);
+  old.replaceWith(fresh);
+  if (reposition) orphanCard();
+  else {
+    const r = fresh.getBoundingClientRect();
+    fresh.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - fresh.offsetHeight))}px`;
+  }
+  if (hadFocus) {
+    const hex = cardHex(fresh);
+    const dest = match || hex;
+    if (dest === hex && hex) { ui.cardBack = true; hex.focus({preventScroll: true}); ui.cardBack = false }
+    else if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+  }
 }
 function syncCard(){
   const old = document.getElementById("hcard");
   if (!old || !old.dataset.name) return;
-  const p = puckOf(old.dataset.name);
+  const p = cardPuck(old);
   if (!p) return hideCard();
   const sig = cardSyncSig(p);
   if (old._syncSig === sig) return;
-  const fresh = hoverCard(p, old.dataset.tab || "overview");
-  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-  fresh.addEventListener("mouseleave", leaveCard);
-  old.replaceWith(fresh);
+  replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
-  const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  const s0 = sugOf(p) || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  if (!say && dupSuggest(p) && !sg.prompt) return null;
   // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
-  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p.name);
+  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
 }
@@ -9428,7 +9525,7 @@ function askChiefStuck(p, label, att){
 function resetAttemptsFor(p){
   hideCard();
   post({cmd: "resetAttempts", path: p.path, name: p.name});
-  const live = puckOf(p.name); if (live) delete live.attempts;
+  const live = livePuck(p); if (live) delete live.attempts;
   note("Attempts reset", `${p.name} is ready for a fresh try.`);
   render();
 }
@@ -9572,7 +9669,8 @@ function rememberCI(p, target, facts){
   searchStale();  // its state may have changed with it
   // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
   // Only this twin's own click: another twin's pending one keeps its target.
-  if (fixCI(p) && supersededCI(p) && ui.autorun.get(p.name)?.target === cardTarget(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
+  const ak = wsKey(p), sg = sugOf(p);
+  if (fixCI(p) && supersededCI(p) && ui.autorun.get(ak)?.target === cardTarget(p) && ui.autorun.delete(ak) && sg?.loading) sg.expired = true;
 }
 function supersededCI(p){
   const live = liveCIFor(p);
@@ -9586,10 +9684,11 @@ function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
   const prepare = page && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
-  if (page && !prepare && !safeHttpUrl(url)) return null;
+  const prepBtn = prepare ? nextBtn(p, true) : null;
+  if (page && !prepBtn && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
-    prepare ? nextBtn(p, true) : null,
-    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
+    prepBtn,
+    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
       openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
     }}, "View diff") : null,
@@ -9597,8 +9696,10 @@ function ciActions(p, page){
 }
 function nextBtn(p, page = false){
   if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
-  suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const dup = dupSuggest(p);
+  if (!dup) suggestCon(p);  // normally already written or on its way; the app never asks twice at once
+  const s0 = sugOf(p), sg = s0?.sig === skey(p) ? s0 : {}, hasPrompt = !sg.stale && !!sg.prompt;
+  const ready = !sg.stale && !!(sg.prompt || (!dup && sg.error)), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -9608,33 +9709,53 @@ function nextBtn(p, page = false){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: dup && !hasPrompt ? DUP_NEXT_MSG : ready ? sg.prompt || sg.error || "" : "", disabled: !ready, onclick: () => { nextStep(p) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
+  if (dup && !hasPrompt) {
+    if (page) return null;
+    return h("div", {class: "he nx", role: "status"},
+      h("span", {class: "hk"}, "Next step unavailable"),
+      h("span", {class: "hm"}, DUP_NEXT_MSG),
+      !fixCI(p) && p.path ? h("button", {type: "button", class: "btn sm", onclick: () => toBasement(p)}, "Open terminal") : null);
+  }
   if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
-    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p.name)},
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p)},
     !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
-  return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { nextStep(p.name) }},
+  return h("button", {class: "btn sm go nx", title: sg.prompt || sg.error || "", disabled: !ready, "aria-busy": ready ? null : "true",
+    onclick: () => { nextStep(p) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
-// The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
-const actionPuck = name => ui.page?.name === name ? pagePuck() : puckOf(name);
+// The workspace a name-keyed action means: the open page's host twin, else the open hover card's puck, else the board's first row of that name.
+const actionPuck = name => {
+  if (ui.page?.name === name) return pagePuck();
+  const card = cardEl();
+  if (card?.dataset.name === name) return cardPuck(card);
+  return puckOf(name);
+};
 function relabelCard(name){  // the open card's button now says what it will send
-  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
-  const update = (el, fresh) => {
-    if (!fresh) return el.remove();
-    const focused = document.activeElement === el;
+  const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && cardPuck(card);
+  const update = (el, fresh, host) => {
+    const focused = document.activeElement, hadFocus = !!focused && el.contains(focused);
+    if (!fresh) {
+      el.remove();
+      const dest = hadFocus && host ? matchFocusIn(focused, host) : null;
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+      return;
+    }
     el.replaceWith(fresh);
-    if (focused) fresh.focus({preventScroll:true});
+    if (hadFocus) {
+      const dest = matchFocusIn(focused, fresh) || (host && matchFocusIn(focused, host));
+      if (dest) { dest.focus({preventScroll: true}); clearTimeout(hcT) }
+    }
   };
-  if (p) update(b, nextBtn(p));
+  if (p) update(b, nextBtn(p), card);
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
   const pp = wp && actionPuck(name);
   if (pp) update(wp, nextBtn(pp, true));
-  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
+  const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && cardPuck(card);
   if (q) rec.replaceWith(recEl(q) || "");
 }
 // The cache key intentionally survives some scans (including agent changes). A retry grants
@@ -9656,16 +9777,19 @@ function targetFields(p){
     .map(value => JSON.stringify(value ?? null, orderedFields));
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
-function nextStep(name){
-  const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
-  if (!target || isActing(p) || ui.autorun.has(name)) return;
+function nextStep(target){
+  const p = typeof target === "string" ? actionPuck(target) : livePuck(target) || target;
+  const name = typeof target === "string" ? target : p?.name;
+  const targetSig = nextTarget(p), sg = sugOf(p), ak = wsKey(p);
+  if (!name || !targetSig || isActing(p) || ui.autorun.has(ak)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
-  if (sg?.error) delete ui.sug[name];
+  if (dupSuggest(p)) return;
+  if (sg?.error) delSug(p);
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
   const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
-  ui.autorun.set(name, {target, retry, page});
-  suggestCon(name, retry);
+  ui.autorun.set(ak, {name, target: targetSig, retry, page});
+  suggestCon(p, retry);
   relabelCard(name);
 }
 // When the card comes and goes. The first one waits for the pointer to settle on a hex (open); once a card is up, or just went, the next hex's
@@ -9686,15 +9810,30 @@ addEventListener("pointermove", e => {
   hcPt = [e.clientX, e.clientY];
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
-const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
+const hexSel = n => `.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`;
+const hexOn = n => document.querySelector(hexSel(n));  // a workspace's hex in the hive or a fan
+const cardMatchesEl = (card, el, p = dkAt(el)) => !!(card && (card._wsKey ? (p && card._wsKey === wsKey(p)) : card.dataset.name === (p ? p.name : el?.dataset.dock)));
+function cardHex(card){  // the hex an open card belongs to (disambiguates same-named workspaces across repos/hosts)
+  if (!card || !card.dataset.name) return null;
+  const q = hexSel(card.dataset.name);
+  if (card._wsKey) {
+    for (const el of document.querySelectorAll(q)) {
+      const p = dkAt(el);
+      if (p && wsKey(p) === card._wsKey) return el;
+    }
+    return null;
+  }
+  return document.querySelector(q);
+}
 function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
   const live = ui.rawPuckMap, liveByKey = ui.rawPuckByKey;
   if (live.size) {
     if (ui.ask) for (const k of Object.keys(ui.ask)) if (!liveByKey.has(k) && !ui.ask[k]?.sending) delete ui.ask[k];  // an answer on its way stays until it's heard
-    for (const bag of [ui.sug, ui.ansd]) {
-      if (!bag) continue;
-      for (const k of Object.keys(bag)) if (!live.has(k) && !bag[k]?.sending) delete bag[k];
+    if (ui.sug) for (const k of Object.keys(ui.sug)) {
+      const st = ui.sug[k];
+      if (st?._wsKey ? !liveByKey.has(st._wsKey) : !live.has(k)) delete ui.sug[k];
     }
+    if (ui.ansd) for (const k of Object.keys(ui.ansd)) if (!live.has(k) && !ui.ansd[k]?.sending) delete ui.ansd[k];
     while (reviews.size > 40) reviews.delete(reviews.keys().next().value);
   }
   const gone = [...ui.picked].filter(n => !live.has(n));
@@ -9703,20 +9842,20 @@ function dropGone(){  // a refresh without a workspace (merged, cleaned up): it 
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again
 }
 function orphanCard(){  // after a refresh: a card whose hex is gone (workspace done, parked elsewhere, filtered) goes with it; one whose hex moved follows it
-  const card = cardEl(), el = card && hexOn(card.dataset.name);
+  const card = cardEl(), el = cardHex(card);
   if (el) placeCard(card, el); else if (card) hideCard();
 }
 document.addEventListener("mouseover", e => {
   hcPt = [e.clientX, e.clientY];
   if (e.target.closest("#hcard")) { hcOn = null; hcPend = null; hcFrom = null; return clearTimeout(hcT) }
-  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
   if (!el) { if (hcOn) leaveHex(hcOn); return }
   hcOn = el;
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
-  if (card && card.dataset.name === p.name) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
+  if (card && cardMatchesEl(card, el, p)) { hcFrom = null; return }  // back on its own hex, or the hex redrawn under the pointer: keep it as it is
   if (card && aiming()) { hcPend = {el, p}; return wantCard(el, p, HC.rest) }  // passing through on the way to the card
   wantCard(el, p, card || performance.now() - hcGone < HC.warmFor ? HC.warm : HC.open);
 });
@@ -9732,24 +9871,16 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }
 function refreshActionCard(refreshed){
-  const card = cardEl(), current = card && puckOf(card.dataset.name);
+  const card = cardEl(), current = cardPuck(card);
   if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
-    const fresh = hoverCard(current, card.dataset.tab);
-    fresh.style.animation = "none";
-    fresh.addEventListener("mouseleave", leaveCard);
-    const focused = document.activeElement;
-    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
-      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
-    card.replaceWith(fresh);
-    orphanCard();
-    if (match) { match.focus({preventScroll:true}); clearTimeout(hcT) }
+    replaceCard(card, hoverCard(current, card.dataset.tab), true);
   }
 }
 const hoverThumbs = new Map();
 let hoverThumbReq = null;
 function hoverThumbKey(p){
   const v = p?.mr?.verify, shots = arr(v && v.screenshots);
-  return shots.length ? `${p.name}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
+  return shots.length ? JSON.stringify([wsKey(p), v.sha || "", v.ts || 0, shots]) : "";
 }
 function rememberHoverThumbs(puck){
   const k = hoverThumbKey(puck), thumbs = arr(puck?.mr?.verify?.thumbs);
@@ -9792,14 +9923,14 @@ function showCard(el, p){
   placeCard(card, el);
 }
 document.addEventListener("focusin", e => {  // a hex reached by Tab shows its card as the pointer would
-  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  const el = e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && dkAt(el);
   if (p && !p.members && el.matches(":focus-visible") && !ui.cardBack) { clearTimeout(hcT); showCard(el, p) }
 });
 document.addEventListener("focusout", e => { if (e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard"))) leaveCard() });
 function leaveHex(el){
   hcOn = null;
   const card = cardEl();
-  if (card && card.dataset.name === el.dataset.dock) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
+  if (card && cardMatchesEl(card, el)) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
   leaveCard();
 }
 document.addEventListener("mouseout", e => {
@@ -9813,7 +9944,7 @@ addEventListener("wheel", e => { if (!(e.target.closest && e.target.closest("#hc
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#hcard")) hideCard() }, true);
 document.addEventListener("keydown", e => {
   const card = document.getElementById("hcard"); if (!card) return;
-  const from = hexOn(card.dataset.name);
+  const from = cardHex(card);
   if (e.key === "Tab" && !e.shiftKey && from && document.activeElement === from) { const b = card.querySelector("button:not([disabled]),a[href]"); if (b) { e.preventDefault(); clearTimeout(hcT); b.focus() } }
   else if (e.key === "Escape" && card.contains(document.activeElement)) { e.preventDefault(); e.stopImmediatePropagation(); hideCard(); if (from) { ui.cardBack = true; from.focus({preventScroll: true}); ui.cardBack = false } }
 }, true);
@@ -9823,8 +9954,9 @@ document.addEventListener("focusout", e => { const card = document.getElementByI
 const DOCK_R = 22, PARK_R = 22;  // 44px hexes in 60-64px columns; a drop lands on the rail it's over
 ui.dock = []; ui.dk = {};  // dock: [{key, item}] in the chat's context; dk: name -> draggable item from the last render
 function dockable(it){ ui.dk[it.name] = it; return it.name }
-function dkAt(el){  // the item an element stands for: twins share a name (and ui.dk's slot), so a hex's data-host picks its own copy
-  const it = ui.dk[el.dataset.dock], host = el.dataset.host;
+function dkAt(el){  // the item an element stands for: twins and same-named repos share a name (and ui.dk's slot), so prefer the element's own puck
+  if (el?._p) return el._p;
+  const it = ui.dk[el?.dataset.dock], host = el?.dataset.host;
   return it && host && !it.members ? arr(ui.snap?.pucks).find(p => p.name === it.name && p._runHost === host) || it : it;
 }
 const inDock = p => ui.dock.some(d => d.key === p.name || (d.item.members || []).some(m => m.name === p.name));  // itself, or in a docked stack
@@ -9887,8 +10019,9 @@ function renderDock(fromRender){
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
   const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
   for (const p of new Map(copies.map(p => [parkKey(p), p])).values()) {
-    ui.parking[parkKey(p)] = on; delete ui.parkSet[parkKey(p)];
-    post({cmd: "park", name: p.name, on, ...onHost(p)});
+    const k = parkKey(p);
+    ui.parking[k] = on; ui.parkPath[k] = p.path || ""; delete ui.parkSet[k];
+    post({cmd: "park", name: p.name, on, ...onTarget(p)});
   }
   render();
 }
@@ -9984,7 +10117,7 @@ document.addEventListener("pointerdown", e => {
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
 ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
-function toBasement(ws){ const p = typeof ws !== "string" ? ws : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
+function toBasement(ws){ const p = typeof ws !== "string" ? (livePuck(ws) || ws) : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
 function basementTip(p){
   const r = p.resume || {}, n = Object.hasOwn(HARNESS, r.harness) ? HARNESS[r.harness] : "";
@@ -10001,11 +10134,71 @@ function puckOf(name, raw){
 const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || null;  // a tab is a puck's name or a worktree's path
 // a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
 const skey = p => p.suggest_key || p.sig;
-function suggestCon(name, retry){
-  const p = actionPuck(name), sg = ui.sug[name];
-  if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
-  ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
-  post({cmd: "suggest", name, retry});
+function sameNameCount(name){
+  if (ui.nameCount) return ui.nameCount.get(name) || 0;
+  let n = 0;
+  for (const p of arr(ui.snap?.pucks)) if (p.name === name && ++n > 1) return n;
+  return n;
+}
+function dupRepoName(name){
+  if (ui.dupRepoNames) return ui.dupRepoNames.has(name);
+  const rs = new Set();
+  for (const p of arr(ui.snap?.pucks)) {
+    if (p.name !== name) continue;
+    rs.add(repoId(p));
+    if (rs.size > 1) return true;
+  }
+  return false;
+}
+function suggestKeyRepos(name, key, filter){
+  const seen = name && key && ui.sugKeyOwners?.get(JSON.stringify([name, key]));
+  if (!seen) return 0;
+  const repos = new Set();
+  for (const o of seen.values()) {
+    if (filter?.path && o.path !== filter.path) continue;
+    if (filter?.host && o.host && o.host !== filter.host) continue;
+    if (filter?.project && o.repo !== filter.project) continue;
+    repos.add(o.repo);
+  }
+  return repos.size;
+}
+const sharedSuggestKey = (p, key = p && skey(p)) => !!(p && suggestKeyRepos(p.name, key) > 1);
+const dupSuggest = p => !!(p && !p.path && (dupRepoName(p.name) || sharedSuggestKey(p)));
+function sugOf(p){
+  if (!p) return undefined;
+  const k = wsKey(p);
+  if (Object.hasOwn(ui.sug, k)) return ui.sug[k];
+  const byName = ui.sug[p.name];
+  if (!byName) return undefined;
+  if (byName._wsKey) return byName._wsKey === k ? byName : undefined;
+  return sameNameCount(p.name) <= 1 ? byName : undefined;
+}
+function setSug(p, val){
+  if (!p) return;
+  const k = wsKey(p), multi = sameNameCount(p.name) > 1;
+  ui.sug[multi ? k : p.name] = {...val, _wsKey: k};
+  if (multi && ui.sug[p.name]?._wsKey === k) delete ui.sug[p.name];
+  else if (!multi && Object.hasOwn(ui.sug, k)) delete ui.sug[k];
+}
+function delSug(p){
+  if (!p) return;
+  const k = wsKey(p);
+  delete ui.sug[k];
+  if (Object.hasOwn(ui.sug, p.name) && (!ui.sug[p.name]?._wsKey || ui.sug[p.name]._wsKey === k)) delete ui.sug[p.name];
+}
+function suggestCon(target, retry){
+  const p = typeof target === "string" ? actionPuck(target) : livePuck(target) || target;
+  const name = typeof target === "string" ? target : p?.name;
+  if (!p || !name || dupSuggest(p)) return;
+  const sg = sugOf(p);
+  if (sg && (sg.loading || sg.sig === skey(p))) return;
+  const sk = skey(p);
+  if (sk) {
+    if (!ui.sugPendingKeys) ui.sugPendingKeys = new Set();
+    ui.sugPendingKeys.add(JSON.stringify([name, sk]));
+  }
+  setSug(p, {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), name, loading: true, sig: sk});  // the last one stays up, greyed, meanwhile
+  post({cmd: "suggest", name, retry, ...onTarget(p)});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
 /* ---------- the hover card's actions, one mechanism: the hex leaves the map on the click and comes back once its state is fresh ----------
@@ -10113,22 +10306,23 @@ ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping
 // which workspace, whatever its name: p.host is the scan's own, so it stays put when the app merges the Mac's board in and tags every row with _runHost
 const dqWsId = (prefix, p) => `${prefix}:${JSON.stringify([p.name, wsHost(p), p.path || ""])}`;
 ui.dqOut = {};  // items sent and not heard back on, by what their reply names: "w:<name>", "d:<op>:<name>" or "m:<path>" -> {ids: item id -> {n, host}, left: replies still to come}
-function dqAwait(k, id, host){ const o = ui.dqOut[k] ||= {ids: new Map(), left: 0}, prev = o.ids.get(id); o.ids.set(id, {n: (prev?.n || 0) + 1, host: host || prev?.host || ""}); o.left++ }
-function dqHeard(k, error, host){  // two same-named ones at once: with host, settle only matching ones; without, a failure brings all matching back
+function dqAwait(k, id, host, path){ const o = ui.dqOut[k] ||= {ids: new Map(), left: 0}, prev = o.ids.get(id); o.ids.set(id, {n: (prev?.n || 0) + 1, host: host || prev?.host || "", path: path || prev?.path || ""}); o.left++ }
+function dqHeard(k, error, host, path){  // two same-named ones at once: with host/path, settle only matching ones; without, a failure brings all matching back
   const o = ui.dqOut[k]; if (!o) return false;  // sent from a card or a page, not from here
   let hit = false;
   for (const [id, e] of [...o.ids]) {
     if (host && e.host && e.host !== host) continue;
+    if (path && e.path && e.path !== path) continue;
     hit = true;
     if (k.startsWith("w:")) dqWent(id, error, error);  // Runway's card says so too
     if (!error) {
       delete ui.dq.sent[id];
-      if (host && e.host) { if (e.n > 1) e.n--; else o.ids.delete(id) }
+      if ((host && e.host) || (path && e.path)) { if (e.n > 1) e.n--; else o.ids.delete(id) }
       continue;
     }  // it went: if a later option pick fails, these words don't come back
     delete ui.dq.done[id]; dqFailed(id, error);
     if (e.n) { dqUnanswer(id); e.n-- }  // never more than are on their way: an earlier one that went through stays counted
-    if (host && e.host && !e.n) o.ids.delete(id);
+    if (((host && e.host) || (path && e.path)) && !e.n) o.ids.delete(id);
   }
   if (!hit) return false;
   if (!--o.left) delete ui.dqOut[k];
@@ -10241,7 +10435,7 @@ function dqAgentItem(p){
 }
 function dqDriftItem(p){
   const key = "d:" + p.name, id = dqWsId("d", p);
-  const steward = op => { dqAwait(`d:${op}:${p.name}`, id); post({cmd: "steward", op, name: p.name}) };
+  const steward = op => { dqAwait(`d:${op}:${p.name}`, id, p._runHost || "", p.path || ""); post({cmd: "steward", op, name: p.name, ...onTarget(p)}) };
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
   return {key, id, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
     text: `${what}. Steward paused until you confirm it should keep watching this ${forgeSay(p, "MR")} to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path, runHost: p._runHost || "",
@@ -10408,10 +10602,10 @@ function dqLogRound(r){
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
   post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+function dqOpen(trigger = null){ if (ui.dq.open) return; hideCard(); const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement; ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: ae, backName: (ae?.matches?.(NAV) || ae === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element or id)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
-function dqOpenRound(opts){
+function dqOpenRound(opts, trigger = null){
   const o = opts && typeof opts === "object" ? opts : {};
   const pending = ui.decisions && ui.decisions.round;
   const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
@@ -10424,9 +10618,10 @@ function dqOpenRound(opts){
   const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
   const wasOpen = ui.dq.open;
   if (!wasOpen) hideCard();
+  const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement;
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
-    ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    ...(wasOpen ? {} : {back: ae, backName: (ae?.matches?.(NAV) || ae === document.body) && ringNow()}),
     round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
@@ -10441,15 +10636,16 @@ function dqClose(fromToggle){
   dqFinishRound();
   clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  const el = back && back !== document.body && (back.isConnected ? back : (back.id && document.getElementById(back.id)));
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
-  else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (el) el.focus({preventScroll: true});
   else if (back && !back.isConnected && ui.view === "runway" && !ui.page) runwayKeys(back.id)?.focus({preventScroll: true});  // a Runway card's button, drawn again under the queue
 }
-function dqToggle(force){
+function dqToggle(force, trigger = null){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
-  if (force || !ui.dq.open) dqOpen(); else dqClose(true);
+  if (force || !ui.dq.open) dqOpen(trigger); else dqClose(true);
 }
-function dqFocus(){ const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
+function dqFocus(){ if (ui.out || OverlayStack.has("pp")) return; const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
 function dqMove(d){
   const items = dqItems(); if (!items.length) return;
   dqCur(items); const i = Math.max(0, Math.min(items.length - 1, ui.dq.idx + d));
@@ -10619,16 +10815,17 @@ function syncQueue(){
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
 function dqKeys(e){
-  if (ui.out) return;  // All output covers everything: its keys are its own
+  if (ui.out || OverlayStack.has("pp")) return;  // All output or Open Projects on top covers the queue
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "u") { e.preventDefault(); e.stopImmediatePropagation(); post({cmd: "queue"}); dqToggle(); return }
   if (!ui.dq.open) return;
+  if (isTrapTab(e)) { e.stopImmediatePropagation(); trapTab(e, document.getElementById("dq")); return }
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
     if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
     else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
     return;
   }
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || imeKey(e)) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const keys = {Escape: () => ui.dq.armed ? dqDisarm() : dqClose(), j: () => dqMove(1), ArrowDown: () => dqMove(1), k: () => dqMove(-1), ArrowUp: () => dqMove(-1),
     Enter: () => {
@@ -10640,10 +10837,10 @@ function dqKeys(e){
     r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
   if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
   if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^(j|k|Arrow(Up|Down))$/.test(k)) keys[k]() }  // held: only moving repeats, never an answer or its confirm
-  else if (k !== "Tab") e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
+  else e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
 }
 document.addEventListener("keydown", dqKeys, true);
-document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
+document.addEventListener("focusin", e => { if (ui.dq.open && !OverlayStack.has("pp") && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
 ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
@@ -10654,15 +10851,21 @@ function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {
 // Open projects on L1: the terminal page's dialog (terminal.html pickProjects), the same tiles and buttons; list comes from the app (a terminal page's projects, "" No Man's Land last)
 function pickProjects(list, only, here = true){
   const d = document.getElementById("pp") || document.body.appendChild(h("div", {id: "pp", hidden: true}));
-  const end = (restore = false) => { OverlayStack.pop("pp", restore); d.hidden = true; d.replaceChildren() };
+  const end = (restore = false) => {
+    d.hidden = true; d.replaceChildren();
+    OverlayStack.pop("pp", restore);
+  };
   const pk = buildProjectPicker({list, only, here, onEdit: () => { end(); post({cmd: "editProjects"}) }});
   const yes = h("button", {class: "pri", type: "submit"});
   const no = h("button", {type: "button", onclick: () => end(true)}, "Cancel");
   const dh = h("div", {class: "dh"}, h("h3", null, "Open projects"), h("span", {class: "gap"}), pk.seg);
   const btns = h("div", {class: "btns"}, pk.ed, h("span", {class: "gap"}), pk.tot, no, yes);
-  const f = h("form", {class: "big nw", role: "dialog", "aria-label": "Open projects"}, dh, pk.body, btns);
+  const f = h("form", {class: "big nw", role: "dialog", "aria-modal": "true", "aria-label": "Open projects"}, dh, pk.body, btns);
   f.onsubmit = e => { e.preventDefault(); post({cmd: pk.isInPlace() ? "project" : "window", only: pk.selected()}); end() };
-  f.onkeydown = e => { if (e.key !== "Escape") e.stopPropagation() };
+  f.onkeydown = e => {
+    if (isTrapTab(e)) { trapTab(e, f); return }
+    if (e.key !== "Escape") e.stopPropagation();
+  };
   d.replaceChildren(f); d.hidden = false; pk.syncMode(yes);
   OverlayStack.push({id: "pp", outside: false, close: () => end(true)});
   pk.find.focus();
@@ -10804,17 +11007,24 @@ function updateHostClocks(snap){
 function parkTs(snap, host){ return (arr(snap.halves).find(x => x.host === host) || snap).ts }  // when that copy's host last looked
 function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
-    const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
-    if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
-    else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})};  // the last step, greyed until the new one lands
+    const sg = sugOf(p), k = skey(p), old = !p.suggestion && p.suggestion_stale;
+    const sProj = p.suggestion?.project || p.suggestion?.repo;
+    const sugMismatch = !!(p.suggestion && ((p.suggestion.path && p.suggestion.path !== p.path)
+      || (sProj && sProj !== repoId(p))
+      || (p.suggestion.host && p._runHost && p.suggestion.host !== p._runHost)));
+    const dup = !!(dupRepoName(p.name) || sharedSuggestKey(p));
+    const dupBlocked = sugMismatch || (dup && (!p.suggestion?.path
+      || suggestKeyRepos(p.name, k, {path: p.suggestion.path, host: p.suggestion.host || p._runHost, project: sProj}) > 1));
+    if (p.suggestion && !dupBlocked && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { setSug(p, {name: p.name, sig: k, ...p.suggestion}); relabelCard(p.name) }
+    else if (old && !dup && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
+      setSug(p, {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})});  // the last step, greyed until the new one lands
       relabelCard(p.name);
     }
   }
   for (const p of snap.pucks) {
     const k = parkKey(p), set = ui.parkSet[k], ts = parkTs(snap, p._runHost);
     if (set && ts !== set.ts) { set.ts = ts; set.n++ }
-    if (ui.parking[k] === !!p.hidden || set?.n > 1) { delete ui.parking[k]; delete ui.parkSet[k] }  // the snapshot caught up; or it's done and its host still says otherwise (it needed you since): the first frame after can be from before
+    if (ui.parking[k] === !!p.hidden || set?.n > 1) { delete ui.parking[k]; delete ui.parkSet[k]; delete ui.parkPath[k] }  // the snapshot caught up; or it's done and its host still says otherwise (it needed you since): the first frame after can be from before
   }
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
@@ -10829,7 +11039,7 @@ function reconcilePending(snap, fromHeartbeat = false){
   }
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
-    for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
+    for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) { delete ui.parking[n]; delete ui.parkPath[n] }  // sent before it and no snapshot shows it: lost
   }
   if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
   settle(snap);
@@ -10886,10 +11096,10 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       if (live.blocked.every(([i, value]) => value !== current[i])) delete live.blocked;
     }
   }
-  for (const [name, {target}] of ui.autorun) {
+  for (const [ak, {target}] of ui.autorun) {
     // Either twin may own the click (a board card or the open page): keep it while its own target holds.
-    const owner = arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === target);
-    if (!owner || isActing(owner)) ui.autorun.delete(name);
+    const owner = ui.puckByKey?.get(ak);
+    if (!owner || nextTarget(owner) !== target || isActing(owner)) ui.autorun.delete(ak);
   }
   refreshActionCard();
   reconcilePending(snap, fromHeartbeat);
@@ -10978,7 +11188,7 @@ window.mc = {
     ringBack(p.name); return focusedWs() === p.name },
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();
-    const on = [...ui.picked].map(n => [hexOn(n), ui.dk[n]]).filter(([e, p]) => e && p && !p.members);
+    const on = [...ui.picked].map(n => { const e = hexOn(n); return [e, e && dkAt(e)] }).filter(([e, p]) => e && p && !p.members);
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
@@ -11029,56 +11239,129 @@ window.mc = {
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
   suggest(r, ticket, displaced = []){
-    const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
+    const name = r.name, key = r.key || r.sig, rProj = r.project || r.repo;
+    if (name && key && ui.sugPendingKeys) ui.sugPendingKeys.delete(JSON.stringify([name, key]));
+    const matches = arr(ui.snap?.pucks).filter(x => x.name === name
+      && (!r.path || x.path === r.path)
+      && (!rProj || repoId(x) === rProj)
+      && (!r.host || !x._runHost || x._runHost === r.host));
+    let pendKey = null, pending = null, exactTicket = false;
+    for (const [ak, entry] of ui.autorun) {
+      if (entry.name !== name) continue;
+      const owner = ui.puckByKey?.get(ak);
+      if (r.path && owner?.path !== r.path) continue;
+      if (rProj && owner && repoId(owner) !== rProj) continue;
+      if (r.host && owner?._runHost && owner._runHost !== r.host) continue;
+      if (ticket && entry.retry === ticket) { pendKey = ak; pending = entry; exactTicket = true; break }
+      if (displaced.includes(entry.retry)) { pendKey = ak; pending = entry; exactTicket = true }
+      else if (!pending) { pendKey = ak; pending = entry }
+    }
+    const pendOwner = pending && ui.puckByKey?.get(pendKey);
+    const sameKey = key ? matches.filter(x => skey(x) === key) : [];
+    const ambiguous = (matches.length > 1 && new Set(sameKey.map(repoId)).size > 1)
+      || (!!key && suggestKeyRepos(name, key, {path: r.path, host: r.host, project: rProj}) > 1);
     // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
-    const p = (pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target)) || actionPuck(name);
-    if (!p) { delete ui.sug[name]; return }
-    const sg = ui.sug[name];
+    let p = null;
+    if (matches.length) {
+      if (exactTicket && pendOwner && matches.includes(pendOwner)) p = pendOwner;
+      else if (matches.length === 1) p = matches[0];
+      else if (sameKey.length === 1) p = sameKey[0];
+      else if (pendOwner && matches.includes(pendOwner) && nextTarget(pendOwner) === pending.target) p = pendOwner;
+      else { const ap = actionPuck(name); p = ap && matches.includes(ap) ? ap : matches[0] }
+    }
+    if (!p) {
+      if (pending && (pending.retry === ticket || displaced.includes(pending.retry))) ui.autorun.delete(pendKey);
+      if (!r.path && !r.host && !sameNameCount(name)) {
+        delete ui.sug[name];
+        for (const k of Object.keys(ui.sug)) if (ui.sug[k]?.name === name) delete ui.sug[k];
+      } else {
+        for (const k of Object.keys(ui.sug)) {
+          const st = ui.sug[k];
+          if (st?.name === name && st._wsKey && !ui.puckByKey?.has(st._wsKey)) delete ui.sug[k];
+        }
+      }
+      return;
+    }
+    const sg = sugOf(p), ownPend = pending && pendKey === wsKey(p) ? pending : null;
     // Current bridges always send a ticket (empty for passive replies). Only legacy
     // non-CI actions still accept a callback with no second argument.
-    const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
+    const requested = ownPend && (ownPend.retry === ticket || (ticket === undefined && !fixCI(p)));
     // A newer click in another window owns the launch. Settle this one as a passive reply.
-    if (pending && !requested && !displaced.includes(pending.retry)) return;
-    if (pending) ui.autorun.delete(name);
-    if (!pending && fixCI(p) && supersededCI(p)) {
+    if (ownPend && !requested && !displaced.includes(ownPend.retry)) return;
+    if (ownPend) ui.autorun.delete(pendKey);
+    if (!ownPend && fixCI(p) && supersededCI(p)) {
       // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
-      if (sg?.expired) ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
-      else if (sg?.loading) delete ui.sug[name];
+      if (sg?.expired) setSug(p, {name, error:"Fix CI request expired", sig:skey(p)});
+      else if (sg?.loading) delSug(p);
       relabelCard(name); return;
     }
-    if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
-      ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+    if (ownPend && (ownPend.page && ownPend.page !== ui.page || fixCI(p) && supersededCI(p))) {
+      setSug(p, {name, error:"Fix CI request expired", sig:skey(p)});
       relabelCard(name); return;
+    }
+    if (ambiguous) {
+      if (requested || sg?.loading) {
+        setSug(p, {name, error:r.error || DUP_NEXT_MSG, sig:skey(p)});
+        relabelCard(name);
+      }
+      return;
     }
     if (key !== skey(p) || !key) {
       if (!requested && !sg?.loading) return;
       if (sg?.loading && sg.sig !== skey(p)) {
         // Native joined the old ask. Its completion frees the slot for this state.
-        delete ui.sug[name];
+        delSug(p);
       } else {
-        ui.sug[name] = {error:r.error || "No current prompt received", sig:skey(p)};
+        setSug(p, {name, error:r.error || "No current prompt received", sig:skey(p)});
       }
       relabelCard(name); return;
     }
     const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
-    ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
-    if (requested && pending.target === nextTarget(p) && valid && !isActing(p))
+    setSug(p, valid ? {...r, name, sig:skey(p)} : {name, error:r.error || "No prompt received", sig:skey(p)});
+    if (!r.path && !r.host) {
+      for (const other of matches) {
+        if (other === p) continue;
+        const osg = sugOf(other);
+        if (osg?.loading) setSug(other, {name, error:r.error || "No current prompt received", sig:skey(other)});
+      }
+    }
+    if (requested && ownPend.target === nextTarget(p) && valid && !isActing(p))
       act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: r.prompt}));
     relabelCard(name);
   },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
-  ran(r){ if (r.ok || r.waiting === "trust") delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
+  ran(r){
     const ks = actingKeys({name: r.name, host: r.host, path: r.path, kinds: ["run"]});
+    if (r.ok || r.waiting === "trust") {
+      if (ks.length) {
+        for (const k of ks) {
+          const ap = ui.puckByKey?.get(k);
+          if (ap) delSug(ap);
+          else delete ui.sug[k];
+        }
+      } else if (r.path) {
+        const p = arr(ui.snap?.pucks).find(x => x.name === r.name && x.path === r.path && (!r.host || !x._runHost || x._runHost === r.host));
+        if (p) delSug(p);
+      } else if (sameNameCount(r.name) <= 1) {
+        delSug(puckOf(r.name) || {name: r.name});
+      } else {
+        delete ui.sug[r.name];
+      }
+    }  // the agent changes the state; the next suggestion follows it
     if (r.waiting === "trust") for (const k of ks) ui.acting[k].fail = `${r.name}: waiting on a trust prompt`;
     const err = r.ok ? null : r.status || r.error || "it didn't start";
     for (const k of ks) acted(k, err);
   },
   parked(r){  // the goal is set; the next snapshots carry it. A failure puts the hex back
+    const hit = r.path && arr(ui.snap?.pucks).find(p => p.name === r.name && p.path === r.path && (!r.host || !p._runHost || p._runHost === r.host));
+    const hitKey = hit ? parkKey(hit) : null;
     for (const k in ui.parking) {
+      if (hitKey) { if (k !== hitKey) continue }
+      else if (r.path) { if (ui.parkPath[k] !== r.path) continue }
       const [, name, at] = k.split("\n");
       if (name !== r.name || r.host && at && at !== r.host) continue;  // no host: a refusal before it had one
-      if (r.error) { delete ui.parking[k]; delete ui.parkSet[k] }
+      if (r.error) { delete ui.parking[k]; delete ui.parkSet[k]; delete ui.parkPath[k] }
       else if (/\(parked\)/i.test(r.goal) === ui.parking[k]) ui.parkSet[k] = {ts: parkTs(ui.snap, at), n: 0};  // not a late answer to the click before
     }
     if (r.error) render();
@@ -11097,7 +11380,7 @@ window.mc = {
       }
       note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
-    const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
+    const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
       rememberRow(p);
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
@@ -11141,15 +11424,29 @@ window.mc = {
   },
   steward(r){
     if (!r || !r.name) return;
-    for (const op of r.op ? [r.op] : ["confirm", "off"]) dqHeard(`d:${op}:${r.name}`, r.error);  // the app names no op when it refuses the name itself
+    for (const op of r.op ? [r.op] : ["confirm", "off"]) dqHeard(`d:${op}:${r.name}`, r.error, r.host, r.path);  // the app names no op when it refuses the name itself
     if (r.error) {
       const same = `d:${JSON.stringify([r.name]).slice(0, -1)},`;  // as dqWsId starts them
-      // its host is picked by name alone, and a card's or another window's reply comes here too, so an earlier ok may not have been for the item it settled:
-      // every drift still on the board shows, and a confirmed one leaves with the next scan
-      if (r.op !== "on") for (const id of Object.keys(ui.dq.done)) if (id.startsWith(same)) delete ui.dq.done[id];
+      const samePucks = arr(ui.snap?.pucks).filter(x => x.name === r.name);
+      const hit = (r.host || r.path) && samePucks.find(x => (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
+      const hitId = hit ? dqWsId("d", hit) : null;
+      const liveIds = !hitId && (r.host || r.path) ? new Set(samePucks.map(x => dqWsId("d", x))) : null;
+      if (r.op !== "on") for (const id of Object.keys(ui.dq.done)) {
+        if (!id.startsWith(same)) continue;
+        if (hitId) { if (id !== hitId) continue }
+        else if (r.host || r.path) {
+          if (liveIds.has(id)) continue;
+          let parts; try { parts = JSON.parse(id.slice(2)) } catch { parts = null }
+          if (Array.isArray(parts)) {
+            if (r.path && parts[2]) { if (parts[2] !== r.path) continue }
+            else if (r.host && parts[1] && parts[1] !== r.host) continue;
+          }
+        }
+        delete ui.dq.done[id];
+      }
       note("Steward update failed", r.error, true); render(); return }
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
-      const p = ui.raw.pucks.find(x => x.name === r.name);
+      const p = ui.raw.pucks.find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
       if (p) {
         rememberRow(p);
         p.steward = !!r.steward;
@@ -11160,14 +11457,11 @@ window.mc = {
     }
     render();
     const old = document.getElementById("hcard");
-    if (old && old.dataset.name === r.name) {
-      const p = puckOf(r.name);
-      if (p) {
-        const fresh = hoverCard(p, old.dataset.tab || "overview");
-        fresh.style.left = old.style.left; fresh.style.top = old.style.top;
-        fresh.addEventListener("mouseleave", leaveCard);
-        old.replaceWith(fresh);
-      }
+    if (old && old.dataset.name === r.name
+        && (!r.path || !old.dataset.path || old.dataset.path === r.path)
+        && (!r.host || !old.dataset.host || old.dataset.host === r.host)) {
+      const p = cardPuck(old);
+      if (p) replaceCard(old, hoverCard(p, old.dataset.tab || "overview"));
     }
   },
   rescanned(code){
@@ -11346,7 +11640,13 @@ document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
   if (centerKeys(e)) return;  // j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
-  if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
+  if (isTrapTab(e)) {
+    const ppForm = document.querySelector("#pp:not([hidden]) form[role=dialog]");
+    if (ppForm) { trapTab(e, ppForm); return }
+    if (ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom")) { statsTrap(e); return }
+    const ansSheet = ui.answering && !ui.dq.open && !document.querySelector(".kdlg,.vzoom") && document.querySelector("body > .sheetbg:not(#stats) .sheet[role=dialog]");
+    if (ansSheet) { trapTab(e, ansSheet); return }
+  }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);

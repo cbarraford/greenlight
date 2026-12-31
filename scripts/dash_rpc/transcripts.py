@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from _gl.tmux_screen import PathOwners
 from agent_sessions import _codex_day_dirs, _codex_rollout_head, _parse_ts_ms, _valid_session_id
-from dash_rpc.source import DashDataSource, bind_source, resolve
+from dash_rpc.source import DashDataSource, bind_source, resolve, same_path
 
 _AGY_ARG_KEYS = (
     "CommandLine", "Path", "AbsolutePath", "FilePath", "TargetFile", "Query", "Pattern", "Url", "Prompt",
@@ -427,17 +427,32 @@ def _default_tree_diff(path: str, mode: str) -> dict[str, Any]:
     return tree_diff(path, mode)
 
 
+def _find_live_ws(agents_map: dict[str, Any], name: str, path: str | None = None) -> dict[str, Any] | None:
+    matches = [
+        w
+        for w, _ in agents_map.values()
+        if w["displayName"] == name and (not path or same_path(w.get("path"), path))
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous workspace {name!r}: pass --path")
+    return matches[0] if matches else None
+
+
 def transcript(
     name: str,
     before: str | None = None,
     limit: int = 60,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """A page of the agent's log in the workspace, oldest first, ending just before ``before`` ("<stem>:<index>")."""
     agents_map = resolve("live_agents", _default_live_agents, source=source)()
     files_fn = resolve("transcript_files", transcript_files, source=source)
-    w = next((w for w, _ in agents_map.values() if w["displayName"] == name), None)
+    try:
+        w = _find_live_ws(agents_map, name, path)
+    except ValueError as e:
+        return {"error": str(e), "before": before}
     if not w:
         return {"error": f"no workspace {name}", "before": before}
     all_paths = [ww["path"] for ww, _ in agents_map.values() if ww.get("path")]
@@ -454,9 +469,9 @@ def transcript(
     page: list[dict[str, Any]] = []
     last_ts = None
     while f < len(files) and len(page) < limit:
-        path, kind = files[f]
-        st = _transcript_stem(path, kind)
-        es = _entries_with_ts(path, kind, source=source)
+        fpath, kind = files[f]
+        st = _transcript_stem(fpath, kind)
+        es = _entries_with_ts(fpath, kind, source=source)
         i = len(es) if i is None else min(i, len(es))
         take = max(0, i - (limit - len(page)))
         page[:0] = [_entry_dict(st, n, r, t, kind, ts) for n, (r, t, ts) in enumerate(es[take:i], take)]
@@ -468,7 +483,7 @@ def transcript(
                 {
                     "id": f"{st}:start",
                     "role": "sep",
-                    "text": f"{kind} session · {time.strftime('%b %-d %H:%M', time.localtime(path.stat().st_ctime))}",
+                    "text": f"{kind} session · {time.strftime('%b %-d %H:%M', time.localtime(fpath.stat().st_ctime))}",
                 },
             )
             f, i = f + 1, None
@@ -477,10 +492,10 @@ def transcript(
             break
     more = f"{_transcript_stem(*files[f])}:{999999999 if i is None else i}" if f < len(files) else None
     recent = [] if before else [
-        _entry_dict(_transcript_stem(path, kind), n, r, t, kind, ts)
-        for path, kind in files[1:]
-        if time.time() - path.stat().st_mtime < RECENT
-        for es in [_entries_with_ts(path, kind, source=source)]
+        _entry_dict(_transcript_stem(fpath, kind), n, r, t, kind, ts)
+        for fpath, kind in files[1:]
+        if time.time() - fpath.stat().st_mtime < RECENT
+        for es in [_entries_with_ts(fpath, kind, source=source)]
         for n, (r, t, ts) in enumerate(es[-20:], max(0, len(es) - 20))
     ]
     if last_ts is None and files:
@@ -496,12 +511,13 @@ def transcript(
     }
 
 
-def _ws_path(name: str, *, source: DashDataSource | None = None) -> str | None:
+def _ws_path(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> str | None:
     agents_map = resolve("live_agents", _default_live_agents, source=source)()
-    return next((w.get("path") for w, _ in agents_map.values() if w["displayName"] == name), None)
+    w = _find_live_ws(agents_map, name, path)
+    return w.get("path") if w else None
 
 
-def log_extras(name: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def log_extras(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     """All output's side data: the sessions' usage and the files touched (what the branch changes, uncommitted included)."""
     import log_view  # noqa: PLC0415
 
@@ -509,16 +525,19 @@ def log_extras(name: str, *, source: DashDataSource | None = None) -> dict[str, 
         ws_path_fn = resolve("_ws_path", _ws_path, source=source)
         files_fn = resolve("transcript_files", transcript_files, source=source)
         diff_fn = resolve("tree_diff", _default_tree_diff, source=source)
-        path = ws_path_fn(name)
-        if not path:
+        try:
+            ws_path = ws_path_fn(name, path=path) if path else ws_path_fn(name)
+        except ValueError as e:
+            return {"error": str(e)}
+        if not ws_path:
             return {"error": f"no workspace {name}"}
-        files = files_fn(path)
+        files = files_fn(ws_path)
         subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (x.with_suffix("") / "subagents").glob("*.jsonl")]
         out: dict[str, Any] = {"usage": log_view.usage(files + subs)}
         try:
-            d = diff_fn(path, "branch")
+            d = diff_fn(ws_path, "branch")
             if d.get("error"):  # no trunk to compare with: what's uncommitted
-                d = diff_fn(path, "head")
+                d = diff_fn(ws_path, "head")
         except (OSError, subprocess.SubprocessError) as e:
             d = {"error": str(e)[:200]}
         out["files"] = d

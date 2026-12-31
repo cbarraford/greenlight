@@ -536,4 +536,25 @@ assert check_safety.check_pure_core_effects(ROOT) == []
 for _module in check_safety.EFFECT_MODULES | {m for m, _ in check_safety.PURE_CORE_IMPORT_EXEMPT}:
     assert (ROOT / "scripts" / f"{_module.replace('.', '/')}.py").is_file(), f"stale pure-core exemption: {_module}"
 
+# 12c. check_css_ring_outline catches invalid outline/border: ... var(--ds-ring) / var(--ring) (incl. multiline & fallback)
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    make_clean_repo(root)
+    (root / "app" / "diff.js").write_text(
+        ".gldiff button:focus-visible{\n  outline:\n    2px solid var(--ds-ring, #fff)\n}\n"
+        ".gldiff input:focus-visible{border-color:var(--ds-ring)}\n"
+        ".gldiff a:focus-visible{border-top-color:var(--ds-ring);border-inline-start:2px solid var(--ring)}\n"
+    )
+    (root / "app" / "dashboard.html").write_text(
+        '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
+        "<style>.x:focus-visible{outline:2px solid var(--ring)}.ok:focus-visible{box-shadow:var(--ds-ring);outline:2px solid var(--ds-accent-ring)}</style>\n"
+    )
+    ring_errs = check_safety.check_css_ring_outline(root)
+    assert len(ring_errs) == 5, ring_errs
+    assert any("diff.js:2:" in e for e in ring_errs), ring_errs
+    assert any("diff.js:5:" in e for e in ring_errs), ring_errs
+    assert sum("diff.js:6:" in e for e in ring_errs) == 2, ring_errs
+    assert any("dashboard.html:1:" in e for e in ring_errs), ring_errs
+assert check_safety.check_css_ring_outline(ROOT) == []
+
 print("ok  test_check_safety.py passed")
