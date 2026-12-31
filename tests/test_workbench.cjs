@@ -275,10 +275,10 @@ test("Steward, Park and Hold toggle with their state; Hold goes through tree hol
   await page.evaluate(() => openPage("feat-x"));
   assert.equal(await page.$eval("#wp-steward", b => b.getAttribute("aria-pressed")), "false");
   await page.click("#wp-steward");
-  assert.deepEqual(await lastPost(page, "steward"), {cmd: "steward", op: "on", name: "feat-x"});
+  assert.deepEqual(await lastPost(page, "steward"), {cmd: "steward", op: "on", name: "feat-x", path: "/w/feat-x"});
   await page.evaluate(() => window.mc.steward({op: "on", name: "feat-x", steward: true}));
   await page.click("#wp-park");
-  assert.deepEqual(await lastPost(page, "park"), {cmd: "park", name: "feat-x", on: true});
+  assert.deepEqual(await lastPost(page, "park"), {cmd: "park", name: "feat-x", on: true, path: "/w/feat-x"});
   assert.equal(await page.$eval("#wp-park", b => [b.getAttribute("aria-pressed"), b.textContent].join()), "true,Parked");
   assert.equal(await page.$eval("#wp-hold", b => [b.getAttribute("aria-pressed"), b.textContent].join()), "false,Hold");
   await page.click("#wp-hold");

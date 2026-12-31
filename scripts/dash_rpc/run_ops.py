@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from dash_rpc.page_design import _clear_suggest_cache
-from dash_rpc.source import DashDataSource, _scanned_row_for, resolve
+from dash_rpc.source import DashDataSource, _scanned_row_for, resolve, same_path
 from orch.briefs import with_test_rig_safety
 from prompt_store import KINDS, PUSH_RULE, filled_prompt, launch_flags, moves, prompt_agent
 
@@ -37,6 +37,7 @@ def park(
     on: bool,
     worktree_id: str | None = None,
     *,
+    path: str | None = None,
     expected: dict[str, Any] | None = None,
     why: str = "from the dashboard dock",
     source: DashDataSource | None = None,
@@ -49,7 +50,18 @@ def park(
     live_fn = resolve("live_agents", _default_live_agents, source=source)
     with ws_state.lock() if expected is not None else contextlib.nullcontext():
         live = live_fn()
-        w = next((w for w, _ in live.values() if (w["worktreeId"] == worktree_id if worktree_id else w["displayName"] == name)), None)
+        matches = [
+            w
+            for w, _ in live.values()
+            if (
+                w["worktreeId"] == worktree_id
+                if worktree_id
+                else w["displayName"] == name and (not path or same_path(w.get("path"), path))
+            )
+        ]
+        if len(matches) > 1:
+            return {"error": f"ambiguous workspace {name!r}: pass --path"}
+        w = matches[0] if matches else None
         if not w:
             import peers  # noqa: PLC0415
 
@@ -361,7 +373,7 @@ def _record_run_launch(
             role="build",
             subscription=sub,
         )
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=data_source)(name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=data_source)(name, w.get("path") or row.get("path"))
     trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)
@@ -509,7 +521,7 @@ def _record_fresh_launch(
         )
     except Exception as e:  # noqa: BLE001
         diag.event("guard", guard="loop", did="unrecorded", err=type(e).__name__)
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(name, w.get("path") or row.get("path"))
     trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
     hf = greenlight.history_file(name)
     with contextlib.suppress(OSError):
@@ -619,7 +631,7 @@ def tree_attempt(path: str, raw: str = "", *, source: DashDataSource | None = No
         sha=mr.get("sha") or "",
         mr_iid=mr.get("iid"),
     )
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name"))
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name"), row.get("path") or path)
     return {"ok": True, "attempts": ws_state.stage_attempts(c, row)}
 
 
@@ -630,5 +642,5 @@ def tree_reset_attempts(path: str, *, source: DashDataSource | None = None) -> d
     row = resolve("_scanned_row_for", _scanned_row_for, source=source)(path=path)
     card_key = row.get("card") or row.get("name") or Path(path).name
     ws_state.reset_attempts(card_key, step=(row.get("next") or {}).get("step") or None)
-    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name") or Path(path).name)
+    resolve("_clear_suggest_cache", _clear_suggest_cache, source=source)(row.get("name") or Path(path).name, row.get("path") or path)
     return {"ok": True}
