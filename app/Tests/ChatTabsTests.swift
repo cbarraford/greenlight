@@ -659,6 +659,32 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     c.meetTabSelection(ChatTabSelect(id: "main", seq: 1), from: "local")
     check("stale chat_tab_select seq does not override user tab choice",
           c.activeTabID == "tab-2")
+    // Closing an inactive background tab (tab-1) with no chat_tab_select preserves tab-2 and routes the next Live utterance to tab-2
+    c.meetTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "Bg", created: 1, updated: 1), ChatTabInfo(id: "tab-2", title: "Renamed by Chief", created: 2, updated: 3)], rev: mockExec.rev + 1, from: "local")
+    mockExec.rev += 1
+    let genBeforeBgClose = c.voice.tabSwitchGen
+    c.voice.calls = ["call-keep"]
+    c.meetTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-2", title: "Renamed by Chief", created: 2, updated: 3)], rev: mockExec.rev + 1, from: "local")
+    mockExec.rev += 1
+    let streamsBeforeLive = mockExec.runStreams.count
+    let savedHandOffDelay = c.voice.handOffDelay
+    c.voice.handOffDelay = 0.01
+    c.voice.liveUp = true
+    c.voice.onLive(.heard("Check deploy status"))
+    c.voice.onLive(.asked("call-after-bg-close", "Check deploy status"))
+    let liveDeadline = Date().addingTimeInterval(1.0)
+    while mockExec.runStreams.count <= streamsBeforeLive && Date() < liveDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    let expectedTab2Dir = selftest ? "chat-test-tab-2" : "chat-tab-2"
+    let liveRoutedToTab2 = mockExec.runStreams.count > streamsBeforeLive
+        && mockExec.runStreams.last?.cmd.contains(expectedTab2Dir) == true
+    check("closing inactive background tab keeps active tab-2, live tabSwitchGen, and routes the next Live utterance to tab-2",
+          c.activeTabID == "tab-2" && c.voice.on && c.voice.tabSwitchGen == genBeforeBgClose
+          && liveRoutedToTab2)
+    c.voice.handOffDelay = savedHandOffDelay
+    c.run = nil
+    c.voice.liveUp = false
     c.voice.on = false
     c.voice.isLive = false
 

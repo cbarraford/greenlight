@@ -5,6 +5,34 @@ is {"paths": the window's worktrees, "repos": its projects' ADE repo names} (a b
 """
 import json
 import os
+import re
+
+_PRIMARY_CHAT_DIR_RE = re.compile(r"^chat(?:-phone)?(?:-tab-[1-9][0-9]{0,9})?$")
+
+
+def shared_tabs_scope_error(home_dir: str) -> str | None:
+    """Return why this process may not access shared host chat tabs, or None when allowed.
+
+    Shared tabs belong to the host's unscoped primary Center window and paired phone.
+    Project-scoped Chiefs ($GREENLIGHT_ONLY) and secondary Center windows (CHAT_DIR or
+    GREENLIGHT_CHAT_DIR outside the host's primary chat/chat-phone tab dirs) are refused.
+    """
+    if os.environ.get("GREENLIGHT_ONLY"):
+        return "Shared chat tabs aren't available in a project-scoped Chief window."
+    home_real = os.path.realpath(os.path.expanduser(home_dir))
+    for var in ("GREENLIGHT_CHAT_DIR", "CHAT_DIR"):
+        raw = os.environ.get(var)
+        if not raw:
+            continue
+        expanded = os.path.expanduser(raw)
+        cur = os.path.realpath(expanded)
+        if (
+            not _PRIMARY_CHAT_DIR_RE.fullmatch(os.path.basename(os.path.normpath(expanded)))
+            or os.path.dirname(cur) != home_real
+            or not _PRIMARY_CHAT_DIR_RE.fullmatch(os.path.basename(cur))
+        ):
+            return "Shared chat tabs aren't available in a secondary Chief window."
+    return None
 
 
 def window_only(only=None):

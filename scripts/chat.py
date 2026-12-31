@@ -3037,7 +3037,7 @@ def _turn_prompt(name):
     prompt = PROMPT
     if name and name.lower() != "greenlight":
         prompt += f" The user has named you {name} in the app; answer to that name."
-    if tab := _current_tab_id():
+    if not os.environ.get("GREENLIGHT_ONLY") and (tab := _current_tab_id()):
         prompt += (
             f" You manage your own shared chat tabs (shown on Mac, iPhone, and live chat): "
             f"`python3 {SCRIPTS}/chat_tabs.py list | add [--title T] [--select] | rename <id> <title> | select <id> | close <id>`. "

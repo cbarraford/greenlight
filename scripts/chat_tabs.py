@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import auto
 import diag
 import greenlight
+import window_scope
 import _gl.paths as paths
 import _gl.state_io as state_io
 
@@ -500,7 +501,7 @@ def close(tab_id: str) -> dict[str, Any]:
             doc["tabs"] = [t for t in doc["tabs"] if t["id"] != tab_id]
             fallback = str(doc["tabs"][max(0, idx - 1)]["id"])
             sel_event: tuple[str, int] | None = None
-            if doc.get("selected") == tab_id or _is_self_chat_dir(mac_dir(tab_id)) or _is_self_chat_dir(phone_dir(tab_id)):
+            if doc.get("selected") == tab_id:
                 seq = int(doc.get("select_seq") or 0) + 1
                 doc["selected"], doc["select_seq"] = fallback, seq
                 sel_event = (fallback, seq)
@@ -585,29 +586,39 @@ def _parse_add_args(args: list[str]) -> tuple[str | None, bool] | None:
 
 
 def main(argv: list[str]) -> int:
-    if argv == ["list"]:
-        tabs, sel, seq, cur_rev = state()
-        print(json.dumps({"tabs": tabs, "rev": cur_rev, "selected": sel, "select_seq": seq}))
+    if argv in (["-h"], ["--help"]):
+        print(__doc__, file=sys.stderr)
         return 0
-    if argv and argv[0] == "add":
-        parsed = _parse_add_args(argv[1:])
-        if parsed is None:
-            print(__doc__, file=sys.stderr)
-            return 2
-        res = add(title=parsed[0], select=parsed[1])
-        print(json.dumps(res))
-        return 0 if res.get("ok") else 1
-    if len(argv) == 2 and argv[0] in ("close", "select", "reset-auto-title"):
-        fn = {"close": close, "select": select, "reset-auto-title": reset_auto_title}[argv[0]]
-        res = fn(argv[1])
-        print(json.dumps(res))
-        return 0 if res.get("ok") else 1
-    if len(argv) >= 3 and argv[0] in ("rename", "auto-title"):
-        res = rename(argv[1], " ".join(argv[2:]), auto=argv[0] == "auto-title")
-        print(json.dumps(res))
-        return 0 if res.get("ok") else 1
+    if err := window_scope.shared_tabs_scope_error(str(paths.state_path())):
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    try:
+        if argv == ["list"]:
+            tabs, sel, seq, cur_rev = state()
+            print(json.dumps({"tabs": tabs, "rev": cur_rev, "selected": sel, "select_seq": seq}))
+            return 0
+        if argv and argv[0] == "add":
+            parsed = _parse_add_args(argv[1:])
+            if parsed is None:
+                print(__doc__, file=sys.stderr)
+                return 2
+            res = add(title=parsed[0], select=parsed[1])
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if len(argv) == 2 and argv[0] in ("close", "select", "reset-auto-title"):
+            fn = {"close": close, "select": select, "reset-auto-title": reset_auto_title}[argv[0]]
+            res = fn(argv[1])
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if len(argv) >= 3 and argv[0] in ("rename", "auto-title"):
+            res = rename(argv[1], " ".join(argv[2:]), auto=argv[0] == "auto-title")
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": exc.strerror or str(exc)}))
+        return 1
     print(__doc__, file=sys.stderr)
-    return 0 if argv in (["-h"], ["--help"]) else 2
+    return 2
 
 
 if __name__ == "__main__":
