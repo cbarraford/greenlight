@@ -5247,6 +5247,160 @@ test("landing strip: a replacement session cancels a deferred send and refuses a
   await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
   await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
   assert.deepEqual(await fsOps(page), ["on plan-a"], "answering session B must land plan-a on the Runway");
+  // 8. No sid/session_id (own_session omits sid for same-type split panes): same-type replacement with different pane_key and created cancels deferred send (normal and holding Send reply)
+  const waitNoSid = () => {
+    const p = puck("plan-a", "Alpha", "waiting");
+    delete p.agent.session_id; delete p.agent.sid;
+    p.agent.pane_key = "t1:l1"; p.agent.created = 1700000000000;
+    return p;
+  };
+  const workNoSid = (pane_key, created, st = "working") => {
+    const p = puck("plan-a", "Alpha", st);
+    delete p.agent.session_id; delete p.agent.sid;
+    p.agent.pane_key = pane_key; p.agent.created = created;
+    if (st === "done") p.state = "queued";
+    return p;
+  };
+  for (const [label, pk, cr] of [["both", "t1:l2", 1700000005000], ["pane_key only", "t1:l2", 1700000000000], ["created only", "t1:l1", 1700000005000]]) {
+    await fresh();
+    await upTo(page, 2, [waitNoSid(), puck("plan-b", "Beta", "working")]);
+    await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    await page.fill(".sheet .abox textarea", "Do not deploy");
+    await upTo(page, 3, [workNoSid(pk, cr), puck("plan-b", "Beta", "working")]);
+    await page.waitForTimeout(150);
+    assert.deepEqual(await posts(page, "answer"), [], `no-sid (${label}) replacement posted an answer`);
+    assert.deepEqual(await posts(page, "fullsend"), [], `no-sid (${label}) replacement started fullsend`);
+    assert.deepEqual(await page.locator(".toast").allInnerTexts(), [], `no-sid (${label}) replacement showed a Sent toast`);
+    assert.equal(await page.evaluate(() => NEXT.k || null), null, `no-sid (${label}) replacement left deferred send active`);
+  }
+  await fresh();
+  await upTo(page, 2, [waitNoSid(), puck("plan-b", "Beta", "working")]);
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Which one?", options: []}));
+  await page.fill(".sheet .abox textarea", "Hold draft");
+  await page.hover(".sheet .abox button:has-text('Send reply')");
+  await page.mouse.down();
+  await upTo(page, 3, [workNoSid("t1:l2", 1700000005000), puck("plan-b", "Beta", "working")]);
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  assert.deepEqual(await posts(page, "answer"), [], "no-sid held click posted stale draft");
+  assert.deepEqual(await posts(page, "fullsend"), [], "no-sid held click started fullsend");
+  assert.match(await page.textContent(".toast"), /Your answer wasn't sent/, "no-sid held click missing stale-click notice");
+  assert.equal(await page.evaluate(() => NEXT.k || null), null, "no-sid held click left deferred send active");
+  // 9. Same-pane no-sid terminal reply controls (working and done) must still land on the Runway
+  for (const st of ["working", "done"]) {
+    await fresh();
+    await upTo(page, 2, [waitNoSid(), puck("plan-b", "Beta", "working")]);
+    await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    await upTo(page, 3, [workNoSid("t1:l1", 1700000000000, st), puck("plan-b", "Beta", "working")]);
+    await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+    assert.deepEqual(await fsOps(page), ["on plan-a"], `no-sid ${st}: same-pane terminal reply did not land`);
+  }
+  // 10. Swapping only agent.sid with identical prompt and since closes the sheet; reopening B must fetch a fresh ask with an empty draft
+  await fresh();
+  const waitSid = sid => {
+    const p = puck("plan-a", "Alpha", "waiting");
+    delete p.agent.session_id; p.agent.sid = sid;
+    return p;
+  };
+  await upTo(page, 2, [waitSid(sidA), puck("plan-b", "Beta", "working")]);
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy now?", options: []}));
+  await page.fill(".sheet .abox textarea", "A only");
+  await upTo(page, 3, [waitSid(sidB), puck("plan-b", "Beta", "working")]);
+  await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.evaluate(() => { __posts.length = 0 });
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 1, "reopening session B must request a fresh ask");
+  assert.equal(await page.inputValue(".sheet .abox textarea"), "", "reopening session B must start with an empty draft");
+  await page.keyboard.press("Meta+Enter");
+  await page.waitForTimeout(150);
+  assert.deepEqual(await posts(page, "answer"), [], "Meta+Enter on reopened session B must not post A's draft");
+  assert.deepEqual(await posts(page, "fullsend"), [], "Meta+Enter on reopened session B must not start fullsend");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy B?", options: []}));
+  assert.equal(await page.inputValue(".sheet .abox textarea"), "", "loaded session B prompt must keep draft empty");
+  await page.fill(".sheet .abox textarea", "B only");
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on plan-a"], "answering reopened session B must land plan-a on the Runway");
+  // 11. Delayed ask response from session A after reopening session B must be discarded and trigger a fresh ask for B
+  await fresh();
+  await upTo(page, 2, [waitSid(sidA), puck("plan-b", "Beta", "working")]);
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  await upTo(page, 3, [waitSid(sidB), puck("plan-b", "Beta", "working")]);
+  await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.evaluate(() => { __posts.length = 0 });
+  await page.click(".cell[data-name='plan-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 0, "must not send overlapping ask while session A's ask is still in flight");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Stale A prompt", options: []}));
+  assert.doesNotMatch(await page.textContent(".sheet .abox"), /Stale A prompt/, "delayed session A response must not populate session B");
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 1, "finishing stale session A ask must immediately request a fresh ask for B");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Fresh B prompt", options: []}));
+  assert.match(await page.textContent(".sheet .abox"), /Fresh B prompt/, "session B's fresh response must render");
+  // 12. Typing a draft for B on a live non-Runway sheet after A->B swap must survive both a since refresh and closing/reopening B
+  await fresh();
+  await upTo(page, 2, [waitSid(sidA), puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy now?", options: []}));
+  await upTo(page, 3, [waitSid(sidB), puck("plan-b", "Beta", "working")]);
+  await page.fill(".sheet .abox textarea", "Draft for B");
+  const waitSidBNew = waitSid(sidB);
+  waitSidBNew.agent.since = (waitSidBNew.agent.since || 1700000000000) + 1000;
+  await upTo(page, 4, [waitSidBNew, puck("plan-b", "Beta", "working")]);
+  assert.equal(await page.inputValue(".sheet .abox textarea"), "Draft for B", "draft typed for B on a live sheet must survive a since refresh");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy B?", options: []}));
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.evaluate(() => { __posts.length = 0 });
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  assert.equal(await page.inputValue(".sheet .abox textarea"), "Draft for B", "draft typed for B on a live sheet must survive close and reopen");
+  // 13. Delayed live-sheet ask and in-flight suggest from session A must be discarded on A->B swap before asking B
+  await fresh();
+  await upTo(page, 2, [waitSid(sidA), puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.evaluate(() => { __posts.length = 0 });
+  await upTo(page, 3, [waitSid(sidB), puck("plan-b", "Beta", "working")]);
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 0, "live A->B swap while loading must not send overlapping ask");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Delayed live A", options: []}));
+  assert.doesNotMatch(await page.textContent(".sheet .abox"), /Delayed live A/, "delayed live A response must not populate B");
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 1, "discarding delayed live A ask must request B's prompt");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "B with suggest", options: [], suggest: true}));
+  await page.evaluate(() => { __posts.length = 0 });
+  const waitSidC = waitSid("cccccccc-cccc-4ccc-cccc-cccccccccccc");
+  waitSidC.agent.since = (waitSidC.agent.since || 1700000000000) + 2000;
+  await upTo(page, 4, [waitSidC, puck("plan-b", "Beta", "working")]);
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 0, "B->C swap while suggest is in flight must not send overlapping ask");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Stale B suggest", options: [{label: "Bad"}]}));
+  assert.doesNotMatch(await page.textContent(".sheet .abox"), /Stale B suggest/, "delayed B suggest reply must not populate C");
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 1, "discarding delayed B suggest must request C's prompt");
+  // 14. Explicit draftAsker beats st.asker on A->B->A return, and same-session since refresh during suggest does not overlap asks
+  await fresh();
+  await upTo(page, 2, [waitSid(sidA), puck("plan-b", "Beta", "working")]);
+  await page.evaluate(() => openAnswer(puckOf("plan-a")));
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy A?", options: []}));
+  await upTo(page, 3, [waitSid(sidB), puck("plan-b", "Beta", "working")]);
+  await page.fill(".sheet .abox textarea", "B only draft");
+  const waitSidAReturn = waitSid(sidA);
+  waitSidAReturn.agent.since = (waitSidAReturn.agent.since || 1700000000000) + 3000;
+  await upTo(page, 4, [waitSidAReturn, puck("plan-b", "Beta", "working")]);
+  assert.equal(await page.inputValue(".sheet .abox textarea"), "", "returning to A after typing a B-owned draft must not carry B's draft to A");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Deploy A2?", options: [], suggest: true}));
+  await page.evaluate(() => { __posts.length = 0 });
+  const waitSidARefresh = waitSid(sidA);
+  waitSidARefresh.agent.since = (waitSidARefresh.agent.since || 1700000000000) + 4000;
+  await upTo(page, 5, [waitSidARefresh, puck("plan-b", "Beta", "working")]);
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-a").length, 0, "same-session since refresh during in-flight suggest must not issue an overlapping ask");
 });
 test("landing strip: one question about two workspaces sends both once it's answered", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);

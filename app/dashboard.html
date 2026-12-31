@@ -7345,17 +7345,31 @@ function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
-const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || ""]) : "" };
+const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || "", a.pane_key || "", a.created ?? ""]) : "" };
+function staleAsk(st, asker){
+  const keepDraft = st.draft && st.draftAsker === asker ? st.draft : "";
+  Object.assign(st, {stale: true, loading: true, resp: null, draft: keepDraft, draftAsker: keepDraft ? asker : "", chat: null, wantSug: false, b: null, err: null, errAt: 0, asker});
+}
+function dropStaleAsk(p){
+  const k = p && wsKey(p), st = k && ui.ask[k], asker = p && agentAsker(ui.rawPuckByKey?.get(k) || p);
+  if (!st || st.sending || !st.asker || !asker || st.asker === asker) return;
+  const keepDraft = st.draft && st.draftAsker === asker ? st.draft : "";
+  if (st.loading || st.suggesting) staleAsk(st, asker);
+  else if (keepDraft) Object.assign(st, {key: "", resp: null, draft: keepDraft, draftAsker: asker, chat: null, wantSug: false, b: null, err: null, errAt: 0, asker});
+  else delete ui.ask[k];
+}
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
-  const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p);
+  const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p), asker = agentAsker(ui.rawPuckByKey?.get(k) || p), sameAsker = !st?.asker || !asker || st.asker === asker;
   if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
+  if (st && !st.sending && !sameAsker && (st.loading || st.suggesting)) { staleAsk(st, asker); return st }  // earlier session's ask/suggest in flight: discard its reply before asking the new one
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && (!(Date.now() - st.sentAt < ANS_HOLD) || (st.asker && st.asker !== agentAsker(p)))) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
-    const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
+  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.suggesting && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && (!(Date.now() - st.sentAt < ANS_HOLD) || !sameAsker)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+    const chat = !sameAsker || !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
+    const draftOwner = st?.draftAsker || st?.asker || "", keepDraft = st && st.host === p._runHost && (!draftOwner || !asker || draftOwner === asker) ? st.draft : "";
+    ui.ask[k] = {key, asker, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: keepDraft, draftAsker: keepDraft ? draftOwner || asker : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[k] || {};
@@ -7609,7 +7623,7 @@ function answerBox(p, onPage){
     menu && !(talking && rs.chat) ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); reply() }},  // a picker takes text only through its "Chat about this"
       Object.assign(h("textarea", {id:"areply", rows:"1", placeholder: fresh ? "Ask the agent about this question…" : talking ? "Keep chatting, or give your answer…" : opts.length ? "Or write a reply…" : "Reply to the agent…",
         "aria-label": talking ? "Your message about this question" : opts.length ? "Or write a reply" : "Your reply", title:"Enter sends · Shift+Enter for a new line",
-        disabled: locked, oninput: e => { st.draft = e.target.value; if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
+        disabled: locked, oninput: e => { st.draft = e.target.value; st.draftAsker = agentAsker(ui.rawPuckByKey?.get(wsKey(p)) || p); if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
         onkeydown: e => {  // as the input did: Enter sends, Shift+Enter is a new line
           if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
@@ -7661,7 +7675,7 @@ function openAnswer(target, trigger = null){
   if (!ui.answering) {
     ui.answerBackEl = (trigger instanceof HTMLElement && trigger) || (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
   }
-  fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
+  dropStaleAsk(p || puckOf(name)); fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
   const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust");
   if (i) i.focus();  // options: read the question first, nothing sends by accident
 }
@@ -7719,7 +7733,9 @@ function answerSheet(){
       ping ? pingBox(askedIn(p), p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
-  const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
+  const ap = answeringPuck(), n = ui.answering;
+  if (ap) dropStaleAsk(ap);
+  if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
   const back = ui.answerBack, backEl = ui.answerBackEl;
   ui.answering = ui.answeringKey = ui.answerBack = ui.answerBackEl = ui.answerNote = null; render();
   if (back) ringBack(back);  // a (from j/k): back where it was
@@ -9307,6 +9323,7 @@ function openPage(name, target = {}){
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
   const same = arr(ui.snap?.pucks).filter(x => x.name === name && (!target.host || reviewHost(x) === target.host));
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
+  if (p) dropStaleAsk(p);
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
   ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), backKey: ringKeyNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
@@ -11857,6 +11874,7 @@ window.mc = {
     if (!targets.length) return;
     let chatFocus = false;
     for (const st of targets) {
+      if (st.stale) { st.stale = false; st.loading = st.suggesting = false; st.key = ""; continue }  // earlier session's in-flight reply: discard and let render() ask the new one
       if (r.error && st.sent && !st.chat) { st.loading = st.suggesting = false; continue }  // answered before it loaded: nothing is missing
       if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
         st.suggesting = false;
