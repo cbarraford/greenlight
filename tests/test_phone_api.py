@@ -810,6 +810,56 @@ def test_the_background_service(home, monkeypatch, platform, name):
     assert 'ExecStart="a b" "100%%" "$$x"' in phone_api._unit_text(["a b", "100%", "$x"], {})
 
 
+@pytest.mark.parametrize("platform,name", [("linux", "greenlight-phone.service"), ("darwin", "greenlight-phone.plist")])
+def test_uninstall_tolerates_missing_service_manager(home, monkeypatch, platform, name):
+    calls: list[list[str]] = []
+
+    def fail_missing(argv, **_kw):
+        calls.append(list(argv))
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(phone_api.sys, "platform", platform)
+    monkeypatch.setattr(phone_api.Path, "home", lambda: home)
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)
+    monkeypatch.setattr(phone_api.subprocess, "run", fail_missing)
+    f = phone_api._service_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("service\n")
+    assert f.name == name
+    assert phone_api.uninstall() == 0
+    assert not f.exists()
+    if platform == "linux":
+        assert calls == [
+            ["systemctl", "--user", "disable", "--now", phone_api.UNIT],
+            ["systemctl", "--user", "daemon-reload"],
+        ]
+    else:
+        assert calls == [["launchctl", "unload", str(f)]]
+
+
+def test_uninstall_tolerates_daemon_reload_oserror(home, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fail_reload(argv, **_kw):
+        calls.append(list(argv))
+        if "daemon-reload" in argv:
+            raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(phone_api.sys, "platform", "linux")
+    monkeypatch.setattr(phone_api.Path, "home", lambda: home)
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)
+    monkeypatch.setattr(phone_api.subprocess, "run", fail_reload)
+    f = phone_api._service_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("service\n")
+    assert phone_api.uninstall() == 0
+    assert not f.exists()
+    assert calls == [
+        ["systemctl", "--user", "disable", "--now", phone_api.UNIT],
+        ["systemctl", "--user", "daemon-reload"],
+    ]
+
+
 def _load_ios_fixture(name: str):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "ios_fixture.py")
     assert spec and spec.loader

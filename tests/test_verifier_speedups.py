@@ -38,6 +38,7 @@ def _init_git_repo(tmp_path: Path, files: dict[str, str], branch_files: dict[str
         p.write_text(body)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repo, "checkout", "-q", "-b", "feat")
     for rel, body in (branch_files or {}).items():
         p = repo / rel

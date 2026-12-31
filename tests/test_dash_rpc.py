@@ -2610,11 +2610,12 @@ def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, 
     ]
     (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
 
-    key = page_design.suggest_key(rows[0], {}, None, {})
-    assert key == page_design.suggest_key(rows[1], {}, None, {})
+    key_a = page_design.suggest_key(rows[0], {}, None, {})
+    key_b = page_design.suggest_key(rows[1], {}, None, {})
+    assert key_a != key_b
     pucks = [
-        {"name": "fix-ci", "path": str(p_a), "page_id": f"fix-ci@{ws_state.digest(str(p_a))}", "sig": "sA", "suggest_key": key, "advice": ""},
-        {"name": "fix-ci", "path": str(p_b), "page_id": f"fix-ci@{ws_state.digest(str(p_b))}", "sig": "sB", "suggest_key": key, "advice": ""},
+        {"name": "fix-ci", "path": str(p_a), "page_id": f"fix-ci@{ws_state.digest(str(p_a))}", "sig": "sA", "suggest_key": key_a, "advice": ""},
+        {"name": "fix-ci", "path": str(p_b), "page_id": f"fix-ci@{ws_state.digest(str(p_b))}", "sig": "sB", "suggest_key": key_b, "advice": ""},
     ]
     asked: list[str] = []
     monkeypatch.setattr(dash, "snapshot", lambda full=True, only_name=None: {"pucks": pucks})

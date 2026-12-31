@@ -1062,6 +1062,7 @@ def prebake_tryout(r):
     try:
         import local_gates  # noqa: PLC0415
         import tryout  # noqa: PLC0415
+        import verify_grade  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return _prebake_void(worker, "head_moved")
         if local_gates.dirty(path) is not False:
@@ -1070,9 +1071,17 @@ def prebake_tryout(r):
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
         if TICK_LOCK_FD is None and budget < 30:
             return None
-        target = mr.get("target_branch") or ""
-        remote = greenlight.ade_common.base_remote_name(path)
-        base = local_gates.base_ref(path, target) or (f"{remote}/{target}" if target else f"{remote}/main")
+        target = str(mr.get("target_branch") or "").strip()
+        if target:
+            rem = greenlight.ade_common.base_remote_name(path)
+            base = verify_grade.resolve_remote_ref(path, greenlight.ade_common.target_ref(path, target), remote=rem)
+        else:
+            try:
+                base = verify_grade.resolve_base_ref(path)
+            except ValueError:
+                base = None
+        if not base:
+            return None
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
