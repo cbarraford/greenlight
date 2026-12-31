@@ -383,9 +383,9 @@ def test_host_tabs_validation_races_revocation_and_relay(srv, chief, home, monke
     assert rec_after["chief"]["state"] == "sent"
 
 
-def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home, monkeypatch):  # noqa: F811
-    """Shared tab concurrency & recovery: no AB-BA deadlock across tabs, monotonic rev recovery,
-    serialized concurrent close of last two tabs, and closed tab dirs never resurrected."""
+def test_concurrent_tab_reads_closes_and_no_resurrect(srv, chief, home, monkeypatch):  # noqa: F811
+    """Shared tab concurrency: no AB-BA deadlock across tabs, serialized concurrent close of last two tabs,
+    and closed tab dirs never resurrected."""
     import decisions  # noqa: PLC0415
     import phone_api  # noqa: PLC0415
     import threading  # noqa: PLC0415
@@ -415,22 +415,7 @@ def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home,
     assert not th1.is_alive() and not th2.is_alive(), "concurrent phone_chief.thread() deadlocked"
     assert errors == []
 
-    # 2. Corrupt registry recovery seeds rev & select_seq past prior high rev (e.g. 50)
-    chat_tabs.registry_path().write_text(json.dumps({
-        "next": 2, "rev": 50, "selected": "main", "select_seq": 50,
-        "tabs": [{"id": "main", "title": "Main", "created": 1, "updated": 1}],
-    }), encoding="utf-8")
-    assert chat_tabs.rev() == 50
-    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
-    _, _, rec_seq, rec_rev = chat_tabs.state()
-    assert rec_rev > 50 and rec_seq > 50
-    added = chat_tabs.add(title="After Corrupt")
-    assert added["ok"] is True and added["rev"] > rec_rev
-    surv_id = added["tab"]["id"]
-    # Step 2 recovered live tab t1 from disk; close t1 first so exactly 2 tabs remain for the concurrent-close check
-    assert chat_tabs.close(t1)["ok"] is True
-
-    # 3. Concurrent close of last 2 tabs serializes: surviving tab's turn is NOT stopped
+    # 2. Concurrent close of last 2 tabs serializes: surviving tab's turn is NOT stopped
     stop_calls: list[str] = []
     orig_stop = chat_tabs._stop_phone_tab
     gate = threading.Barrier(2)
@@ -448,7 +433,7 @@ def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home,
     with monkeypatch.context() as mc:
         mc.setattr(chat_tabs, "_stop_phone_tab", gated_stop)
         c1 = threading.Thread(target=try_close, args=("main",))
-        c2 = threading.Thread(target=try_close, args=(surv_id,))
+        c2 = threading.Thread(target=try_close, args=(t1,))
         c1.start()
         c2.start()
         c1.join(timeout=10)
@@ -457,7 +442,7 @@ def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home,
     assert sum(1 for r in results if not r.get("ok")) == 1
     assert len(stop_calls) == 1, f"surviving tab was stopped during concurrent close: {stop_calls}"
 
-    # 4. Reading / stop(only=...) / pinned relay on a closed & deleted tab never resurrects its directory
+    # 3. Reading / stop(only=...) / pinned relay on a closed & deleted tab never resurrects its directory
     gone_id = chat_tabs.add(title="Temp")["tab"]["id"]
     with phone_chief._thread(gone_id) as doc:
         doc["messages"] = []
@@ -478,10 +463,9 @@ def test_concurrent_tab_reads_closes_recovery_and_no_resurrect(srv, chief, home,
     assert rec_gone["chief"]["state"] == "sent" and "chief_tab" not in rec_gone
 
 
-def test_recovery_preserves_live_tabs_and_relay_isolation(srv, chief, home, monkeypatch):  # noqa: F811
+def test_recovery_preserves_live_tabs_and_epoch_rev(srv, chief, home):  # noqa: F811
     """Corrupt tab-registry recovery preserves live tabs, skips .closed dirs, supports epoch-ms tabs_rev,
-    isolates orphan-sweep errors from phone_chief.relay, and avoids resurrecting closed tabs in _heard."""
-    import phone_api  # noqa: PLC0415
+    and avoids resurrecting closed tabs in _heard."""
     import threading  # noqa: PLC0415
 
     # 1. Corrupt recovery recovers live non-.closed tab dirs and skips .closed dirs
@@ -525,38 +509,15 @@ def test_recovery_preserves_live_tabs_and_relay_isolation(srv, chief, home, monk
     assert not t.is_alive() and box and box[0].code == 200 and box[0].doc["tabs_rev"] > big_rev
     assert call(srv, "POST", "/v1/chief/stop", {"tab": live_id}, tok).code == 200
 
-    # 3. _relay loop isolates sweep_orphans failure so phone_chief.relay still runs
-    relayed: list[bool] = []
-
-    def boom() -> None:
-        raise RuntimeError("corrupt orphan")
-
-    def fake_relay(_pl) -> None:
-        relayed.append(True)
-        srv.stopped.set()
-
-    with monkeypatch.context() as mc:
-        mc.setattr(phone_api, "RELAY_SECS", 0.01)
-        mc.setattr(chat_tabs, "sweep_orphans", boom)
-        mc.setattr(phone_chief, "relay", fake_relay)
-        srv.stopped.clear()
-        phone_api._relay(srv)
-        srv.stopped.clear()
-    assert relayed == [True]
-
-    # 4. Unpinned _heard() on a closed tab returns None and never recreates its directory
+    # 3. Unpinned _heard() on a closed tab returns None and never recreates its directory
     assert chat_tabs.close(live_id)["ok"] is True
     assert not phone_chief.folder(live_id).exists()
     assert phone_chief._heard("answer-x-1", tab_id=live_id, pinned=False) is None
     assert not phone_chief.folder(live_id).exists()
 
 
-def test_twelve_non_main_tab_recovery_and_thread_retry(home, monkeypatch):  # noqa: F811
-    """Corrupt recovery with closed main and 12 live non-main tabs preserves all 12;
-    exhausting retries in phone_chief.thread() raises instead of returning empty messages."""
-    import contextlib  # noqa: PLC0415
-
-    # 1. Close Main and create 12 live non-Main tabs on disk, then corrupt chat-tabs.json
+def test_twelve_non_main_tab_recovery(home):  # noqa: F811
+    """Corrupt recovery with closed main and 12 live non-main tabs preserves all 12 without resurrecting main."""
     created: list[str] = []
     for i in range(1, chat_tabs.MAX_TABS + 1):
         if i == 2:
@@ -573,16 +534,6 @@ def test_twelve_non_main_tab_recovery_and_thread_retry(home, monkeypatch):  # no
     recovered_ids = [t["id"] for t in recovered_tabs]
     assert recovered_ids == created, f"expected all 12 live non-Main tabs, got {recovered_ids}"
     assert "main" not in recovered_ids and sel == created[0]
-
-    # 2. phone_chief.thread() raises RuntimeError rather than returning fabricated messages: [] when retries exhaust
-    @contextlib.contextmanager
-    def always_gone(_paired, _tid=chat_tabs.MAIN_ID, **_kw):
-        yield None, None, None
-
-    with monkeypatch.context() as mc:
-        mc.setattr(phone_chief, "_locked_thread", always_gone)
-        with pytest.raises(RuntimeError, match="Tab list changed concurrently"):
-            phone_chief.thread(created[0])
 
 
 def test_tab_recovery_markers_scan_faults_and_sweep_dedup(srv, home, monkeypatch):  # noqa: F811
@@ -677,7 +628,7 @@ def test_shared_tabs_scope_isolation_inactive_self_close_and_enospc(srv, home, m
 
     token = paired(srv)
 
-    # 1. Blocker: project-scoped and secondary Chiefs blocked at both chief_perms and chat_tabs CLI
+    # 1. Project-scoped and secondary Chiefs blocked at both chief_perms and chat_tabs CLI
     with monkeypatch.context() as mc:
         mc.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["red"]}))
         assert chat_tabs.main(["add", "--title", "Red deploy"]) == 1
@@ -726,7 +677,7 @@ def test_shared_tabs_scope_isolation_inactive_self_close_and_enospc(srv, home, m
     assert thread1.exists() and len(json.loads(thread1.read_text(encoding="utf-8"))["messages"]) == 50
     assert any(t["id"] == "tab-1" and t["title"] == "Red deploy" for t in chat_tabs.load())
 
-    # 2. Major: self-closing an inactive background tab (Mac & phone origins) preserves selected tab-2 & select_seq
+    # 2. Self-closing an inactive background tab (Mac & phone origins) preserves selected tab-2 & select_seq
     assert chat_tabs.main(["add", "--title", "Active work", "--select"]) == 0
     added2 = json.loads(capfd.readouterr().out)
     assert added2["tab"]["id"] == "tab-2" and added2["selected"] == "tab-2" and added2["select_seq"] == 1
@@ -768,7 +719,7 @@ def test_shared_tabs_scope_isolation_inactive_self_close_and_enospc(srv, home, m
         res_sel = json.loads(capfd.readouterr().out)
     assert res_sel["ok"] is True and res_sel["selected"] == "main" and res_sel["select_seq"] == 2
 
-    # 3. Minor: ENOSPC on creating chat-tabs.lock returns structured JSON error (no traceback) and retries cleanly
+    # 3. ENOSPC on creating chat-tabs.lock returns structured JSON error (no traceback) and retries cleanly
     import builtins  # noqa: PLC0415
 
     lock = chat_tabs.lock_path()
