@@ -11898,7 +11898,7 @@ window.mc = {
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
-      else { st.sent = true; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && (askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told || (st.asker && agentAsker(ui.rawPuckByKey?.get(k) || cur) !== st.asker))) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
+      else { st.sent = true; st.loading = st.suggesting = false; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && (askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told || (st.asker && agentAsker(ui.rawPuckByKey?.get(k) || cur) !== st.asker))) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
     for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !!r.error; x.told = !r.error }
     NEXT.busy = false; nextHeard();
