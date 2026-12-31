@@ -238,6 +238,7 @@ def update(
     *,
     path: str | Path | None = None,
     mode: int = 0o600,
+    propagate_read_errors: bool = False,
 ) -> dict[str, Any]:
     """Atomically read-modify-write `config.json` under `config.lock` with `0600` permissions.
 
@@ -252,6 +253,8 @@ def update(
             try:
                 loaded = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
+                if propagate_read_errors:
+                    raise
                 raise ValueError(f"cannot update invalid {p}: {exc}") from exc
             if not isinstance(loaded, dict):
                 raise ValueError(f"cannot update {p}: expected a JSON object")

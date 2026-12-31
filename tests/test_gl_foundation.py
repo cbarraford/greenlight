@@ -490,3 +490,76 @@ def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.
         assert d["slot_busy"] == proc.SLOT_BUSY_TRIES
         assert proc._slots["starved"] is True
     proc._slots["starved"] = False
+
+
+def test_settings_writers_preserve_disjoint_updates_and_raw_sections(gl_home):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import autonomy
+    import decide
+    import fullsend
+
+    path = gl_home / "config.json"
+    raw = {"other": 42, "system_one": "jev", "full_send": {"extra": True}, "orchestrator": {"keep": 1},
+           "delivery": {"Audit Blocked": "banner", "other": "desk"}}
+    path.write_text(json.dumps(raw))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        confidence = pool.submit(fullsend.set_min_confidence, 0.8)
+        model = pool.submit(fullsend.set_conf, effort="high")
+        provider = pool.submit(decide.set_conf, fallback="haiku")
+        delivery = pool.submit(autonomy.set_delivery, [("audit-blocked", "board")])
+        assert confidence.result()["min_confidence"] == 0.8
+        assert model.result() == fullsend.conf()
+        assert provider.result() == decide.conf()
+        assert delivery.result() == {"other": "desk", "audit-blocked": "board"}
+    raw["orchestrator"]["min_confidence"] = 0.8
+    raw["full_send"]["effort"] = "high"
+    raw["system_one"] = {"provider": "jev", "fallback": "haiku"}
+    raw["delivery"] = delivery.result()
+    assert path.read_text() == json.dumps(raw, indent=2) + "\n"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_decide_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
+    import decide
+
+    path = gl_home / "config.json"
+    path.write_text('{"system_one":{"provider":"jev","fallback":"haiku"}}')
+    update = config_store.update
+
+    def followed_by_another_writer(edit, *, path, **kwargs):
+        committed = update(edit, path=path, **kwargs)
+        assert json.loads(path.read_text()) == {"system_one": {"provider": "jev"}}
+        update({"system_one": {"provider": "local"}}, path=path)
+        return committed
+
+    monkeypatch.setattr(config_store, "update", followed_by_another_writer)
+    saved = decide.set_conf(fallback=None)
+    assert saved["provider"] == "jev" and saved["fallback"] is None
+    assert decide.conf()["provider"] == "local"
+
+
+def test_settings_replace_failure_leaves_no_scratch_file(gl_home):
+    import fullsend
+
+    path = gl_home / "config.json"
+    path.write_text("{}")
+    with mock.patch.object(os, "replace", side_effect=OSError("failed")), pytest.raises(OSError):
+        fullsend.set_min_confidence(0.5)
+    assert path.read_text() == "{}"
+    assert not list(gl_home.glob(".config.json.*"))
+
+
+def test_settings_preserve_read_errors(gl_home):
+    import autonomy
+    import decide
+    import fullsend
+
+    path = gl_home / "config.json"
+    path.write_text("{broken")
+    for setter in (decide.set_conf, fullsend.set_conf, lambda: autonomy.set_delivery([("watch", "desk")])):
+        with pytest.raises(json.JSONDecodeError):
+            setter()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError), pytest.raises(PermissionError):
+            setter()
+    assert path.read_text() == "{broken"
