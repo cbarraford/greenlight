@@ -2,9 +2,9 @@
 
 A repo's main checkout may hold a playbook, `.greenlight/lifecycle.md` and `.greenlight/prompts/<step>.md`, and its
 `.greenlight/config.json` (or the legacy `.greenlight.json` beneath it) may name `setup` and `teardown` shell commands
-and hold prompts, lifecycle knobs and Auto-run gates (its `lifecycle`, `prompts` and `automation` sections). All of
-them are code or instructions the repo's authors give this machine to run (a lifecycle's `Run:` commands, its
-`automerge` option, the hooks, the prompts agents get), so none is used until you approve the exact bytes:
+and hold prompts, lifecycle knobs, Auto-run gates, dev-server settings and build-host settings (its `lifecycle`,
+`prompts`, `automation`, `web`, `ios` and `macos` sections). All of them are code, commands, host targets or
+instructions the repo's authors give this machine to run, so none is used until you approve the exact bytes:
 
   trust.py status [repo]     what the checkout holds, its digest, and whether you approved it (default: the current dir)
   trust.py allow <repo> [--sha HEX]   approve what it holds now (--sha: only if it still matches what you reviewed)
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_common
@@ -241,8 +242,8 @@ def allow(main, sha=None):
         raise RuntimeError(phone_origin.WHY)
     snap = snapshot(main)
     if not snap["sha"]:
-        raise RuntimeError("nothing to trust: no .greenlight/ playbook, and no setup/teardown, prompts, lifecycle or "
-                           "automation in .greenlight/config.json or .greenlight.json")
+        raise RuntimeError("nothing to trust: no .greenlight/ playbook, and no setup/teardown, prompts, lifecycle, "
+                           "automation, web, ios or macos in .greenlight/config.json or .greenlight.json")
     if sha and sha != snap["sha"]:
         raise RuntimeError(f"it changed since you reviewed it: now {snap['sha'][:12]}, not {sha[:12]}")
     with ade_common.locked(_store()):
@@ -278,7 +279,7 @@ def warn(snap, why):
     diag.event("trust", op="blocked", state=st, reason=why, repo_h=diag.h(snap["repo"]))
     text = (f"{Path(snap['repo']).name}'s committed Greenlight playbook "
             f"{'changed since you approved it' if st == 'changed' else 'is not approved yet'}: its {why} "
-            f"didn't run, and its .greenlight/ lifecycle, prompts, Run: commands and automerge stay off. Review "
+            f"didn't run, and its .greenlight/ lifecycle, prompts, Run: commands, web/ios/macos config and automerge stay off. Review "
             f"`python3 {shlex.quote(str(Path(__file__).resolve()))} status {shlex.quote(snap['repo'])}`, then `allow` it to turn them on.")
     with contextlib.suppress(Exception), contextlib.redirect_stdout(sys.stderr):  # ping's "skipped" note mustn't pollute JSON stdout
         import greenlight
@@ -344,6 +345,52 @@ def run_hook(cmd, cwd, timeout=None):
     return None if p.returncode == 0 else f"exit {p.returncode}: " + (err or out).strip()[-300:]
 
 
+def _has_git_marker(path: Path) -> bool:
+    """True when `path` or any ancestor contains a `.git` entry (main checkout, linked worktree, or subdir)."""
+    return any(os.path.lexists(folder / ".git") for folder in (path, *path.parents))
+
+
+def section_trust_root(root: str | Path, main: str | Path | None = None) -> Path | None:
+    """The checkout whose trust.py approval governs `root`'s gated config sections, or None to fail closed."""
+    if main is not None and str(main).strip():
+        return Path(main).resolve()
+    root_p = Path(root).resolve()
+    if not root_p.is_dir():
+        return None
+    if _has_git_marker(root_p):
+        resolved = main_of(root_p)
+        return Path(resolved).resolve() if resolved else None
+    return root_p
+
+
+def repo_section(
+    name: str,
+    root: str | Path,
+    main: str | Path | None = None,
+    project: str | None = None,
+    *,
+    also: tuple[str, ...] = (),
+    warn_untrusted: bool = False,
+    repo_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One trust-gated object section (web, ios, macos) for `root`: approved main-checkout repo config (never a
+    linked worktree's branch), then ~/.greenlight/config.json, then your per-repo override.
+
+    When `repo_override` is supplied (e.g. an originating host's bridge payload, including `{}`), it is authoritative
+    for the repo layer and bypasses mirror disk trust checks.
+    """
+    root_p = Path(root).resolve()
+    if repo_override is not None:
+        return repo_config.section(name, root_p, None, project, also=also, repo=repo_override)
+    trust_root = section_trust_root(root_p, main)
+    snap, ok = trusted(trust_root) if trust_root is not None else (None, False)
+    names = (*also, name)
+    if warn_untrusted and snap and not ok and any(n in snap["config"] for n in names):
+        warn(snap, name)
+    repo_cfg = snap["config"] if (snap and ok) else {}
+    return repo_config.section(name, root_p, trust_root, project, also=also, repo=repo_cfg)
+
+
 def repo_hook(kind, path, main=None, timeout=None):
     """Run main's trusted `kind` hook (setup | teardown) in the worktree at path. Returns (ran, error): (False, None)
     when there's no hook, (False, "untrusted") when there's one you haven't approved (pinged), (True, err|None) else."""
@@ -377,6 +424,12 @@ def _resolve(ref, allow_stored=False):
             import ade_basement
             main = ade_basement.resolve_saved(ref)
             main = main and str(Path(main).resolve())
+    if not main:
+        p = Path(ref).expanduser()
+        if p.is_dir():
+            rp = p.resolve()
+            if not _has_git_marker(rp) and (snapshot(rp)["sha"] or str(rp) in load()):
+                return str(rp)
     if not main and allow_stored:
         stored = load()
         for cand in (str(ref), str(Path(ref).expanduser().resolve())):

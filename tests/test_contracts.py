@@ -602,3 +602,19 @@ def test_the_apps_button_note_is_the_one_python_looks_for():
     note = re.search(r'^let buttonNote = "(.*)\\n"$', _read("app/Sources/StageProtocol.swift"), re.M)
     assert note
     assert decisions.button_prompt(note[1] + "\nWhy is lamp stuck?") and decisions.reply_of(note[1] + "\nWhy?") == "Why?"
+
+
+def test_secondary_host_metrics_thresholds_match_python():
+    """SecondaryHostMetrics.Thresholds in Swift must stay in sync with scripts/host_metrics.py DEFAULT_THRESHOLDS."""
+    import host_metrics
+    swift_src = _read("app/Sources/SecondaryHostMetrics.swift")
+    m = re.search(r"\bstruct\s+Thresholds\b[^{]*\{(.*?)\}", swift_src, re.S)
+    assert m, "Could not find SecondaryHostMetrics.Thresholds"
+    swift_vals = {
+        re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower(): float(val)
+        for name, val in re.findall(r"\b(?:let|var)\s+(\w+)\s*:\s*Double\s*=\s*([0-9.]+)", m.group(1))
+    }
+    assert swift_vals == host_metrics.DEFAULT_THRESHOLDS, (
+        f"Swift SecondaryHostMetrics.Thresholds drifted from host_metrics.DEFAULT_THRESHOLDS: "
+        f"{swift_vals} != {host_metrics.DEFAULT_THRESHOLDS}"
+    )
