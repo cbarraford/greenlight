@@ -246,11 +246,14 @@ jobs:
     name: iphone (build)
     needs: [changes, python-and-lint]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    outputs:
+      artifact: ${{ steps.xcode.outputs.artifact }}
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode 27.2
+        id: xcode
         run: |
           set -euo pipefail
           developer="/Applications/Xcode_27.2.app/Contents/Developer"
@@ -260,11 +263,12 @@ jobs:
           xcode_ver="$(xcodebuild -version)"
           echo "$xcode_ver"
           echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"
+          echo "artifact=ios-products-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Restore built iPhone test products
         id: ios-build
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: ios-build-v1-${{ env.MAC_IMAGE }}-${{ hashFiles('ios/**', 'app/Sources/Tokens.swift', 'app/Sources/LiveWebSocket.swift', 'app/Sources/GeminiLive.swift') }}
+          key: ios-build-v1-${{ env.MAC_IMAGE }}-${{ hashFiles('ios/**', 'app/Sources/Tokens.swift', 'app/Sources/LiveWebSocket.swift', 'app/Sources/GeminiLive.swift', 'scripts/ios.py', '.github/workflows/tests.yml') }}
           path: ${{ runner.temp }}/ios-products.tar
       - name: Build iPhone app and tests once
         if: steps.ios-build.outputs.cache-hit != 'true'
@@ -283,9 +287,19 @@ jobs:
       - name: Upload built iPhone test products for shards
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ios-products-${{ github.run_id }}-${{ github.run_attempt }}
-          retention-days: 1
+          name: ${{ steps.xcode.outputs.artifact }}
+          retention-days: 3
           path: ${{ runner.temp }}/ios-products.tar
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-build-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ~/.greenlight/ios/logs
+            ~/Library/Logs/DiagnosticReports
 
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
@@ -312,7 +326,7 @@ jobs:
       - name: Download built iPhone test products
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: ios-products-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.iphone-build.outputs.artifact }}
           path: ${{ runner.temp }}/ios-artifact
       - name: Run the tests
         env:
@@ -323,7 +337,10 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios-build/Build"
           tar -xf "$RUNNER_TEMP/ios-artifact/ios-products.tar" -C "$RUNNER_TEMP/ios-build/Build"
-          xctestrun="$(find "$RUNNER_TEMP/ios-build/Build/Products" -maxdepth 1 -name '*.xctestrun' | head -n 1)"
+          shopt -s nullglob
+          runs=("$RUNNER_TEMP/ios-build/Build/Products"/*.xctestrun)
+          test "${#runs[@]}" -eq 1
+          xctestrun="${runs[0]}"
           test -f "$xctestrun"
           # A cold simulator can take over two minutes. Retry startup once, before running any tests.
           boot=(python3 scripts/ios.py sim boot --cold --cwd ios --device "iPhone 18 Pro")

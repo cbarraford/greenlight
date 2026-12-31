@@ -78,6 +78,8 @@ ALL_SHARDS_EXACT: frozenset[str] = frozenset({
     "ios/Greenlight/Theme.swift",
     "ios/Greenlight/Icons.swift",
     "ios/Greenlight/Vault.swift",
+    "ios/Greenlight/Pair.swift",
+    "ios/Greenlight/Loft.swift",
     "ios/GreenlightUITests/PhoneTest.swift",
     "scripts/ci_matrix.py",
     "scripts/ios.py",
@@ -92,15 +94,13 @@ ALL_SHARDS_EXACT: frozenset[str] = frozenset({
 SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "app/Sources/LiveWebSocket.swift": ("unit", "live"),
     "app/Sources/GeminiLive.swift": ("unit", "live"),
-    "ios/Greenlight/Answer.swift": ("pair-and-answer", "chief", "remaining"),
-    "ios/Greenlight/Pair.swift": ("pair-and-answer", "remaining"),
-    "ios/Greenlight/Hosts.swift": ("pair-and-answer", "remaining"),
+    "ios/Greenlight/Answer.swift": ("pair-and-answer", "board", "chief", "remaining"),
+    "ios/Greenlight/Hosts.swift": ("pair-and-answer", "board", "remaining"),
     "ios/Greenlight/Center.swift": ("board", "live", "remaining"),
     "ios/Greenlight/Workspace.swift": ("board", "live", "remaining"),
-    "ios/Greenlight/Chief.swift": ("chief", "live"),
-    "ios/Greenlight/Live.swift": ("unit", "live"),
-    "ios/Greenlight/Loft.swift": ("pair-and-answer", "live", "remaining"),
-    "ios/Greenlight/Goals.swift": ("pair-and-answer", "live", "remaining"),
+    "ios/Greenlight/Chief.swift": ("unit", "board", "chief", "live"),
+    "ios/Greenlight/Live.swift": ("live",),
+    "ios/Greenlight/Goals.swift": ("pair-and-answer", "board", "live", "remaining"),
     "ios/Greenlight/Runway.swift": ("remaining",),
     "ios/Greenlight/ProjectFilter.swift": ("remaining",),
     "ios/Greenlight/Lock.swift": ("remaining",),
@@ -119,15 +119,15 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/GreenlightUITests/ProjectFilter.swift": ("remaining",),
     "ios/GreenlightUITests/RunwayTab.swift": ("remaining",),
     "ios/GreenlightUITests/Notifications.swift": ("unit",),
-    "scripts/phone_center.py": ("board", "live"),
+    "scripts/phone_center.py": ("board", "live", "remaining"),
     "scripts/phone_chief.py": ("chief", "live"),
-    "scripts/phone_live.py": ("unit", "live"),
+    "scripts/phone_live.py": ("live",),
     "scripts/phone_loft.py": ("board", "live", "remaining"),
     "scripts/phone_runway.py": ("remaining",),
     "scripts/phone_push.py": ("pair-and-answer", "remaining"),
     "scripts/away.py": ("remaining",),
     "tests/chief_standin.py": ("chief", "live"),
-    "tests/voice_standin.py": ("unit", "live"),
+    "tests/voice_standin.py": ("live",),
 }
 
 SCOPED_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -163,7 +163,9 @@ def _job_ranges(text: str) -> dict[str, tuple[int, int]]:
 
 
 def _overlaps(start: int, count: int, span: tuple[int, int]) -> bool:
-    hi = start + max(count, 1) - 1
+    if count <= 0:
+        return False
+    hi = start + count - 1
     return start <= span[1] and hi >= span[0]
 
 

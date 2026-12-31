@@ -1131,7 +1131,12 @@ def parse_xcodebuild_output(text: str) -> dict[str, Any]:
         or "** TEST BUILD SUCCEEDED **" in text
         or "** TEST SUCCEEDED **" in text
     )
-    failed = "** BUILD FAILED **" in text or "** TEST FAILED **" in text or bool(errors)
+    failed = (
+        "** BUILD FAILED **" in text
+        or "** TEST BUILD FAILED **" in text
+        or "** TEST FAILED **" in text
+        or bool(errors)
+    )
     return {
         "succeeded": succeeded and not failed,
         "error_count": len(errors),
@@ -1438,9 +1443,10 @@ def build_for_testing(
             bootstrap_worktree(root)
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
-        dd = str(Path(derived_data).expanduser().resolve()) if derived_data.strip() else str(info["derived_data"])
+        custom_dd = str(Path(derived_data).expanduser().resolve()) if derived_data.strip() else ""
+        dd = custom_dd or str(info["derived_data"])
         argv = [
-            *_xcodebuild_base_argv(info, chosen_scheme, "generic/platform=iOS Simulator", configuration, derived_data=dd),
+            *_xcodebuild_base_argv(info, chosen_scheme, "generic/platform=iOS Simulator", configuration, derived_data=custom_dd),
             "build-for-testing",
         ]
         t0 = time.monotonic()
@@ -2171,13 +2177,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--json", action="store_true")
 
     for name, extra in (
-        ("build", (("--configuration", "Debug"),)),
+        ("build", (("--device", ""), ("--configuration", "Debug"))),
         ("build-for-testing", (("--configuration", "Debug"), ("--derived-data", ""))),
-        ("test", (("--test-plan", ""), ("--only", ""), ("--skip", ""), ("--xctestrun", ""))),
-        ("run", ()),
+        ("test", (("--device", ""), ("--test-plan", ""), ("--only", ""), ("--skip", ""), ("--xctestrun", ""))),
+        ("run", (("--device", ""),)),
     ):
         p = sub.add_parser(name)
-        for flag, default in (("--cwd", "."), ("--scheme", ""), ("--device", ""), ("--mac", ""), *extra):
+        for flag, default in (("--cwd", "."), ("--scheme", ""), ("--mac", ""), *extra):
             p.add_argument(flag, default=default)
         if name == "run":
             p.add_argument("--launch-arg", action="append", default=[])

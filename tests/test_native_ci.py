@@ -13,7 +13,7 @@ GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 
 
 
 def test_native_ci(tmp_path):
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GREENLIGHT_HOME": str(tmp_path / "gl"),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
            "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
     perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
@@ -129,7 +129,7 @@ def test_main_and_nightly(tmp_path):
         ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "true", "false"),
     ]:
         output.write_text("")
-        env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
+        env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GREENLIGHT_HOME=str(tmp_path / "gl"), GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
                    GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC=enabled)
         subprocess.run(["python3", iphone_ci_script, "--cwd", str(tmp_path)], env=env, cwd=tmp_path, check=True)
         subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
@@ -169,7 +169,7 @@ def test_sweeps_require_a_complete_desktop_pass_on_the_same_commit(tmp_path):
         for n in (5, 4, 3, 2, 1):
             routes[f"{repo}/runs/{n}/jobs?per_page=100"] = jobs(results if n == 2 else ["skipped" if n == 3 else "success"] * 4)
         with _fake_github_api(routes) as url:
-            env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
+            env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GREENLIGHT_HOME=str(tmp_path / "gl"), GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ATTEMPT=attempt,
                        GITHUB_REPOSITORY="cbarraford/greenlight", GITHUB_SHA="abc", GITHUB_RUN_ID="5", GITHUB_RUN_NUMBER="5",
                        GH_TOKEN="test", GITHUB_REF_NAME="main", GITHUB_API_URL=url, GITHUB_OUTPUT=str(output), CRON=cron)
             output.write_text("")

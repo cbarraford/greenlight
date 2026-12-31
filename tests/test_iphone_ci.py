@@ -25,14 +25,24 @@ def test_unrelated_diffs_skip_iphone_ci():
 def test_unit_only_and_scoped_diffs_select_minimal_shards():
     assert iphone_ci.select_shards(["ios/GreenlightTests/Parsing.swift"]) == ["unit"]
     assert iphone_ci.select_shards(["ios/GreenlightTests/Widget.swift", "ios/GreenlightUITests/Notifications.swift"]) == ["unit"]
-    assert iphone_ci.select_shards(["scripts/phone_center.py"]) == ["board", "live"]
-    assert iphone_ci.select_shards(["scripts/phone_chief.py", "ios/Greenlight/Chief.swift"]) == ["chief", "live"]
+    assert iphone_ci.select_shards(["scripts/phone_center.py"]) == ["remaining", "board", "live"]
+    assert iphone_ci.select_shards(["scripts/phone_chief.py", "ios/Greenlight/Chief.swift"]) == ["unit", "board", "chief", "live"]
+    assert iphone_ci.select_shards(["scripts/phone_chief.py"]) == ["chief", "live"]
+    assert iphone_ci.select_shards(["scripts/phone_live.py"]) == ["live"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Live.swift"]) == ["live"]
     assert iphone_ci.select_shards(["scripts/phone_runway.py", "ios/Greenlight/Runway.swift"]) == ["remaining"]
     assert iphone_ci.select_shards(["scripts/away.py"]) == ["remaining"]
     assert iphone_ci.select_shards(["ios/Widget/Widget.swift"]) == ["remaining"]
     assert iphone_ci.select_shards(["ios/GreenlightUITests/PairAndAnswer.swift"]) == ["pair-and-answer"]
     assert iphone_ci.select_shards(["tests/chief_standin.py"]) == ["chief", "live"]
-    assert iphone_ci.select_shards(["tests/voice_standin.py"]) == ["unit", "live"]
+    assert iphone_ci.select_shards(["tests/voice_standin.py"]) == ["live"]
+    # Cross-feature Swift views cover every shard whose UI or unit tests exercise them.
+    assert iphone_ci.select_shards(["ios/Greenlight/Chief.swift"]) == ["unit", "board", "chief", "live"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Goals.swift"]) == ["remaining", "pair-and-answer", "board", "live"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Answer.swift"]) == ["remaining", "pair-and-answer", "board", "chief"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Hosts.swift"]) == ["remaining", "pair-and-answer", "board"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Pair.swift"]) == list(iphone_ci.ALL_UI_SHARDS)
+    assert iphone_ci.select_shards(["ios/Greenlight/Loft.swift"]) == list(iphone_ci.ALL_UI_SHARDS)
 
 
 def test_shared_mac_sources_and_unknown_ios_files_are_covered():
@@ -76,6 +86,20 @@ def test_workflow_diff_only_triggers_iphone_when_iphone_or_header_blocks_change(
     assert iphone_ci.workflow_diff_affects_iphone("jobs:\n  other:\n    runs-on: x\n", sample, "@@ -1,1 +1,1 @@\n") is True
     # Unparseable non-empty diff fails closed.
     assert iphone_ci.workflow_diff_affects_iphone(sample, sample, "Binary files differ\n") is True
+    # Pure insertion immediately after `iphone` (old_cnt=0 at line 12, new lines inside a new unrelated job) does NOT affect iPhone.
+    after_iphone = sample.replace("  macos-swift:\n", "  extra-linux:\n    runs-on: ubuntu-latest\n  macos-swift:\n")
+    assert iphone_ci.workflow_diff_affects_iphone(sample, after_iphone, "@@ -12,0 +13,2 @@\n") is False
+    # Pure insertion inside `iphone` DOES affect iPhone.
+    in_iphone = sample.replace("    runs-on: xcode-27\n  macos-swift:", "    runs-on: xcode-27\n    timeout-minutes: 45\n  macos-swift:")
+    assert iphone_ci.workflow_diff_affects_iphone(sample, in_iphone, "@@ -12,0 +13,1 @@\n") is True
+    # Pure deletion inside `iphone` (new_cnt=0) DOES affect iPhone.
+    assert iphone_ci.workflow_diff_affects_iphone(in_iphone, sample, "@@ -13,1 +12,0 @@\n") is True
+
+
+def test_iphone_ci_is_stateless_in_diag():
+    import diag
+
+    assert "iphone_ci" in diag.STATELESS
 
 
 def test_real_workflow_has_all_expected_job_blocks():
@@ -124,7 +148,7 @@ def test_cli_git_repo_and_github_output(tmp_path, capsys):
     git("commit", "-qm", "phone center")
     assert iphone_ci.main(["--cwd", str(tmp_path), "--repo", "cbarraford/greenlight", "--event", "pull_request", "--github-output", ""]) == 0
     got = json.loads(capsys.readouterr().out)
-    assert got["iphone"] is True and got["shards"] == ["board", "live"]
+    assert got["iphone"] is True and got["shards"] == ["remaining", "board", "live"]
 
     assert iphone_ci.main(["--cwd", str(tmp_path), "--repo", "cbarraford/greenlight", "--event", "push", "--github-output", ""]) == 0
     assert json.loads(capsys.readouterr().out)["iphone"] is False

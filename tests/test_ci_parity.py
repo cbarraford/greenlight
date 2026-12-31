@@ -504,10 +504,25 @@ def test_only_the_chat_shards_wait_longer_for_a_screen():
     longer = {name: str(cfg["show_secs"]) for name, cfg in iphone_ci.SHARDS.items() if cfg["show_secs"] != 15}
     assert longer == {"chief": "30", "live": "30"}
     assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
-    # The shared iOS build cache key must cover ios/** and all three Mac-shared Swift files referenced in ios/project.yml.
+    # The shared iOS build cache key must cover ios/**, all three Mac-shared Swift files, scripts/ios.py, and tests.yml.
     build_job = job("iphone-build")
-    for src in ("ios/**", "app/Sources/Tokens.swift", "app/Sources/LiveWebSocket.swift", "app/Sources/GeminiLive.swift"):
+    for src in (
+        "ios/**",
+        "app/Sources/Tokens.swift",
+        "app/Sources/LiveWebSocket.swift",
+        "app/Sources/GeminiLive.swift",
+        "scripts/ios.py",
+        ".github/workflows/tests.yml",
+    ):
         assert f"'{src}'" in build_job
+    # Partial reruns skip iphone-build; shards must download via iphone-build's job output, not github.run_attempt.
+    assert "artifact: ${{ steps.xcode.outputs.artifact }}" in build_job
+    assert "name: ${{ steps.xcode.outputs.artifact }}" in build_job
+    assert "if: failure()" in build_job and "~/.greenlight/ios/logs" in build_job
+    iphone_job = job("iphone")
+    assert "name: ${{ needs.iphone-build.outputs.artifact }}" in iphone_job
+    download_block = iphone_job.split("- name: Download built iPhone test products", 1)[1].split("- name: Run the tests", 1)[0]
+    assert "github.run_attempt" not in download_block
 
 
 @pytest.mark.parametrize("build_result", ["success", "failure", "skipped"])
