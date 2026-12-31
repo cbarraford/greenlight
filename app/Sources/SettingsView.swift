@@ -513,7 +513,7 @@ struct SettingsView: View {
             if rs.busy { ProgressView().controlSize(.small) }
             note(rs.status)
             Spacer(minLength: 0)
-            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.busy || !ready)
+            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.saving || !ready)
                 .background(UITestTag(id: title))
         }
     }

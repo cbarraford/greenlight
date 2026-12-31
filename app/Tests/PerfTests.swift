@@ -1558,11 +1558,70 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let cancelExec = MockExecutor { _, _, _ in
             RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)
         }
-        let cancelStore = RulesStore(executor: cancelExec)
+        let noopHostSync = RepoHostSync(current: { [:] }, merge: { _ in }, update: { _, _, _ in }, remove: { _, _ in })
+        let cancelStore = RulesStore(hostSync: noopHostSync, executor: cancelExec)
         cancelStore.scheduleLoad { true }
         cancelStore.closed()
         let cancelDrained = drainMainQueue()
         let cancelWorked = cancelDrained && cancelExec.calls.isEmpty
+        // Verify background RulesStore reads (from deferred load) keep busy=true without blocking saving=false
+        // so Save prompt / Save buttons stay enabled once their own pane is loaded
+        final class SplitBusyExec: RemoteExecutor, @unchecked Sendable {
+            var held: [(op: String, done: (RPCResult) -> Void)] = []
+            var ops: [String] = []
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool,
+                     onFinish: @escaping (RPCResult) -> Void) -> Process {
+                let op = ["prompt-get", "prompt-agent-set", "prompt-set", "memory-list"].first { remote.contains("'\($0)'") } ?? "other"
+                ops.append(op)
+                if op == "prompt-get" {
+                    let body = #"{"kind":"review","text":"","default":"d","own":false,"vars":[],"model":"claude-opus-5-5","effort":"high"}"#
+                    onFinish(RPCResult(stdout: body, stderrTail: "", exitCode: 0))
+                } else if op == "memory-list" || op == "prompt-agent-set" || op == "prompt-set" {
+                    held.append((op, onFinish))
+                } else {
+                    onFinish(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0))
+                }
+                return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(RPCResult(stdout: "", stderrTail: "", exitCode: 0))
+                return Process()
+            }
+        }
+        let splitExec = SplitBusyExec()
+        let splitStore = RulesStore(hostSync: noopHostSync, executor: splitExec)
+        splitStore.open("widgets", kind: "review")
+        splitStore.scheduleLoad { true }
+        _ = drainMainQueue()
+        let busyNotSavingWhileLoading = splitStore.promptLoaded && splitStore.busy && !splitStore.saving
+        splitStore.promptModel = "claude-haiku-5-5"
+        splitStore.saveReview()
+        let savingDuringAgentSet = splitStore.saving && splitStore.busy
+        let agentCallbacks = splitExec.held.filter { $0.op == "prompt-agent-set" }
+        splitExec.held.removeAll { $0.op == "prompt-agent-set" }
+        agentCallbacks.forEach { $0.done(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)) }
+        let savingDuringPromptSet = splitStore.saving && splitStore.busy
+        let promptCallbacks = splitExec.held.filter { $0.op == "prompt-set" }
+        splitExec.held.removeAll { $0.op == "prompt-set" }
+        let savedBody = #"{"kind":"review","text":"","default":"d","own":false,"vars":[],"model":"claude-haiku-5-5","effort":"high"}"#
+        promptCallbacks.forEach { $0.done(RPCResult(stdout: savedBody, stderrTail: "", exitCode: 0)) }
+        let doneSavingWhileStillBusy = !splitStore.saving && splitStore.busy && splitStore.promptModel == "claude-haiku-5-5"
+        // Also verify an error on prompt-agent-set clears saving cleanly while background reads remain in flight
+        splitStore.saveReview()
+        let savingBeforeErr = splitStore.saving
+        let errCallbacks = splitExec.held.filter { $0.op == "prompt-agent-set" }
+        splitExec.held.removeAll { $0.op == "prompt-agent-set" }
+        errCallbacks.forEach { $0.done(RPCResult(stdout: #"{"error":"boom"}"#, stderrTail: "", exitCode: 0)) }
+        let clearedAfterErr = savingBeforeErr && !splitStore.saving && splitStore.busy
+        let memCallbacks = splitExec.held
+        splitExec.held.removeAll()
+        memCallbacks.forEach { $0.done(RPCResult(stdout: #"{"notes":[]}"#, stderrTail: "", exitCode: 0)) }
+        let splitBusyOK = busyNotSavingWhileLoading && savingDuringAgentSet && savingDuringPromptSet
+            && doneSavingWhileStillBusy && clearedAfterErr && !splitStore.busy && !splitStore.saving && splitExec.ops.contains("prompt-agent-set")
         // Verify devicePicker hint suppresses false "Not connected" flash while AudioDevices is still loading
         AudioPick.input.set(AudioDevice(uid: "test-usb", name: "USB Headset"))
         let loadingHintOK = SettingsView.pickHint(.input, [], "What it hears.", voiceOn: false, loaded: false) == "What it hears."
@@ -1585,7 +1644,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         sWin.orderOut(nil)
         check("perf: first Settings open on General defers AudioDevices, LivePreview, editor discovery, and RulesStore RPCs off initial layout",
               !audioInitBefore && !audioInitAfterGeneral && !previewInitBefore && !previewAfterExistingGuards && !previewInitAfterGeneral
-                && syncRPCsOnLayout == 0 && generalSettled && rpcsAfterTurn > 0 && hasTaskRPC && cancelWorked
+                && syncRPCsOnLayout == 0 && generalSettled && rpcsAfterTurn > 0 && hasTaskRPC && cancelWorked && splitBusyOK
                 && !edOnMain && edCalls == 1 && thirdPeek.loaded && thirdPeek.editors == probe.sample
                 && loadingHintOK && audioLoadedAsync && asyncInputs == ["test-mic", "test-usb"] && asyncOutputs.first == "test-spk"
                 && previewLiveOK && previewResetOK)
