@@ -243,7 +243,9 @@ def update(
     """Atomically read-modify-write `config.json` under `config.lock` with `0600` permissions.
 
     Accepts either a dict patch (shallow-merged into the on-disk JSON object) or a mutator
-    callable `fn(raw) -> dict | None`. Returns the merged effective config.
+    callable `fn(raw) -> dict | None`. Set `propagate_read_errors=True` to re-raise raw
+    `OSError`/`ValueError` read failures instead of wrapping them in `ValueError`. Returns
+    the merged effective config.
     """
     p = config_path(path)
     lock = p.parent / "config.lock"

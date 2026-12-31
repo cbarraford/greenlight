@@ -494,6 +494,7 @@ def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.
 
 def test_settings_writers_preserve_disjoint_updates_and_raw_sections(gl_home):
     from concurrent.futures import ThreadPoolExecutor
+    import threading
 
     import autonomy
     import decide
@@ -503,11 +504,19 @@ def test_settings_writers_preserve_disjoint_updates_and_raw_sections(gl_home):
     raw = {"other": 42, "system_one": "jev", "full_send": {"extra": True}, "orchestrator": {"keep": 1},
            "delivery": {"Audit Blocked": "banner", "other": "desk"}}
     path.write_text(json.dumps(raw))
+    assert config_store.config(path=path)["other"] == 42  # prime stat_cached_json before writes
+
+    barrier = threading.Barrier(4)
+
+    def run_synced(fn, *args, **kwargs):
+        barrier.wait(timeout=5)
+        return fn(*args, **kwargs)
+
     with ThreadPoolExecutor(max_workers=4) as pool:
-        confidence = pool.submit(fullsend.set_min_confidence, 0.8)
-        model = pool.submit(fullsend.set_conf, effort="high")
-        provider = pool.submit(decide.set_conf, fallback="haiku")
-        delivery = pool.submit(autonomy.set_delivery, [("audit-blocked", "board")])
+        confidence = pool.submit(run_synced, fullsend.set_min_confidence, 0.8)
+        model = pool.submit(run_synced, fullsend.set_conf, effort="high")
+        provider = pool.submit(run_synced, decide.set_conf, fallback="haiku")
+        delivery = pool.submit(run_synced, autonomy.set_delivery, [("audit-blocked", "board")])
         assert confidence.result()["min_confidence"] == 0.8
         assert model.result() == fullsend.conf()
         assert provider.result() == decide.conf()
@@ -518,6 +527,11 @@ def test_settings_writers_preserve_disjoint_updates_and_raw_sections(gl_home):
     raw["delivery"] = delivery.result()
     assert path.read_text() == json.dumps(raw, indent=2) + "\n"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    cached = config_store.config(path=path)
+    assert cached["orchestrator"]["min_confidence"] == 0.8
+    assert cached["full_send"]["effort"] == "high"
+    assert cached["system_one"] == {"provider": "jev", "fallback": "haiku"}
+    assert cached["delivery"] == delivery.result()
 
 
 def test_decide_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
@@ -539,6 +553,25 @@ def test_decide_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
     assert decide.conf()["provider"] == "local"
 
 
+def test_fullsend_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
+    import fullsend
+
+    path = gl_home / "config.json"
+    path.write_text('{"full_send":{"effort":"medium","extra":true}}')
+    update = config_store.update
+
+    def followed_by_another_writer(edit, *, path, **kwargs):
+        committed = update(edit, path=path, **kwargs)
+        assert json.loads(path.read_text()) == {"full_send": {"effort": "high", "extra": True}}
+        update({"full_send": {"effort": "low"}}, path=path)
+        return committed
+
+    monkeypatch.setattr(config_store, "update", followed_by_another_writer)
+    saved = fullsend.set_conf(effort="high")
+    assert saved["effort"] == "high"
+    assert fullsend.conf()["effort"] == "low"
+
+
 def test_settings_replace_failure_leaves_no_scratch_file(gl_home):
     import fullsend
 
@@ -547,7 +580,7 @@ def test_settings_replace_failure_leaves_no_scratch_file(gl_home):
     with mock.patch.object(os, "replace", side_effect=OSError("failed")), pytest.raises(OSError):
         fullsend.set_min_confidence(0.5)
     assert path.read_text() == "{}"
-    assert not list(gl_home.glob(".config.json.*"))
+    assert {p.name for p in gl_home.iterdir()} <= {"config.json", "config.lock"}
 
 
 def test_settings_preserve_read_errors(gl_home):
@@ -556,10 +589,22 @@ def test_settings_preserve_read_errors(gl_home):
     import fullsend
 
     path = gl_home / "config.json"
+    setters = (
+        decide.set_conf,
+        fullsend.set_conf,
+        lambda: fullsend.set_min_confidence(0.5),
+        lambda: autonomy.set_delivery([("watch", "desk")]),
+    )
     path.write_text("{broken")
-    for setter in (decide.set_conf, fullsend.set_conf, lambda: autonomy.set_delivery([("watch", "desk")])):
+    for setter in setters:
         with pytest.raises(json.JSONDecodeError):
             setter()
         with mock.patch.object(Path, "read_text", side_effect=PermissionError), pytest.raises(PermissionError):
             setter()
     assert path.read_text() == "{broken"
+
+    path.write_text("[]")
+    for setter in setters:
+        with pytest.raises(ValueError, match="expected a JSON object"):
+            setter()
+    assert path.read_text() == "[]"
