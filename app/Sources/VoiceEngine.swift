@@ -118,6 +118,8 @@ final class Voice: NSObject, ObservableObject {
     var isLive = false, liveUp = false
     var delegation: String?  // the latest hand-off: GPT-Live reads Chief's lines under it (Gemini Live reads under each turn's own call)
     var liveDrop = false  // you said stop: what it was still saying isn't played
+    var liveTurnOpen = false  // Gemini Live is mid-turn (between first audible chunk and turnDone/interrupted)
+    var livePendingReads = [(seq: Int, call: String)]()  // Gemini Live read batches sent and waiting to open their turn (FIFO)
     var quietFor = 0.0, newCaption = true, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // liveBuf: GPT-Live's lines not yet handed over; awaiting (both voices): the cue of the last batch it hasn't begun
     var awaitCall: String?  // the call that batch went under
@@ -132,6 +134,7 @@ final class Voice: NSObject, ObservableObject {
     var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
     var handOffDelay = 0.10  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
+    var awaitTimeout = 8.0  // how long send() waits for Gemini/GPT-Live's transcript cue before flushing the next batch
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
@@ -430,7 +433,7 @@ final class Voice: NSObject, ObservableObject {
                     return
                 }
                 self.isLive = live; self.echoOn = self.echoCancel; if let api { self.live.api = api }
-                LivePreview.shared.stop()  // a voice preview would talk over voice mode
+                LivePreview.existing?.stop()  // a voice preview would talk over voice mode
                 if self.staleEngine { self.freshEngine(); self.staleEngine = false }
                 do { try self.startEngine() } catch {
                     // The first start often fails with AVAudio -10875 (kAudioUnitErr_FailedInitialization): the voice-processing unit
@@ -557,7 +560,7 @@ final class Voice: NSObject, ObservableObject {
         on = false; transcript = false; ending = false
         heard = ""; caption = ""
         meter.you = meter.you.map { _ in 0 }; meter.chief = meter.chief.map { _ in 0 }
-        LivePreview.shared.voiceModeEnded()
+        LivePreview.existing?.voiceModeEnded()
     }
 }
 

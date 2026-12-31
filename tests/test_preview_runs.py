@@ -10,6 +10,7 @@ import pytest
 from _gl import capture_job
 import dash
 import preview_runs
+import trust
 import web_env
 from conftest import SERVE_FOLDER
 
@@ -32,6 +33,7 @@ def _project(path, delay):
     config = {"start": SERVE_FOLDER,
               "health_url": "http://127.0.0.1:{port}/index.html", "settle_ms": delay, "ready_timeout": 25}
     (path / ".greenlight.json").write_text(json.dumps({"web": config}))
+    trust.allow(str(path))  # approve fixture repo config (web is now trust-gated)
     (path / "index.html").write_text("<h1>Preview</h1>")
 
 

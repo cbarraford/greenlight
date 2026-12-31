@@ -1634,8 +1634,8 @@ def test_exec_local_sigterm_stops_parallel_gates(tmp_path, when):
         f"if {when!r} == 'starting':\n"  # the signal lands between the two gates' submissions
         "    import os, signal, time\n"
         "    class Pool(tryout.ThreadPoolExecutor):\n"
-        "        def submit(self, *a):\n"
-        "            f = super().submit(*a)\n"
+        "        def submit(self, *a, **kw):\n"
+        "            f = super().submit(*a, **kw)\n"
         "            while not ((d / 'a').exists() and (d / 'a').read_text()): time.sleep(0.02)\n"
         "            (d / 'b').write_text((d / 'a').read_text())\n"
         "            os.kill(os.getpid(), signal.SIGTERM)\n"
@@ -1649,9 +1649,13 @@ def test_exec_local_sigterm_stops_parallel_gates(tmp_path, when):
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and len(pids) < 2:
+            exited = p.poll() is not None
             pids = [int(t) for f in ("a", "b") if (tmp_path / f).exists() and (t := (tmp_path / f).read_text())]
+            if len(pids) >= 2 or exited:
+                break
             time.sleep(0.05)
-        assert len(pids) == 2, "the gates never started"
+        err = p.stderr.read().strip() if len(pids) < 2 and p.poll() is not None and p.stderr else ""
+        assert len(pids) == 2, f"the gates never started{f': {err}' if err else ''}"
         if when == "running":
             os.kill(p.pid, uitest.signal.SIGTERM)
         assert p.wait(timeout=15) == 128 + uitest.signal.SIGTERM

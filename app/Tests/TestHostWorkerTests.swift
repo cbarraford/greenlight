@@ -178,6 +178,9 @@ func runTestHostWorkerUnitTests(check: (String, Bool) -> Void) {
 
     check("test host: worker shell command execs python3 directly so SIGUSR1 and SIGTERM reach Python",
           cmd.contains("exec python3")
+          && cmd.contains("/opt/local/bin")
+          && cmd.contains("/nix/var/nix/profiles/default/bin")
+          && cmd.contains("$HOME/.nix-profile/bin")
           && cmd.contains("tryout_worker.py run")
           && cmd.contains("--server 'buildbox'")
           && cmd.contains("--policy '/tmp/my policy.json'")

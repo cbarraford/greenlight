@@ -160,7 +160,12 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 #card .hm-top .hm-pct{min-width:36px;text-align:right;font-variant-numeric:tabular-nums}
 #card .hm-sub{padding-left:48px;color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums}
 #card .hm-why{display:flex;align-items:center;gap:var(--ds-space-4);padding-top:var(--ds-space-4);border-top:1px solid var(--hair);font:500 var(--fs-cap)/14px var(--font)}
+#card .hm-why span{flex:1}
+#card .hm-why button,#card .hm-err button{height:24px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)}
+#card .hm-why button:hover,#card .hm-err button:hover{background:var(--fill-h)}
 #card .hm-empty{color:var(--dim);font:400 var(--fs-lbl)/16px var(--font)}
+#card .hm-err{display:flex;align-items:center;gap:var(--ds-space-4);font:500 var(--fs-lbl)/16px var(--font)}
+#card .hm-err span{flex:1}
 /* a host that can't be reached: a crashed caption and Retry on its row (§10.12) */
 .lost{display:flex;align-items:center;gap:4px;padding-left:20px;color:var(--r);font:400 var(--fs-cap)/14px var(--font)} .lost span{flex:1}
 .lost button{height:24px;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)} .lost button:hover{background:var(--fill-h)}
@@ -269,7 +274,7 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 /* usage-meters:end */
 #bfoot .live{display:inline-flex;align-items:center;gap:6px} #bfoot .live::before{content:"";width:6px;height:6px;border-radius:var(--r-full);background:var(--ds-accent-solid)}
 #bfoot .live.off::before{background:var(--ds-status-queued-solid)} #bfoot .live.connecting::before{background:var(--ds-status-working-solid)}
-#bfoot .rescan{display:flex;margin-left:calc(-1 * var(--ds-space-8));padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
+#bfoot .rescan{display:flex;padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan + .scan{margin-left:calc(-1 * var(--ds-space-8))} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
 #bfoot .bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
 #bfoot .bugb:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)} #bfoot .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} #bfoot .bugb .bs,#bfoot.tight .bugb .bl,#bfoot.tightest .bugb .bs,#bfoot.tightest:has(.scanerr) .bugb{display:none} #bfoot.tight:not(.tightest) .bugb .bs{display:inline}
@@ -1003,7 +1008,9 @@ const GLDiff = (() => {
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
-.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff button:focus-visible,.gldiff input:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
+.gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
+@media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
 .gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
 .gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
@@ -1033,6 +1040,7 @@ const GLDiff = (() => {
 .gldiff .dn{display:flex;gap:var(--ds-space-8);align-items:flex-start;margin:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) 52px;padding:var(--ds-space-8);border-radius:var(--ds-radius-md);background:var(--ds-bg-raised);box-shadow:var(--ds-elevation-1);font:var(--ds-type-body-copy)}
 .gldiff .dn>div{flex:1;display:grid;gap:var(--ds-space-4)} .gldiff .dn .lb{color:var(--ds-fg-muted);font:var(--ds-type-label)}
 .gldiff .dn textarea{flex:1;resize:vertical;font:var(--ds-type-body-copy);color:var(--ds-fg-default);background:var(--ds-bg-surface);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);padding:var(--ds-space-4) var(--ds-space-8)}
+.gldiff textarea:focus-visible,.gldiff .dn textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)}
 .gldiff .dn button.lite{color:var(--ds-diff-remove-fg)}
 .gldiff.page{border-radius:var(--ds-radius-md);overflow:hidden;background:var(--ds-bg-surface);box-shadow:inset 0 0 0 1px var(--ds-border-subtle);height:min(720px,calc(100vh - 220px));min-height:360px}
 @media (max-width:720px){.gldiff .dfb nav{display:none}}`;
@@ -1272,7 +1280,10 @@ const OverlayStack = (() => {
   }
   function pop(id, restore = false){
     const entry = remove(id);
-    if (entry && restore && entry.restoreFocus && entry.opener?.isConnected) entry.opener.focus({preventScroll: true});
+    const opener = entry && restore && entry.restoreFocus
+      ? (entry.opener?.isConnected ? entry.opener : (entry.opener?.id && document.getElementById(entry.opener.id)))
+      : null;
+    if (opener) opener.focus({preventScroll: true});
     return entry;
   }
   return {push, pop, remove, has: id => stack.some(x => x.id === id), top: () => stack[stack.length - 1] || null, get size(){ return stack.length }};
@@ -1939,6 +1950,9 @@ function reconnect(p, manual){
   clearTimeout(p.noCursorT); p.noCursorT = 0;
   if (manual) p.reconnN = 0;
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
+  const reconnHost = hostNameOf(hostOf(p.tab.ws));
+  if (hostMetrics[reconnHost]?.error && !hostHasReadings(hostMetrics[reconnHost])) delete hostMetrics[reconnHost];
+  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
   p.control = p.linkStart = p.region = null; p.clips = p.wheel = p.osc8Strip = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
   // A new PTY negotiates its modes again, including a live tmux reattach.
   // Cancel partial escapes, leave alternate screen, and reset any scroll region without destroying history.
@@ -1953,6 +1967,8 @@ function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.ta
 const inheritFrom = (ws, p = cur?.focus) => p && !p.dead && p.tab.ws === ws && SESSION_OK(p.session) ? p.session : undefined;
 function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // session: attach to one already running (a Basement-made agent)  // a project window's home tab: its default folder. fresh: its own set of tabs (the sidebar's +)
   if (HOMES.includes(ws)) uses[ws] = (uses[ws] || 0) + 1;
+  const openHost = hostNameOf(hostOf(ws));
+  if (hostMetrics[openHost]?.error && !hostHasReadings(hostMetrics[openHost])) delete hostMetrics[openHost];
   const from = cmd || session ? undefined : inheritFrom(ws);
   const tab = mkTab(ws, {set: fresh ? undefined : cur?.ws === ws ? cur.set : wsTabs(ws).sort((a, b) => b.used - a.used)[0]?.set});
   shut.delete("win:" + tab.set);  // a new tab never lands in a collapsed window
@@ -2040,6 +2056,7 @@ function closePane(p){
   if (!left.length) return dropTab(tab);
   if (tab.focus === p && tab === cur) focusPane(left[left.length - 1]);
   else { if (tab.focus === p) { tab.focus = left[left.length - 1]; inSight(tab) } render() }  // a shell that ended in a tab you're not in doesn't take you there
+  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
   refit(tab);
 }
 // a workspace deleted outside this window (greenlight's cleanup, the ADE): once a complete listing (every host in, no failed fetch)
@@ -2059,11 +2076,15 @@ function closeTab(tab = cur, o){ if (tab) { paneOf(tab).forEach(p => kill(p, o?.
 function dropTab(tab){
   clearTimeout(tab.quiet); clearTimeout(tab.retry);
   const i = tabs.indexOf(tab); tabs.splice(i, 1); tab.r.remove(); histDrop(tab);
-  if (!tabs.length) { cur = null; render(); return post({cmd: "hide"}) }  // the last tab: the window goes; T brings a new shell
+  if (!tabs.length) {
+    if (cardHost && !$("card").hidden) { $("card").hidden = true; cardHost = null; cardBack = null }
+    cur = null; render(); return post({cmd: "hide"});
+  }  // the last tab: the window goes; T brings a new shell
   // the closed tab's workspace keeps the focus while it has tabs; else the tab you used last
   const last = a => a.sort((a, b) => b.used - a.used)[0];
   if (tab === cur) show(last(setTabs(tab)) || wsTabs(tab.ws).sort((a, b) => b.used - a.used)[0] || [...tabs].sort((a, b) => b.used - a.used)[0], false, false); else render();
   if (editing === tab) { editing = null; render() }  // its name box goes with it
+  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
 }
 function focusPane(p){
   cancelOpen();
@@ -3165,7 +3186,16 @@ function cardSync(ws){
 function wsMenu(e, ws, w, into){
   if (!into) { clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement }
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
-  if (!ws || ws[0] === "@") return showMenu(e, [["New terminal here", "", () => newTab(ws)], ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [], null, closeAll]);
+  if (!ws || ws[0] === "@") {
+    const row = e.currentTarget || e.target?.closest?.(".ws, .hchip") || cardBack;
+    return showMenu(e, [
+      ["New terminal here", "", () => newTab(ws)],
+      ["Host metrics…", "", () => hostCard({currentTarget: row, hover: false}, hostOf(ws))],
+      ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [],
+      null,
+      closeAll,
+    ]);
+  }
   if (!w?.ade) return showMenu(e, [["New terminal here", "", () => newTab(ws)], ["Copy path", "", () => post({cmd: "copy", text: ws})], null, closeAll]);  // gone from every ADE
   const c = into || $("card"), m = w.mr || {}, open = m.state === "opened", busy = ["working", "waiting"].includes(w.agent) && "Its agent is " + w.agent, n = wsTabs(ws).length;
   const [k, label, glyph] = AGENT[w.agent] || [];
@@ -3666,6 +3696,7 @@ addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").h
 let hostMetrics = {};
 const hostNameOf = h => !h ? HOST : h[0] === "@" ? h.slice(1) : h;
 const hostMetricsFor = h => hostMetrics[hostNameOf(h)] || null;
+const hostHasReadings = m => !!(m && (m.cpu || m.mem || m.disk || m.swap));
 const hostLevel = h => { const l = hostMetricsFor(h)?.level; return l === "critical" || l === "warn" ? l : "ok" };
 const hostTone = lvl => lvl === "critical" ? "k-r" : lvl === "warn" ? "k-o" : "";
 const hostIcon = (lvl, px = 12) => lvl === "critical" ? ico("crashed-fill", px) : lvl === "warn" ? ico("needs-fill", px) : null;
@@ -3684,14 +3715,50 @@ function hostReasonText(m){
   return (m.level === "critical" ? "Critical: " : "High ") + names.join(", ");
 }
 function hostCardContent(c, hostName){
-  const m = hostMetricsFor(hostName), display = hostName === "local" ? LOCALNAME : hostName;
-  const lvl = m?.level === "critical" ? "critical" : m?.level === "warn" ? "warn" : "ok";
+  const hadFocus = c.contains(document.activeElement);
+  const hn = hostNameOf(hostName), m = hostMetricsFor(hostName), display = hostName === "local" ? LOCALNAME : hostName;
+  const hasMetrics = hostHasReadings(m);
+  const hTabs = tabs.filter(t => hostOf(t.ws) === hn), panes = hTabs.flatMap(paneOf);
+  const allDead = panes.length > 0 && panes.every(p => p.dead);
+  const restoreFocus = () => { if (hadFocus && !c.contains(document.activeElement)) (c.querySelector("button:not([disabled])") || c).focus() };
+  if (allDead) {
+    const pill = h("span", {class: "pill k-r"}, ico("crashed-fill", 12), "Unreachable");
+    const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
+    retry.onclick = e => { e.stopPropagation(); panes.filter(p => p.dead).forEach(p => reconnect(p, true)); render() };
+    c.replaceChildren(
+      h("div", {class: "hd"}, h("b", null, display), pill),
+      el("div", "hm-err k-r", ico("crashed-fill", 12), el("span", "", `Can't reach ${display}`), retry),
+    );
+    restoreFocus();
+    return;
+  }
+  if (!hasMetrics) {
+    if (!hTabs.length) {
+      c.replaceChildren(h("div", {class: "hd"}, h("b", null, display)), el("div", "hm-empty", "Open a shell to read metrics"));
+      restoreFocus();
+      return;
+    }
+    if (m?.error) {
+      const pill = h("span", {class: "pill k-o"}, ico("needs-fill", 12), "Unavailable");
+      const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
+      retry.onclick = e => { e.stopPropagation(); delete hostMetrics[hn]; post({cmd: "probeMetrics", host: hn}); hostCardContent(c, hostName) };
+      c.replaceChildren(
+        h("div", {class: "hd"}, h("b", null, display), pill),
+        el("div", "hm-err k-o", ico("needs-fill", 12), el("span", "", "Couldn't read metrics"), retry),
+      );
+      restoreFocus();
+      return;
+    }
+    c.replaceChildren(h("div", {class: "hd"}, h("b", null, display)), el("div", "hm-empty", "Reading metrics…"));
+    restoreFocus();
+    return;
+  }
+  const lvl = m.level === "critical" ? "critical" : m.level === "warn" ? "warn" : "ok";
   const tone = hostTone(lvl);
   const pill = lvl !== "ok"
     ? h("span", {class: `pill ${tone}`}, hostIcon(lvl, 12), lvl === "critical" ? "Critical" : "Warning")
-    : (m ? h("span", {class: "pill k-dim"}, "Healthy") : null);
+    : (m.stale ? h("span", {class: "pill k-o"}, ico("needs-fill", 12), "Stale") : h("span", {class: "pill k-dim"}, "Healthy"));
   c.replaceChildren(h("div", {class: "hd"}, h("b", null, display), pill));
-  if (!m) { c.append(el("div", "hm-empty", "Open a shell to read metrics")); return }
   const rows = el("div", "hm-rows");
   const addRow = (label, pctVal, pctText, sub, compLvl) => {
     const w = Math.max(0, Math.min(100, Number(pctVal) || 0));
@@ -3713,24 +3780,50 @@ function hostCardContent(c, hostName){
   c.append(rows);
   const why = hostReasonText(m);
   if (why) c.append(el("div", `hm-why${tone ? " " + tone : ""}`, hostIcon(lvl, 12), h("span", null, why)));
+  if (m.stale) {
+    const isSecondaryClosed = hn !== HOST && hn !== "local" && !hTabs.length;
+    if (isSecondaryClosed) {
+      const openBtn = Object.assign(el("button", "", "Open shell"), {type: "button"});
+      openBtn.onclick = e => { e.stopPropagation(); $("card").hidden = true; cardHost = null; cardBack = null; openWs(hostKey(hn)) };
+      c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Open a shell to refresh metrics"), openBtn));
+    } else {
+      const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
+      retry.onclick = e => { e.stopPropagation(); if (hn === HOST || hn === "local") post({cmd: "trees"}); else post({cmd: "probeMetrics", host: hn}) };
+      c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Couldn't refresh metrics"), retry));
+    }
+  }
+  restoreFocus();
 }
 function hostCard(e, hostName){
   clearTimeout(hoverT);
   const c = $("card");
+  c.tabIndex = -1;
   hostCardContent(c, hostName);
-  c.dataset.kind = "host"; cardBack = null; c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
+  c.dataset.kind = "host"; cardBack = !e.hover ? (e.currentTarget || null) : null;
+  c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
   c.hidden = false; cardWs = null; cardHost = hostName; cardHover = !!e.hover;
   const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX || 0, top: e.clientY || 0};
   const sideRight = $("side")?.getBoundingClientRect?.().right || 0;
   const anchorRight = Math.max(r.right, sideRight);
   c.style.left = (anchorRight + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : anchorRight + 8) + "px";
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
+  if (!e.hover) (c.querySelector("button:not([disabled])") || c).focus();
 }
+const canonicalJSON = v => v && typeof v === "object"
+  ? (Array.isArray(v) ? "[" + v.map(canonicalJSON).join(",") + "]"
+    : "{" + Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => JSON.stringify(k) + ":" + canonicalJSON(v[k])).join(",") + "}")
+  : JSON.stringify(v);
 function applyHostMetrics(raw, redraw = true){
   if (!raw || typeof raw !== "object") return false;
   let changed = false;
   const setOne = (k, v) => {
-    const next = JSON.stringify(v), prev = hostMetrics[k] ? JSON.stringify(hostMetrics[k]) : "";
+    const existing = hostMetrics[k];
+    if (existing?.stale && hostHasReadings(existing) && hostHasReadings(v) && !v.stale) {
+      const oldTs = Number(existing.ts), newTs = Number(v.ts);
+      if (newTs < oldTs) return;
+      if (newTs === oldTs && canonicalJSON({...existing, stale: undefined}) === canonicalJSON({...v, stale: undefined})) return;
+    }
+    const next = canonicalJSON(v), prev = existing ? canonicalJSON(existing) : "";
     if (next !== prev) { hostMetrics[k] = v; changed = true }
   };
   if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) setOne(HOST, raw);
@@ -5692,7 +5785,7 @@ addEventListener("keydown", e => {
     && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
   if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
   if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && (cardWs || cardHost && [...$("card").querySelectorAll("button:not(:disabled), textarea")].some(seen)) && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden) && !fsOwnsEsc()) {  // a count's list open with the keys: Esc closes the list first (its own listener)
@@ -5700,7 +5793,7 @@ addEventListener("keydown", e => {
     const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
     const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
-    if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
+    if (!m) { cardBack = null; cardHost = null } back ? back.focus() : cur && cur.focus.t.focus(); return }
   if (e.key === "Escape" && !dlg && !$("find").hidden && !fsOwnsEsc()) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey && !FS.pop) { if (copyModeKey(e)) return }  // a count's list open has the keys (focus is in it, on its count or nowhere)
@@ -6293,7 +6386,7 @@ function foot(list = UM.list){
   sc.title = "When greenlight last checked GitLab, GitHub and your workspaces. It rescans when Greenlight opens and on the scan interval in Settings.";
   const rb = iconBtn("rescan" + (S.rescanning ? " on" : ""), I.refresh(13), "Refresh now (~40s)", requestScan, "Refresh now");
   rb.disabled = S.rescanning;
-  const out = [st, sc, rb], se = scanFailure();
+  const out = [st, rb, sc], se = scanFailure();
   const empty = $("emptyWorkspaces");
   if (empty) showEmptyWorkspaces(empty, se);  // a compact refresh can change the failure without changing rows
   if (se && !S.rescanning) {
@@ -7065,7 +7158,13 @@ window.term = {
     // ssh couldn't connect, or lost it (sleep, wifi): the session lives on remotely, so the pane (and the saved layout) stays
     if (code === 255) {
       p.dead = true; clearTimeout(p.reconnT); p.reconnT = 0; clearTimeout(p.aliveT); p.aliveT = 0;
-      const h = hostOf(p.tab.ws), n = (p.reconnN || 0) + 1;
+      const h = hostOf(p.tab.ws), hn = hostNameOf(h);
+      const hPanes = tabs.filter(t => hostOf(t.ws) === hn).flatMap(paneOf);
+      if (hPanes.length && hPanes.every(x => x.dead) && hostHasReadings(hostMetrics[hn])) {
+        hostMetrics[hn] = {...hostMetrics[hn], stale: true};
+      }
+      if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
+      const n = (p.reconnN || 0) + 1;
       if (RECONN_BASE > 0 && n <= RECONN_MAX_TRIES) {
         p.reconnN = n;
         const delay = Math.min(30e3, RECONN_BASE * (1 << (n - 1)));

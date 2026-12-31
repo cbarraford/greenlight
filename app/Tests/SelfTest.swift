@@ -168,6 +168,7 @@ func unitTest() {
         ("settings-accessibility", { runSettingsChoiceAccessibilityTest(check: check) }),
         ("theme-choice-render", { runThemeChoiceRenderTests(check: check) }),
         ("self-clearing-notifications", { runSelfClearingNotificationUnitTests(check: check) }),
+        ("secondary-host-metrics", { runSecondaryHostMetricsTests(check: check) }),
     ]
     let plan = selectUnitTestSuites(suites, filter: filter)
     filterChecks = plan.filterChecks

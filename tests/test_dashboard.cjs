@@ -4050,7 +4050,7 @@ test("full send: dropping a hex on the box hands it to Chief and takes it off th
   assert.equal(await page.textContent("#fsbox"), "Drop to hand plan-b to Chief");
   assert.match(await page.textContent(".ghost .gl"), /^Release to hand .* to Chief$/);
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.match(await page.textContent("#fsbox"), /1 driving/);
   assert.equal(await page.evaluate(() => document.body.classList.contains("fsdrag") || document.body.classList.contains("fshot")), false);
@@ -4077,12 +4077,12 @@ test("full send: a List row drops on the box too", async page => {
   assert.deepEqual(await posts(page, "fullsend"), []);
   await fsDrag(page, ".lrow[data-name='plan-a']");
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a", path: "/w/plan-a"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-a']").count(), 0);
 });
 test("full send: ⌘-click on a hex hands it to Chief without opening it, says so, and ⌘⌥ on a stack docks it whole (#419)", async page => {
   await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.equal(await page.evaluate(() => ui.page), null, "⌘-click opened the page");
   assert.deepEqual(await posts(page, "context"), [], "⌘-click docked it");
@@ -4150,7 +4150,7 @@ test("full send: ⌘-click on a List row hands it over, but its own button keeps
   assert.deepEqual(await posts(page, "fullsend"), [], "⌘-click on the row's Answer handed it to Chief");
   await page.keyboard.press("Escape");
   await page.click(".lrow[data-name='plan-b'] .lmain", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-b']").count(), 0);
 });
 test("full send: the row's return button gives it back; the app's answer keeps it on the board, and a failure puts it back", async page => {
@@ -4160,7 +4160,7 @@ test("full send: the row's return button gives it back; the app's answer keeps i
   await page.focus(".fsrow[data-fs='plan-c'] .fsret");
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".fsrow[data-fs='plan-c'] .fsret")).opacity), "1", "keyboard focus doesn't show the row action");
   await page.click("button[aria-label='Return plan-c to the board']");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", path: "/w/plan-c"}]);
   assert.match(await page.textContent("#main"), /Nothing in full send/);
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", full_send: false, full_send_since: null, activity: [{ts: 1, kind: "full_send", summary: "Left full send"}]}));
   await page.click("#bar .seg button:has-text('Overview')");
@@ -4197,7 +4197,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.equal(await fsBox(page), "1 driving, no asks", "the box counts the twin twice");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}]);
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 0, "a twin's row came back after Return");
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: false, full_send_since: null}));
   assert.deepEqual(await page.evaluate(() => arr(ui.raw.pucks).filter(p => p.name === "plan-c").map(p => [p._runHost, p.path, !!p.full_send])),
@@ -4211,7 +4211,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   await page.click(".fsrow[data-fs='plan-c'] >> nth=0");
   await page.click("#fs-pret");
-  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "Return reached another repo's workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "Return reached another repo's workspace");
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the hold hid another repo's same-named row too");
   await page.evaluate(s => mc.update(s), twins(false, false, "local"));
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
@@ -4238,7 +4238,7 @@ test("full send: two repos' workspaces of one name are two rows: each has its ow
   await row("web").locator("[id^=fsans-]").click();
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/web/plan-c"], "Answer opened another repo's workspace");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return gave back another repo's workspace");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/web/plan-c"}], "Return gave back another repo's workspace");
   assert.deepEqual(await page.locator(".fsrow").evaluateAll(rs => rs.map(r => r._p.project)), ["acme/api"]);
   await page.evaluate(s => { s.pucks.pop(); mc.update({...s, ts: 3, scanned: 3}) }, same(false));  // the name is one repo's again
   await row("api").click();
@@ -4262,7 +4262,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   // the bug: the Mac's copy parked, the server's working. A hand-over by name went to the Mac's (the app's name index is last-wins)
   await page.evaluate(s => mc.update(s), twins(false, false, "", parkedMac));
   await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox"}], "the ⌘-click didn't name the working twin's host");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the ⌘-click didn't name the working twin's host");
   assert.equal(await page.locator(".cell[data-name='plan-c']").count(), 0, "the working twin stayed on the board after its hand-over");
   // held on that host only: the parked Mac twin's own state stands, and a snapshot agreeing settles the hold
   assert.deepEqual(await page.evaluate(() => ui.fsTwinOf["plan-c"].at), {devbox: true});
@@ -4334,7 +4334,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   assert.deepEqual(await page.evaluate(() => shown().filter(p => p.name === "plan-c").map(p => p._runHost)), [], "in full send and on the board at once");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return missed the twin actually in full send");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}], "Return missed the twin actually in full send");
   // the server's copy outside full send asks you, the Mac's in it: one question, counted once
   let scan = 10;
   const count = async (mac) => { await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, (() => {
@@ -4470,7 +4470,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   assert.equal(await rows(), 2);
   await page.locator(".fsrow[data-fs='plan-c']").filter({hasNotText: "#441"}).locator(".fsret").click();  // acme/other's row
-  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "the second row's Return went to the first row's workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/other/plan-c"}], "the second row's Return went to the first row's workspace");
 
   assert.equal(await rows(), 1, "Return on one repo's row hid the other's");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row left is the wrong repo's");
@@ -4478,7 +4478,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.paths = ["/w/other/plan-c"]; mc.update(s); openPage("plan-c") }, twins(true, false, "local"));
   const atPage = (await posts(page, "fullsend")).length;
   await page.click("#wp-fullsend");
-  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "the page's toggle returned another repo's same-named workspace");
+  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the page's toggle returned another repo's same-named workspace");
   await page.evaluate(() => { ui.paths = null; closePage() });
   // another repo's plan-c on the same host as the row's twin: Return holds only the twin
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true, "devbox"));
@@ -6602,12 +6602,6 @@ test("answer sheet: on the board, a ping that names the workspace never hides wh
   assert.match(await shown("plan-c", ["plan-c"]), /Set the milestone/);
   assert.deepEqual(page._errs || [], []);
 });
-const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, to the Full send box
-  const on = () => page.evaluate(() => document.activeElement.id === "fsbox");
-  for (let i = 0; i < 80 && !await on(); i++) await page.keyboard.press(ENGINE === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
-  assert.ok(await on(), "⇧Tab never reached the Full send box");
-  await page.keyboard.press("Enter");
-};
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
   const s = fsSnap(), q = "Which colour theme should the demo page use?";
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
@@ -6620,13 +6614,8 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
   assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
-  // A Full send row's Answer goes to the Basement (#438) and the list and hexes leave Chief's workspaces out: plan-c's sheet
-  // comes from a board workspace's (plan-a's), moved on with its Next
-  await page.click("#bar .seg button[data-view=list]");
-  await page.click('.lrow[data-name="plan-a"] .lbtn');
-  await page.click("#anext");
-  await tabToFullSend(page);
-  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't move on to plan-c over its log");
+  await page.click(".fsrow[data-fs='plan-c'] button[id^='fsans-']");
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't open on plan-c over its log");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
 test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
@@ -6646,9 +6635,8 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
-  await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
-  await page.click('.lrow[data-name="plan-a"] .lbtn');
-  await tabToFullSend(page);  // plan-c's log still open under the sheet
+  await page.click(".fsrow[data-fs='plan-c'] button[id^='fsans-']");  // open the sheet over plan-c's open log, then move on to plan-a
+  await page.click("#anext");
   assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-a,plan-c,true");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
@@ -6856,7 +6844,7 @@ test("full send: the workspace page's toggle hands it to Chief and back from the
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true");
   await page.focus("#wp-fullsend"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["on", "plan-b"], ["off", "plan-b"]]);
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b"}]);
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b", path: "/w/plan-b"}]);
 });
 test("full send: a failed return puts the row back", async page => {
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
@@ -14008,6 +13996,1086 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
     assert.equal(afterAsked.tipText, "Need approval on schema", "open row swimlane tip shows updated why immediately");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
+});
+
+test("duplicate-name cross-repo and dual-host twins post host and path on steward, park, fullsend, transcript, logextras, logshare, and suggest", async page => {
+  const repoA = {
+    ...puck("fix-ci", "Goal A", "done"),
+    path: "/srv/repoA/fix-ci", repo: "repoA", project: "acme/repoA", _runHost: "box",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigA", suggest_key: "keyA",
+    mr: {iid: 11, ref: "#11", title: "Fix CI in A", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+  };
+  const repoB = {
+    ...puck("fix-ci", "Goal B", "working"),
+    path: "/srv/repoB/fix-ci", repo: "repoB", project: "acme/repoB", _runHost: "box",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigB", suggest_key: "keyB",
+    mr: {iid: 22, ref: "#22", title: "Fix CI in B", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+    steward: true,
+    steward_drift: {kind: "head_changed", sha: "deadbeef1234", ts: 100},
+  };
+  const localTwin = {
+    ...puck("fix-ci", "Goal B local", "done"),
+    path: "/mac/repoB/fix-ci", repo: "repoB", project: "acme/repoB", _runHost: "local",
+    state: "raised", owner: "agent", step: "ci_green", sig: "sigL", suggest_key: "keyL",
+    mr: {iid: 22, ref: "#22", title: "Fix CI in B", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [], advice: null, suggestion: null,
+  };
+  await page.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks: [repoA, repoB, localTwin]});
+
+  // 1. Desk drift Confirm posts host & path for repoB on box, and idempotent ok reply clears drift without trapping Desk
+  await page.evaluate(() => dqOpen());
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  const deskSteward = (await posts(page, "steward")).at(-1);
+  assert.deepEqual(deskSteward, {cmd: "steward", op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.evaluate(() => mc.steward({ok: true, op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: true, steward_drift: null}));
+  assert.equal(await page.evaluate(() => ui.raw.pucks.find(p => p.path === "/srv/repoB/fix-ci").steward_drift), undefined, "repoB drift cleared");
+  assert.equal(await page.locator(".toast").count(), 0, "no error toast on idempotent confirm");
+  await page.evaluate(() => dqClose());
+
+  // 1b. Desk error recovery via real Desk clicks clears ui.dq.done when p.host !== p._runHost (host="mac-mini", _runHost="local")
+  const localDrift = {...localTwin, host: "mac-mini", steward: true, steward_drift: {kind: "head_changed", sha: "cafe1234", ts: 101}};
+  const boxDrift = {...repoB, host: "devbox-01", steward: true, steward_drift: {kind: "head_changed", sha: "deadbeef", ts: 100}};
+  await page.evaluate(s => mc.update(s), {ts: 11, scanned: 11, pucks: [repoA, boxDrift, localDrift]});
+  await page.evaluate(() => dqOpen());
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 2, "both drift twins appear in Desk");
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").nth(0).click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  await page.locator("#dq .dqrow[data-key='d:fix-ci']").first().click();
+  await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).click();
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 0, "both drift twins dismissed after real clicks");
+  // Clear ui.dqOut to exercise mc.steward's fallback error-recovery branch and assert visible Desk row restoration
+  await page.evaluate(() => { ui.dqOut = {}; mc.steward({op: "confirm", name: "fix-ci", path: "/mac/repoB/fix-ci", host: "local", error: "transient error"}) });
+  assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 1, "only local drift row visibly reappears in Desk");
+  assert.ok((await page.locator("#dq .dqrow[data-key='d:fix-ci']").getAttribute("data-id") || "").includes("/mac/repoB/fix-ci"), "restored row is the local twin");
+  // Vanished twin error hits liveIds fallback: clears vanished done entry while preserving live boxDrift done entry
+  await page.evaluate(() => {
+    const vanishedId = `d:${JSON.stringify(["fix-ci", "gone-mac", "/vanished/fix-ci"])}`;
+    ui.dq.done[vanishedId] = "sig-vanished";
+    mc.steward({op: "confirm", name: "fix-ci", path: "/vanished/fix-ci", host: "local", error: "gone"});
+  });
+  const dqIdsAfterVanished = await page.evaluate(() => Object.keys(ui.dq.done));
+  assert.ok(!dqIdsAfterVanished.some(id => id.includes("/vanished/fix-ci")), "vanished twin done entry cleared via fallback");
+  assert.ok(dqIdsAfterVanished.some(id => id.includes("/srv/repoB/fix-ci")), "live boxDrift done entry protected by liveIds");
+  await page.evaluate(() => dqClose());
+
+  // 1c. Steward broadcast for repoB must NOT overwrite an open hover card for repoA, and hover card Next step runs the hovered twin
+  await page.evaluate(() => {
+    const a = ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci");
+    hideCard();
+    document.body.append(hoverCard(a));
+    mc.steward({ok: true, op: "confirm", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: true, steward_drift: null});
+  });
+  assert.equal(await page.evaluate(() => document.getElementById("hcard")?.dataset.path), "/srv/repoA/fix-ci", "repoA hover card untouched by repoB broadcast");
+  await page.evaluate(() => hideCard());
+
+  // 2. Switch to List view and click Repo B's row (real interaction) to open its page, then click Steward, Full send, Park, and View log
+  await page.evaluate(() => { window.__posts = [] });
+  await page.click("#bar .seg button[data-view=list]");
+  await page.locator("article.lrow", {hasText: "Fix CI in B"}).first().click();
+  await page.click("#wp-steward");
+  const stPage = (await posts(page, "steward")).at(-1);
+  assert.deepEqual(stPage, {cmd: "steward", op: "off", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.evaluate(() => mc.steward({ok: true, op: "off", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", steward: false}));
+  assert.equal(await page.evaluate(() => ui.raw.pucks.find(p => p.path === "/srv/repoA/fix-ci").steward), undefined, "repoA untouched");
+
+  await page.click("#wp-fullsend");
+  const fsPage = (await posts(page, "fullsend")).at(-1);
+  assert.deepEqual(fsPage, {cmd: "fullsend", op: "on", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+
+  await page.click("#wp-park");
+  const parkPosts = await posts(page, "park");
+  assert.ok(parkPosts.some(m => m.name === "fix-ci" && m.path === "/srv/repoB/fix-ci" && m.host === "box" && m.on === true), JSON.stringify(parkPosts));
+  assert.ok(!parkPosts.some(m => m.path === "/srv/repoA/fix-ci"), "repoA must not be parked when parking repoB");
+
+  // 2b. Stale park error for a vanished path must NOT clear repoB's pending park entry
+  await page.evaluate(() => mc.parked({name: "fix-ci", path: "/srv/gone-repo/fix-ci", host: "box", error: "no workspace"}));
+  assert.ok(await page.evaluate(() => Object.keys(ui.parking).length > 0), "repoB pending park preserved on unrelated gone-path error");
+
+  // 3. View log from Repo B's workspace page sends host & path on transcript, logextras, and logshare
+  await page.click("#wp-viewlog");
+  const trPost = (await posts(page, "transcript")).at(-1);
+  const exPost = (await posts(page, "logextras")).at(-1);
+  assert.deepEqual(trPost, {cmd: "transcript", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  assert.deepEqual(exPost, {cmd: "logextras", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
+  await page.click("#aout-share-btn");
+  const shPost = (await posts(page, "logshare")).at(-1);
+  assert.equal(shPost?.name, "fix-ci");
+  assert.equal(shPost?.path, "/srv/repoB/fix-ci");
+  assert.equal(shPost?.host, "box");
+  await page.keyboard.press("Escape");
+  await page.click("#aout-back");
+  await page.click("#pb-back");
+
+  // 4. Switching between two idle same-named workspaces while suggest is in flight must NOT deadlock loading or clobber prompts
+  const repoBIdle = {...repoB, agent: {type: "claude", state: "idle"}, steward_drift: undefined};
+  await page.evaluate(s => { ui.parking = {}; ui.parkPath = {}; ui.fsing = {}; ui.fsTwinOf = {}; ui.sug = {}; ui.sugByKey = {}; window.__posts = []; mc.update(s) }, {ts: 12, scanned: 12, pucks: [repoA, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  const sugA = (await posts(page, "suggest")).at(-1);
+  assert.equal(sugA?.path, "/srv/repoA/fix-ci");
+  // Navigate back and click Repo B while Repo A's suggest is still loading
+  await page.click("#pb-back");
+  await page.locator("article.lrow", {hasText: "Fix CI in B"}).first().click();
+  const sugB = (await posts(page, "suggest")).at(-1);
+  assert.equal(sugB?.path, "/srv/repoB/fix-ci", "repoB must request its own suggest even while repoA is loading");
+  // Repo A's passive reply arrives while Repo B is open: must settle Repo A without overwriting Repo B or trapping loading
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA", sig: "sigA", label: "Fix A", prompt: "Fix repo A CI"}, "", []));
+  assert.equal(await page.locator("#wp-next").textContent(), "Preparing fix prompt", "repoB still awaiting its own reply");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", key: "keyB", sig: "sigB", label: "Fix B", prompt: "Fix repo B CI"}, "", []));
+  assert.equal(await page.locator("#wp-next").textContent(), "Fix B", "repoB settles with its own prompt");
+
+  // 4b. Fix CI click + targetError reply carrying retry ticket must clear ui.autorun and show Retry Fix CI
+  await page.evaluate(() => {
+    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
+    setSug(b, {error: "previous failure", sig: "keyB"});
+    relabelCard("fix-ci");
+    window.__posts = [];
+  });
+  await page.click("#wp-next");
+  const retryPost = (await posts(page, "suggest")).at(-1);
+  assert.ok(retryPost?.retry, "Fix CI retry sends ticket");
+  await page.evaluate(t => mc.suggest({name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box", error: "target host changed"}, t, []), retryPost.retry);
+  assert.equal(await page.evaluate(() => ui.autorun.size), 0, "autorun cleared on targetError reply with ticket");
+  assert.equal(await page.locator("#wp-next").textContent(), "Retry Fix CI");
+
+  // 4c. Late targeted suggest reply for a vanished twin with identical suggest_key must NOT overwrite the surviving twin
+  await page.click("#pb-back");
+  await page.evaluate(() => {
+    mc.suggest({name: "fix-ci", path: "/srv/vanished/fix-ci", host: "box", key: "keyA", sig: "sigA", label: "Vanished", prompt: "Wrong vanished prompt"}, "", []);
+  });
+  const sugAfterVanished = await page.evaluate(() => sugOf(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"))?.prompt);
+  assert.equal(sugAfterVanished, "Fix repo A CI", "surviving twin keeps its own prompt");
+
+  // 4c-ii. Real UI click -> empty snapshot -> late targeted suggest reply clears abandoned loading so reopening retries
+  const repoAFresh = {...repoA, sig: "sigA2", suggest_key: "keyA2"};
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: 13, scanned: 13, pucks: [repoAFresh, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "initial click starts loading suggest for repoA");
+  await page.click("#pb-back");
+  await page.evaluate(s => {
+    mc.update({ts: 14, scanned: 14, pucks: []});
+    mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA2", sig: "sigA2", error: "transient"}, "", []);
+    window.__posts = [];
+    mc.update(s);
+  }, {ts: 15, scanned: 15, pucks: [repoAFresh, repoBIdle]});
+  await page.locator("article.lrow", {hasText: "Fix CI in A"}).first().click();
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "abandoned loading cleared on empty-snapshot reply so reopening retries via real click");
+  await page.click("#pb-back");
+
+  // 4d. Clicking Next step on Repo B's hover card runs Repo B's own prompt and path (not Repo A's)
+  await page.evaluate(() => {
+    const b = ui.snap.pucks.find(p => p.path === "/srv/repoB/fix-ci");
+    setSug(b, {name: "fix-ci", sig: "keyB", label: "Fix B", prompt: "Fix repo B CI"});
+    hideCard();
+    document.body.append(hoverCard(b));
+    window.__posts = [];
+  });
+  await page.locator("#hcard button.nx").click();
+  const runPost = (await posts(page, "run")).at(-1);
+  assert.equal(runPost?.path, "/srv/repoB/fix-ci", "hover card Next step targets hovered twin B");
+  assert.equal(runPost?.prompt, "Fix repo B CI", "hover card Next step sends twin B's prompt");
+  await page.evaluate(() => hideCard());
+});
+
+test("same-named workspaces in two repos show each hex's own hover card, keyboard card, tabs, and actions", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const mkDup = (repo, pathStr, iid, title, state, pipeline, why, extra = {}) => ({
+    ...puck("fix-ci", title, "idle"),
+    path: pathStr,
+    project: repo,
+    state,
+    step: state === "ci" ? "ci_green" : "merge",
+    steps: ["mr_open", "ci_green", "merge"],
+    step_index: state === "ci" ? 1 : 2,
+    why,
+    action: why,
+    agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: {
+      iid, ref: `#${iid}`, forge: "github", state: "opened", title,
+      pipeline, target_branch: "main", sha: `sha${iid}`,
+      mergeable: state === "needs", conflicts: false,
+      pipeline_url: `https://ci.example/${repo}/${iid}`,
+      web_url: `https://github.com/${repo}/pull/${iid}`,
+    },
+    moves: [{kind: "merge", how: "squash", target: "main"}],
+    activity: [{ts: now - 30, kind: "stage", summary: `${repo} activity`}],
+    sig: `${repo}-${iid}-${state}`,
+    ...extra,
+  });
+  const repoA = mkDup("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", "CI failed on A");
+  const repoB = mkDup("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success", "Review B");
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA, repoB]});
+  assert.equal(await page.locator(".cell[data-name='fix-ci']").count(), 2, "both same-named hexes render");
+
+  // Discover render order (needs sorts before ci) and assert each cell's hover card matches its own repo.
+  const order = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => ({
+    project: e._p.project, path: e._p.path, iid: e._p.mr.iid, title: e._p.mr.title,
+  })));
+  assert.equal(order.length, 2);
+  assert.notEqual(order[0].project, order[1].project);
+  const cells = page.locator(".cell[data-name='fix-ci']");
+
+  // 1. Hover cell 0 -> shows cell 0's PR and repo.
+  await cells.nth(0).hover();
+  await page.waitForSelector("#hcard");
+  let cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(`#${order[0].iid}`), `cell 0 card should show #${order[0].iid}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[0].project), `cell 0 card should show ${order[0].project}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[0].title), `cell 0 card should show ${order[0].title}, got: ${cardText}`);
+
+  // 2. Move off (cell 0's card opens to its right, over cell 1), hover cell 1 -> shows cell 1's PR and repo,
+  //    then hover cell 0 directly while cell 1's card is open -> card swaps live across same-named hexes.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => {
+    const c = document.getElementById("hcard");
+    return c && c.textContent.includes(`#${iid}`);
+  }, order[1].iid, {timeout: 3000});
+  cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(order[1].project), `cell 1 card should show ${order[1].project}, got: ${cardText}`);
+  assert.ok(cardText.includes(order[1].title), `cell 1 card should show ${order[1].title}, got: ${cardText}`);
+  await cells.nth(0).hover();
+  await page.waitForFunction(iid => {
+    const c = document.getElementById("hcard");
+    return c && c.textContent.includes(`#${iid}`);
+  }, order[0].iid, {timeout: 3000});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+
+  // 3. Log tab on cell 1's card shows cell 1's own activity log (and Overview stays on cell 1).
+  await page.click("#hcard [role='tab']:has-text('Log')");
+  cardText = await page.textContent("#hcard");
+  assert.ok(cardText.includes(`${order[1].project} activity`), `Log tab should show ${order[1].project} activity, got: ${cardText}`);
+  assert.ok(!cardText.includes(`${order[0].project} activity`), "Log tab must not leak the other repo's log");
+  await page.click("#hcard [role='tab']:has-text('Overview')");
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "Overview tab stays on cell 1");
+
+  // 4. Open terminal on Repo A's failed-CI card posts Repo A's path (not Repo B's).
+  const idxA = order.findIndex(o => o.project === "org/repoA");
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => hideCard());
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.evaluate(() => { window.__posts = [] });
+  await page.click("#hcard #ci-terminal");
+  const basePost = (await posts(page, "basement")).pop();
+  assert.equal(basePost?.path, "/w/repoA/fix-ci", "Open terminal targets Repo A's path");
+
+  // 5. Merge on cell 0 targets cell 0's path and PR; Merge on cell 1 targets cell 1's path and PR.
+  for (const idx of [0, 1]) {
+    await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 1 + idx, scanned: now + 1 + idx, pucks: [repoA, repoB]});
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => hideCard());
+    await cells.nth(idx).hover();
+    await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[idx].iid, {timeout: 3000});
+    await page.click("#hcard .mg .go");
+    await page.click("#hcard .mg .go");
+    const m = (await posts(page, "merge")).pop();
+    assert.equal(m?.path, order[idx].path, `cell ${idx} merge should target ${order[idx].path}`);
+    assert.equal(m?.expected?.iid, order[idx].iid, `cell ${idx} merge should expect #${order[idx].iid}`);
+    assert.equal(m?.expected?.project, order[idx].project, `cell ${idx} merge should expect ${order[idx].project}`);
+  }
+
+  // 6. Refresh while cell 1's card is open keeps it on cell 1; removing cell 1 hides the card instead of falling back to cell 0.
+  await page.evaluate(s => { ui.acting = {}; mc.update(s) }, {ts: now + 10, scanned: now + 10, pucks: [repoA, repoB]});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+  const repoA2 = {...repoA, sig: "org/repoA-101-refreshed", mr: {...repoA.mr, sha: "sha101b"}};
+  const repoB2 = {...repoB, sig: "org/repoB-202-refreshed", mr: {...repoB.mr, sha: "sha202b"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 11, scanned: now + 11, pucks: [repoA2, repoB2]});
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "snapshot refresh keeps cell 1's card bound to cell 1");
+  const onlyFirst = order[0].project === "org/repoA" ? [repoA2] : [repoB2];
+  await page.evaluate(s => mc.update(s), {ts: now + 12, scanned: now + 12, pucks: onlyFirst});
+  assert.equal(await page.$("#hcard"), null, "removing the hovered repo's workspace hides #hcard instead of jumping to the other repo");
+
+  // 7. Keyboard focus: focusing each cell opens its own card, Tab enters the card, Escape returns focus to that same cell.
+  await page.evaluate(s => mc.update(s), {ts: now + 13, scanned: now + 13, pucks: [repoA, repoB]});
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => hideCard());
+  for (const idx of [0, 1]) {
+    // Establish keyboard modality before focusing so :focus-visible matches in Chromium.
+    await page.keyboard.press("Tab");
+    await cells.nth(idx).focus();
+    await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[idx].iid, {timeout: 3000});
+    await page.keyboard.press("Tab");
+    const inCard = await page.evaluate(() => !!document.activeElement?.closest("#hcard"));
+    assert.equal(inCard, true, `Tab from cell ${idx} should move focus into #hcard`);
+    await page.keyboard.press("Escape");
+    const backIdx = await page.evaluate(() => [...document.querySelectorAll(".cell[data-name='fix-ci']")].indexOf(document.activeElement));
+    assert.equal(backIdx, idx, `Escape from cell ${idx}'s #hcard should return focus to cell ${idx}`);
+  }
+
+  // 8. dkAt(el) picks each hex's own puck even on the same host (used when opening hover cards).
+  const dkPaths = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => dkAt(e)?.path));
+  assert.deepEqual(dkPaths, [order[0].path, order[1].path], "dkAt(el) returns each hex's own puck across repos");
+});
+
+function mkDupNoMoves(repo, pathStr, iid, title, state, pipeline, extra = {}){
+  return {
+    ...puck("fix-ci", title, "idle"),
+    path: pathStr,
+    project: repo,
+    state,
+    step: state === "ci" ? "ci_green" : "reviewed",
+    steps: ["mr_open", "reviewed", "ci_green", "merge"],
+    step_index: state === "ci" ? 2 : 1,
+    why: `${repo} needs action`,
+    action: `${repo} needs action`,
+    agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: {
+      iid, ref: `#${iid}`, forge: "github", state: "opened", title,
+      pipeline, target_branch: "main", sha: `sha${iid}`,
+      mergeable: false, conflicts: false,
+      pipeline_url: `https://ci.example/${repo}/${iid}`,
+      web_url: `https://github.com/${repo}/pull/${iid}`,
+    },
+    moves: [],
+    sig: `${repo}-${iid}`,
+    suggest_key: `key-${repo}`,
+    ...extra,
+  };
+}
+
+test("same-named workspaces isolate Next Step, live terminal resume, reset attempts, hover thumbs, pick, and steward", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const repoA = mkDupNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", {resume: {harness: "claude", session: "old-sess-A"}});
+  const repoB = mkDupNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA, repoB]});
+  const cells = page.locator(".cell[data-name='fix-ci']");
+  const order = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => ({project: e._p.project, path: e._p.path, iid: e._p.mr.iid})));
+  const idxA = order.findIndex(o => o.project === "org/repoA");
+  const idxB = order.findIndex(o => o.project === "org/repoB");
+
+  // 1. Hover & live swap across duplicate-repo workspaces shows explicit unavailable notice with actionable Open terminal,
+  //    while pathed mc.suggest replies upgrade the hovered card's button and run that exact repo's prompt/path.
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/w/repoA/fix-ci", "duplicate-repo hover fires a pathed suggest RPC for Repo A");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Fix CI Repo A", "relabelCard upgrades Repo A's card when a pathed suggestion lands");
+
+  // Swap directly to Repo B (cell 0) while Repo A's card is open: Repo B shows unavailable notice with a working Open terminal button.
+  await page.evaluate(() => { window.__posts = [] });
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/w/repoB/fix-ci", "live swap onto Repo B fires a pathed suggest RPC for Repo B (not Repo A's cached prompt)");
+  assert.ok(!(await page.textContent("#hcard")).includes("Fix CI Repo A"), "Repo B never shows Repo A's cached prompt");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "key-org/repoB", label: "Review Repo B", prompt: "Review B prompt"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Review Repo B", "relabelCard updates the swapped card for Repo B");
+
+  // Cold hover on Repo A uses its cached pathed prompt and runs Repo A's exact path & prompt.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(() => { window.__posts = [] });
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.click("#hcard .btn.nx");
+  const runA = (await posts(page, "run")).pop();
+  assert.equal(runA?.path, "/w/repoA/fix-ci", "Next step targets Repo A's path");
+  assert.equal(runA?.prompt, "Fix A prompt", "Next step sends Repo A's prompt");
+
+  // 2. Open terminal uses live p.resume.session even when only resume changes while #hcard remains open.
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 1, scanned: now + 1, pucks: [repoA, repoB]});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  const repoANewSess = {...repoA, resume: {harness: "claude", session: "new-sess-A"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 2, scanned: now + 2, pucks: [repoANewSess, repoB]});
+  await page.click("#hcard #ci-terminal");
+  const termPost = (await posts(page, "basement")).pop();
+  assert.equal(termPost?.path, "/w/repoA/fix-ci", "Open terminal targets Repo A's path");
+  assert.equal(termPost?.resume?.session, "new-sess-A", "Open terminal sends updated live resume session");
+
+  // 3. Snapshot dupBlocked guard & live cardSyncSig transitions when a duplicate repo disappears or reappears while #hcard is open.
+  const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key", suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A"}};
+  const sameB = {...repoB, sig: "same-sig", suggest_key: "same-key"};
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) }, {ts: now + 3, scanned: now + 3, pucks: [sameA, sameB]});
+  // Hover Repo A itself (which carries the unpathed snapshot suggestion): dupBlocked must reject it.
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks.find(p => p.project === "org/repoA"))?.prompt || null), null, "un-pathed snapshot suggestion on Repo A must be rejected while duplicate repo exists");
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Preparing fix prompt", "un-pathed snapshot suggestion must not arm Repo A's button");
+  // Mismatched suggestion.path is also rejected; matching suggestion.path arms Repo A.
+  const badPathA = {...sameA, suggestion: {label: "Wrong Path", prompt: "Wrong", path: "/w/other/fix-ci"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 3.1, scanned: now + 3.1, pucks: [badPathA, sameB]});
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks.find(p => p.project === "org/repoA"))?.prompt || null), null, "mismatched snapshot suggestion.path must be rejected");
+  const goodPathA = {...sameA, suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A", path: "/w/repoA/fix-ci"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 3.2, scanned: now + 3.2, pucks: [goodPathA, sameB]});
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo A", "matching snapshot suggestion.path arms Repo A");
+  // Pathed mc.suggest on equal-key Repo B populates and executes Repo B's exact prompt and path.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(() => { window.__posts = [] });
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "same-key", label: "Run Repo B", prompt: "Prompt for Repo B"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo B", "pathed suggest reply populates equal-key Repo B");
+  await page.click("#hcard .btn.nx");
+  const runEqB = (await posts(page, "run")).pop();
+  assert.equal(runEqB?.path, "/w/repoB/fix-ci", "equal-key Repo B click targets Repo B's path");
+  assert.equal(runEqB?.prompt, "Prompt for Repo B", "equal-key Repo B click sends Repo B's prompt");
+  // Pathless duplicate failed-CI workspace page with no pipeline URL omits #wp-next and any empty .wgrp until a qualified prompt arrives.
+  const noUrlA = {...repoA, path: "", mr: {...repoA.mr, pipeline_url: ""}};
+  const noPathB = {...repoB, path: ""};
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.25, scanned: now + 3.25, pucks: [noUrlA, noPathB]});
+  await cells.nth(idxA).click();
+  await page.waitForSelector("#bar .back");
+  assert.equal(await page.$("#wp-next"), null, "pathless duplicate failed-CI workspace page omits #wp-next when unavailable");
+  assert.equal(await page.$$eval(".wgrp", gs => gs.filter(g => !g.children.length).length), 0, "workspace page omits empty .wgrp when no pipeline URL and Next step unavailable");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", project: "org/repoA", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
+  await page.evaluate(s => mc.update(s), {ts: now + 3.26, scanned: now + 3.26, pucks: [{...noUrlA, sig: "org/repoA-101-b"}, noPathB]});
+  assert.equal(await page.textContent("#wp-next"), "Fix CI Repo A", "qualified suggestion restores #wp-next on pathless duplicate workspace page");
+  await page.click("#bar .back");
+  // While #hcard is open on pathless duplicate Repo B (unavailable), removing Repo A immediately rebuilds the card and fires suggestCon; re-adding Repo A restores unavailable.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.3, scanned: now + 3.3, pucks: [noUrlA, noPathB]});
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"));
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 3.4, scanned: now + 3.4, pucks: [noPathB]});
+  assert.equal(await page.$("#hcard .he.nx"), null, "removing duplicate repo rebuilds open #hcard out of unavailable state");
+  assert.ok(await page.$("#hcard .btn.nx"), "open #hcard restores Next step button when duplicate disappears");
+  assert.equal((await posts(page, "suggest")).length, 1, "removing duplicate starts suggestion request for surviving card");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.5, scanned: now + 3.5, pucks: [noUrlA, noPathB]});
+  assert.ok((await page.textContent("#hcard .he.nx")).includes("Next step unavailable"), "re-adding duplicate repo rebuilds open #hcard into unavailable state");
+
+  // 4. Reset attempts clears only the hovered repo's attempts (both pathed and pathless/disappeared edge cases).
+  const stuckA = {...repoA, attempts: {stuck: true, count: 3, reason: "A failed"}};
+  const stuckB = {...repoB, attempts: {stuck: true, count: 3, reason: "B failed"}};
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 4, scanned: now + 4, pucks: [stuckA, stuckB]});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.click("#hcard .also button:has-text('Reset')");
+  const resetPost = (await posts(page, "resetAttempts")).pop();
+  assert.equal(resetPost?.path, "/w/repoA/fix-ci", "Reset attempts posts Repo A's path");
+  const attState = await page.evaluate(() => ui.snap.pucks.map(p => [p.project, !!p.attempts]));
+  assert.deepEqual(attState, [["org/repoA", false], ["org/repoB", true]], "only Repo A's attempts cleared");
+
+  const pathlessA = {...stuckA, state: "needs", path: ""};
+  const pathlessB = {...stuckB, state: "needs", path: ""};
+  const pathlessRes = await page.evaluate(([a, b, ts]) => {
+    mc.update({ts, scanned: ts, pucks: [a, b]});
+    resetAttemptsFor(ui.snap.pucks[1]);
+    const afterB = ui.snap.pucks.map(p => [p.project, !!p.attempts]);
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [a]});
+    resetAttemptsFor(b);
+    const afterGone = ui.snap.pucks.map(p => [p.project, !!p.attempts]);
+    return {afterB, afterGone};
+  }, [pathlessA, pathlessB, now + 5]);
+  assert.deepEqual(pathlessRes.afterB, [["org/repoA", true], ["org/repoB", false]], "pathless Repo B reset does not clear Repo A");
+  assert.deepEqual(pathlessRes.afterGone, [["org/repoA", true]], "resetting a removed workspace does not clear same-named Repo A");
+
+  // 5. hoverThumbKey isolates verify screenshots across repos and across hosts.
+  const thumbRes = await page.evaluate(() => {
+    const base = {name: "fix-ci", path: "/w/fix-ci", project: "org/repoA", _runHost: "h1", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"], thumbs: ["data:image/png;base64,AAA"]}}};
+    const otherRepo = {...base, project: "org/repoB", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}};
+    const otherHost = {...base, _runHost: "h2", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}};
+    hoverThumbs.clear();
+    rememberHoverThumbs(base);
+    return {
+      kA: hoverThumbKey(base),
+      kB: hoverThumbKey(otherRepo),
+      kH: hoverThumbKey(otherHost),
+      vB: verifyForCard(otherRepo)?.thumbs || null,
+      vH: verifyForCard(otherHost)?.thumbs || null,
+      vA: verifyForCard({...base, mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}})?.thumbs || null,
+    };
+  });
+  assert.notEqual(thumbRes.kA, thumbRes.kB, "hoverThumbKey differs across repos");
+  assert.notEqual(thumbRes.kA, thumbRes.kH, "hoverThumbKey differs across hosts");
+  assert.equal(thumbRes.vB, null, "Repo A's hover thumbs do not leak to Repo B");
+  assert.equal(thumbRes.vH, null, "host 1's hover thumbs do not leak to host 2");
+  assert.deepEqual(thumbRes.vA, ["data:image/png;base64,AAA"], "Repo A's own cached thumbs still hit");
+
+  // 6. mc.pick opens hexOn(name)'s own puck (cell 0, not last-rendered ui.dk slot), and mc.steward keeps an open card on cell 1.
+  await page.evaluate(s => { ui.acting = {}; mc.update(s) }, {ts: now + 7, scanned: now + 7, pucks: [repoA, repoB]});
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => { hideCard(); mc.pick(["fix-ci"]) });
+  await page.waitForSelector("#hcard");
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[0].iid}`), `mc.pick should open cell 0 (#${order[0].iid}), not overwritten ui.dk`);
+
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+  await page.evaluate(() => mc.steward({name: "fix-ci", op: "on", steward: true}));
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "mc.steward keeps #hcard bound to cell 1");
+});
+
+test("same-named workspace callbacks handle host twins with distinct paths, cross-repo retry tickets, and late removal cleanup", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const repoA = mkDupNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed");
+  const repoB = mkDupNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
+
+  // 1. Same-project dual-host twins with different checkout paths are NOT treated as duplicate repos.
+  const twinMac = {...repoB, _runHost: "local", path: "/mac/w/fix-ci", suggestion: {label: "Review twin", prompt: "Review twin prompt"}};
+  const twinBox = {...repoB, _runHost: "devbox", path: "/box/w/fix-ci", state: "working", mr: null};
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) },
+    {ts: now, scanned: now, halves: [{host: "local", label: "Mac", ts: now, scanned: now}, {host: "devbox", label: "box", ts: now, scanned: now}], pucks: [twinMac, twinBox]});
+  assert.equal(await page.evaluate(() => dupRepoName("fix-ci")), false, "same-project twins with different paths are not duplicate repos");
+  await page.locator(".cell[data-name='fix-ci'][data-host='local']").hover();
+  await page.waitForSelector("#hcard");
+  assert.equal(await page.$("#hcard .he.nx"), null, "same-project twin with different path does not show duplicate-repo unavailable notice");
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Review twin", "same-project twin accepts ordinary snapshot suggestion");
+
+  // Uncached hover on same-project twin 1 whose name-only reply answers twin 2's key settles twin 1's loading state instead of wedging it.
+  const twin1 = {...repoB, _runHost: "local", path: "/mac/w/fix-ci", suggest_key: "key-twin-1"};
+  const twin2 = {...repoB, _runHost: "devbox", path: "/box/w/fix-ci", state: "working", mr: null, suggest_key: "key-twin-2"};
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) },
+    {ts: now + 0.5, scanned: now + 0.5, halves: [{host: "local", label: "Mac", ts: now + 0.5, scanned: now + 0.5}, {host: "devbox", label: "box", ts: now + 0.5, scanned: now + 0.5}], pucks: [twin1, twin2]});
+  await page.locator(".cell[data-name='fix-ci'][data-host='local']").hover();
+  await page.waitForSelector("#hcard .btn.nx");
+  assert.equal(await page.$eval("#hcard .btn.nx", b => b.disabled), true, "uncached twin 1 starts loading");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", key: "key-twin-2", label: "Twin 2 step", prompt: "Twin 2 prompt"}, ""));
+  const twin1Settled = await page.evaluate(() => {
+    const p1 = ui.snap.pucks.find(x => x._runHost === "local");
+    const p2 = ui.snap.pucks.find(x => x._runHost === "devbox");
+    return {p1Loading: !!sugOf(p1)?.loading, p1Err: !!sugOf(p1)?.error, p2Prompt: sugOf(p2)?.prompt || null};
+  });
+  assert.deepEqual(twin1Settled, {p1Loading: false, p1Err: true, p2Prompt: "Twin 2 prompt"}, "twin 2 reply settles twin 1's loading state instead of wedging it");
+  assert.equal(await page.$eval("#hcard .btn.nx", b => b.disabled), false, "twin 1 button recovers to enabled retry state");
+
+  // 2. Pending retry ticket on Repo B with ambiguous un-pathed reply, mismatched key, or cross-repo shared-path hostless reply settles cleanly without running.
+  const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key"};
+  const sameB = {...repoB, sig: "same-sig", suggest_key: "same-key"};
+  const retryRes = await page.evaluate(([sA, sB, rA, rB, ts]) => {
+    // 2a. Ambiguous un-pathed reply with Repo B's exact ticket.
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts, scanned: ts, pucks: [sA, sB]});
+    const b1 = ui.snap.pucks.find(x => x.project === "org/repoB");
+    ui.autorun.set(wsKey(b1), {name: b1.name, target: nextTarget(b1), retry: "t-ambig", page: null});
+    mc.suggest({name: "fix-ci", key: "same-key", label: "Run A", prompt: "Prompt A"}, "t-ambig");
+    const ambig = {autorunLeft: ui.autorun.size, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2b. Mismatched key (matches only Repo A) with Repo B's exact ticket settles Repo B cleanly.
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [rA, rB]});
+    const b2 = ui.snap.pucks.find(x => x.project === "org/repoB");
+    setSug(b2, {name: b2.name, loading: true, sig: skey(b2)});
+    ui.autorun.set(wsKey(b2), {name: b2.name, target: nextTarget(b2), retry: "t-mismatch", page: null});
+    mc.suggest({name: "fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "t-mismatch");
+    const mismatch = {autorunLeft: ui.autorun.size, bLoading: !!sugOf(b2)?.loading, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2c. Two DIFFERENT projects on separate hosts sharing the SAME path and key: hostless pathed reply with Repo B's ticket must NOT launch.
+    const crossA = {...sA, _runHost: "h1", path: "/shared/fix-ci"};
+    const crossB = {...sB, _runHost: "h2", path: "/shared/fix-ci"};
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 2, scanned: ts + 2, pucks: [crossA, crossB]});
+    const cb = ui.snap.pucks.find(x => x.project === "org/repoB");
+    ui.autorun.set(wsKey(cb), {name: cb.name, target: nextTarget(cb), retry: "t-cross", page: null});
+    mc.suggest({name: "fix-ci", path: "/shared/fix-ci", key: "same-key", label: "Run A", prompt: "Prompt A"}, "t-cross");
+    const crossHost = {autorunLeft: ui.autorun.size, runs: window.__posts.filter(m => m.cmd === "run")};
+
+    // 2d. Same-project twins sharing a path: exact retry ticket routes to host 2; unmatched explicit host never falls back.
+    const h1 = {...rA, _runHost: "h1", mr: {...rA.mr, pipeline_url: "https://ci.example/h1"}};
+    const h2 = {...rA, _runHost: "h2", mr: {...rA.mr, pipeline_url: "https://ci.example/h2"}};
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts: ts + 3, scanned: ts + 3, pucks: [h1, h2]});
+    const p2 = ui.snap.pucks.find(x => x._runHost === "h2");
+    ui.autorun.set(wsKey(p2), {name: p2.name, target: nextTarget(p2), retry: "t-h2", page: null});
+    mc.suggest({name: p2.name, path: p2.path, key: skey(p2), label: "Fix h2", prompt: "Fix h2 prompt"}, "t-h2");
+    const runsAfterH2 = window.__posts.filter(m => m.cmd === "run");
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.suggest({name: p2.name, host: "h3", key: skey(p2), label: "Ghost", prompt: "Ghost prompt"}, "");
+    return {ambig, mismatch, crossHost, runsAfterH2, sugKeysAfterUnmatchedHost: Object.keys(ui.sug)};
+  }, [sameA, sameB, repoA, repoB, now + 1]);
+  assert.deepEqual(retryRes.ambig, {autorunLeft: 0, runs: []}, "ambiguous un-pathed reply settles retry without launching");
+  assert.deepEqual(retryRes.mismatch, {autorunLeft: 0, bLoading: false, runs: []}, "mismatched-key reply clears Repo B autorun and loading");
+  assert.deepEqual(retryRes.crossHost, {autorunLeft: 0, runs: []}, "hostless pathed reply across different projects settles retry without launching");
+  assert.equal(retryRes.runsAfterH2.length, 1);
+  assert.equal(retryRes.runsAfterH2[0]?.host, "h2", "exact retry ticket routes same-project shared-path reply to host 2");
+  assert.deepEqual(retryRes.sugKeysAfterUnmatchedHost, [], "unmatched explicit host never falls back to another host");
+
+  // 3. Late removed-repo mc.suggest / mc.ran preserve surviving Repo B's suggestion; pathless mc.ran clears acting Repo A's keyed suggestion.
+  const lateRes = await page.evaluate(([a, b, ts]) => {
+    ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = [];
+    mc.update({ts, scanned: ts, pucks: [a, b]});
+    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix A", prompt: "Fix A prompt"}, "");
+    mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "key-org/repoB", label: "Fix B", prompt: "Fix B prompt"}, "");
+    const pA = ui.snap.pucks.find(x => x.project === "org/repoA");
+    const pB = ui.snap.pucks.find(x => x.project === "org/repoB");
+    act(pA, "fail", moveRequest(pA, {kind: "suggest", prompt: "Fix A prompt"}));
+    mc.ran({name: "fix-ci", ok: true});
+    const afterPathlessRan = {aSug: !!sugOf(pA), bSug: sugOf(pB)?.prompt || null};
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [b]});
+    const liveB = ui.snap.pucks[0];
+    mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", error: "gone"}, "");
+    const afterLateSuggest = sugOf(liveB)?.prompt || null;
+    mc.ran({name: "fix-ci", path: "/w/repoA/fix-ci", ok: true});
+    const afterLateRan = sugOf(liveB)?.prompt || null;
+    return {afterPathlessRan, afterLateSuggest, afterLateRan};
+  }, [repoA, repoB, now + 10]);
+  assert.deepEqual(lateRes.afterPathlessRan, {aSug: false, bSug: "Fix B prompt"}, "pathless mc.ran clears only acting Repo A's keyed suggestion");
+  assert.equal(lateRes.afterLateSuggest, "Fix B prompt", "late pathed mc.suggest for removed Repo A preserves surviving Repo B");
+  assert.equal(lateRes.afterLateRan, "Fix B prompt", "late pathed mc.ran for removed Repo A preserves surviving Repo B");
+});
+
+test("same-named workspaces block delayed name-only replies across ownership changes and preserve card keyboard focus", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const sharedKey = "f85568d6a906";
+  const repoA = mkDupNoMoves("org/first", "/org/first/fix-ci", 101, "First repo PR", "needs", "success", {
+    sig: "sig-first", suggest_key: sharedKey,
+  });
+  const repoB = mkDupNoMoves("org/second", "/org/second/fix-ci", 202, "Second repo PR", "needs", "success", {
+    sig: "sig-second", suggest_key: sharedKey,
+  });
+
+  // 1. A alone -> hover A to ask -> add B with same name and suggest_key -> remove A -> hover B -> deliver A's delayed name-only reply.
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA]});
+  await page.locator(".cell[data-name='fix-ci']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  assert.equal((await posts(page, "suggest")).length, 1, "hovering A alone starts a suggest request");
+
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 1, scanned: now + 1, pucks: [repoA, repoB]});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 2, scanned: now + 2, pucks: [repoB]});
+
+  await page.locator(".cell[data-name='fix-ci']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/org/second/fix-ci", "B with a previously shared suggest_key fires a pathed suggest RPC (never name-only)");
+
+  await page.evaluate(k => mc.suggest({name: "fix-ci", sig: "sig-first", key: k, label: "Run FIRST", prompt: "Prompt for first only"}, ""), sharedKey);
+  const afterDelayed = await page.textContent("#hcard");
+  assert.ok(!afterDelayed.includes("Run FIRST"), `B must not show A's delayed Run FIRST button, got: ${afterDelayed}`);
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "delayed name-only reply for shared key must not arm B's Next step button");
+  assert.deepEqual(await posts(page, "run"), [], "delayed name-only reply must never post a run");
+
+  // Un-pathed snapshot suggestion carrying the shared key is also blocked, as is a wrong-project reply or wrong-project snapshot suggestion.
+  await page.evaluate(k => mc.suggest({name: "fix-ci", project: "org/first", sig: "sig-first", key: k, label: "Run FIRST", prompt: "Prompt for first only"}, ""), sharedKey);
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "project-qualified reply for org/first must never arm org/second");
+  await page.evaluate(s => mc.update(s), {ts: now + 3, scanned: now + 3, pucks: [{...repoB, suggestion: {label: "Run FIRST", prompt: "Prompt for first only"}}]});
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "un-pathed snapshot suggestion for shared key must be rejected");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.1, scanned: now + 3.1, pucks: [{...repoB, suggestion: {label: "Run FIRST", prompt: "Prompt for first only", path: "/org/second/fix-ci", project: "org/first"}}]});
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "snapshot suggestion with mismatched project must be rejected even when paths match");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.15, scanned: now + 3.15, pucks: [{...repoB, _runHost: "h2", suggestion: {label: "Run FIRST", prompt: "Prompt for first only", path: "/org/second/fix-ci", host: "h1"}}]});
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "snapshot suggestion with mismatched host must be rejected even when paths match");
+  await page.evaluate(s => mc.update(s), {ts: now + 3.16, scanned: now + 3.16, pucks: [repoB]});
+  await page.evaluate(k => mc.suggest({name: "fix-ci", path: "/org/second/fix-ci", key: k, label: "Run SECOND", prompt: "Prompt for second"}, ""), sharedKey);
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run SECOND", "pathed reply for B arms B's button");
+  await page.click("#hcard .btn.nx");
+  const runB = (await posts(page, "run")).pop();
+  assert.equal(runB?.path, "/org/second/fix-ci", "B click targets /org/second/fix-ci");
+  assert.equal(runB?.prompt, "Prompt for second", "B click sends B's prompt");
+
+  // Eviction of 500+ unrelated keys must preserve ownership for an in-flight request (A hovered -> 520 unrelated keys -> B arrives -> A delayed reply rejected).
+  const evA = mkDupNoMoves("org/ev1", "/org/ev1/ev-ws", 311, "Ev1", "needs", "success", {name: "ev-ws", sig: "ev1", suggest_key: "ev-shared"});
+  const evB = mkDupNoMoves("org/ev2", "/org/ev2/ev-ws", 312, "Ev2", "needs", "success", {name: "ev-ws", sig: "ev2", suggest_key: "ev-shared"});
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.5, scanned: now + 3.5, pucks: [evA]});
+  await page.locator(".cell[data-name='ev-ws']").hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#311"), null, {timeout: 3000});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(([ts, b]) => {
+    const filler = Array.from({length: 520}, (_, i) => ({
+      ...b, name: `churn-${i}`, path: `/org/churn/churn-${i}`, project: `org/churn-${i}`, sig: `cs-${i}`, suggest_key: `ck-${i}`,
+    }));
+    mc.update({ts, scanned: ts, pucks: filler});
+    for (let i = 0; i < 210; i++) suggestCon(filler[i]);
+    mc.update({ts: ts + 0.05, scanned: ts + 0.05, pucks: filler.slice(210)});
+    mc.update({ts: ts + 0.1, scanned: ts + 0.1, pucks: [b]});
+    mc.suggest({name: "ev-ws", sig: "ev1", key: "ev-shared", label: "Run EV1", prompt: "Ev1 only"}, "");
+  }, [now + 3.6, evB]);
+  assert.equal(await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null), null, "in-flight ownership survives >200 pending requests and >500-key churn");
+
+  // Direct A -> B swap without A+B coexisting also blocks delayed name-only replies under a shared key.
+  const directA = mkDupNoMoves("org/alpha", "/org/alpha/dup-swap", 301, "Alpha", "needs", "success", {name: "dup-swap", sig: "sa", suggest_key: "shared-direct"});
+  const directB = mkDupNoMoves("org/beta", "/org/beta/dup-swap", 302, "Beta", "needs", "success", {name: "dup-swap", sig: "sb", suggest_key: "shared-direct"});
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 4, scanned: now + 4, pucks: [directA]});
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now + 5, scanned: now + 5, pucks: [directB]});
+  await page.evaluate(() => mc.suggest({name: "dup-swap", sig: "sa", key: "shared-direct", label: "Run ALPHA", prompt: "Alpha only"}, ""));
+  const directLeak = await page.evaluate(() => sugOf(ui.snap.pucks[0])?.prompt || null);
+  assert.equal(directLeak, null, "direct A -> B ownership swap must reject delayed name-only reply under shared key");
+
+  // 2. Keyboard focus on View request survives unchanged refresh AND removal of its namesake (dropping .he.nx), and Escape returns to the hex.
+  const distA = mkDupNoMoves("org/first", "", 401, "First focus", "ci", "failed", {name: "focus-ws", sig: "fa", suggest_key: "key-focus-a"});
+  const distB = mkDupNoMoves("org/second", "", 402, "Second focus", "needs", "success", {name: "focus-ws", sig: "fb", suggest_key: "key-focus-b"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 10, scanned: now + 10, pucks: [distA, distB]});
+  const cells = page.locator(".cell[data-name='focus-ws']");
+  const order = await page.$$eval(".cell[data-name='focus-ws']", es => es.map(e => ({project: e._p.project, iid: e._p.mr.iid})));
+  const idxB = order.findIndex(o => o.project === "org/second");
+
+  await page.keyboard.press("Tab");
+  await cells.nth(idxB).focus();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#402"), null, {timeout: 3000});
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "View request", "first Tab focuses View request");
+
+  // Unchanged refresh preserves focus on View request.
+  await page.evaluate(s => mc.update(s), {ts: now + 11, scanned: now + 11, pucks: [distA, distB]});
+  assert.equal(await page.evaluate(() => document.activeElement?.closest("#hcard") && document.activeElement.textContent), "View request", "unchanged refresh keeps focus on View request");
+
+  // Removing only its namesake rebuilds #hcard (dropping .he.nx) while keeping focus on View request so Escape returns to the hex.
+  await page.evaluate(s => mc.update(s), {ts: now + 12, scanned: now + 12, pucks: [distB]});
+  assert.equal(await page.$("#hcard .he.nx"), null, "rebuilt card drops duplicate unavailable notice after namesake leaves");
+  const afterRemoveFocus = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    inCard: !!document.activeElement?.closest("#hcard"),
+    text: document.activeElement?.textContent,
+  }));
+  assert.deepEqual(afterRemoveFocus, {tag: "BUTTON", inCard: true, text: "View request"}, "removing namesake keeps focus on View request instead of BODY");
+
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#hcard"), null, "Escape closes rebuilt #hcard");
+  const escapedToHex = await page.evaluate(() => document.activeElement?.classList.contains("cell") && document.activeElement?._p?.project === "org/second");
+  assert.equal(escapedToHex, true, "Escape returns focus to the surviving hex");
+
+  // Focus inside #hcard stays inside #hcard when namesake leaves, and Log tab keeps focus on Enter.
+  await page.evaluate(s => { ui.sug = {}; mc.update(s) }, {ts: now + 13, scanned: now + 13, pucks: [distA, distB]});
+  await page.keyboard.press("Tab");
+  await cells.nth(idxB).focus();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#402"), null, {timeout: 3000});
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "View request");
+  await page.evaluate(s => mc.update(s), {ts: now + 14, scanned: now + 14, pucks: [distB]});
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#hcard") && !document.activeElement.disabled), true, "removing namesake keeps focus on an enabled control in #hcard");
+  await page.locator("#hcard [role='tab']:has-text('Log')").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("role") === "tab" && document.activeElement?.getAttribute("aria-selected") === "true"), true, "Enter on Log tab keeps focus on selected tab");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("cell") && document.activeElement?._p?.project === "org/second"), true, "Escape after Log tab returns focus to the hex");
+
+  // relabelCard on a stuck multi-button .nx container preserves focus on Reset instead of jumping to Ask Chief.
+  const stuckOnly = {...distB, attempts: {stuck: true, count: 3, reason: "3 failed"}};
+  await page.evaluate(s => { ui.sug = {}; mc.update(s) }, {ts: now + 15, scanned: now + 15, pucks: [stuckOnly]});
+  await page.keyboard.press("Tab");
+  await page.locator(".cell[data-name='focus-ws']").focus();
+  await page.waitForSelector("#hcard .also button:has-text('Reset')");
+  await page.locator("#hcard .also button:has-text('Reset')").focus();
+  await page.evaluate(() => mc.suggest({name: "focus-ws", key: "key-focus-b", label: "Try new fix", prompt: "Try another fix"}, ""));
+  assert.equal(await page.evaluate(() => document.activeElement?.closest("#hcard") && document.activeElement.textContent), "Reset", "relabelCard keeps focus on Reset inside multi-button .mvs.nx");
+});
+
+test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scroll edge, empty Agents caption, and Increase Contrast legibility", async page => {
+  const {execFileSync} = require("child_process");
+  const shotContrastJs = (theme, on) => execFileSync("python3", ["-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import tryout; print(tryout._shot_state_js(sys.argv[2], sys.argv[3] == '1'))",
+    path.join(__dirname, "../scripts"), theme, on ? "1" : "0"], {encoding: "utf8"});
+  const qPuck = (name, goal, step = "goal", extra = {}) => ({
+    ...puck(name, goal, "idle"),
+    state: "queued", step, owner: "greenlight",
+    why: `work toward goal: ${goal}`,
+    agent: {state: "idle", type: "", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: null, ...extra,
+  });
+  const fsDriver = () => ({
+    ...qPuck("fs-driver", "Background full send task", "mr_open"),
+    full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 600,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "goal"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+
+  // Wide (1280px) and medium (900px): polish-4 (centred seg, search kbd chip, scroll-edge hairline) & polish-5 (empty Agents caption)
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 820});
+    await page.evaluate(s => { window.mc.update(s); render() }, snap);
+    const topGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar"), seg = bar.querySelector(".seg");
+      const br = bar.getBoundingClientRect(), sr = seg.getBoundingClientRect();
+      const qkbd = bar.querySelector(".qwrap .qkbd");
+      const qPadR = parseFloat(getComputedStyle(document.getElementById("q")).paddingRight);
+      return {
+        barMid: (br.left + br.right) / 2,
+        segMid: (sr.left + sr.right) / 2,
+        kbdText: qkbd ? qkbd.textContent : null,
+        kbdVisible: qkbd ? getComputedStyle(qkbd).display !== "none" : false,
+        qPadR,
+        scrolled: bar.classList.contains("scrolled"),
+        barBorder: getComputedStyle(bar).borderBottomColor,
+      };
+    });
+    assert.ok(Math.abs(topGeom.segMid - topGeom.barMid) <= 2, `Overview|List must be centred at ${width}px: ${JSON.stringify(topGeom)}`);
+    assert.equal(topGeom.kbdText, "/", `empty Search shows / shortcut hint chip at ${width}px`);
+    assert.equal(topGeom.kbdVisible, true, `Search shortcut hint chip visible when empty at ${width}px`);
+    assert.equal(topGeom.qPadR, 26, `empty Search reserves right padding for / chip at ${width}px`);
+    assert.equal(topGeom.scrolled, false, `top bar unscrolled at scrollTop=0 (${width}px)`);
+    assert.equal(topGeom.barBorder, "rgba(0, 0, 0, 0)", `top bar bottom hairline transparent at scrollTop=0 (${width}px)`);
+  }
+
+  // Search hint chip hides while Search has text (and right padding releases for native clear button), then returns when cleared
+  await page.fill("#q", "metrics");
+  assert.equal(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint hides while Search has text");
+  assert.ok(await page.$eval("#q", el => parseFloat(getComputedStyle(el).paddingRight)) < 20, "Search releases extra right padding while typing");
+  await page.fill("#q", "");
+  assert.notEqual(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint returns when Search cleared");
+
+  // Scroll-edge hairline appears on real wheel scroll of #main and clears when scrolled back to top
+  await page.setViewportSize({width: 1280, height: 420});
+  await page.click("#bar .seg button[data-view=list]");
+  await page.evaluate(s => {
+    const many = Array.from({length: 20}, (_, i) => ({
+      ...s.pucks[0], name: `q-${i}`, path: `/w/q-${i}`, goal: `Goal item ${i}`, sig: `q-${i}`,
+    }));
+    window.mc.update({...s, pucks: many});
+  }, snap);
+  const mainBox = await page.locator("#main").boundingBox();
+  await page.mouse.move(mainBox.x + mainBox.width / 2, mainBox.y + mainBox.height / 2);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.mouse.wheel(0, 260);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop > 0 && document.getElementById("bar").classList.contains("scrolled"));
+  assert.notEqual(await page.$eval("#bar", el => getComputedStyle(el).borderBottomColor), "rgba(0, 0, 0, 0)", "top bar hairline visible when scrolled");
+  await page.mouse.wheel(0, -600);
+  await page.waitForFunction(() => document.getElementById("main").scrollTop === 0 && !document.getElementById("bar").classList.contains("scrolled"));
+  await page.click("#bar .seg button[data-view=overview]");
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.evaluate(s => { window.mc.update(s); render() }, snap);
+  assert.equal(await page.$eval("#bar", el => el.classList.contains("scrolled")), false, "top bar clears .scrolled back at top");
+
+  // polish-5: 0 running agents collapses Agents strip to a single caption line, and cleanly exits/re-enters quiet mode
+  const agInfo = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      text: sec?.textContent.trim(),
+      hasHead: !!sec?.querySelector(".shead"),
+      hasPop: !!sec?.querySelector(".pop"),
+      borderBottom: sec ? getComputedStyle(sec).borderBottomWidth : "",
+    };
+  });
+  assert.deepEqual(agInfo, {quiet: true, text: "No agents running", hasHead: false, hasPop: false, borderBottom: "0px"},
+    "0 running agents collapses Agents strip to a single caption line");
+  // Transition out of quietEmpty when an agent starts working, then back when idle again
+  const activeSnap = {
+    ...snap, ts: 11,
+    pucks: [...snap.pucks, {...puck("live-worker", "Run benchmarks", "working"), mr: {iid: 42, ref: "!42", pipeline: "pending", title: "Run benchmarks", state: "opened"}}],
+  };
+  await page.evaluate(s => window.mc.update(s), activeSnap);
+  const agActive = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    const nonSg12 = sec?.querySelector(".acard .asig svg[data-icon='queued'][width='12']");
+    const hex16 = document.querySelector("#main .hx.st-queued svg.hg[data-icon='queued'][width='16']");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      hasQuietCaption: !!sec?.querySelector(".aquiet"),
+      hasHead: !!sec?.querySelector(".shead"),
+      cards: sec?.querySelectorAll(".acard").length || 0,
+      nonSg12StrokeW: nonSg12 ? parseFloat(getComputedStyle(nonSg12).strokeWidth) : 0,
+      hex16StrokeW: hex16 ? parseFloat(getComputedStyle(hex16).strokeWidth) : 0,
+    };
+  });
+  assert.equal(agActive.quiet, false, "Agents strip leaves quiet mode when an agent starts");
+  assert.equal(agActive.hasQuietCaption, false, "Agents strip removes .aquiet when an agent starts");
+  assert.equal(agActive.hasHead, true, "Agents strip restores header when an agent starts");
+  assert.equal(agActive.cards, 1, "Agents strip renders live agent card");
+  assert.ok(agActive.nonSg12StrokeW >= 1.9, `12px queued icon outside .sg (.asig) gets 2 viewBox stroke: ${agActive.nonSg12StrokeW}`);
+  assert.ok(agActive.hex16StrokeW > 0 && agActive.hex16StrokeW <= 1.6, `16px queued icon stays at 1.5 viewBox stroke: ${agActive.hex16StrokeW}`);
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main > section.agents", el => el.classList.contains("quiet") && el.textContent.trim() === "No agents running"), true,
+    "Agents strip returns to quiet caption once agents stop");
+
+  // polish-6 & polish-7: Queued icon, Context dashed hex, and Search icon/placeholder in Dark & Increase Contrast
+  for (const theme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+    await page.evaluate(t => { document.documentElement.dataset.appearance = t }, theme);
+    const std = await page.evaluate(() => {
+      const qsvg = document.querySelector(".whead .lg .sg svg[data-icon='queued']");
+      const sock = document.querySelector("#dock .dslot .sock polygon");
+      const qic = document.querySelector("#bar .qwrap .ic");
+      return {
+        qStrokeW: qsvg ? parseFloat(getComputedStyle(qsvg).strokeWidth) : 0,
+        sockStroke: sock ? getComputedStyle(sock).stroke : "",
+        qicColor: qic ? getComputedStyle(qic).color : "",
+      };
+    });
+    assert.ok(std.qStrokeW >= 1.9, `Queued 12px dotted icon uses 2 viewBox stroke (=1.5px on screen) in ${theme}: ${std.qStrokeW}`);
+
+    // Test both real prefers-contrast: more and tryout's _shot_state_js copy path
+    for (const via of ["media", "shot"]) {
+      if (via === "media") await page.emulateMedia({colorScheme: theme, contrast: "more"});
+      else {
+        await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+        await page.evaluate(shotContrastJs(theme, true));
+      }
+      const hi = await page.evaluate(s => {
+        const probe = v => { const el = document.createElement("span"); el.style.color = `var(${v})`; document.body.append(el); const c = getComputedStyle(el).color; el.remove(); return c };
+        const muted = probe("--ds-fg-muted"), faint = probe("--faint");
+        const qsg = document.querySelector(".whead .lg .sg");
+        const sock = document.querySelector("#dock .dslot .sock polygon");
+        const qwrap = document.querySelector("#bar .qwrap");
+        const qinp = document.querySelector("#bar .search");
+        const qic = qwrap.querySelector(".ic");
+        const qkbd = qwrap.querySelector(".qkbd");
+        const out = {
+          muted, faint,
+          qsgColor: qsg ? getComputedStyle(qsg).color : "",
+          sockStroke: sock ? getComputedStyle(sock).stroke : "",
+          qicColor: qic ? getComputedStyle(qic).color : "",
+          phColor: getComputedStyle(qinp, "::placeholder").color,
+        };
+        // Drive real empty-board disabled Search state through mc.update()
+        window.mc.update({...s, ts: s.ts + 1, pucks: []});
+        out.waitClass = qwrap.classList.contains("wait");
+        out.waitReadOnly = qinp.readOnly;
+        out.waitAriaDisabled = qinp.getAttribute("aria-disabled");
+        out.waitIc = getComputedStyle(qic).color;
+        out.waitPh = getComputedStyle(qinp, "::placeholder").color;
+        out.waitKbd = getComputedStyle(qkbd).color;
+        window.mc.update(s);
+        return out;
+      }, snap);
+      assert.equal(hi.qsgColor, hi.muted, `${theme} (${via}): Queued glyph steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.sockStroke, hi.muted, `${theme} (${via}): Context dashed hex steps up to fg.muted in Increase Contrast`);
+      assert.notEqual(hi.sockStroke, std.sockStroke, `${theme} (${via}): Context dashed hex changes in Increase Contrast`);
+      assert.equal(hi.qicColor, hi.muted, `${theme} (${via}): Search icon steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.phColor, hi.muted, `${theme} (${via}): Search placeholder steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.waitClass, true, `${theme} (${via}): empty snapshot puts Search in .wait state`);
+      assert.equal(hi.waitReadOnly, true, `${theme} (${via}): empty snapshot sets Search readOnly`);
+      assert.equal(hi.waitAriaDisabled, "true", `${theme} (${via}): empty snapshot sets Search aria-disabled`);
+      assert.equal(hi.waitIc, hi.faint, `${theme} (${via}): disabled .qwrap.wait icon stays faint in Increase Contrast`);
+      assert.equal(hi.waitPh, hi.faint, `${theme} (${via}): disabled .qwrap.wait placeholder stays faint in Increase Contrast`);
+      assert.equal(hi.waitKbd, hi.faint, `${theme} (${via}): disabled .qwrap.wait kbd chip stays faint in Increase Contrast`);
+      if (via === "shot") await page.evaluate(shotContrastJs(theme, false));
+    }
+  }
+  await page.emulateMedia({colorScheme: "light", contrast: "no-preference"});
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  // polish-1, polish-2, polish-3 at narrow width (480x760)
+  await page.setViewportSize({width: 480, height: 760});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .list .lrow[data-name]").length >= 2 &&
+    document.getElementById("dock").hidden === true &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === true
+  );
+  // Reveal Done rows via real click if collapsed so we verify done/done listPlainSay too
+  const doneToggle = page.locator("#main .lmore");
+  if (await doneToggle.count()) await doneToggle.click();
+  const narrow = await page.evaluate(() => {
+    const goalLagEl = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const doneLagEl = document.querySelector("#main .lrow[data-name='shipped-pr'] .lag");
+    return {
+      listCount: document.querySelectorAll("#main .list .lrow[data-name]").length,
+      ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+      ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+      listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+      dockHidden: document.getElementById("dock").hidden,
+      hasdock: document.body.classList.contains("hasdock"),
+      fsRight: parseFloat(getComputedStyle(document.getElementById("fsbox")).right),
+      rowRight: document.querySelector("#main .lrow[data-name='add-metrics']").getBoundingClientRect().right,
+      goalLag: goalLagEl.textContent.trim(),
+      goalLagEmpty: goalLagEl.childElementCount === 0 && getComputedStyle(goalLagEl).display === "none",
+      ciLag: document.querySelector("#main .lrow[data-name='fix-auth'] .lag").textContent.trim(),
+      doneLagEmpty: doneLagEl.childElementCount === 0 && getComputedStyle(doneLagEl).display === "none",
+    };
+  });
+  assert.equal(narrow.listCount, 3, "narrow width renders List rows including Done");
+  assert.equal(narrow.ovPressed, "false", "polish-1: Overview is not highlighted when narrow forces List");
+  assert.equal(narrow.ovDisabled, true, "polish-1: Overview is disabled when narrow forces List");
+  assert.equal(narrow.listPressed, "true", "polish-1: List is highlighted when narrow forces List");
+  assert.equal(narrow.dockHidden, true, "polish-2: empty Context dock auto-hides at narrow width");
+  assert.equal(narrow.hasdock, false, "polish-2: body.hasdock clears when narrow dock hides");
+  assert.equal(narrow.fsRight, 16, "polish-2: #fsbox aligns to --sp-4 when narrow dock is hidden");
+  assert.ok(narrow.rowRight > 440, `polish-2: List row uses full width without dock gutter: ${narrow.rowRight}`);
+  assert.equal(narrow.goalLag, "", "polish-3: Goal row omits redundant 'Next: Goal'");
+  assert.equal(narrow.goalLagEmpty, true, "polish-3: empty Goal .lag has no child and hides on narrow List");
+  assert.equal(narrow.ciLag, "CI pending", "polish-3: queued step drops 'Next:' prefix while keeping extra detail");
+  assert.equal(narrow.doneLagEmpty, true, "polish-3: Done row omits redundant 'Done' and hides empty .lag");
+
+  // Live patchListRow transitions between empty and non-empty plainLag states on the same workspace
+  const stepSnap1 = {
+    ts: 12, scanned: 12,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "ci_green"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "goal"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap1);
+  const patched1 = await page.evaluate(() => {
+    const mLag = document.querySelector("#main .lrow[data-name='add-metrics'] .lag");
+    const fLag = document.querySelector("#main .lrow[data-name='fix-auth'] .lag");
+    return {
+      mText: mLag.textContent.trim(),
+      mDisplay: getComputedStyle(mLag).display,
+      fEmpty: fLag.childElementCount === 0 && getComputedStyle(fLag).display === "none",
+    };
+  });
+  assert.equal(patched1.mText, "CI pending", "patchListRow populates .lag when transitioning empty -> non-empty");
+  assert.notEqual(patched1.mDisplay, "none", "patchListRow reveals .lag when transitioning empty -> non-empty");
+  assert.equal(patched1.fEmpty, true, "patchListRow removes .lsub when transitioning non-empty -> empty so :empty matches");
+
+  // Non-empty -> quiet waiting reason -> empty Done
+  const stepSnap2 = {
+    ts: 13, scanned: 13,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "review", {state: "quiet", why: "Waiting on reviewers"}),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+      qPuck("shipped-pr", "Already shipped work", "done", {state: "done", why: ""}),
+      fsDriver(),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), stepSnap2);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.textContent.trim()), "Waiting on reviewers",
+    "patchListRow updates .lag text in place between two non-empty plainLag states");
+  // Restore original snap (add-metrics back to queued/goal -> empty)
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.$eval("#main .lrow[data-name='add-metrics'] .lag", el => el.childElementCount === 0 && getComputedStyle(el).display === "none"), true,
+    "patchListRow clears .lag back to :empty when transitioning quiet -> queued/goal");
+
+  // polish-2: real pointer drag at narrow width reveals hidden #dock mid-drag, shifts #fsbox, docks on drop, and × button auto-hides #dock again
+  const rowBox = await page.locator("#main .lrow[data-name='add-metrics']").boundingBox();
+  await page.mouse.move(rowBox.x + 60, rowBox.y + rowBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(rowBox.x + 110, rowBox.y + rowBox.height / 2 + 20, {steps: 4});
+  const midDrag = await page.evaluate(() => ({
+    dragging: document.body.classList.contains("dragging"),
+    dockHidden: document.getElementById("dock").hidden,
+    hasdock: document.body.classList.contains("hasdock"),
+    fsRight: parseFloat(getComputedStyle(document.getElementById("fsbox")).right),
+  }));
+  assert.equal(midDrag.dragging, true, "polish-2: pointer drag enters dragging state at narrow width");
+  assert.equal(midDrag.dockHidden, false, "polish-2: #dock reveals immediately during narrow drag");
+  assert.equal(midDrag.hasdock, false, "polish-2: narrow list stays put (no hasdock reflow) mid-drag");
+  assert.ok(midDrag.fsRight > 16, `polish-2: #fsbox steps clear of floating #dock during drag: ${midDrag.fsRight}`);
+  const dockBox = await page.locator("#dock").boundingBox();
+  await page.mouse.move(dockBox.x + dockBox.width / 2, dockBox.y + dockBox.height / 2, {steps: 5});
+  await page.mouse.up();
+  assert.equal(await page.$eval("#dock", el => el.hidden), false, "polish-2: #dock stays visible at narrow width after dropping an item");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), true, "polish-2: body.hasdock restores for docked item");
+  assert.equal(await page.locator("#dock .dslot.full").count(), 1, "polish-2: dropped item appears in #dock");
+  await page.hover("#dock .dslot.full");
+  await page.click("#dock .dx");
+  assert.equal(await page.$eval("#dock", el => el.hidden), true, "polish-2: clicking × auto-hides #dock again once emptied at narrow width");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), false, "polish-2: body.hasdock clears after removing last docked item");
+  assert.equal(await page.$eval("#fsbox", el => parseFloat(getComputedStyle(el).right)), 16, "polish-2: #fsbox returns to --sp-4 after #dock hides");
+
+  // polish-1 & polish-2: widening back to 1280 restores Overview and #dock
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#main .cell").length === 2 &&
+    document.getElementById("dock").hidden === false &&
+    document.querySelector("#bar .seg button[data-view=overview]").disabled === false
+  );
+  const wideAgain = await page.evaluate(() => ({
+    ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+    ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+    listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+    dockHidden: document.getElementById("dock").hidden,
+    cells: document.querySelectorAll("#main .cell").length,
+  }));
+  assert.deepEqual(wideAgain, {ovPressed: "true", ovDisabled: false, listPressed: "false", dockHidden: false, cells: 2},
+    "widening back restores Overview active/enabled and #dock visible");
 });
 
 test("List view: closePage restores prior scrollTop within 2px and focuses clicked row without jumping", async page => {
