@@ -103,7 +103,20 @@ struct Root: View {
             guard let id = store.opened else { return }
             (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
         }
-        .onOpenURL { url in if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) } }  // never pairs by itself: any web page can open a link
+        .onChange(of: store.route, initial: true) {
+            guard let target = store.route else { return }
+            store.route = nil
+            switch target {
+            case .loft: (store.floor, loft) = (.loft, [])
+            case .answer(let id): (store.floor, loft) = (.loft, [.answer(id)])
+            }
+        }
+        .onOpenURL { url in
+            if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) }  // never pairs by itself: any web page can open a link
+            else if let link = AppLink(url) {
+                if let host = store.open(link) { Task { await store.refreshQuestions(host) } }
+            }
+        }
     }
 
     private func name(_ words: String, _ icon: String) -> some View { Label { Text(words) } icon: { Image(ds: icon, size: 24) } }
