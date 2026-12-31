@@ -258,6 +258,8 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     [[[10, -5]], -5, []],
     [[[7, null, null, null, null, null]], 7, []],
     [[[10, null, null, null, null, null], [1, 2, 3, 4, 5, 10]], 10, []],
+    [[[999.9, null, null, null, null, null], [100, 200, 300, 400, 500, 999.9]], 999.9, []],
+    [[[-123.4, null, null, null, null, null], [10, 20, 30, 40, 50, 100]], 100, []],
     [[[10, 2, 3, 4, 5, 4.6]], 5, [{ index: 5, label: "Spike" }]],
   ]) {
     await p.evaluate(({ seriesVals, lim, pins }) => stage.chart({ chart: "line", title: "SLO", unit: "min", limit: lim, limitLabel: "SLO target",

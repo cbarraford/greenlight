@@ -1474,46 +1474,56 @@ window.stage = {
       const validPins = kind === "line" ? arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16)
         .filter(p => { const j = Number(p.index); return Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null; }) : [];
       const pinnedCols = new Set(validPins.map(p => Number(p.index)));
+      const guideBoxes = kind === "line" ? guides.map(v => [10, 10 + fmtU(v).length * 7.6 + 8, y(v) - 4]) : [];
+      const avoidGuides = (x1, x2, ly) => {
+        const hit = cy => guideBoxes.find(([, gx2, gy]) => x1 < gx2 + 2 && 10 < x2 + 2 && Math.abs(gy - cy) < 20);
+        const hg = hit(ly);
+        if (!hg) return ly;
+        if (hg[2] + 20 <= y0 - 12 && !hit(hg[2] + 20)) return hg[2] + 20;
+        if (hg[2] - 20 >= 12 && !hit(hg[2] - 20)) return hg[2] - 20;
+        return ly;
+      };
       const endPlacement = s => {
         const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
         if (lk < 0) return null;
-        const lbl = fmtU(s.v[lk]), ew = lbl.length * 7.2 + 4, lx = x(lk) + 6;
+        const lbl = fmtU(s.v[lk]), ew = lbl.length * 7.6 + 4, lx = x(lk) + 6;
         if (lx + ew > W - 2) {
           const hasPin = pinnedCols.has(lk);
           const rx = Math.min(hasPin ? x(lk) - 10 : x(lk), W - 2);
-          const ly = hasPin ? y(s.v[lk]) + 4 : Math.max(12, y(s.v[lk]) - 8);
+          const ly = avoidGuides(rx - ew, rx, hasPin ? y(s.v[lk]) + 4 : Math.max(12, y(s.v[lk]) - 8));
           return {lbl, attrs: {class: "v", x: rx, y: ly, "text-anchor": "end"}, box: [rx - ew, rx, ly]};
         }
-        const ly = y(s.v[lk]) + 4;
+        const ly = avoidGuides(lx, lx + ew, y(s.v[lk]) + 4);
         return {lbl, attrs: {class: "v", x: lx, y: ly}, box: [lx, lx + ew, ly]};
       };
+      const endPlacements = kind === "line" ? ser.map(endPlacement) : [];
       if (kind === "line" && lim != null) {
         const limY = y(lim);
         g.append(S("line", {class: "limit", x1: 10, x2: W - 10, y1: limY, y2: limY}));
         const ll = str(o.limitLabel).trim().slice(0, 40);
         if (ll) {
-          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 6.4 + 8, baseVals = ser[0]?.v || [];
+          const guideYs = guides.map(v => y(v) - 4), llW = ll.length * 7.2 + 8, baseVals = ser[0]?.v || [];
           const pinBoxes = validPins.map(pin => {
             const j = Number(pin.index), px = x(j), cy = Math.max(12, y(baseVals[j]) - 10);
             return [px - 9, px + 9, cy + 4];
           });
-          const endBoxes = ser.map(s => endPlacement(s)?.box).filter(Boolean).concat(pinBoxes);
-          const clearAt = (x1, x2, cy, left) =>
-            (!left || guideYs.every(oy => Math.abs(oy - cy) >= 16))
-            && endBoxes.every(([ex1, ex2, ey]) => ex2 < x1 - 2 || x2 < ex1 - 2 || Math.abs(ey - cy) >= 18);
+          const endBoxes = endPlacements.map(ep => ep?.box).filter(Boolean).concat(pinBoxes);
+          const clearAt = (x1, x2, cy) =>
+            guideBoxes.every(([gx1, gx2, gy]) => gx2 < x1 - 2 || x2 < gx1 - 2 || Math.abs(gy - cy) >= 18)
+            && endBoxes.every(([ex1, ex2, ey]) => ex2 < x1 - 2 || x2 < ex1 - 2 || Math.abs(ey - cy) >= 20);
           let attrs = null;
-          if (clearAt(10, 10 + llW, limY - 4, true)) attrs = {x: 10, y: limY - 4};
-          else if (clearAt(W - 10 - llW, W - 10, limY - 4, false)) attrs = {x: W - 10, y: limY - 4, "text-anchor": "end"};
-          else if (limY + 13 <= y0 - 2 && clearAt(10, 10 + llW, limY + 13, true)) attrs = {x: 10, y: limY + 13};
-          else if (limY + 13 <= y0 - 2 && clearAt(W - 10 - llW, W - 10, limY + 13, false)) attrs = {x: W - 10, y: limY + 13, "text-anchor": "end"};
-          else if (clearAt(W / 2 - llW / 2, W / 2 + llW / 2, limY - 4, false)) attrs = {x: W / 2, y: limY - 4, "text-anchor": "middle"};
+          if (clearAt(10, 10 + llW, limY - 4)) attrs = {x: 10, y: limY - 4};
+          else if (clearAt(W - 10 - llW, W - 10, limY - 4)) attrs = {x: W - 10, y: limY - 4, "text-anchor": "end"};
+          else if (limY + 15 <= y0 - 2 && clearAt(10, 10 + llW, limY + 15)) attrs = {x: 10, y: limY + 15};
+          else if (limY + 15 <= y0 - 2 && clearAt(W - 10 - llW, W - 10, limY + 15)) attrs = {x: W - 10, y: limY + 15, "text-anchor": "end"};
+          else if (clearAt(W / 2 - llW / 2, W / 2 + llW / 2, limY - 4)) attrs = {x: W / 2, y: limY - 4, "text-anchor": "middle"};
           else {
-            let cy = limY + 13;
-            while (cy <= y0 - 2 && !clearAt(10, 10 + llW, cy, true)) cy += 14;
+            let cy = limY + 15;
+            while (cy <= y0 - 2 && !clearAt(10, 10 + llW, cy)) cy += 14;
             if (cy > y0 - 2) {
-              const hitYs = guideYs.filter(oy => Math.abs(oy - (limY - 4)) < 14);
-              cy = Math.min(limY - 4, ...hitYs) - 14;
-              while (cy > 12 && !clearAt(10, 10 + llW, cy, true)) cy -= 14;
+              const hitYs = guideYs.filter(oy => Math.abs(oy - (limY - 4)) < 18);
+              cy = Math.min(limY - 4, ...hitYs) - 18;
+              while (cy > 12 && !clearAt(10, 10 + llW, cy)) cy -= 14;
             }
             attrs = {x: 10, y: Math.max(12, Math.min(y0 - 2, cy))};
           }
@@ -1524,7 +1534,7 @@ window.stage = {
       if (kind === "line" && labels.length) {
         const runs = (vs, pred) => { const out = []; let cur = []; vs.forEach((v, j) => { if (pred(v)) cur.push(j); else if (cur.length) { out.push(cur); cur = []; } }); if (cur.length) out.push(cur); return out; };
         const limCol = o.limitTone === "bad" ? "var(--c-red)" : "var(--c-amber)";
-        ser.forEach(s => {
+        ser.forEach((s, si) => {
           for (const r of runs(s.v, v => v === null)) {
             const x1 = x(Math.max(0, r[0] - 1)), x2 = x(Math.min(n - 1, r[r.length - 1] + 1));
             g.append(S("line", {class: "gap", x1, x2, y1: y(lo) - 1, y2: y(lo) - 1}));
@@ -1543,7 +1553,7 @@ window.stage = {
             const dots = new Set(isolated); if (lastKnown >= 0) dots.add(lastKnown);
             [...dots].sort((a, b) => a - b).forEach(j => { const v = s.v[j]; g.append(S("circle", {cx: x(j), cy: y(v), r: 4, fill: lim != null && v >= lim ? limCol : s.c, stroke: "var(--bg)", "stroke-width": 2})); });
           }
-          const ep = endPlacement(s);
+          const ep = endPlacements[si];
           if (ep) g.append(S("text", ep.attrs, ep.lbl));
         });
         const baseS = ser[0]?.v || [];
