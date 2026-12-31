@@ -2209,6 +2209,7 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
 
 
 def test_fixture_budget_cold_then_warm(tmp_path):
+    import os
     import subprocess
     import sys
     from pathlib import Path
@@ -2218,6 +2219,8 @@ import sys
 from pathlib import Path
 from unittest.mock import Mock
 import pytest
+
+sys.path.insert(0, sys.argv[2])
 import conftest
 
 assert "asks" not in sys.modules
@@ -2240,4 +2243,4 @@ for run, prior in (("cold", 0.0), ("warm", 12.0)):
         model.assert_called_once()
     assert asks._spent == [prior]
     asks._spent[0] = 12.0
-""", str(tmp_path)], cwd=Path(__file__).parent, check=True)
+""", str(tmp_path), str(Path(__file__).parent)], env=os.environ | {"PYTHONSAFEPATH": "1"}, check=True)
