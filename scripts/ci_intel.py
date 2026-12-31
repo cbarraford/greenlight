@@ -89,7 +89,7 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
     ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
             r"Cannot allocate memory|JavaScript heap out of memory"),
     ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
-               r"execution took longer than|job timed out|The action '.+' has timed out after (?:\d+\s*minutes?|<dur>)|"
+               r"execution took longer than|job timed out|The action '[^']+' has timed out after (?:\d+\s*minutes?|<dur>)|"
                r"lost communication with the server|"
                r"the runner has received a shutdown signal|no space left on device|"
                r"The hosted runner encountered an error|The operation was canceled|"
@@ -843,7 +843,10 @@ def _cached_ci(r, now=None):
         if now - item.get("ts", 0) >= TARGET_TTL or job_key(job["name"]) not in (item.get("red") or []):
             continue
         # As in _base_failure, a different test in the same job is not a match.
-        if job["kind"] == "test" and (jid := item.get("failed", {}).get(job["name"])):
+        if job["kind"] == "test":
+            jid = (item.get("failed") or {}).get(job["name"])
+            if not jid:
+                continue
             try:
                 log = _log_file(project, str(jid)).read_text(errors="replace")
             except OSError:  # the cache may have been pruned since the tick
@@ -857,13 +860,15 @@ def _cached_ci(r, now=None):
 def wait_for_ci(r):
     """Defer a stuck agent while CI is blocked upstream or retryable jobs are still running."""
     ci = r.get("_ci") or _cached_ci(r)
-    jobs = signal_jobs(ci["jobs"], r.get("forge"))
+    jobs = signal_jobs(ci.get("jobs") or [], r.get("forge"))
     if not jobs:
         return in_progress(r)
     if any(_protected(j) for j in jobs):
         return False
     if all(j.get("outage") for j in jobs):
         return bool(_held(r, ci, opts(), time.time()))
+    if any(j.get("outage") and overridden(outage_key(r.get("project") or "", j["sig"])) for j in jobs):
+        return False
     running = in_progress(r)
     return all(j.get("red_on") or j.get("outage") or
                (running and ("sig" not in j or j.get("kind") == "infra" or j.get("verified"))) for j in jobs)
@@ -995,14 +1000,11 @@ def _targets(keys, run, now):
 def _base_failure(key, job, failed, budget, run, now):
     """A red job name alone is not evidence that the PR inherited the target's failure."""
     forge, project, target, _ = key
-    jid = failed.get(job["name"])
-    if not jid or budget is None or job.get("kind") != "test":
+    if job.get("kind") != "test":
         return
-    log = fetch_log(forge, project, {"id": jid}, budget, run)
-    if not log:
-        return
-    info = classify(job["name"], log)
-    if info["sig"] != job["sig"]:
+    jid = (failed or {}).get(job["name"])
+    log = fetch_log(forge, project, {"id": jid}, budget, run) if jid and budget is not None else None
+    if not log or (info := classify(job["name"], log))["sig"] != job["sig"]:
         job.pop("red_on", None)
         return
     with locked() as led:

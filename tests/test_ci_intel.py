@@ -252,11 +252,14 @@ with mock.patch.object(greenlight, "pinged", return_value={g1["group"]: 1, "@oth
 assert resolved == [g1["group"]], resolved
 # the user can override the hold
 assert ci_intel.wait_for_ci(r1)
+mixed = {**r1, "_ci": {"jobs": [*r1["_ci"]["jobs"], {"name": "build", "sig": "other", "red_on": "main"}]}}
+assert ci_intel.wait_for_ci(mixed)
 with open(HOME / "decisions.jsonl", "w") as fh:
     fh.write(json.dumps({"key": g1["group"], "answered": int(time.time()), "choice": 1}) + "\n")
 g = ci_intel.gate(r1, ws_state.load("alpha"))
 assert g is None or g["do"] == "ci_retry", g  # no hold: the infra failure is retried (or dispatched)
 assert not ci_intel.wait_for_ci({**r1, "_ci": None})
+assert not ci_intel.wait_for_ci(mixed)
 (HOME / "decisions.jsonl").unlink()
 # a broken phase never stops the tick: red rows dispatch as before
 with mock.patch.object(ci_intel, "phase", side_effect=RuntimeError("boom")):
@@ -1358,12 +1361,22 @@ assert '"kind":"ci_fetch"' in ev and '"kind":"ci_intel"' in ev
 assert all("dropped" not in json.loads(line) for line in ev.splitlines() if '"ci_' in line), ev[-500:]
 
 
+# Parallel shards share a normalized name, but a different shard proves nothing about this test.
+reset()
+shard = gh_row("shard", gate=False)
+shard["mr"]["failed_jobs"][0]["name"] = "unit 2/4"
+other = gh_forge({"31": TEST_FAIL}, runs=MAIN_RED,
+                 main_jobs=[{"databaseId": 701, "name": "unit 3/4", "conclusion": "failure"}])
+ci_intel.phase([shard], run=other)
+assert not ci_intel.wait_for_ci(shard)
+assert not ci_intel.wait_for_ci({**shard, "_ci": None})
+
 # A matching job name with unrelated failure evidence is not a base outage.
 reset()
 different = gh_row("different", gate=False)
 unrelated = gh_forge({"31": TEST_FAIL, "701": FLAKY}, runs=MAIN_RED,
                      main_jobs=[{"databaseId": 701, "name": "macos-swift", "conclusion": "failure"}])
-ci_intel.phase([different], run=unrelated, now=t_now)
+ci_intel.phase([different], run=unrelated)
 assert not different["_ci"]["jobs"][0].get("outage")
 assert ci_intel.gate(different, {}, now=t_now) is None
 assert not ci_intel.wait_for_ci({**different, "_ci": None})
@@ -1438,6 +1451,7 @@ assert ci_intel.gate({**gl_row, "_fs_generation": "handed-off"}, {})["recovered_
 
 step_to = ci_intel.classify("macos-swift (swift)", "##[error]The action 'Swift --unittest' has timed out after 9 minutes.")
 assert ci_intel.classify("deploy", "ERROR: database migration has timed out after 2 minutes")["kind"] == "unknown"
+assert ci_intel.classify("deploy", "The action 'deploy' failed: 'migration' has timed out after 2 minutes")["kind"] == "unknown"
 assert step_to["kind"] == "infra" and step_to["infra"] == "runner", step_to
 
 reset()
