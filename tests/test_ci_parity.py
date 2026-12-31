@@ -504,6 +504,9 @@ def test_only_the_chat_shards_wait_longer_for_a_screen():
     longer = {name: str(cfg["show_secs"]) for name, cfg in iphone_ci.SHARDS.items() if cfg["show_secs"] != 15}
     assert longer == {"chief": "30", "live": "30"}
     assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
+
+
+def test_iphone_build_cache_and_artifact_handoff():
     # The shared iOS build cache key must cover ios/**, all three Mac-shared Swift files, scripts/ios.py, and tests.yml.
     build_job = job("iphone-build")
     for src in (

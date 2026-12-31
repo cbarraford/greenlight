@@ -26,7 +26,7 @@ def test_unit_only_and_scoped_diffs_select_minimal_shards():
     assert iphone_ci.select_shards(["ios/GreenlightTests/Parsing.swift"]) == ["unit"]
     assert iphone_ci.select_shards(["ios/GreenlightTests/Widget.swift", "ios/GreenlightUITests/Notifications.swift"]) == ["unit"]
     assert iphone_ci.select_shards(["scripts/phone_center.py"]) == ["remaining", "board", "live"]
-    assert iphone_ci.select_shards(["scripts/phone_chief.py", "ios/Greenlight/Chief.swift"]) == ["unit", "board", "chief", "live"]
+    assert iphone_ci.select_shards(["scripts/phone_chief.py", "ios/Greenlight/Chief.swift"]) == ["remaining", "board", "chief", "live"]
     assert iphone_ci.select_shards(["scripts/phone_chief.py"]) == ["chief", "live"]
     assert iphone_ci.select_shards(["scripts/phone_live.py"]) == ["live"]
     assert iphone_ci.select_shards(["ios/Greenlight/Live.swift"]) == ["live"]
@@ -37,7 +37,7 @@ def test_unit_only_and_scoped_diffs_select_minimal_shards():
     assert iphone_ci.select_shards(["tests/chief_standin.py"]) == ["chief", "live"]
     assert iphone_ci.select_shards(["tests/voice_standin.py"]) == ["live"]
     # Cross-feature Swift views cover every shard whose UI or unit tests exercise them.
-    assert iphone_ci.select_shards(["ios/Greenlight/Chief.swift"]) == ["unit", "board", "chief", "live"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Chief.swift"]) == ["remaining", "board", "chief", "live"]
     assert iphone_ci.select_shards(["ios/Greenlight/Goals.swift"]) == ["remaining", "pair-and-answer", "board", "live"]
     assert iphone_ci.select_shards(["ios/Greenlight/Answer.swift"]) == ["remaining", "pair-and-answer", "board", "chief"]
     assert iphone_ci.select_shards(["ios/Greenlight/Hosts.swift"]) == ["remaining", "pair-and-answer", "board"]
@@ -140,7 +140,7 @@ def test_cli_git_repo_and_github_output(tmp_path, capsys):
     assert lines["iphone"] == "true"
     assert [m["shard"] for m in json.loads(lines["iphone_matrix"])] == list(iphone_ci.ALL_UI_SHARDS)
 
-    # 3. Scoped phone_center.py change -> only board + live; non-PR event skips.
+    # 3. Scoped phone_center.py change -> remaining + board + live; non-PR event skips.
     pc = tmp_path / "scripts/phone_center.py"
     pc.parent.mkdir(parents=True, exist_ok=True)
     pc.write_text("# center\n")

@@ -98,7 +98,7 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/Greenlight/Hosts.swift": ("pair-and-answer", "board", "remaining"),
     "ios/Greenlight/Center.swift": ("board", "live", "remaining"),
     "ios/Greenlight/Workspace.swift": ("board", "live", "remaining"),
-    "ios/Greenlight/Chief.swift": ("unit", "board", "chief", "live"),
+    "ios/Greenlight/Chief.swift": ("board", "chief", "live", "remaining"),
     "ios/Greenlight/Live.swift": ("live",),
     "ios/Greenlight/Goals.swift": ("pair-and-answer", "board", "live", "remaining"),
     "ios/Greenlight/Runway.swift": ("remaining",),
