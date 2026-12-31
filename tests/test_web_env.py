@@ -19,6 +19,7 @@ import dash
 import greenlight
 import ios
 import pane
+import trust
 import verify_grade
 import web_env
 from _gl.quick_http import QuickHTTPServer
@@ -126,6 +127,7 @@ def test_detects_frameworks_compose_config_and_non_web(gl_home, tmp_path):
     cfg = _mk(tmp_path, "custom", {".greenlight.json": json.dumps({"web": {
         "start": "make serve PORT={port} API={api_port}", "health_url": "http://127.0.0.1:{port}/healthz",
         "ports": ["api", "db", "cache", "Bad Name!"], "routes": ["/", "/about", "nope"], "ready_timeout": 5}})})
+    trust.allow(str(cfg))  # approve fixture repo config (web is now trust-gated)
     cf = web_env.inspect_project(cfg)
     assert cf["is_web"] and cf["start"] == ["sh", "-c", "make serve PORT={port} API={api_port}"] and cf["start_source"] == "config"
     assert cf["port_names"] == ["web", "api", "db", "cache"] and cf["routes"] == ["/", "/about"] and cf["ready_timeout"] == 5
@@ -222,6 +224,7 @@ def test_env_file_generation_never_touches_user_env(gl_home, tmp_path, monkeypat
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "envy", {".env": "SECRET=keep\n", ".greenlight.json": json.dumps({"web": {
         "env": {"VITE_API_URL": "http://127.0.0.1:{api_port}", "BAD KEY": "x", "N": 3, "OBJ": {"no": 1}}}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     res = web_env.write_env_file(d)
     assert res["ok"] and res["written"]
     body = (d / ".env.greenlight").read_text()
@@ -326,6 +329,7 @@ def test_start_status_stop_via_pane(gl_home, tmp_path, monkeypatch, server):
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "site", {"package.json": _pkg({"dev": "vite"}), "vite.config.js": "",
                                ".greenlight.json": json.dumps({"web": {"health_url": server + "/", "env": {"X": "{db_port}"}}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     calls: list[dict] = []
     alive = {"%9": True}
 
@@ -365,6 +369,7 @@ def test_start_failure_reports_log_tail_and_missing_command(gl_home, tmp_path, m
 
     d = _mk(tmp_path, "crashy", {".greenlight.json": json.dumps({"web": {"start": ["node", "srv.js", "{port}"],
                                                                         "health_url": "http://127.0.0.1:1/"}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     monkeypatch.setattr(pane, "split_pane", lambda **kw: {"session": "mc-1", "pane_id": "%1", "cwd": kw["cwd"]})
     monkeypatch.setattr(pane, "capture_pane", lambda *_a, **_kw: {"text": "Error: EADDRINUSE"})
     monkeypatch.setattr(web_env, "_pane_alive", lambda _pid: False)
@@ -422,6 +427,7 @@ def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, t
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "shop", {"package.json": _pkg({"dev": "vite"}),
                                ".greenlight.json": json.dumps({"web": {"health_url": server + "/", "routes": ["/"]}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     sha = _manage_fixture(d, server, monkeypatch)
     monkeypatch.setattr(ade_basement, "tmux", lambda *_args: str(os.getpid()))
     plans: list[dict] = []
@@ -464,6 +470,7 @@ def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, t
 def test_snap_without_playwright_or_server_is_unproven(gl_home, tmp_path, monkeypatch, server):
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "nopw", {".greenlight.json": json.dumps({"web": {"health_url": server + "/"}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     monkeypatch.setattr(web_env.shutil, "which", lambda _t: None)
     res = web_env.snap(d)
     assert res["ok"] is False and res["unproven"] and "node is not installed" in res["unproven"][0]
@@ -473,6 +480,7 @@ def test_snap_without_playwright_or_server_is_unproven(gl_home, tmp_path, monkey
     assert graded["verdict"] == "uncertain"  # an unproven gap blocks automerge
 
     down = _mk(tmp_path, "down", {".greenlight.json": json.dumps({"web": {"health_url": "http://127.0.0.1:1/"}})})
+    trust.allow(str(down))  # approve fixture repo config (web is now trust-gated)
     res = web_env.snap(down)
     assert res["ok"] is False and res["gates"][0] == {**res["gates"][0], "name": "dev_server_health", "ok": False}
     assert verify_grade.evaluate_grade(gates=res["gates"])["verdict"] == "fail"
@@ -502,6 +510,7 @@ def _playwright_ready() -> bool:
 def test_aborted_navigation_keeps_document_status_with_or_without_history(gl_home, tmp_path, server):
     routes = ["/stay", "/control", "/via-redirect"]
     project = _mk(tmp_path, "abort", {".greenlight.json": json.dumps({"web": {"settle_ms": 800}})})
+    trust.allow(str(project))  # approve fixture repo config (web is now trust-gated)
     res = web_env.snap(project, routes=routes, base_url=server, viewports=["desktop"], schemes=["light"])
     web = json.loads(Path(res["grade_file"]).read_text())["web"]
     assert {e["route"] for e in web["failed_requests"] if e["url"] == server + "/nothing"} == {"/stay", "/control"}
@@ -517,6 +526,7 @@ def test_aborted_navigation_keeps_document_status_with_or_without_history(gl_hom
 def test_real_driver_captures_shots_and_errors(gl_home, tmp_path, monkeypatch, server):
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "real", {".greenlight.json": json.dumps({"web": {"health_url": server + "/", "routes": ["/", "/boom"]}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     res = web_env.snap(d, viewports=["desktop"], schemes=["light"])
     shots = json.loads(Path(res["grade_file"]).read_text())["web"]["shots"]
     assert len(shots) == 2 and Path(next(s["path"] for s in shots if s["route"] == "/")).stat().st_size > 100
@@ -625,6 +635,7 @@ def test_serve_script_main_checkout_config_and_route_ssrf_guard(gl_home, tmp_pat
     ssrf = _mk(tmp_path, "ssrf", {".greenlight.json": json.dumps({"web": {
         "routes": ["//evil.com/phish", "/ok", "https://evil.com"], "settle_ms": "nope",
         "ignore": ["[unclosed", r"benign-noise"], "env": {"KEEP": "yes", "FLAG": True}}})})
+    trust.allow(str(ssrf))  # approve fixture repo config (web is now trust-gated)
     info = web_env.inspect_project(ssrf)
     assert info["routes"] == ["/ok"]
     assert web_env._settle_ms(info["config"]) == 500
@@ -642,6 +653,7 @@ def test_start_rc_file_exit_detection_and_user_owned_env_file(gl_home, tmp_path,
             "start": ["node", "srv.js"], "health_url": "http://127.0.0.1:1/",
             "env": {"CUSTOM_API": "http://127.0.0.1:{api_port}"}}}),
     })
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     seen_cmd: list[list[str]] = []
     seen_rc: list[Path] = []
     killed: list[tuple] = []
@@ -673,6 +685,7 @@ def test_start_rc_file_exit_detection_and_user_owned_env_file(gl_home, tmp_path,
         return {"session": "mc-c2", "pane_id": "%8", "cwd": kw["cwd"]}
 
     (d / ".greenlight.json").write_text(json.dumps({"web": {"start": ["node", "srv.js"], "health_url": server + "/"}}))
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     monkeypatch.setattr(pane, "split_pane", healthy_split)
     ok_res = web_env.start(d, timeout=5)
     assert ok_res["ok"] is True and ok_res["session"] == "mc-c2"
@@ -680,6 +693,7 @@ def test_start_rc_file_exit_detection_and_user_owned_env_file(gl_home, tmp_path,
 
     # already_running with unhealthy endpoint reports ok=False
     (d / ".greenlight.json").write_text(json.dumps({"web": {"start": ["node", "srv.js"], "health_url": server + "/boom"}}))
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     unhealthy = web_env.start(d, timeout=0)
     assert unhealthy["already_running"] is True and unhealthy["ok"] is False
 
@@ -769,6 +783,7 @@ def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_ho
 
 def test_verify_rejects_an_unrelated_healthy_listener(gl_home, tmp_path, monkeypatch, server):
     d = _mk(tmp_path, "collision", {".greenlight.json": json.dumps({"web": {"health_url": server + "/"}})})
+    trust.allow(str(d))  # approve fixture repo config (web is now trust-gated)
     _manage_fixture(d, server, monkeypatch)
     monkeypatch.setattr(ade_basement, "tmux", lambda *_args: "99999999")
 

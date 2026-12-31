@@ -5,19 +5,23 @@ import os
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
+import osc
 from _gl import harnesses_gen
 
 
 @runtime_checkable
 class HarnessAdapter(Protocol):
-    """Per-harness behavioral adapter for matching commands and extracting prompts."""
+    """Per-harness behavioral adapter for matching commands, titles, and extracting prompts."""
 
     name: str
-    title_glyphs: tuple[str, ...]
     prompts: tuple[tuple[str, str, str], ...]
 
     def match_command(self, cmd_base: str) -> bool:
         """Return True if a tmux command basename belongs to this harness."""
+        ...
+
+    def match_title(self, title: str) -> bool:
+        """Return True if a tmux pane title belongs to this harness."""
         ...
 
     def extract_prompt_cmd(
@@ -40,6 +44,9 @@ class BaseAdapter:
         if cmd_base in self.command_names:
             return True
         return any(cmd_base.startswith(p) for p in self.command_prefixes)
+
+    def match_title(self, title: str) -> bool:
+        return bool(title) and title[:1] in self.title_glyphs
 
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
@@ -79,18 +86,20 @@ def all_prompts() -> tuple[tuple[str, str, str], ...]:
 
 
 def identify_agent(title: str, cmd: str = "") -> str | None:
-    """Identify a Basement pane's harness from its title glyph or tmux command, else None."""
-    glyph = (title or "")[:1]
-    if glyph:
-        for adapter in _REGISTRY.values():
-            if glyph in adapter.title_glyphs:
-                return adapter.name
+    """Identify a Basement pane's harness from its tmux command or title glyph/prefix, else None."""
     low = os.path.basename((cmd or "").strip()).lower()
     if low:
         for adapter in _REGISTRY.values():
             if adapter.match_command(low):
                 return adapter.name
+        if osc.is_bare_shell(low):
+            return None
+    if not title:
+        return None
+    for adapter in _REGISTRY.values():
+        if adapter.match_title(title):
+            return adapter.name
     # Codex also spins a braille title. Only infer Claude when the command is inconclusive.
-    if glyph and "⠀" <= glyph <= "⣿":
+    if "⠀" <= title[:1] <= "⣿":
         return "claude"
     return None

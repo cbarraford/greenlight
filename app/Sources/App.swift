@@ -251,12 +251,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.adjustTickCadence()
         }
         screenWakeObs = wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.dashStream.resetBackoffsOnWake()
-            self.dashStream.restartSilentStreams(force: true)
-            self.dashStream.syncWebVisibility()
-            self.adjustTickCadence()
-            self.tick()
+            self?.handleScreenWake()
         }
         if !unittest {
             let mem = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -947,6 +942,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) { dashStream.takeTrees(b, server: server, refreshClock: refreshClock) }
     func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) { dashStream.wantTrees(ask, only: only) }
     func pokeStream(_ side: TreesSide) -> Bool { dashStream.pokeStream(side) }
+    func openSecondaryHosts() -> [String] {
+        let active = Set(ptys.keys).union(termBridge.paneIds(prefix: ""))
+        return SecondaryHostMetrics.openSecondaryHosts(ptyWs: ptyWs, activePaneIds: active, primaryHost: host)
+    }
+
+    func secondaryPaneDidStart(host targetHost: String) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        dashStream.clearSecondaryHostError(targetHost)
+    }
+
+    func secondaryPaneDidProduceOutput(host targetHost: String) {
+        guard !isLocalHost(targetHost), !sameHost(targetHost, host), !termBridge.isReady(on: targetHost) else { return }
+        dashStream.probeSecondaryHostMetrics(targetHost)
+    }
+
+    func secondaryPaneDidExit(host targetHost: String, code: Int32) {
+        guard code == 255, !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
+        if !openSecondaryHosts().contains(where: { sameHost($0, targetHost) }) {
+            dashStream.markSecondaryHostStale(targetHost)
+        }
+    }
+
     func askBridgeMetrics() { dashStream.askBridgeMetrics() }
     @discardableResult
     func pushTrees(server: Bool = true, local: Bool = true) -> (server: Bool, mac: Bool) {
@@ -2610,7 +2627,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         for wid in Array(preopenedPanes.keys) { discardPreopen(wid: wid) }
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
-    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String = "", web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, allowDirectTmux: Bool = true, checkFresh: Bool = false, keepPendingIn: Bool = false, why: String? = nil) {
+    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String = "", nextSession: String = "", web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, allowDirectTmux: Bool = true, checkFresh: Bool = false, keepPendingIn: Bool = false, why: String? = nil) {
         Diag.enter("openPane"); defer { Diag.leave() }
         guard let at = paneTarget(ws) else { return }
         let id = "\(wid):\(tid)"
@@ -2651,7 +2668,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     self.localTmux.invalidateServer()
                     self.warmLocalTmux()
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
-                    self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
+                    self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, nextSession: nextSession, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                     return
                 }
                 if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
@@ -2669,7 +2686,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": "preopen", "host_kind": "local", "fallback": false, "why": "preopen"])
             }
-            if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from) }
+            if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from, nextSession: nextSession) }
             return
         }
         // pane_open's `why`: a re-entry's own reason, else the bridge's state now (before warm/open start one)
@@ -2702,7 +2719,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                     self.ptyCleanup[id] = nil; self.ptySize[id] = nil
                     if !gotPrompt && code != 0 {
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "exit_before_prompt")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, nextSession: nextSession, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "exit_before_prompt")
                         return
                     }
                     self.ptyPendingIn[id] = nil
@@ -2712,7 +2729,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             hooks.inputRejected = { [weak self, weak web] in
                 self?.toastTerm(web, "Terminal busy. Input was not sent. Try again when the program resumes.")
             }
-            if termBridge.open(id: id, host: at.host, session: session, cwd: at.cwd, cols: cols, rows: rows, run: run, from: from, hooks: hooks) {
+            if termBridge.open(id: id, host: at.host, session: session, cwd: at.cwd, cols: cols, rows: rows, run: run, from: from, nextSession: nextSession, hooks: hooks) {
                 let wd = DispatchWorkItem { [weak self, weak web] in
                     guard let self, !gotOpened, !gotPrompt, self.termBridge.hasPane(id) else { return }
                     fellBack = true
@@ -2721,10 +2738,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     if self.termBridge.activePaneCount(on: at.host) > 1 {
                         // Other healthy tabs share this bridge: only fall back this pane without tearing down the host bridge.
                         self.termBridge.close(id: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "wd_fallback")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, nextSession: nextSession, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "wd_fallback")
                     } else {
                         self.termBridge.fail(host: at.host, exceptPane: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: false, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "wd_fail")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, nextSession: nextSession, web: web, allowMux: false, allowBridge: false, allowDirectTmux: allowDirectTmux, checkFresh: checkFresh, keepPendingIn: true, why: "wd_fail")
                     }
                 }
                 watchdog = wd
@@ -2736,7 +2753,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
         }
-        if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from) }
+        if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from, nextSession: nextSession) }
         let directBin = (allowDirectTmux && !isRemote && run.isEmpty && from.isEmpty && !checkFresh)
             ? localTmux.fastPathBinary(socket: tmuxSocketName, optsSig: localTmuxOptsSig)
             : nil
@@ -2758,6 +2775,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             via = muxSlot != nil ? "mux" : (isRemote ? "direct" : "local")
         }
         let fallback = (isRemote && !allowMux) || (!isRemote && !allowDirectTmux)
+        if isRemote { self.secondaryPaneDidStart(host: at.host) }
         let p = Pty()
         let t0 = Date()
         let gate = directBin != nil ? DirectTmuxGate() : nil
@@ -2785,6 +2803,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if !isRemote && directBin == nil && self.localTmux.isDeaf == false {
                     self.warmLocalTmux()
                 }
+                if isRemote { self.secondaryPaneDidProduceOutput(host: at.host) }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])
             }
@@ -2811,6 +2830,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
+            if isRemote { self.secondaryPaneDidExit(host: at.host, code: code) }
             web?.terminalJS.exited(tid: tid, code: Int(code))
         }
         if let muxSlot {
@@ -2837,26 +2857,46 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var netMonitor: NWPathMonitor?, wakeObs: NSObjectProtocol?, wakeWork: DispatchWorkItem?, wasNetDown = false, lastNetIfaces: [String]?
     var historyProcs = [String: Process]()
+    func handleScreenWake() {
+        dashStream.resetBackoffsOnWake()
+        dashStream.restartSilentStreams(force: true)
+        if greenlight.restartRemoteOutbox(minAge: 5) {
+            greenlight.outboxWoke()
+        }
+        dashStream.syncWebVisibility()
+        adjustTickCadence()
+        tick()
+    }
+    func handleSystemWake() {
+        scheduleNetworkReconnect()
+        if !unittest {
+            warmTermMetadata()
+            warmLocalTmux()
+        }
+        greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
+        greenlight.restartRemoteOutbox()
+        allCenters.forEach { $0.core.flushAwayHeld() }
+        TestHostWorker.shared.woke()
+    }
+    func handleNetworkPathUpdate(satisfied: Bool, ifaces: [String]) {
+        if !satisfied { wasNetDown = true; return }
+        let changed = lastNetIfaces != nil && lastNetIfaces != ifaces
+        lastNetIfaces = ifaces
+        if wasNetDown || changed {
+            wasNetDown = false
+            scheduleNetworkReconnect()
+            greenlight.restartRemoteOutbox()
+        }
+    }
     /// Reconnect dropped remote Basement panes automatically after Mac wake, network recovery, or interface handoff.
     func startNetworkReconnect() {
         guard netMonitor == nil else { return }
         wakeObs = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.scheduleNetworkReconnect()
-            self?.warmTermMetadata()
-            self?.warmLocalTmux()
-            self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
-            self?.allCenters.forEach { $0.core.flushAwayHeld() }
-            TestHostWorker.shared.woke()
+            self?.handleSystemWake()
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let satisfied = path.status == .satisfied
-            if !satisfied { self.wasNetDown = true; return }
-            let ifaces = path.availableInterfaces.map(\.name)
-            let changed = self.lastNetIfaces != nil && self.lastNetIfaces != ifaces
-            self.lastNetIfaces = ifaces
-            if self.wasNetDown || changed { self.wasNetDown = false; self.scheduleNetworkReconnect() }
+            self?.handleNetworkPathUpdate(satisfied: path.status == .satisfied, ifaces: path.availableInterfaces.map(\.name))
         }
         mon.start(queue: .main)  // serial main queue: strict FIFO ordering and no cross-thread hops
         netMonitor = mon

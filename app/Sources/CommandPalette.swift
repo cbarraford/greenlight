@@ -552,6 +552,25 @@ enum PaletteBuilder {
         value.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    private static func isNativeRow(_ row: [String: Any]?) -> Bool {
+        row?["nativeHost"] as? Bool != false
+    }
+
+    private static func nativeRunHost(_ row: [String: Any]?) -> String? {
+        guard isNativeRow(row) else { return nil }
+        return nonEmpty(row?["_runHost"] as? String)
+    }
+
+    private static func workspaceHost(puck: [String: Any]?, tree: [String: Any]?, primaryHost: String) -> String? {
+        // Live native trees win over scan snapshots (App.swift:rebuildWorkspaceHostIndex);
+        // unmerged native rows belong to primaryHost (never their OS hostname in `host`);
+        // non-native-only rows fall back to their explicit foreign `host` (or nil if hostless).
+        if let h = nativeRunHost(tree) ?? nativeRunHost(puck) { return h }
+        if (tree != nil && isNativeRow(tree)) || (puck != nil && isNativeRow(puck)) { return primaryHost }
+        if puck == nil && tree == nil { return primaryHost }
+        return nonEmpty(puck?["host"] as? String) ?? nonEmpty(tree?["host"] as? String)
+    }
+
     private static func indexTrees(_ trees: [[String: Any]]) -> (
         byPath: [String: [String: Any]],
         byName: [String: [String: Any]],
@@ -927,6 +946,8 @@ enum PaletteBuilder {
             localHostLabel: localHostLabel,
             rawTrees: visibleTrees,
             rawTabs: visibleTabs,
+            puckByPath: puckByPath,
+            treeByPath: treeByPath,
             hostMetrics: mergedMetrics,
             projectScope: projectScope
         ))
@@ -999,8 +1020,8 @@ enum PaletteBuilder {
         let branch = (puck?["branch"] as? String) ?? (tree?["branch"] as? String) ?? ""
         let goal = (puck?["goal"] as? String) ?? (tree?["goal"] as? String) ?? ""
         let why = (puck?["why"] as? String) ?? (tree?["why"] as? String) ?? ""
-        let wsHost = (puck?["host"] as? String) ?? (tree?["host"] as? String) ?? primaryHost
-        let hostShown = isLocalHost(wsHost) ? localHostLabel : wsHost
+        let wsHost = workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
+        let hostShown = wsHost.map { isLocalHost($0) ? localHostLabel : $0 }
 
         let mrRef = mr?["ref"] as? String
         let mrTitle = mr?["title"] as? String
@@ -1059,7 +1080,7 @@ enum PaletteBuilder {
             let jobSuffix = failingJobs.isEmpty ? "" : ": " + failingJobs.joined(separator: ", ")
             facts.append(PaletteFact("CI", mrPipeline + jobSuffix, tone: ciTone))
         }
-        facts.append(PaletteFact("Host", hostShown))
+        if let hostShown { facts.append(PaletteFact("Host", hostShown)) }
         let wsOpenTabs = tabsByWs[path] ?? []
         if !wsOpenTabs.isEmpty {
             let sets = Set(wsOpenTabs.compactMap { $0["set"] as? String }).count
@@ -1165,8 +1186,12 @@ enum PaletteBuilder {
         var facts: [PaletteFact] = [PaletteFact("Workspace", wsLabel)]
         if !repo.isEmpty { facts.append(PaletteFact("Project", repo)) }
         if !branch.isEmpty { facts.append(PaletteFact("Branch", branch)) }
-        let wsHost = ws.hasPrefix("@") ? String(ws.dropFirst()) : ((puck?["host"] as? String) ?? primaryHost)
-        facts.append(PaletteFact("Host", isLocalHost(wsHost) ? localHostLabel : wsHost))
+        let wsHost: String? = ws.hasPrefix("@")
+            ? nonEmpty(String(ws.dropFirst()))
+            : workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
+        if let wsHost {
+            facts.append(PaletteFact("Host", isLocalHost(wsHost) ? localHostLabel : wsHost))
+        }
         if let setIdx = tab["setIndex"] as? Int, let tabIdx = tab["tabIndex"] as? Int, let setCnt = tab["setCount"] as? Int {
             facts.append(PaletteFact("Tabs", "set \(setIdx) · tab \(tabIdx) of \(setCnt)"))
         }
@@ -1260,6 +1285,8 @@ enum PaletteBuilder {
         localHostLabel: String,
         rawTrees: [[String: Any]],
         rawTabs: [[String: Any]],
+        puckByPath: [String: [String: Any]],
+        treeByPath: [String: [String: Any]],
         hostMetrics: [String: HostMetricsSnapshot],
         projectScope: PaletteProjectScope?
     ) -> [PaletteItem] {
@@ -1267,28 +1294,47 @@ enum PaletteBuilder {
         if !isLocalHost(primaryHost), !names.contains(primaryHost) { names.append(primaryHost) }
         for h in sshHosts where !h.isEmpty && !names.contains(h) { names.append(h) }
 
+        let primaryNorm = hostNorm(primaryHost)
+        var wsCounts: [String: Int] = [:]
+        for t in rawTrees {
+            let path = (t["path"] as? String) ?? ""
+            let puck = path.isEmpty ? nil : puckByPath[path]
+            if let th = workspaceHost(puck: puck, tree: t, primaryHost: primaryHost) {
+                wsCounts[hostNorm(th), default: 0] += 1
+            }
+        }
+        var tabCounts: [String: Int] = [:]
+        var hostHomeTabs = Set<String>()
+        for tab in rawTabs {
+            let tw = (tab["ws"] as? String) ?? ""
+            if tw.isEmpty {
+                hostHomeTabs.insert(primaryNorm)
+                tabCounts[primaryNorm, default: 0] += 1
+            } else if tw.hasPrefix("@") {
+                let tag = String(tw.dropFirst())
+                if !tag.isEmpty {
+                    let tagNorm = hostNorm(tag)
+                    hostHomeTabs.insert(tagNorm)
+                    tabCounts[tagNorm, default: 0] += 1
+                }
+            } else if let th = workspaceHost(puck: puckByPath[tw], tree: treeByPath[tw], primaryHost: primaryHost) {
+                tabCounts[hostNorm(th), default: 0] += 1
+            }
+        }
+
         return names.compactMap { h in
             let local = isLocalHost(h)
+            let hNorm = hostNorm(h)
             let isPrimary = local ? isLocalHost(primaryHost) : h == primaryHost
             let canonicalTag = "@\(local ? "local" : h)"
             // terminal.html's HOMES uses "" for the primary GREENLIGHT_HOST and "@<name>" for all other hosts.
             let hostKey = isPrimary ? "" : canonicalTag
-            if let projectScope {
-                let hasHostTabs = rawTabs.contains {
-                    let tw = ($0["ws"] as? String) ?? ""
-                    return tw == hostKey || tw == canonicalTag
-                }
-                if !projectScope.includesHost(h, hasOpenTabs: hasHostTabs) { return nil }
+            if let projectScope, !projectScope.includesHost(h, hasOpenTabs: hostHomeTabs.contains(hNorm)) {
+                return nil
             }
             let title = local ? localHostLabel : h
-            let wsCount = rawTrees.filter {
-                let th = ($0["host"] as? String) ?? primaryHost
-                return local ? isLocalHost(th) : th == h
-            }.count
-            let tabCount = rawTabs.filter {
-                let tw = ($0["ws"] as? String) ?? ""
-                return tw == hostKey || tw == canonicalTag || (!tw.hasPrefix("@") && isPrimary)
-            }.count
+            let wsCount = wsCounts[hNorm, default: 0]
+            let tabCount = tabCounts[hNorm, default: 0]
 
             let m = hostMetricsEntry(in: hostMetrics, for: local ? "local" : h)
             let level = m?.level ?? .ok

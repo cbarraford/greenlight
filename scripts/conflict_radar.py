@@ -296,7 +296,7 @@ def _lines(rs):
 
 def short(overlaps):
     """One phrase for a board line: "hunk conflict with a, b; file overlap with c"."""
-    ov = [o for o in overlaps or [] if isinstance(o, dict)]
+    ov = [o for o in overlaps if isinstance(o, dict)] if isinstance(overlaps, list) else []
     parts = []
     for sev, label in ((HUNK, "hunk conflict"), (FILE, "file overlap")):
         names = [o.get("ws") or "?" for o in ov if o.get("severity") == sev]

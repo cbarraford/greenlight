@@ -622,7 +622,11 @@ def stalls():
 def mark_stalled(r, stalled, live=None):
     """Make a saved scan's row yours while its agent is stalled, as the watchdog does in its own tick's rows. Call it once the row
     has its live agent state. live: the live agent, whose pane may be newer than the scan's."""
-    rec, ag, nxt = stalled.get(r.get("id")), r.get("agent") or {}, r.get("next") or {}
+    if not stalled:
+        return
+    rid = r.get("id")
+    rec = stalled.get(rid) if isinstance(rid, str) or (isinstance(rid, int) and not isinstance(rid, bool)) else None
+    ag, nxt = r.get("agent") or {}, r.get("next") or {}
     if not rec or nxt.get("owner") == "done" or nxt.get("step") == "error" or "logged out" in (nxt.get("action") or ""):
         return
     if ag.get("state") == "working":
