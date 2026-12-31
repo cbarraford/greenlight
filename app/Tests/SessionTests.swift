@@ -13,12 +13,13 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
     defer { clearSnapshots() }
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
+    let releasedInTime = DispatchSemaphore(value: 0)
     let failOnce = DispatchSemaphore(value: 0)
     failOnce.signal()
     app.sessionWriter = SessionWriter { data, url in
         if url.lastPathComponent == "session.json" {
             started.signal()
-            _ = release.wait(timeout: .now() + 3)
+            if release.wait(timeout: .now() + 3) == .success { releasedInTime.signal() }
         } else if failOnce.wait(timeout: .now()) == .success {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -33,11 +34,13 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
     app.flushSessionState(isHidden: false)
     let reopened = App()
     reopened.loadDashStatesFromDisk()
+    check("session: blocked replacement waited for release", releasedInTime.wait(timeout: .now()) == .success)
     check("session: quit drained the pending snapshot", reopened.loadSessionState() != nil)
     check("session: successful bytes written once", started.wait(timeout: .now()) == .timedOut)
     check("session: quit retried identical failed dashboard bytes", reopened.dashStates["main"]?["view"] as? String == "list")
 
     for hidden in [true, false] {
+        let mode = hidden ? "hidden" : "restoring"
         app.restoringSession = !hidden
         app.sessionWriter = SessionWriter()
         let prior = Data("prior-\(hidden)".utf8)
@@ -45,11 +48,31 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
         app.sessionWriter.enqueue(prior, to: app.sessionFile)
         app.dashStates = ["main": ["hidden": hidden]]
         app.flushSessionState(isHidden: hidden)
-        check("session: hidden or restoring quit preserves earlier session", (try? Data(contentsOf: app.sessionFile)) == prior)
+        check("session: \(mode) quit preserves earlier session", (try? Data(contentsOf: app.sessionFile)) == prior)
         let restored = App()
         restored.loadDashStatesFromDisk()
-        check("session: excluded capture still saves dashboard", restored.dashStates["main"]?["hidden"] as? Bool == hidden)
+        check("session: \(mode) quit still saves dashboard", restored.dashStates["main"]?["hidden"] as? Bool == hidden)
     }
+
+    let skipStarted = DispatchSemaphore(value: 0)
+    let skipRelease = DispatchSemaphore(value: 0)
+    let skipReleasedInTime = DispatchSemaphore(value: 0)
+    let skippedPrior = Data("prior-both-skipped".utf8)
+    clearSnapshots()
+    app.restoringSession = false
+    app.dashStatesLoaded = false
+    app.sessionWriter = SessionWriter { data, url in
+        skipStarted.signal()
+        if skipRelease.wait(timeout: .now() + 3) == .success { skipReleasedInTime.signal() }
+        try data.write(to: url, options: .atomic)
+    }
+    app.sessionWriter.enqueue(skippedPrior, to: app.sessionFile)
+    check("session: skipped-payload queued write started", skipStarted.wait(timeout: .now() + 3) == .success)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { skipRelease.signal() }
+    app.flushSessionState(isHidden: true)
+    check("session: skipped-payload write waited for release", skipReleasedInTime.wait(timeout: .now()) == .success)
+    check("session: quit drains queued writes when both payloads are skipped", (try? Data(contentsOf: app.sessionFile)) == skippedPrior)
+    check("session: unloaded dashboard stays unwritten on quit", !FileManager.default.fileExists(atPath: app.dashStateFile.path))
 }
 
 func runSessionUnitTests(check: (String, Bool) -> Void) {
