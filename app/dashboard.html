@@ -10122,9 +10122,11 @@ const broken = p => copiesOf(p).some(q => isDown(wsKey(q)) || fsNeeds(q) && !ope
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
 const nowOf = ps => ps.map(p => ui.puckByKey?.get(wsKey(p))).filter(Boolean);  // as the board has them now. One that left isn't sent: another repo's can have its name
-function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered}. Returns {sent, asks}
-  takeOwed(); const was = ps; ps = nowOf(ps);  // a question that came in during the click is asked first
-  if (!ps.length && was.length) { note("Nothing sent", `${o.title || was[0].name} left the board.`); return {sent: 0, asks: []} }
+const nextOk = (p, o) => !!p && !fsOn(p) && (!isParked(p) || !!o?.parked?.has(wsKey(p)));  // still to go: Chief may have it, or it may have been parked since
+function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered, parked}. Returns {sent, asks}
+  const parked = o.parked || new Set(ps.filter(isParked).map(wsKey));
+  takeOwed(); const was = ps, now = nowOf(ps); ps = now.filter(p => !isParked(p) || parked.has(wsKey(p)));  // a question that came in during the click is asked first; one parked since stays
+  if (!ps.length && was.length) { note("Nothing sent", `${o.title || was[0].name} ${now.length ? "is parked." : "left the board."}`); return {sent: 0, asks: []} }
   const free = ps.filter(p => !fsOn(p));
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
   if (NEXT.o?.trust) NEXT.o = {...NEXT.o, trust: NEXT.o.trust.filter(n => !free.some(p => p.name === n))};  // sent again: its trust prompt isn't an earlier send's to name
@@ -10132,7 +10134,8 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   if (asks.length) {
     const held = new Set(asks.map(x => fsTwin(x.p)));
     const tws = new Set(free.map(fsTwin)), waiting = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
-    askNext([...waiting, ...free], {...(waiting.length ? NEXT.o : {trust: NEXT.o?.trust}), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
+    const kept = new Set([...waiting.map(wsKey).filter(k => NEXT.o?.parked?.has(k)), ...parked]);
+    askNext([...waiting, ...free], {...(waiting.length ? NEXT.o : {trust: NEXT.o?.trust}), ...o, parked: kept}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
     return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks, waits: !!NEXT.k};
   }
   const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
@@ -10168,7 +10171,7 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 const sheetOn = k => !!ui.answering && (ui.answeringKey || wsKey(puckOf(ui.answering))) === k;  // the answer sheet is on this copy, by A (by name) or by a click, also behind a page
 function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
   const was = NEXT; takeOwed(); if (NEXT !== was) return;  // a question held by a press is asked too. If taking them moved this on, that's done
-  ps = nowOf(ps).filter(p => !fsOn(p));
+  ps = nowOf(ps).filter(p => nextOk(p, o));
   const asks = new Map(), of = p => asks.get(fsTwin(p)); hideCard();
   for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
   const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);
@@ -10198,8 +10201,9 @@ const nextDown = (p, seen) => { const ks = copiesOf(p).map(wsKey); return [...se
 function nextSaw(xs, seen){
   for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); const s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, down: new Set([p, ...copiesOf(p)].map(wsKey).filter(isDown))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
 }
-const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.bad && !open.some(x => !x.id && wsKey(x.p) === s.copy)));
-const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => p && !fsOn(p));  // what's still to go: Chief may have it by now
+const agentLost = r => (r?.state ?? "crashed") === "crashed" || (r?.agent?.state ?? "none") === "none";
+const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
+const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => nextOk(p, n.o));  // what's still to go: Chief may have it by now, or it may have been parked since
 const asksIn = (ps, tw) => [...new Map(ps.filter(p => fsTwin(p) === tw).flatMap(asksOf).map(x => [`${wsKey(x.p)}\n${x.tok || ""}`, x])).values()];  // all one workspace asks, judged from each copy sent: a parked one sees only itself
 const nextOpen = n => asksIn(nextLive(n), n.tw);
 function nextHeard(q){  // word of any answer. q: Greenlight's question, once its answer was recorded
@@ -10219,10 +10223,10 @@ function nextTok(){  // before its sheet draws: which of its open questions that
 function nextWatch(){  // at every frame, drawn or not: a page or a pause can hide the one that shows a crash
   if (!NEXT.seen) return;
   for (const p of nextLive()) nextSaw(asksOf(p), NEXT.seen);
-  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, or its host gone, before its answer is in loses the question, though it's back at work by the next scan
+  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, gone agent, or host gone, before its answer is in loses the question, though it's back at work by the next scan
     const r = ui.rawPuckByKey?.get(s.copy);
     if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
-    else if ((r?.state ?? "crashed") === "crashed" && !s.told) s.bad = true;
+    else if (((r?.state ?? "crashed") === "crashed" || !ui.ask[s.copy]?.sending && (r?.agent?.state ?? "none") === "none") && !s.told) s.bad = true;
   }
 }
 function sendNextDrop(){  // after each draw

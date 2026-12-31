@@ -5209,6 +5209,84 @@ test("landing strip: R held down sends one workspace, not the next ones too", as
   await page.keyboard.down("r"); await page.keyboard.down("r"); await page.keyboard.down("r"); await page.keyboard.up("r");
   assert.deepEqual(await fsOps(page), ["on ws-a"]);
 });
+test("landing strip: a waiting agent that disappears (agent.state none, queued) with an unanswered draft stays back, also while holding Send reply", async page => {
+  const gone = p => ({...p, state: "queued", agent: {state: "none", type: null, last: ""}});
+  for (const held of [false, true]) {
+    await upTo(page, held ? 4 : 2, [puck("plan-a", "Alpha", "waiting"), puck("plan-b", "Beta", "working")]);
+    await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {} });
+    await page.click('.cell[data-name="plan-a"]', {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea:enabled");
+    await page.locator(".sheet .abox textarea").fill("Do not deploy yet");
+    if (held) { await page.hover('.sheet .abox button:has-text("Send reply")'); await page.mouse.down() }
+    await upTo(page, held ? 5 : 3, [gone(puck("plan-a", "Alpha", "none")), puck("plan-b", "Beta", "working")]);
+    if (held) await page.mouse.up();
+    await page.waitForTimeout(1200);
+    assert.deepEqual(await posts(page, "answer"), [], `held=${held}: no answer posted`);
+    assert.deepEqual(await fsOps(page), [], `held=${held}: disappeared agent must not send`);
+    assert.equal(await page.locator(".sheet").count(), 0, `held=${held}: sheet closed`);
+    assert.doesNotMatch((await page.locator(".toast").allInnerTexts()).join(" "), /Sent to the Runway/, `held=${held}: no Sent toast`);
+  }
+  await upTo(page, 6, [puck("ws-a", "A", "waiting"), puck("ws-b", "B", "waiting"), threeWs[2]]);
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; ui.acting = {} });
+  await tell(page, "send ws-a ws-b ws-c"); await page.waitForSelector(".sheet .abox");
+  await upTo(page, 7, [puck("ws-a", "A", "waiting"), gone(puck("ws-b", "B", "none")), threeWs[2]]);
+  await upTo(page, 8, [puck("ws-a", "A", "waiting"), puck("ws-b", "B", "working"), threeWs[2]]);
+  await agentSaid(page, "ws-a"); await page.waitForTimeout(1200);
+  assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-c"], "disappeared then working without an answer stays back");
+  await upTo(page, 9, [puck("ws-a", "A", "waiting"), puck("ws-c", "C", "waiting")]);
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; ui.acting = {} });
+  await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .abox");
+  await agentSaid(page, "ws-a"); await page.waitForFunction(() => ui.answering === "ws-c");
+  await upTo(page, 10, [gone(puck("ws-a", "A", "none")), puck("ws-c", "C", "waiting")]);
+  await agentSaid(page, "ws-c"); await page.waitForTimeout(100);
+  assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-c"], "already answered before exiting still goes");
+  for (const [n, ok, ts] of [["ws-a", true, 11], ["ws-b", false, 13]]) {
+    await upTo(page, ts, [puck(n, n, "waiting")]);
+    await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; ui.acting = {} });
+    await page.click(`.cell[data-name="${n}"]`, {modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea:enabled");
+    await page.locator(".sheet .abox textarea").fill("Go");
+    await page.keyboard.press("Meta+Enter");
+    await upTo(page, ts + 1, [gone(puck(n, n, "none"))]);
+    await page.waitForTimeout(1200);
+    assert.deepEqual(await fsOps(page), [], `${n}: waits for reply confirmation`);
+    await page.evaluate(([name, ok]) => mc.answered(ok ? {name, ok: true} : {name, error: "unreachable"}), [n, ok]);
+    await page.waitForTimeout(100);
+    assert.deepEqual(await fsOps(page), ok ? [`on ${n}`] : [], `${n}: ok=${ok} after delayed ack`);
+    await page.evaluate(() => { if (ui.answering) closeAnswer() });
+  }
+});
+test("landing strip: a stack member parked while a sibling's question is open or during the press is kept back at deferred handoff", async page => {
+  const ps = ["s-1", "s-2", "s-3"].map(n => puck(n, n, "working"));
+  await upTo(page, 2, ps);
+  await page.hover(".fan .hub"); await page.keyboard.down("Meta"); await page.mouse.down();
+  ps[0] = puck("s-1", "s-1", "waiting"); await upTo(page, 3, ps);
+  await page.mouse.up(); await page.keyboard.up("Meta");
+  await page.waitForSelector(".sheet .abox textarea:enabled");
+  ps[1] = {...ps[1], hidden: true, sig: ps[1].sig + "park"}; await upTo(page, 4, ps);
+  await page.locator(".sheet .abox textarea").fill("proceed"); await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "s-1", ok: true}));
+  await page.waitForTimeout(150);
+  assert.deepEqual((await fsOps(page)).sort(), ["on s-1", "on s-3"], "newly parked s-2 must not go");
+  assert.match(await page.locator(".toast").innerText(), /2 workspaces/);
+  const qs = ["p-1", "p-2", "p-3"].map(n => puck(n, n, "working"));
+  await upTo(page, 5, qs);
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; ui.acting = {} });
+  await page.hover(".fan .hub"); await page.keyboard.down("Meta"); await page.mouse.down();
+  qs[1] = {...qs[1], hidden: true, sig: qs[1].sig + "park"}; await upTo(page, 6, qs);
+  await page.mouse.up(); await page.keyboard.up("Meta");
+  await page.waitForTimeout(100);
+  assert.deepEqual((await fsOps(page)).sort(), ["on p-1", "on p-3"], "member parked during press must not go");
+  await upTo(page, 7, [puck("ws-a", "A", "waiting"), {...puck("ws-b", "B", "working"), hidden: true}, puck("ws-c", "C", "waiting"), {...puck("ws-p", "P", "working"), hidden: true}]);
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; ui.acting = {}; runwaySend([puckOf("ws-a"), puckOf("ws-b"), puckOf("ws-p")]) });
+  await page.waitForSelector(".sheet .abox");
+  await upTo(page, 8, [puck("ws-a", "A", "waiting"), puck("ws-b", "B", "working"), puck("ws-c", "C", "waiting"), {...puck("ws-p", "P", "working"), hidden: true}]);
+  await page.evaluate(() => runwaySend([puckOf("ws-b"), puckOf("ws-c")]));
+  await upTo(page, 9, [puck("ws-a", "A", "waiting"), {...puck("ws-b", "B", "working"), hidden: true}, puck("ws-c", "C", "waiting"), {...puck("ws-p", "P", "working"), hidden: true}]);
+  await agentSaid(page, "ws-a"); await page.waitForFunction(() => ui.answering === "ws-c");
+  await agentSaid(page, "ws-c"); await page.waitForTimeout(150);
+  assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-c", "on ws-p"], "re-sent unparked ws-b drops stale parked permission while carried-forward parked ws-p still goes");
+});
 test("landing strip: letting go anywhere else sends nothing and the board slides back", async page => {
   const c = await page.locator("#main .cell[data-name='plan-b']").boundingBox();
   for (const to of [[c.x + 160, c.y + 260], await page.locator("#dock").boundingBox().then(b => [b.x + b.width / 2, b.y + 200])]) {
