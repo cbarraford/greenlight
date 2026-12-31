@@ -433,7 +433,7 @@ final class Voice: NSObject, ObservableObject {
                     return
                 }
                 self.isLive = live; self.echoOn = self.echoCancel; if let api { self.live.api = api }
-                LivePreview.shared.stop()  // a voice preview would talk over voice mode
+                LivePreview.existing?.stop()  // a voice preview would talk over voice mode
                 if self.staleEngine { self.freshEngine(); self.staleEngine = false }
                 do { try self.startEngine() } catch {
                     // The first start often fails with AVAudio -10875 (kAudioUnitErr_FailedInitialization): the voice-processing unit
@@ -560,7 +560,7 @@ final class Voice: NSObject, ObservableObject {
         on = false; transcript = false; ending = false
         heard = ""; caption = ""
         meter.you = meter.you.map { _ in 0 }; meter.chief = meter.chief.map { _ in 0 }
-        LivePreview.shared.voiceModeEnded()
+        LivePreview.existing?.voiceModeEnded()
     }
 }
 

@@ -1200,7 +1200,7 @@ def execute_worker_job(
     locks = slot_dir or (Path(DEFAULT_REMOTE_ROOT).expanduser() / "locks")
     raw_budget = safe_float(job.get("budget_secs"), None)
     deadline = (time.monotonic() + max(1.0, raw_budget)) if (raw_budget is not None and raw_budget > 0) else None
-    common = {
+    common: dict[str, Any] = {
         "cwd": cwd, "out_dir": out_dir, "tier": tier, "slot_dir": locks,
         "max_slots": max(1, safe_int(job.get("max_slots"), 1)),
         "heavy_slots": max(0, safe_int(job.get("heavy_slots"))),
@@ -1211,6 +1211,9 @@ def execute_worker_job(
         "split_pools": bool(job.get("split_pools", True)),
         "slot_wait_secs": job.get("slot_wait_secs"),
     }
+    if "gate_secs" in job:
+        raw_gs = job.get("gate_secs")
+        common["gate_secs_override"] = raw_gs if isinstance(raw_gs, dict) else {}
     wl_gates = [g for g in gates if g in WINDOWLESS_GATES]
     win_gates = [g for g in gates if g not in WINDOWLESS_GATES]
 

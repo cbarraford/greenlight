@@ -39,7 +39,10 @@ const OverlayStack = (() => {
   }
   function pop(id, restore = false){
     const entry = remove(id);
-    if (entry && restore && entry.restoreFocus && entry.opener?.isConnected) entry.opener.focus({preventScroll: true});
+    const opener = entry && restore && entry.restoreFocus
+      ? (entry.opener?.isConnected ? entry.opener : (entry.opener?.id && document.getElementById(entry.opener.id)))
+      : null;
+    if (opener) opener.focus({preventScroll: true});
     return entry;
   }
   return {push, pop, remove, has: id => stack.some(x => x.id === id), top: () => stack[stack.length - 1] || null, get size(){ return stack.length }};
