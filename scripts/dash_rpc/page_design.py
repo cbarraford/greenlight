@@ -472,9 +472,9 @@ def suggest(
         meta = {k: p[k] for k in ("path", "project") if p.get(k)}
         if usable_suggest(cached, p):
             sp["op"] = "hit"
-            if ("key" not in cached and p.get("suggest_key")) or any(k not in cached for k in meta):
+            if "key" not in cached and p.get("suggest_key"):
                 with contextlib.suppress(OSError):
-                    _write_json(cache, cached | meta | {"key": key})
+                    _write_json(cache, cached | {"key": key})
             hit = {k: v for k, v in cached.items() if k != "path"} | {"sig": s, "key": key}
             return hit | ({"path": p["path"]} if path and p.get("path") else {})
         t = time.monotonic()
