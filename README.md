@@ -111,7 +111,8 @@ You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
-With an enabled `--orchestrator` automation, every minute the timer runs `microtick.py poll`, which queues one when
+Hand-edited `--orchestrator` entries need a valid name, cron schedule and timeout (if set) for polls and answers to trigger work.
+With a valid enabled entry, the timer runs `microtick.py poll` every minute. It queues a micro-tick when
 a scanned workspace's agent stops working (any harness, any ADE; once it has stayed stopped for `settle` seconds,
 default 120, so a pause isn't taken for the end) or a pipeline it was waiting on finishes, then drains the queue.
 Answering one of greenlight's questions queues one too, and so does a step or dispatch the orchestrator left because
@@ -655,6 +656,10 @@ use hundreds of API requests. It includes runs created up to 12 hours before the
 can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
 separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
 
+`runner_minutes` splits Mac time by hosted, self-hosted and unknown runner labels. `five_slot_utilization` counts
+only hosted `xcode-27` minutes and is null when any Mac time cannot be classified. `retry_minutes_by_job` shows
+where reruns spent Mac time. A failed-shard retry that reuses a successful iPhone build adds no build minutes.
+
 **Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
 Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.
 Historical diff estimates do not count toward the suggested 100 complete shadow runs per platform.
@@ -674,14 +679,6 @@ make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
 python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
-
-### Prioritize native Mac checks
-
-Apply the `ci-priority` label to a same-repository PR **before the next push**. That run can request a Mac immediately. Adding the label alone leaves existing runs in place. An active test always finishes its turn, and GitHub chooses among jobs already submitted to the runner.
-
-Ordinary PRs wait in a [GitHub concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) with up to 100 pending jobs. Only the first uses a hosted Linux runner to check capacity every 15 seconds. It counts queued and running native checks on the 100 most recent open same-repository PRs. After three consecutive API errors or an hour of waiting, it submits the native job normally. Forks, main pushes and hosted Swift checks keep their existing routes.
-
-The dispatcher assumes one Mac. Set the Actions repository variable `NATIVE_MAC_SLOTS` to the number of available native runners when adding capacity.
 
 ## Contributing & license
 

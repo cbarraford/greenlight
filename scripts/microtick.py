@@ -556,8 +556,12 @@ def orchestrator_enabled() -> bool:
         autos = json.loads((home() / "automations.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(autos, dict) and any(diag.automation_on(a) and a.get("kind") == "orchestrator"
-                                           for a in autos.values())
+    import auto  # noqa: PLC0415 - the scheduler also uses microtick
+
+    return isinstance(autos, dict) and any(
+        isinstance(a, dict) and a.get("kind") == "orchestrator" and auto.eligible(name, a)
+        for name, a in autos.items()
+    )
 
 
 def _ask_together(items: list[tuple[str, dict[str, Any]]]):

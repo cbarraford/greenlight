@@ -91,6 +91,7 @@ make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz
 
 ## Working on the code & Security Hygiene
 
+- **GitHub issues & PR labels:** When opening a new GitHub issue or PR, check the repository's existing labels (`gh label list`) and apply the ones that fit (for example `ci`, `bug`, `enhancement`, `performance`, `security`, `refactor`, `polish`, `testing`, `documentation`, `priority::*`) instead of leaving items unlabeled or creating duplicate labels.
 - **Adding a harness or model:** follow [`.claude/skills/harness/SKILL.md`](.claude/skills/harness/SKILL.md); `tests/test_contracts.py` names every list a new harness is missing from.
 - **Python stdlib only (`scripts/`):** New scripts call `diag.install("<name>")` in `__main__` and wrap slow/failing work in `diag.span(...)`. Tests set `GREENLIGHT_HOME` to a tempdir before importing: never touch the real `~/.greenlight`.
 - **Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn):** Build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
