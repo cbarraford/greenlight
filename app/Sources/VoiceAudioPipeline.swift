@@ -501,8 +501,28 @@ extension Voice {
 /// Picking a GPT-Live or Gemini Live voice in Settings (or Test) says livePreviewLine in it (Gemini Live's once previewKick asks it to).
 /// One preview at a time: a new pick, Stop, closing Settings, changing the speaking voice or starting voice mode ends the last one.
 /// None while voice mode is on (that would talk over it) or while the Mac is muted. Its engine is output-only: the mic isn't touched.
-final class LivePreview: ObservableObject {
-    static let shared = LivePreview()
+final class LivePreview: ObservableObject, @unchecked Sendable {
+    private static let sharedLock = OSAllocatedUnfairLock<LivePreview?>(initialState: nil)
+    /// Whether the singleton has been initialized (used by tests to verify lazy Settings tabs).
+    static var isInitialized: Bool { sharedLock.withLock { $0 != nil } }
+    /// The existing singleton if already initialized, without lazily constructing it.
+    static var existing: LivePreview? { sharedLock.withLock { $0 } }
+    static func resetForTesting() {
+        let old = sharedLock.withLock { s -> LivePreview? in
+            let prev = s
+            s = nil
+            return prev
+        }
+        old?.stop()
+    }
+    static var shared: LivePreview {
+        sharedLock.withLock { s in
+            if let existing = s { return existing }
+            let created = LivePreview()
+            s = created
+            return created
+        }
+    }
     enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
     @Published private(set) var phase = Phase.idle
     private(set) var said = "", gen = 0, opened = 0

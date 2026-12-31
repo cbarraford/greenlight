@@ -1788,6 +1788,85 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     try? FileManager.default.removeItem(at: linkHome)
     check("hosts: Edit ~/.ssh/config creates a missing file atomically (0600/0700), leaves existing files, and never follows dangling symlinks",
           createdBeforeWrite && preserved && danglingUntouched)
+    // sshHosts keeps git-prefixed dev hosts while filtering code-hosting forge entries case-insensitively
+    do {
+        invalidateSshHostsCache()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-forge-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir); invalidateSshHostsCache() }
+        let cfg = dir.appendingPathComponent("config")
+        let forgeOpts = dir.appendingPathComponent("forge-opts")
+        try? "HostName github.com\nUser git\n".write(to: forgeOpts, atomically: true, encoding: .utf8)
+        let scopedLeak = dir.appendingPathComponent("scoped-leak")
+        try? "Host leak-forge\n  User dev\n".write(to: scopedLeak, atomically: true, encoding: .utf8)
+        let sample = """
+        Host devbox
+          HostName 10.0.0.2
+        Match host devbox
+          User git
+        Host git gitbox git-dev git-runner gitea
+          HostName 10.0.0.10
+          User dev
+        Host github.com
+          IdentityFile ~/.ssh/id_gh
+        Host GitHub.com
+          IdentityFile ~/.ssh/id_gh_cap
+        Host ssh.github.com
+          Port 443
+        Host gitlab.com
+        Host GitLab.com
+        Host bitbucket.org
+        Host Bitbucket.org
+        Host codeberg.org
+        Host work-gh
+          HostName github.com
+          User git
+        Host work-gl
+          HostName altssh.gitlab.com
+        Host included-gh
+          Include forge-opts
+        Host included-gh-2
+          Include forge-opts
+        Host other
+          Include scoped-leak
+        Host leak-forge
+          User git
+        Host corp-forge
+          HostName gitlab.corp.example
+          User git
+        Host selfhosted-gitlab
+          HostName gitlab.corp.example
+          User admin
+        Host first-wins
+          User dev
+        Host first-wins
+          User git
+        Host neg-box !neg-*
+          User git
+        Host neg-box
+          User dev
+        Host box1 !box[0-9]
+          User dev
+        Host *
+          User git
+        """
+        try? sample.write(to: cfg, atomically: true, encoding: .utf8)
+        let got = sshHosts(configPath: cfg.path)
+        let want = ["devbox", "git", "gitbox", "git-dev", "git-runner", "gitea", "other", "selfhosted-gitlab", "first-wins", "neg-box", "box1"]
+        check("hosts: sshHosts keeps git-prefixed dev hosts while filtering forge domains, HostName forges, User git, conditional Includes, Match, and first-wins/negation: got=\(got)", got == want)
+        // Diamond Include DAG (16 levels x 2 includes = 2^16 paths) completes swiftly without exponential traversal
+        let dagDir = dir.appendingPathComponent("dag")
+        try? FileManager.default.createDirectory(at: dagDir, withIntermediateDirectories: true)
+        for i in 0..<15 {
+            let next = dagDir.appendingPathComponent("l\(i + 1)").path
+            try? "Include \(next)\nInclude \(next)\n".write(to: dagDir.appendingPathComponent("l\(i)"), atomically: true, encoding: .utf8)
+        }
+        try? "Host dag-leaf\n  User dev\n".write(to: dagDir.appendingPathComponent("l15"), atomically: true, encoding: .utf8)
+        let tDag = Date()
+        let dagHosts = sshHosts(configPath: dagDir.appendingPathComponent("l0").path)
+        check("hosts: sshHosts bounds repeated diamond Include traversal without hanging: \(dagHosts) in \(Date().timeIntervalSince(tDag))s",
+              dagHosts == ["dag-leaf"] && Date().timeIntervalSince(tDag) < 2)
+    }
     // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
     do {
         struct AutonomyHost: View {

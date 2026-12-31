@@ -72,6 +72,16 @@ def test_setup_looks_where_the_scripts_look():
     assert tuple(re.findall(r'"([^"]+)"', m.group(1))) + bins.NODE_DIRS == bins.DIRS
 
 
+def test_setup_min_versions_match_diag_doctor():
+    import diag  # noqa: PLC0415
+
+    m = re.search(r"static let minVersions\b.*?=\s*\[(.*?)\]", SWIFT, re.S)
+    assert m, "Setup.swift must declare minVersions matching diag._OLDEST"
+    found = {k: (int(a), int(b)) for k, a, b in re.findall(r'"([^"]+)"\s*:\s*\((\d+),\s*(\d+)\)', m.group(1))}
+    expected = {("wt" if k == "worktrunk" else k): v for k, v in diag._OLDEST.items()}
+    assert found == expected
+
+
 def test_boot_is_python():
     compile(_extract_boot(), "boot", "exec")
 

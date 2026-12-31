@@ -34,15 +34,22 @@ final class TermMetadataCache: Sendable {
         var editorAt: Date = .distantPast
         var editorVal: [EditorInfo] = []
         var editorRefreshing = false
+        var editorWaiters: [@Sendable ([EditorInfo]) -> Void] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let q = DispatchQueue(label: "greenlight.termmeta", qos: .utility)
     private let builtinThemesDir: String
+    private let editorResolver: @Sendable () -> [EditorInfo]
+    private let now: @Sendable () -> Date
     static let editorTTL: TimeInterval = 60
 
-    init(builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes") {
+    init(builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes",
+         editorResolver: @escaping @Sendable () -> [EditorInfo] = { TermMetadataCache.resolveEditors() },
+         now: @escaping @Sendable () -> Date = { Date() }) {
         self.builtinThemesDir = builtinThemesDir
+        self.editorResolver = editorResolver
+        self.now = now
     }
 
     private static func statTuple(_ path: String) -> StatTuple? {
@@ -198,42 +205,83 @@ final class TermMetadataCache: Sendable {
     /// Returns the installed editors without LaunchServices IPC on the calling thread once warmed;
     /// triggers a background refresh when the 60s TTL elapses.
     func cachedEditors() -> [EditorInfo] {
+        let t0 = now()
         let cached: (hit: [EditorInfo], stale: Bool)? = state.withLock { s in
             guard s.editorLoaded else { return nil }
-            return (s.editorVal, Date().timeIntervalSince(s.editorAt) >= Self.editorTTL)
+            return (s.editorVal, t0.timeIntervalSince(s.editorAt) >= Self.editorTTL)
         }
         if let cached {
             if cached.stale { refreshEditorsAsync() }
             return cached.hit
         }
-        let found = Self.resolveEditors()
+        let found = editorResolver()
+        let t = now()
         state.withLock { s in
             s.editorLoaded = true
-            s.editorAt = Date()
+            s.editorAt = t
             s.editorVal = found
         }
         return found
     }
 
-    /// Resolves the installed editors off the main thread when uncached or past TTL.
-    func refreshEditorsAsync() {
-        let shouldStart = state.withLock { s -> Bool in
-            if s.editorRefreshing || (s.editorLoaded && Date().timeIntervalSince(s.editorAt) < Self.editorTTL) {
-                return false
-            }
-            s.editorRefreshing = true
-            return true
+    /// Shared locked refresh planner for `peekEditors` and `refreshEditorsAsync`.
+    private func enqueueEditorRefreshLocked(_ s: inout State, onUpdate: (@Sendable ([EditorInfo]) -> Void)?, at t: Date) -> (freshHit: [EditorInfo]?, startRefresh: Bool) {
+        let isFresh = s.editorLoaded && t.timeIntervalSince(s.editorAt) < Self.editorTTL
+        if isFresh && !s.editorRefreshing {
+            return (s.editorVal, false)
         }
-        guard shouldStart else { return }
+        if let onUpdate { s.editorWaiters.append(onUpdate) }
+        if s.editorRefreshing {
+            return (nil, false)
+        }
+        s.editorRefreshing = true
+        return (nil, true)
+    }
+
+    /// Non-blocking editor lookup for UI presentation: never runs LaunchServices synchronously on the calling thread.
+    /// Returns cached editors immediately if loaded (refreshing asynchronously when stale), or `([], false)` while
+    /// triggering a background refresh and invoking `onUpdate` asynchronously once resolution completes.
+    func peekEditors(onUpdate: (@Sendable ([EditorInfo]) -> Void)? = nil) -> (editors: [EditorInfo], loaded: Bool) {
+        let t = now()
+        let result: (editors: [EditorInfo], loaded: Bool, startRefresh: Bool) = state.withLock { s in
+            let snap: ([EditorInfo], Bool) = s.editorLoaded ? (s.editorVal, true) : ([], false)
+            let plan = enqueueEditorRefreshLocked(&s, onUpdate: onUpdate, at: t)
+            return (snap.0, snap.1, plan.startRefresh)
+        }
+        if result.startRefresh {
+            dispatchEditorRefresh()
+        }
+        return (result.editors, result.loaded)
+    }
+
+    /// Resolves the installed editors off the main thread when uncached or past TTL.
+    func refreshEditorsAsync(onUpdate: (@Sendable ([EditorInfo]) -> Void)? = nil) {
+        let t = now()
+        let plan = state.withLock { s in
+            enqueueEditorRefreshLocked(&s, onUpdate: onUpdate, at: t)
+        }
+        if let hit = plan.freshHit {
+            onUpdate?(hit)
+        } else if plan.startRefresh {
+            dispatchEditorRefresh()
+        }
+    }
+
+    private func dispatchEditorRefresh() {
         q.async { [weak self] in
             guard let self else { return }
-            let found = Self.resolveEditors()
-            self.state.withLock { s in
+            let found = self.editorResolver()
+            let t = self.now()
+            let waiters: [@Sendable ([EditorInfo]) -> Void] = self.state.withLock { s in
                 s.editorLoaded = true
-                s.editorAt = Date()
+                s.editorAt = t
                 s.editorVal = found
                 s.editorRefreshing = false
+                let w = s.editorWaiters
+                s.editorWaiters.removeAll(keepingCapacity: false)
+                return w
             }
+            for cb in waiters { cb(found) }
         }
     }
 }
