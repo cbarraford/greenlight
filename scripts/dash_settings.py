@@ -12,8 +12,18 @@ import greenlight
 import prompt_store
 from _gl import state_io
 
-_REPO_RE = re.compile(r"[\w.-]{1,100}")
+_REPO_KEY_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)*")
 _NOTE_RE = re.compile(r"[\w-]{1,100}")
+
+
+def _repo_key(arg: str) -> str | None:
+    """Validate a repo or org/repo key and return its safe filename stem, or None."""
+    if not arg or len(arg) > 100 or not _REPO_KEY_RE.fullmatch(arg):
+        return None
+    parts = arg.split("/")
+    if any(p.startswith(".") for p in parts):
+        return None
+    return "__".join(parts)
 
 
 def _handle_host(op: str, arg: str, stdin: str, *, lifecycle_key_fn, set_repo_host_fn, find_repo_path_fn) -> dict[str, Any]:
@@ -24,13 +34,14 @@ def _handle_host(op: str, arg: str, stdin: str, *, lifecycle_key_fn, set_repo_ho
     return {"repo": arg, **greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg))}
 
 
-def _handle_prompt(op: str, arg: str, stdin: str) -> dict[str, Any]:
-    repo, _, kind = arg.partition("/")
-    if kind not in prompt_store.KINDS or not _REPO_RE.fullmatch(repo) or repo.startswith("."):
+def _handle_prompt(op: str, arg: str, stdin: str, *, lifecycle_key_fn=_repo_key) -> dict[str, Any]:
+    repo, sep, kind = arg.rpartition("/")
+    stem = lifecycle_key_fn(repo) if sep else None
+    if kind not in prompt_store.KINDS or not stem:
         return {"error": "bad repo or kind"}
-    f = prompt_store.own_prompt(repo, kind)
+    f = prompt_store.own_prompt(stem, kind)
     if op == "prompt-agent-set":
-        if err := prompt_store._set_prompt_agent(repo, kind, stdin):
+        if err := prompt_store._set_prompt_agent(stem, kind, stdin):
             return {"error": err}
     elif op == "prompt-set" and stdin.strip():
         state_io.atomic_write_text(f, stdin.strip() + "\n")
@@ -38,21 +49,40 @@ def _handle_prompt(op: str, arg: str, stdin: str) -> dict[str, Any]:
         f.unlink(missing_ok=True)
     elif op != "prompt-get":
         return {"error": f"no op {op}"}
-    c = prompt_store.prompt_agents(repo).get(kind)
+    own = f.exists()
+    c = prompt_store.prompt_agents(stem).get(kind)
     c = c if isinstance(c, dict) else {}
-    return {
+    fb_keys = prompt_store._repo_lookup_keys(repo)[1:]
+    fb_prompt = next(((k, pf) for k in fb_keys if (pf := prompt_store.own_prompt(k, kind)).exists()), None) if not own else None
+    fb_agent = (
+        next(
+            ((k, entry) for k in fb_keys if isinstance(entry := prompt_store.prompt_agents(k).get(kind), dict) and prompt_store.pick_of(entry)),
+            None,
+        )
+        if not prompt_store.pick_of(c)
+        else None
+    )
+    out: dict[str, Any] = {
         "kind": kind,
-        "text": f.read_text() if f.exists() else "",
+        "text": f.read_text() if own else "",
         "default": greenlight.repo_prompt(repo, kind) or (prompt_store.PROMPTS / f"{kind}.md").read_text().strip(),
-        "own": f.exists(),
+        "own": own,
         "vars": prompt_store.COMMON + prompt_store.KINDS[kind],
         "model": str(c.get("model") or ""),
         "effort": str(c.get("effort") or ""),
     }
+    if fb_prompt:
+        out["inherited_from"] = fb_prompt[0]
+        out["inherited_text"] = fb_prompt[1].read_text()
+    if fb_agent:
+        out["inherited_agent_from"] = fb_agent[0]
+        out["inherited_model"] = str(fb_agent[1].get("model") or "")
+        out["inherited_effort"] = str(fb_agent[1].get("effort") or "")
+    return out
 
 
-def _handle_autorun(op: str, arg: str, stdin: str) -> dict[str, Any]:
-    if not _REPO_RE.fullmatch(arg) or arg.startswith("."):
+def _handle_autorun(op: str, arg: str, stdin: str, *, lifecycle_key_fn=_repo_key) -> dict[str, Any]:
+    if not lifecycle_key_fn(arg):
         return {"error": "bad repo"}
     if op == "autorun-set":
         on = json.loads(stdin or "{}")
@@ -193,11 +223,14 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         doc = greenlight.lifecycle_doc(proj or arg)
     except (OSError, ValueError):
         doc = {"options": {}, "source": ""}
-    short = (proj or arg).rsplit("/", 1)[-1]
+    prompt_keys = prompt_store._repo_lookup_keys(arg, proj)
     own_prompts = {
         k: txt
         for k in prompt_store.KINDS
-        if (pf := prompt_store.own_prompt(short, k)).is_file() and (txt := pf.read_text().strip())
+        if (txt := next(
+            (t for pk in prompt_keys if (pf := prompt_store.own_prompt(pk, k)).is_file() and (t := pf.read_text().strip())),
+            "",
+        ))
     }
     prefix = f"{trust.PROMPTS}/"
     repo_prompt_files = {
@@ -205,10 +238,18 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         for rel, text in ((snap or {}).get("files") or {}).items()
         if rel.startswith(prefix) and rel.endswith(".md") and text.strip()
     }
+    ar = prompt_store.autorun()
+    main_name = Path(main).name if main and "/" in arg else ""
+    ar_keys = list(dict.fromkeys([
+        *(k for k in prompt_keys if "/" in k),
+        *(prompt_store._repo_lookup_keys(main_name) if main_name else ()),
+        *(k for k in prompt_keys if "/" not in k),
+    ]))
+    ar_own = next((ar[k] for k in ar_keys if k in ar), None)
     out = repo_config.explain(
         main, proj, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
         opts_whole=greenlight.own_options(doc),
-        prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(Path(main).name if main and "/" in arg else arg),
+        prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=ar_own,
         own_prompts=own_prompts, repo_prompt_files=repo_prompt_files,
     )
     return {"repo": arg, "path": main or "", "identity": identity, **out, **({"set_warnings": warn} if warn else {})}
@@ -227,7 +268,7 @@ def _handle_instructions(op: str, stdin: str) -> dict[str, Any]:
 def _handle_memory(op: str, arg: str, stdin: str, memory_dir: Path) -> dict[str, Any]:
     index = memory_dir / "MEMORY.md"
     if op != "memory-list":
-        if not _NOTE_RE.fullmatch(arg) or arg == "MEMORY":
+        if not _NOTE_RE.fullmatch(arg) or arg.casefold() == "memory":
             return {"error": "bad note name"}
         f, link = memory_dir / f"{arg}.md", f"]({arg}.md)"
         with state_io.file_lock(greenlight.STATE / "memory.lock"):
@@ -243,7 +284,7 @@ def _handle_memory(op: str, arg: str, stdin: str, memory_dir: Path) -> dict[str,
                 return {"error": f"no op {op}"}
             if memory_dir.exists():
                 state_io.atomic_write_text(index, "\n".join(keep) + "\n")
-    return {"notes": [{"name": f.stem, "text": f.read_text()} for f in sorted(memory_dir.glob("*.md")) if f.name != "MEMORY.md"]}
+    return {"notes": [{"name": f.stem, "text": f.read_text()} for f in sorted(memory_dir.glob("*.md")) if f.name.casefold() != "memory.md"]}
 
 
 def settings(
@@ -269,9 +310,9 @@ def settings(
     if op in ("host-get", "host-set"):
         return _handle_host(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, set_repo_host_fn=set_repo_host_fn, find_repo_path_fn=find_repo_path_fn)
     if op.startswith("prompt-"):
-        return _handle_prompt(op, arg, stdin)
+        return _handle_prompt(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn)
     if op in ("autorun-get", "autorun-set"):
-        return _handle_autorun(op, arg, stdin)
+        return _handle_autorun(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn)
     if op.startswith("lifecycle-"):
         return _handle_lifecycle(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, find_repo_path_fn=find_repo_path_fn)
     if op in ("repo-config-get", "repo-config-set", "repo-config-mirror"):

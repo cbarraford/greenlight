@@ -2784,6 +2784,13 @@ function sharedLead(names){  // how many leading words every name shares (0 for 
 
 /* honeycomb: urgent in the middle, filling an ellipse stretched to the pane; past R=40 it fills the width and scrolls */
 const HONEY_CACHE = new Map();
+function honeyPick(cells, n, R){
+  const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
+  const x0 = minX - R, y0 = minY - R;
+  return {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+}
 function honeyTry(n, W, H, R, maxA){
   const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
   const cols = Math.max(1, Math.floor((W - 32) / cw - .5)), rows = Math.ceil(n * 1.3 / cols) + 2;
@@ -2797,14 +2804,26 @@ function honeyTry(n, W, H, R, maxA){
         cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
       }
     }
-    const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
-    const x0 = minX - R, y0 = minY - R;
-    const out = {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+    const out = honeyPick(cells, n, R);
     if (out.h + 16 <= H && out.w + 32 <= W) return {fit: true, out};
     if (a * 1.5 > maxA) return {fit: false, out};
   }
+}
+function honeyPack(n, W, R, maxA){  // width-constrained fallback at minR: wraps vertically inside W - 32
+  const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
+  const halfW = Math.max(0, (W - 32 - 2 * R) / 2), safeW = Math.max(0, halfW - 1e-6);
+  const evenCols = Math.floor(safeW / cw) * 2 + 1;
+  const oddCols = safeW >= cw / 2 ? Math.floor(safeW / cw + .5) * 2 : 0;
+  const perRow = Math.max(.5, (evenCols + oddCols) / 2);
+  const Mr = Math.ceil(n / perRow / 2) + 3, sa = Math.sqrt(maxA), cells = [];
+  for (let r = -Mr; r <= Mr; r++) {
+    const y = ch * r, q0 = Math.ceil(-halfW / cw - r / 2 - 1e-9), q1 = Math.floor(halfW / cw - r / 2 + 1e-9);
+    for (let q = q0; q <= q1; q++) {
+      const x = cw * (q + r / 2);
+      if (Math.abs(x) <= halfW) cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
+    }
+  }
+  return honeyPick(cells, n, R);
 }
 function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may stretch sideways
   const ck = `${n}|${Math.round(W)}|${Math.round(H)}|${minR}|${maxA}`;
@@ -2813,7 +2832,8 @@ function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may 
   let out = null;
   for (let R = 96; ; R -= 4) {  // top-down: preserves exact largest fitting R across non-monotonic aspect transitions
     const res = honeyTry(n, W, H, R, maxA);
-    if (res.fit || R <= minR) { out = res.out; break }
+    if (res.fit) { out = res.out; break }
+    if (R <= minR) { out = res.out.w + 32 <= W ? res.out : honeyPack(n, W, R, maxA); break }
   }
   if (HONEY_CACHE.size >= 48) HONEY_CACHE.delete(HONEY_CACHE.keys().next().value);
   HONEY_CACHE.set(ck, out);
@@ -8758,6 +8778,7 @@ addEventListener("focusin", e => {
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
+const ringKeyNow = () => navKey(document.activeElement) || (document.activeElement === document.body && ringKeyLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
 const clampScroll = (m, end) => Math.max(0, Math.min(m.scrollTop, end));
@@ -9203,7 +9224,7 @@ function openPage(name, target = {}){
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), backKey: ringKeyNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;
@@ -9224,7 +9245,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name, top = ui.page?.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "runway") { const main = document.getElementById("main"); main.scrollTop = top || 0; if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ if (!ui.page) return; const back = ui.page.back, backKey = ui.page.backKey, name = ui.page.name, top = ui.page.top; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; const main = document.getElementById("main"); main.scrollTop = top || 0; if (ui.view === "runway") { if (top > 0) rwyKeepPlace(main, top); (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back, true, backKey) }  // Esc from a page opened off the ring: restore scroll and put the ring back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -10649,6 +10670,7 @@ function pickProjects(list, only, here = true){
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
+const navKey = el => el && el.closest && el.closest("#main") && el.closest(NAV)?._key || null;
 const navEl = (name, key) => {
   if (key) {
     const all = [...document.querySelectorAll(`#main :is(${NAV})`)];
@@ -10844,7 +10866,11 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   const hadSnap = !!ui.snap;
   const prevAct = JSON.stringify(Object.keys(ui.acting)), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
   const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr, prevFsConf = fsMinConf();
-  const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
+  const prevPageP = ui.page ? pagePuck() : null;
+  const prevPagePuck = ui.page ? JSON.stringify(prevPageP || null) : null;
+  const prevPageActing = !!(prevPageP && isActing(prevPageP));
+  const prevPageParked = !!(prevPageP && isParked(prevPageP));
+  const prevPageFs = !!(prevPageP && fsOn(prevPageP));
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores
@@ -10889,9 +10915,10 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       if (recheck) Object.assign(live, {hoverReq: ui.page.req, hoverTarget: cardTarget(raw)});  // Back can leave this check in flight for the card.
       outHead(); orphanCard(); return;
     }
-    // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
+    // Another workspace's tick or a rescan finishing mustn't tear down this page (e.g. its answer box or Goal editor) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(pp || null) === prevPagePuck
-        && JSON.stringify(Object.keys(ui.acting)) === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
+        && !!(pp && isActing(pp)) === prevPageActing && !!(pp && isParked(pp)) === prevPageParked
+        && !!(pp && fsOn(pp)) === prevPageFs))) {
       renderDock(true); renderPark(true); footer(); outHead(); if (stateChanged) { syncCard(); if (ui.dq.open) syncQueue() } return;  // an armed merge over this page still expires with its target
     }
   }
