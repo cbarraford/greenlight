@@ -3163,14 +3163,7 @@ def phase_cards(rows):
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
     krows = keyed(rows)
-    pre_touches: list[Any] = [ws_state._UNSET] * len(krows)
-    if len(krows) > 1:
-        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(krows))) as pool:
-            futs = [pool.submit(ws_state._prefetch_touch, row) for row in krows]
-            for i, fut in enumerate(futs):
-                with contextlib.suppress(Exception):
-                    pre_touches[i] = fut.result()
+    pre_touches = ws_state.prefetch_touches(krows, best_effort=True)
     for r, pt in zip(krows, pre_touches):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
