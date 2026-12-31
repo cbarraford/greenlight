@@ -13943,7 +13943,7 @@ test("same-named workspaces block delayed name-only replies across ownership cha
   await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#402"), null, {timeout: 3000});
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Open terminal", "first Tab enters Open terminal");
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), "View request", "second Tab focuses View request");
 
   // Unchanged refresh preserves focus on View request.
