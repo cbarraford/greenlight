@@ -177,14 +177,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var pendingFSHosts = Set<ObjectIdentifier>()
     var pendingMinimize = Set<ObjectIdentifier>()
     var pendingRestoreShare: (host: NSWindow, guest: NSWindow, frame: NSRect)?
-    let sessionSaveQ = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    var sessionWriter = SessionWriter()
     var sessionSaveWork: DispatchWorkItem?
-    var lastSavedSessionData: Data?
     var sessionSubs = Set<AnyCancellable>()
     var dashStates = [String: [String: Any]]()
     var dashStatesLoaded = false
     var dashStateSaveWork: DispatchWorkItem?
-    var lastSavedDashStateData: Data?
 
     /// Presents a window normally, or keeps it silently in the background (`orderBack`, click-through) under `--uitest`.
     func presentWindow(_ w: NSWindow, activate: Bool = true) {

@@ -3,6 +3,35 @@ import Combine
 import Foundation
 import WebKit
 
+/// Only the serial queue reads or updates the last successful replacement for each file.
+final class SessionWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    private var saved = [URL: Data]()
+    private let replace: @Sendable (Data, URL) throws -> Void
+
+    init(replace: @escaping @Sendable (Data, URL) throws -> Void = { data, url in
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }) {
+        self.replace = replace
+    }
+
+    func enqueue(_ data: Data, to url: URL) {
+        queue.async { [self] in
+            guard saved[url] != data else { return }
+            do {
+                try replace(data, url)
+                saved[url] = data
+            } catch { return }  // Leave unchanged bytes eligible for retry.
+        }
+    }
+
+    func flush() {
+        dispatchPrecondition(condition: .notOnQueue(queue))
+        queue.sync {}
+    }
+}
+
 /// Once, on the first launch where the main Center keeps its own pick (centerOnly): it starts on the one it shared with its Basement
 /// (termOnly0). Saved as an array, [] for all projects, so a key never written stays tellable from All.
 func seedCenterPick(_ d: UserDefaults) {
@@ -488,7 +517,7 @@ extension App {
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.restoringSession, !NSApp.isHidden else { return }
             self.sessionSaveWork = nil
-            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+            self.writeSessionSnap()
         }
         sessionSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
@@ -497,28 +526,24 @@ extension App {
     /// Synchronously captures and flushes `session.json` and `dash-state.json` (called before `dropShare()` on quit).
     func flushSessionState() {
         guard !selftest, !unittest else { return }
-        sessionSaveWork?.cancel(); sessionSaveWork = nil
-        if !restoringSession && !NSApp.isHidden {
-            writeSessionSnap(captureSessionSnap(), sync: true)
-        } else {
-            sessionSaveQ.sync {}
-        }
-        flushDashStates()
+        flushSessionState(isHidden: NSApp.isHidden)
     }
 
-    private func writeSessionSnap(_ snap: SessionSnap, sync: Bool) {
+    func flushSessionState(isHidden: Bool) {
+        sessionSaveWork?.cancel(); sessionSaveWork = nil
+        if !restoringSession && !isHidden {
+            writeSessionSnap()
+        }
+        dashStateSaveWork?.cancel(); dashStateSaveWork = nil
+        writeDashStates()
+        sessionWriter.flush()
+    }
+
+    func writeSessionSnap() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        guard let data = try? enc.encode(snap) else { return }
-        if lastSavedSessionData == data { return }
-        lastSavedSessionData = data
-        let url = sessionFile
-        let dir = support
-        let write = {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
-        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+        guard let data = try? enc.encode(captureSessionSnap()) else { return }
+        sessionWriter.enqueue(data, to: sessionFile)
     }
 
     /// Loads `support/session.json` if present and valid; returns `nil` on first launch or corrupt data.
@@ -567,30 +592,17 @@ extension App {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.dashStateSaveWork = nil
-            self.writeDashStates(sync: false)
+            self.writeDashStates()
         }
         dashStateSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    func flushDashStates() {
-        dashStateSaveWork?.cancel(); dashStateSaveWork = nil
-        writeDashStates(sync: true)
-    }
-
-    private func writeDashStates(sync: Bool) {
+    func writeDashStates() {
         guard dashStatesLoaded,
               JSONSerialization.isValidJSONObject(dashStates),
               let data = try? JSONSerialization.data(withJSONObject: dashStates, options: [.sortedKeys]) else { return }
-        if lastSavedDashStateData == data { return }
-        lastSavedDashStateData = data
-        let url = dashStateFile
-        let dir = support
-        let write = {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
-        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+        sessionWriter.enqueue(data, to: dashStateFile)
     }
 
     // MARK: - Session Restoration on Launch
@@ -628,7 +640,7 @@ extension App {
         nc.addObserver(forName: NSApplication.willHideNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.restoringSession, !selftest, !unittest else { return }
             self.sessionSaveWork?.cancel(); self.sessionSaveWork = nil
-            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+            self.writeSessionSnap()
         }
         sessionSubs.removeAll()
         greenlight.settings.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)

@@ -3,7 +3,58 @@ import Foundation
 import SwiftUI
 import WebKit
 
+private func checkSessionFlush(_ check: (String, Bool) -> Void) {
+    let app = App()
+    func clearSnapshots() {
+        try? FileManager.default.removeItem(at: app.sessionFile)
+        try? FileManager.default.removeItem(at: app.dashStateFile)
+    }
+    clearSnapshots()
+    defer { clearSnapshots() }
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let failOnce = DispatchSemaphore(value: 0)
+    failOnce.signal()
+    app.sessionWriter = SessionWriter { data, url in
+        if url.lastPathComponent == "session.json" {
+            started.signal()
+            _ = release.wait(timeout: .now() + 3)
+        } else if failOnce.wait(timeout: .now()) == .success {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try data.write(to: url, options: .atomic)
+    }
+    app.dashStatesLoaded = true
+    app.dashStates = ["main": ["view": "list"]]
+    app.writeSessionSnap()
+    check("session: first replacement started", started.wait(timeout: .now() + 3) == .success)
+    app.writeDashStates()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release.signal() }
+    app.flushSessionState(isHidden: false)
+    let reopened = App()
+    reopened.loadDashStatesFromDisk()
+    check("session: quit drained the pending snapshot", reopened.loadSessionState() != nil)
+    check("session: successful bytes written once", started.wait(timeout: .now()) == .timedOut)
+    check("session: quit retried identical failed dashboard bytes", reopened.dashStates["main"]?["view"] as? String == "list")
+
+    for hidden in [true, false] {
+        app.restoringSession = !hidden
+        app.sessionWriter = SessionWriter()
+        let prior = Data("prior-\(hidden)".utf8)
+        app.sessionWriter.enqueue(Data("older".utf8), to: app.sessionFile)
+        app.sessionWriter.enqueue(prior, to: app.sessionFile)
+        app.dashStates = ["main": ["hidden": hidden]]
+        app.flushSessionState(isHidden: hidden)
+        check("session: hidden or restoring quit preserves earlier session", (try? Data(contentsOf: app.sessionFile)) == prior)
+        let restored = App()
+        restored.loadDashStatesFromDisk()
+        check("session: excluded capture still saves dashboard", restored.dashStates["main"]?["hidden"] as? Bool == hidden)
+    }
+}
+
 func runSessionUnitTests(check: (String, Bool) -> Void) {
+    if unittest { checkSessionFlush(check) }  // Only --unittest isolates the support directory.
+
     // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
     let snap = SessionSnap(
         version: 1,
