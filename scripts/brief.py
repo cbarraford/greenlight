@@ -740,8 +740,7 @@ def _collect_enabled_automations(autos: dict[str, Any], now: int) -> list[dict[s
     import auto  # noqa: PLC0415
     out: list[dict[str, Any]] = []
     for name, cfg in sorted(autos.items(), key=lambda kv: (kv[0] != "greenlight", kv[0])):
-        if (auto.NAME_RE.fullmatch(name) and diag.automation_on(cfg) and auto.runnable(cfg)  # a valid schedule too
-                and _runs_within_a_day(cfg.get("schedule"), now)):
+        if auto.eligible(name, cfg) and _runs_within_a_day(cfg.get("schedule"), now):
             out.append({
                 "name": name,
                 "schedule": str(cfg.get("schedule") or ""),
