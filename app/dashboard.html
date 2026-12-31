@@ -4049,9 +4049,9 @@ function footer(){
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
-  if (um) umRestoreFocus(f, fid);
-  if (onBug) bugBtn().focus({preventScroll: true});
-  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
+  if (um && fid) keysHere(() => { if (!inDialog(false)) umRestoreFocus(f, fid) });
+  else if (onBug) keysHere(() => { if (!inDialog(false)) bugBtn()?.focus({preventScroll: true}) });
+  else if (had) keysHere(() => { if (!inDialog(false)) { const el = document.getElementById(had); if (el && !el.disabled) el.focus({preventScroll: true}) } });  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }

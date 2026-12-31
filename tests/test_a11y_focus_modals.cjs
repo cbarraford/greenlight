@@ -409,6 +409,60 @@ test("polish-10: clicking Refresh keeps Refresh button stable so double-click ne
   } finally { await term.close(); }
 });
 
+test("footer refresh while keys are away (native chat sidebar/composer) defers refocus until keysBack", async browser => {
+  const dash = await bootDash(browser);
+  try {
+    // Open Stats and close via Escape so #stats-btn holds focus, matching verify_native_stats -> verify_run_looks
+    await dash.click("#stats-btn");
+    await dash.waitForSelector("#stats .sheet");
+    await dash.keyboard.press("Escape");
+    await dash.waitForSelector("#stats", { state: "detached" });
+    assert.equal(await dash.evaluate(() => document.activeElement?.id), "stats-btn");
+
+    // Native chat takes keys (CenterWeb.resignFirstResponder -> keysLeft()); track any illegal focus() call while away
+    await dash.evaluate(() => {
+      window.__stolen = [];
+      const orig = HTMLElement.prototype.focus;
+      window.__origFocus = orig;
+      HTMLElement.prototype.focus = function(...args) {
+        if (window.__trackingSteal) window.__stolen.push(this.id || this.className || this.tagName);
+        return orig.apply(this, args);
+      };
+      window.__trackingSteal = true;
+      keysLeft();
+    });
+
+    // Trigger a real footer rebuild (scan age / snapshot change) while keys are away
+    const s = makeSnap();
+    await dash.evaluate(snap => {
+      window.mc.update({ ...snap, ts: snap.ts + 60, scanned: snap.scanned - 60 });
+    }, s);
+
+    const awayState = await dash.evaluate(() => ({
+      stolen: window.__stolen.slice(),
+      activeTag: document.activeElement?.tagName,
+      activeId: document.activeElement?.id || "",
+    }));
+    assert.deepEqual(awayState.stolen, [], `footer() called .focus() while keysAway: ${JSON.stringify(awayState.stolen)}`);
+    assert.equal(awayState.activeTag, "BODY", `activeElement should drop to BODY while keysAway, got ${awayState.activeTag}#${awayState.activeId}`);
+
+    // A second footer rebuild while still away must not steal focus or clobber the deferred restore
+    await dash.evaluate(snap => {
+      window.mc.update({ ...snap, ts: snap.ts + 120, scanned: snap.scanned - 120 });
+    }, s);
+    assert.deepEqual(await dash.evaluate(() => window.__stolen), []);
+
+    // When keys return to CenterWeb (keysBack()), focus restores to #stats-btn
+    await dash.evaluate(() => {
+      window.__trackingSteal = false;
+      HTMLElement.prototype.focus = window.__origFocus;
+      keysBack();
+    });
+    await dash.waitForFunction(() => document.activeElement?.id === "stats-btn");
+    assert.deepEqual(dash._errs, []);
+  } finally { await dash.close(); }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let bad = 0;
