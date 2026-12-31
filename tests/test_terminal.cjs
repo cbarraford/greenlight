@@ -6575,6 +6575,33 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
 
+  // Narrow viewport (#card overlaps #side): entering #card over the host row and pressing Escape must keep #card closed even on a 1px nudge, then moving away and back reopens it
+  const prevVp = p.viewportSize();
+  await p.setViewportSize({width: 480, height: 700});
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  const overlap = await p.evaluate(() => {
+    const rb = document.querySelector('#tree .hc > .ws[data-host="gpu"]').getBoundingClientRect();
+    const cb = document.querySelector("#card").getBoundingClientRect();
+    const x1 = Math.max(rb.left, cb.left), x2 = Math.min(rb.right, cb.right);
+    const y1 = Math.max(rb.top, cb.top), y2 = Math.min(rb.bottom, cb.bottom);
+    return x2 > x1 + 4 && y2 > y1 + 4 ? {x: (x1 + x2) / 2, y: (y1 + y2) / 2} : null;
+  });
+  assert.ok(overlap, "expected #card to overlap host row at 480px viewport");
+  await p.mouse.move(overlap.x, overlap.y);
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(overlap.x + 1, overlap.y);
+  await p.waitForTimeout(450);
+  assert.equal(await p.$eval("#card", el => el.hidden), true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  if (prevVp) await p.setViewportSize(prevVp);
+
   // Closing the window's final tab via real keyboard shortcut (⌥⌘W) while a host #card is open hides #card, clears cardHost, and posts hide
   await p.evaluate(() => { window.__posts.length = 0; });
   for (let i = 0; i < 6 && await p.evaluate(() => tabs.length > 0); i++) {

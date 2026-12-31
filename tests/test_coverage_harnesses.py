@@ -142,7 +142,50 @@ def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):
         assert js_coverage.main([]) == 1
 
 
+def test_swift_sample_on_stall(capsys):
+    with mock.patch.object(swift_coverage.subprocess, "Popen") as popen, mock.patch.object(swift_coverage.subprocess, "run") as run:
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.side_effect = [subprocess.TimeoutExpired("swift", 240), 1]
+        run.return_value.stdout = (
+            "Path: /var/tmp/private/Greenlight-cov\n"
+            "Call graph:\n"
+            "    756 Thread_1 DispatchQueue_1: com.apple.main-thread (serial)\n"
+            "    + 756 AudioHardwareCreateAggregateDevice  (in CoreAudio) + 120  [0x19234abcd]  (/tmp/private/My File.swift:9)\n"
+            "    +   756 pinAudio  (in Greenlight-cov) + 44  [0x100001234]  /opt/First Last/file.swift:12\n"
+            "Total number in stack:\n"
+            "Sort by top of stack\n"
+            "    __psynch_mutexwait  (in libsystem_kernel.dylib)        756\n"
+            "Binary Images: hidden /var/tmp/private/bin"
+        )
+        assert not swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        out = capsys.readouterr().out
+        assert "AudioHardwareCreateAggregateDevice (in CoreAudio)" in out
+        assert "pinAudio (in Greenlight-cov)" in out
+        assert "__psynch_mutexwait (in libsystem_kernel.dylib) 756" in out
+        for forbidden in ("private", "hidden", "0x19234abcd", "My File", "First", "Last", "file.swift"):
+            assert forbidden not in out
+        # A large top-of-stack section must never starve the Call graph section within the output budget.
+        many_leaves = "\n".join(f"    leaf_symbol_{i:03d}  (in libsystem_kernel.dylib)        {i + 5}" for i in range(100))
+        oversized = (
+            "Call graph:\n"
+            "    756 Thread_1 DispatchQueue_1: com.apple.main-thread\n"
+            "    + 756 duplexDevice  (in Greenlight-cov) + 8  [0x1000]  /tmp/secret/AudioCore.swift:161\n"
+            "Sort by top of stack\n"
+            f"{many_leaves}\n"
+            "Binary Images:\n"
+        )
+        bounded = swift_coverage._format_sample_summary(oversized, limit=2000)
+        assert len(bounded) <= 2000
+        assert "Sort by top of stack" in bounded and "Call graph:" in bounded and "duplexDevice (in Greenlight-cov)" in bounded
+        assert "secret" not in bounded
+        assert swift_coverage._format_sample_summary("nothing useful") == "No sample available"
+        proc.wait.side_effect = [0]
+        assert swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        assert run.call_count == 1
+
+
 def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     sample = {
         "data": [{
             "files": [

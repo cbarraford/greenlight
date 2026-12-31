@@ -4009,9 +4009,7 @@ def _recover_local(r, card, ask=False):
     # added since: per commit, each round's fix would start the count again. Older workers were told to stop after a fix
     # (no `one_turn`), so theirs count for their own commit only. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
-    spent = [d for d in card["dispatches"]
-             if (str(d.get("sig") or "").startswith(situation + ":") or (d.get("one_turn") and d["sig"].split(":")[1] == mr["sha"]))
-             and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
+    spent = fullsend.publish_spent(r, card, head)
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
