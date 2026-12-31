@@ -216,16 +216,23 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
                 self.wfile.flush()
                 return
             if self.path.endswith("page=2"):
-                body = json.dumps({"runners": [_runner("mac-p2", labels=("mac-headless",))]}).encode()
+                body = json.dumps({"runners": [{**_runner("mac-p2", labels=("mac-headless",)), "id": 7}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
-                # Cross-origin Link must be ignored
-                self.send_header("Link", '<https://evil.example/next>; rel="next"')
+                # Cyclic same-origin Link pointing back to page 1 must stop, and cross-origin Link is ignored
+                if mode["kind"] == "cyclic":
+                    p1 = f"http://127.0.0.1:{port_box['port']}/repos/octo/repo/actions/runners?per_page=100"
+                    self.send_header("Link", f'<{p1}>; rel="next"')
+                else:
+                    self.send_header("Link", '<https://evil.example/next>; rel="next"')
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            body = json.dumps({"runners": [_runner("linux-p1", os_name="Linux", labels=("slot-1",))]}).encode()
+            p1_runners = [_runner("linux-p1", os_name="Linux", labels=("slot-1",))]
+            if mode["kind"] == "cyclic":
+                p1_runners.append({**_runner("mac-p2", labels=("mac-headless",)), "id": 7})
+            body = json.dumps({"runners": p1_runners}).encode()
             next_u = f"http://127.0.0.1:{port_box['port']}/repos/octo/repo/actions/runners?per_page=100&page=2"
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -265,9 +272,70 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
         parsed = json.loads(out2.removeprefix("mac_routes="))
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
         assert "mac-p2" not in err2
+
+        # Cyclic Link + duplicate runner id across pages must not double-count capacity
+        mode["kind"] = "cyclic"
+        monkeypatch.setenv("WANT_IPHONE", "true")
+        assert ci_mac_route.cmd_route() == 0
+        out3, err3 = capsys.readouterr()
+        parsed3 = json.loads(out3.removeprefix("mac_routes="))
+        assert parsed3["swift"] == ci_mac_route.SELF_HEADLESS
+        assert all(v == "xcode-27" for v in parsed3["iphone"].values())
+        assert "idle_headless=1" in err3
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_fetch_runners_blocks_redirects_without_forwarding_token(monkeypatch, capsys):
+    leaked_headers: list[str | None] = []
+
+    class _TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            leaked_headers.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"runners":[]}')
+
+        def log_message(self, *_args):
+            pass
+
+    target_srv = QuickHTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = target_srv.server_port
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{target_port}/steal")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    redir_srv = QuickHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (target_srv, redir_srv)]
+    for t in threads:
+        t.start()
+    try:
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "secret-token-value",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": f"http://127.0.0.1:{redir_srv.server_port}",
+            "WANT_APP": "true",
+            "WANT_NATIVE": "false",
+            "WANT_IPHONE": "false",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "fallback (HTTPError)" in err
+        assert leaked_headers == []
+    finally:
+        for s in (redir_srv, target_srv):
+            s.shutdown()
+            s.server_close()
 
 
 def test_fetch_runners_rejects_plaintext_remote_url_and_bad_repo():
@@ -383,9 +451,8 @@ def test_workflow_fork_isolation_and_shard_parity():
     ):
         section = WORKFLOW.split(f"\n  {job_name}:\n", 1)[1].split("    steps:\n", 1)[0]
         runs_on = next(line for line in section.splitlines() if line.strip().startswith("runs-on:"))
-        assert SAME_REPO_GUARD in runs_on, job_name
-        assert expr in runs_on, job_name
-        assert "|| 'xcode-27'" in runs_on, job_name
+        expected = f"runs-on: ${{{{ {SAME_REPO_GUARD} && needs.changes.outputs.mac_routes != '' && {expr} || 'xcode-27' }}}}"
+        assert runs_on.strip() == expected, (job_name, runs_on)
 
     # 3. Shard names in ci_mac_route.py must stay in lockstep with tests.yml matrices
     iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    needs: changes", 1)[0]

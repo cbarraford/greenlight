@@ -154,6 +154,16 @@ def _next_page_url(link_header: str | None, expected_origin: tuple[str, str]) ->
     return candidate
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward Bearer tokens across HTTP 3xx redirects."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
 def fetch_runners(
     api_url: str, repo: str, token: str, *, timeout: float = 10.0, max_pages: int = 10,
 ) -> list[Any]:
@@ -168,16 +178,25 @@ def fetch_runners(
         "X-GitHub-Api-Version": "2022-11-28",
     }
     all_runners: list[Any] = []
+    seen_urls: set[str] = set()
+    seen_ids: set[int] = set()
     for _ in range(max_pages):
-        if not url:
+        if not url or url in seen_urls:
             break
+        seen_urls.add(url)
         req = urllib.request.Request(url, headers=headers)  # noqa: S310 - origin validated above
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - origin validated above
+        with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - origin validated above
             data = json.loads(resp.read().decode("utf-8"))
             next_url = _next_page_url(resp.headers.get("Link"), origin)
         page = data.get("runners") if isinstance(data, dict) else None
         if isinstance(page, list):
-            all_runners.extend(page)
+            for entry in page:
+                rid = entry.get("id") if isinstance(entry, dict) else None
+                if isinstance(rid, int) and not isinstance(rid, bool):
+                    if rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                all_runners.append(entry)
         url = next_url
     return all_runners
 
