@@ -120,7 +120,23 @@ final class RulesStore: ObservableObject {
         defer { kept = nil }
         return kept.flatMap { $0.targetHost == host ? $0 : nil } ?? RulesStore()
     }
-    func closed() { Self.kept = !repoEdits.isEmpty || noteEdited || instructionsEdited ? self : nil }
+    private var pendingLoad: DispatchWorkItem?
+    func closed() {
+        pendingLoad?.cancel()
+        pendingLoad = nil
+        Self.kept = !repoEdits.isEmpty || noteEdited || instructionsEdited ? self : nil
+    }
+    /// Defer initial RPC spawns off the first Settings layout pass, cancelling cleanly if Settings closes before it runs.
+    func scheduleLoad(if shouldLoad: @escaping () -> Bool) {
+        pendingLoad?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingLoad = nil
+            if shouldLoad() { self.load() }
+        }
+        pendingLoad = work
+        DispatchQueue.main.async(execute: work)
+    }
     var askDrop: (String) -> Bool = { what in
         if uitest || selftest { return true }
         let a = NSAlert(); a.messageText = "Discard your unsaved changes?"
@@ -163,6 +179,7 @@ final class RulesStore: ObservableObject {
     @Published var repoHosts = [String: RepoHostInfo]()
     @Published var status = ""
     @Published var busy = false
+    @Published var saving = false
     @Published var repoPaths = [String: String]()  // repo → its path in orca, under its name in Repositories
     @Published var repoForges = [String: String]()  // repo → "github" or "gitlab"
     var mrWord: String { repoForges[repo] == "github" ? "PR" : "MR" }
@@ -190,6 +207,7 @@ final class RulesStore: ObservableObject {
     static let importSources = [("orca", "Orca"), ("t3", "T3 Code"), ("cmux", "cmux"), ("herdr", "herdr")]
     var loaded = false
     private var pending = 0
+    private var pendingSaves = 0
     private var hostSeqByRepo = [String: Int]()
     private var cfgSeqByRepo = [String: Int]()
     private var lifecycleLoadSeq = 0, lifecycleLoading = "", lifecycleHostSeq = 0
@@ -303,13 +321,15 @@ final class RulesStore: ObservableObject {
         }
     }
 
-    func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, report: ((String) -> Void)? = nil,
+    func call(_ op: String, _ arg: String, _ stdin: String = "", saving isSave: Bool = false, onError: (() -> Void)? = nil, report: ((String) -> Void)? = nil,
               _ done: @escaping ([String: Any]) -> Void) {  // report: takes the error in place of the status line every tab shows
         pending += 1; busy = true
+        if isSave { pendingSaves += 1; saving = true }
         let h = targetHost
         executor.run(DashCommand.task(op, arg), on: h, stdin: stdin) { [weak self] result in
             guard let self else { return }
             self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
+            if isSave { self.pendingSaves = max(0, self.pendingSaves - 1); self.saving = self.pendingSaves > 0 }
             let j = result.jsonObject() ?? ["error": noAnswer(host: h, result: result)]
             if let e = j["error"] as? String {
                 if let report { report(e) } else { self.status = e }
@@ -691,7 +711,7 @@ final class RulesStore: ObservableObject {
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         let savePrompt: () -> Void = { [weak self] in
             guard let self else { return }
-            self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
+            self.call("prompt-set", "\(r)/\(k)", own ? text : "", saving: true) { [weak self] j in
                 guard let self, self.repo == r else { return }
                 if self.kind == k {
                     let inheritedFrom = (j["inherited_from"] as? String) ?? ""
@@ -706,7 +726,7 @@ final class RulesStore: ObservableObject {
                 if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
             }
         }
-        call("prompt-agent-set", "\(r)/\(k)", pick, onError: { [weak self] in
+        call("prompt-agent-set", "\(r)/\(k)", pick, saving: true, onError: { [weak self] in
             guard let self else { return }
             if model.isEmpty { savePrompt(); return }  // Default on an older host (no op): the prompt still saves
             if self.repo == r && self.kind == k { self.status = "Couldn't save the agent: \(self.status)." }
@@ -758,7 +778,7 @@ final class RulesStore: ObservableObject {
         let seq = nextHostSeq(for: r), sent = lifecycleNow
         lifecycleLoadSeq += 1; lifecycleLoading = ""
         let asked = lifecycleLoadSeq
-        call("lifecycle-set", r, s) { [weak self] j in
+        call("lifecycle-set", r, s, saving: true) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
@@ -851,7 +871,7 @@ final class RulesStore: ObservableObject {
         let r = repo
         let seq = nextHostSeq(for: r)
         lifecycleLoadSeq += 1; lifecycleLoading = ""
-        call("lifecycle-reset", r) { [weak self] j in
+        call("lifecycle-reset", r, saving: true) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-reset", r), on: "local")
@@ -865,7 +885,7 @@ final class RulesStore: ObservableObject {
     func saveInstructions() {  // empty: dash.py deletes the file, so never before it loaded
         guard instructionsLoaded else { status = "Your instructions haven't loaded yet."; return }
         let sent = instructions
-        call("instructions-set", "-", sent) {
+        call("instructions-set", "-", sent, saving: true) {
             let typed = self.instructions
             self.gotInstructions($0); self.status = "Saved."
             if typed != sent { self.instructions = typed }  // typed while the save ran
@@ -889,11 +909,11 @@ final class RulesStore: ObservableObject {
         if noteNew && !notesLoaded { status = "Your notes haven't loaded yet."; return }
         if noteTaken { status = "A note named \(note) already exists. Pick another name."; return }
         let n = note, text = noteText
-        call("memory-set", n, text) {
+        call("memory-set", n, text, saving: true) {
             if self.note == n { self.noteNew = false; self.savedNote = text }
             self.gotNotes($0); self.status = "Saved \(n)."
         }
     }
-    func deleteNote() { let n = note; call("memory-delete", n) { if self.note == n { self.savedNote = self.noteText }; self.gotNotes($0); self.status = "Deleted \(n)." } }
+    func deleteNote() { let n = note; call("memory-delete", n, saving: true) { if self.note == n { self.savedNote = self.noteText }; self.gotNotes($0); self.status = "Deleted \(n)." } }
 }
 
