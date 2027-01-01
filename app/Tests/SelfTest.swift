@@ -81,6 +81,7 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
             let goodPaths = [
                 "/srv/gl/cafe\u{0301}/repo",
                 "/srv/gl/Alice's Projects/repo",
+                "/srv/gl/Alice'\u{0301}s/repo",
                 "/srv/gl/R&D/repo",
                 "/srv/gl/[team]/repo",
                 "/srv/gl/v1..v2/repo",

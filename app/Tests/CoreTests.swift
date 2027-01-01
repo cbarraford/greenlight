@@ -3173,6 +3173,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); \(longName) (the folder name is over 100 characters).")
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
                   == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
+              && SettingsView.validateProjectDir("/srv/../etc", local: true, hostLabel: "this Mac").path == nil
+              && SettingsView.validateProjectDir("/srv/../etc", local: true, hostLabel: "this Mac").error == "/srv/../etc: paths with “..” aren’t supported."
+              && SettingsView.validateProjectDir("/srv/../\u{0301}etc", local: true, hostLabel: "this Mac").error == "/srv/../\u{0301}etc: paths with “..” aren’t supported."
+              && SettingsView.validateProjectDir("/My$Code/app", local: true, hostLabel: "this Mac").error == "/My$Code/app isn't a full path (letters, digits, spaces and . _ - @ + ~ , ( ) # = % ' & [ ] only)."
+              && SettingsView.validateProjectDir("/tmp/Alice's Projects/R&D/[team]/v1..v2/", local: true, hostLabel: "this Mac").path == "/tmp/Alice's Projects/R&D/[team]/v1..v2"
+              && SettingsView.validateProjectDir("/tmp/Alice'\u{0301}s/repo", local: true, hostLabel: "this Mac").path == "/tmp/Alice'\u{0301}s/repo"
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/a", "/code/My$Sub/b"]], typedPath: "/code", hasProject: hasProj)
                   == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/a, /code/My$Sub/b: a folder above them has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)

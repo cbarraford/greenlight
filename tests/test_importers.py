@@ -206,7 +206,9 @@ def test_run_cli_and_dash_ops(home, monkeypatch):
     assert dash.settings("import-preview", "-", "[]")["error"] == "bad request"  # not an object
     assert "bad source" in ask("preview", {"from": ["rex"]})["error"]
     assert "full path" in ask("preview", {"from": ["folder"], "paths": ["code"]})["error"]
-    assert "full path" in ask("preview", {"from": ["folder"], "paths": ["/srv/../etc"]})["error"]
+    assert ".." in ask("preview", {"from": ["folder"], "paths": ["/srv/../etc"]})["error"]
+    assert ".." in ask("apply", {"from": ["folder"], "paths": ["/srv/../etc"]})["error"]
+    assert ".." in ask("apply", {"from": ["folder"], "paths": ["/srv/../\u0301etc"]})["error"]
     assert "full path" in ask("preview", {"from": ["folder"], "paths": ["~root/x"]})["error"]  # another user's home
     assert "pick a source" in ask("preview", {"from": []})["error"]
     assert "needs --path" in ask("preview", {"from": ["folder"]})["error"]

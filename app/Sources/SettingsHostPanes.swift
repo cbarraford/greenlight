@@ -332,14 +332,21 @@ extension SettingsView {
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = prompt
         return p.runModal() == .OK ? p.url?.path : nil
     }
-    func addDir() {
-        var d = rs.draftDir.trimmingCharacters(in: .whitespaces)
-        let here = isLocalHost(host)
-        if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
+    static func validateProjectDir(_ raw: String, local: Bool, hostLabel: String, homeDir: String = NSHomeDirectory()) -> (path: String?, error: String?) {
+        var d = raw.trimmingCharacters(in: .whitespaces)
+        if local && (d == "~" || d.hasPrefix("~/")) { d = homeDir + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
-        guard isValidPosixPath(d) else {
-            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % ' & [ ] only)."; return
+        if hasParentTraversalSegment(d) {
+            return (nil, "\(d): paths with “..” aren’t supported.")
         }
+        guard isValidPosixPath(d) else {
+            return (nil, "\(d) isn't a full path" + (local ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % ' & [ ] only).")
+        }
+        return (d, nil)
+    }
+    func addDir() {
+        let res = Self.validateProjectDir(rs.draftDir, local: isLocalHost(host), hostLabel: hostLabel)
+        guard let d = res.path else { rs.projNote = res.error ?? ""; return }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
         rs.draftDir = ""

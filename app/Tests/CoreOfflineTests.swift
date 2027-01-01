@@ -525,8 +525,22 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           safeJSON(#"{"ok":true,"n":1}"#).contains("\"ok\":true")
           && safeJSON("not json", fallback: ["a": 1]) == #"{"a":1}"#
           && safeJSON("[1,2]", fallback: [:]) == "{}")
-    check("config: shellQuote escapes single quotes safely",
-          shellQuote("plain") == "'plain'" && shellQuote("a'b") == "'a'\\''b'")
+    check("config: shellQuote escapes single quotes safely including before combining marks",
+          shellQuote("plain") == "'plain'" && shellQuote("a'b") == "'a'\\''b'"
+          && Array(shellQuote("/tmp/Alice'\u{0301}s/repo").utf8) == Array("'/tmp/Alice'\\''\u{0301}s/repo'".utf8))
+    do {
+        let probes = [
+            "/tmp/Alice's Projects/repo",
+            "/tmp/Alice'\u{0301}s/repo",
+            "/tmp/cafe\u{0301}/R&D/[team]/v1..v2/repo",
+            "'\u{0301}'; echo pwn; #",
+        ]
+        let roundTripOK = probes.allSatisfy { probe in
+            let res = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "printf '%s' " + shellQuote(probe)], timeout: 5)
+            return res.exitCode == 0 && Array(res.stdout.utf8) == Array(probe.utf8)
+        }
+        check("config: shellQuote round-trips exact argument bytes through /bin/sh including apostrophe + combining mark", roundTripOK)
+    }
     check("config: runsScripts: workspaces, the home and @local can be asked how a turn ended; another @host can't",
           runsScripts("/w/ok") && runsScripts("") && runsScripts("@local") && runsScripts("@" + host) && (host == "devbox-other" || !runsScripts("@devbox-other")) && (host == "localhost" || !runsScripts("@localhost")))
     do {  // each host's pane states are published once: the other fetch's publish doesn't replay them
