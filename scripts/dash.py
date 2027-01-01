@@ -79,6 +79,7 @@ from dash_rpc.source import (  # noqa: E402
     TREE_PATH_RE,
     DashDataSource,
     resolve as _resolve,
+    valid_tree_path,
 )
 
 _TREE_OPS = frozenset({
@@ -834,7 +835,7 @@ def _cli_misc(a: list[str]) -> bool:
             cap=300,
             err_extra={"ok": False, "status": "uncertain", "uncertain": True},
         )
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and TREE_PATH_RE.match(a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and valid_tree_path(a[2]):
         _cli_tree(a)
     elif a[:1] in (["steward"], ["fullsend"]):
         return _cli_admin_ops(a)
@@ -919,7 +920,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(__doc__)
 
 
-__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main"]
+__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main", "valid_tree_path"]
 
 if __name__ == "__main__":
     if _fast_cli_turn(sys.argv[1:]):

@@ -898,13 +898,68 @@ def test_turn_normalizes_volatile_terminal_noise_for_decide_cache(tmp_path, monk
 def test_folder_with_spaces_reaches_the_tree_commands(monkeypatch, capsys):
     for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b", "/w/app.fix-#123-a=b-50%"):
         assert dash.TREE_PATH_RE.match(good) and dash.NAME_RE.match(Path(good).name)
-    for bad in ("'", '"', "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"):
+    for bad in ('"', "$", "`", ";", "|", "\\", "\t", "\n", "*", "<"):
         assert not dash.TREE_PATH_RE.match(f"/w/a{bad}b") and not dash.NAME_RE.match(f"a{bad}b"), bad
         assert not dash.TREE_PATH_RE.match(f"/w/a{bad}") and not dash.NAME_RE.match(f"a{bad}"), bad
+    for ws_bad in ("'", "&"):
+        assert not dash.NAME_RE.match(f"a{ws_bad}b") and not dash.NAME_RE.match(f"a{ws_bad}"), ws_bad
     monkeypatch.setattr(dash, "tree_info", lambda p: {"asked": p})
     monkeypatch.setattr(dash, "tree_session", lambda p: {})
     dash.main(["tree", "info", "/w/my folder/app"])
     assert json.loads(capsys.readouterr().out)["asked"] == "/w/my folder/app"
+
+
+def test_tree_path_accepts_nfd_accents_and_posix_specials_and_rejects_traversal(monkeypatch, capsys):
+    monkeypatch.setattr(dash, "tree_info", lambda p: {"asked": p})
+    monkeypatch.setattr(dash, "tree_session", lambda p: {})
+    good_paths = (
+        "/srv/gl/cafe\u0301/repo",           # macOS NFD combining acute accent (Mn)
+        "/srv/gl/dev\u093e/repo",            # non-Latin combining mark (Mc)
+        "/srv/gl/Alice's Projects/repo",     # apostrophe
+        "/srv/gl/R&D/repo",                  # ampersand
+        "/srv/gl/[team]/repo",               # brackets
+        "/srv/gl/v1..v2/repo",               # double-dot inside segment
+        "/srv/gl/..hidden/repo",             # leading double-dot inside segment
+        "/x&\u0301/repo",                    # combining mark after punctuation
+        "/x/\u0301abc",                      # combining mark after slash
+        "/R&D\u00b2/app",                    # Unicode No (superscript 2)
+        "/R&D\u203flab/app",                 # Unicode Pc (undertie connector)
+    )
+    for p in good_paths:
+        dash.main(["tree", "info", p])
+        assert json.loads(capsys.readouterr().out)["asked"] == p, p
+
+    bad_paths = (
+        "/tmp/../etc",
+        "/tmp/../\u0301etc",
+        "../foo",
+        "/tmp/..",
+        "/..",
+        "..",
+        "-foo",
+        "--help",
+        "",
+        "/",
+        "relative/path",
+        "/tmp/a\x00b",
+        "/tmp/a\nb",
+        "/tmp/a\rb",
+        "/tmp/a\x1fb",
+        "/tmp/a\x7fb",
+        "/tmp/a\tb",
+        "/tmp/a;b",
+        "/tmp/a$b",
+        "/tmp/a`b",
+        "/tmp/a|b",
+        '/tmp/a"b',
+        "/tmp/a\\b",
+        "/tmp/a*b",
+        "/tmp/a<b",
+        "/" + "a" * 301,
+    )
+    for p in bad_paths:
+        with pytest.raises(SystemExit):
+            dash.main(["tree", "info", p])
 
 
 @pytest.mark.parametrize("text", ['{"ts": 1, ', "null", "[1]", '"x"', "{}", "\x00\x00"])
