@@ -16,8 +16,8 @@ concurrency:
   group: tests-${{ github.event.pull_request.number || github.event.schedule || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Linux checks use self-hosted runners for main and same-repo PRs. Fork PRs and
-# all Mac jobs use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
+# Linux checks use self-hosted runners for main and same-repo PRs; Mac jobs route dynamically to idle self-hosted Macs
+# with GitHub-hosted fallback, and fork PRs use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
 # copy of this file and could ask for self-hosted. The gate is the repo setting "Require approval for all outside collaborators":
 # read a fork PR's .github/ diff before approving its run.
 jobs:
@@ -35,6 +35,7 @@ jobs:
       perf: ${{ steps.filter.outputs.perf }}
       iphone: ${{ steps.iphone.outputs.iphone }}
       iphone_matrix: ${{ steps.iphone.outputs.iphone_matrix }}
+      mac_routes: ${{ steps.route.outputs.mac_routes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -67,7 +68,7 @@ jobs:
           set -f  # Pass wildcards to Git so they match deleted files too.
           # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
           # Scheduled main runs cover integrations missed by the PR path filter.
-          app_paths=(scripts/ci_matrix.py .github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
+          app_paths=(scripts/ci_mac_route.py scripts/ci_matrix.py .github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
             tests/ssh_loopback.py tests/test_uitest*.py
             scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage}.py)
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
@@ -140,6 +141,15 @@ jobs:
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "page=$page" >> "$GITHUB_OUTPUT"
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
+      - id: route
+        if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          SAME_REPO: "true"
+          WANT_APP: ${{ steps.filter.outputs.app }}
+          WANT_NATIVE: ${{ steps.filter.outputs.native }}
+          WANT_IPHONE: ${{ steps.iphone.outputs.iphone }}
+        run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
 
   python-and-lint:
     if: github.event_name != 'schedule'
@@ -313,15 +323,19 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.iphone_matrix) }}
     needs: [changes, iphone-build]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success'
-    runs-on: xcode-27
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard] || 'xcode-27' }}
     # The catch-all also runs unit tests and has taken 51 minutes on hosted Macs.
     timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Select Xcode 27.2
+      - name: Select Xcode
         run: |
           set -euo pipefail
-          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+            developer="/Applications/Xcode.app/Contents/Developer"
+          else
+            developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
           test -d "$developer"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
       - name: Download built iPhone test products
@@ -341,12 +355,14 @@ jobs:
           shopt -s nullglob
           runs=("$RUNNER_TEMP/ios-build/Build/Products"/*.xctestrun)
           test "${#runs[@]}" -eq 1
-          xctestrun="${runs[0]}"
-          test -f "$xctestrun"
-          # A cold simulator can take over two minutes. Retry startup once, before running any tests.
-          boot=(python3 scripts/ios.py sim boot --cold --cwd ios --device "iPhone 18 Pro")
-          "${boot[@]}" || "${boot[@]}"
-          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --xctestrun "$xctestrun" "$FLAG" "$TESTS" --show-secs "$SHOW_SECS"
+          export XCTESTRUN="${runs[0]}"
+          test -f "$XCTESTRUN"
+          python3 scripts/ci_mac_route.py with-lock ios -- bash -euo pipefail -c '
+            # A cold simulator can take over two minutes. Retry startup once, before running any tests.
+            boot=(python3 scripts/ios.py sim boot --cold --cwd ios --device "iPhone 18 Pro")
+            "${boot[@]}" || "${boot[@]}"
+            python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --xctestrun "$XCTESTRUN" "$FLAG" "$TESTS" --show-secs "$SHOW_SECS"
+          '
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -362,7 +378,7 @@ jobs:
     name: macos-swift (swift)
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).swift || 'xcode-27' }}
     timeout-minutes: 13
     # As in macos-native-ui: a newer main push replaces the pending job, never a running one.
     concurrency:
@@ -372,9 +388,13 @@ jobs:
       - &mac-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - &mac-xcode
-        name: Select Xcode 27.2
+        name: Select Xcode
         run: |
-          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+            developer="/Applications/Xcode.app/Contents/Developer"
+          else
+            developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
           test -d "$developer"
           export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
@@ -425,8 +445,8 @@ jobs:
     needs: [changes]
     if: >-
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true'
-    runs-on: xcode-27
-    timeout-minutes: 20
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).native[matrix.name] || 'xcode-27' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -467,11 +487,13 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          for suite in $SUITES; do
-            echo "::group::$suite"
-            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u ${suite/:/ }  # file:part
-            echo "::endgroup::"
-          done
+          python3 scripts/ci_mac_route.py with-lock gui -- bash -euo pipefail -c '
+            for suite in $SUITES; do
+              echo "::group::$suite"
+              UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u ${suite/:/ }  # file:part
+              echo "::endgroup::"
+            done
+          '
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

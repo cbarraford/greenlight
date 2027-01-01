@@ -8,7 +8,7 @@ from textwrap import dedent
 from test_ci_parity import _fake_github_api, _superseded_routes
 
 WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
-FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
+FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n      - id: route", 1)[0])
 GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 1)[1].split("run: |\n", 1)[1])
 
 
@@ -84,15 +84,21 @@ def test_native_ci(tmp_path):
                                           GREENLIGHT_ME="ci"), check=True)
     assert out.read_text() == "shadow=floors,multi/board,chief,live,pair-and-answer,remaining\n"
 
-    # Each job, and the gate, reads its own flag: an older main push may skip its Mac jobs but never the page tests.
+    # Each job's `if:` (and the gate) reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
     for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone-build", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
-        assert f"needs.changes.outputs.{flag} == 'true'" in section and section.count("needs.changes.outputs.") == 1, name
+        if_block = section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
+        assert f"needs.changes.outputs.{flag} == 'true'" in if_block and if_block.count("needs.changes.outputs.") == 1, name
+        # Mac selectors check mac_routes for an empty value before decoding it.
+        expected = 3 if name in ("macos-swift", "macos-native-ui") else 1
+        assert section.count("needs.changes.outputs.") == expected, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    steps:\n", 1)[0]
-    assert "needs.changes.outputs.iphone == 'true'" in iphone_section
+    iphone_if = iphone_section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
+    assert "needs.changes.outputs.iphone == 'true'" in iphone_if and iphone_if.count("needs.changes.outputs.") == 1
     assert "fromJSON(needs.changes.outputs.iphone_matrix)" in iphone_section
+    assert iphone_section.count("needs.changes.outputs.") == 4
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
             one = {**env, **dict.fromkeys(flags, "success"), **dict.fromkeys(flags.values(), "true"), flag: "false", job: result}

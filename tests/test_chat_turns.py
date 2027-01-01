@@ -76,6 +76,11 @@ def test_follow_of_an_unknown_or_bad_id_is_3(turns, tid):
     assert chat.follow(tid) == 3
 
 
+def test_turn_paths_and_startup_grace_match_fast_entry(turns):
+    assert chat.turn_paths(TID) == tuple(str(turns / (TID + ext)) for ext in (".jsonl", ".json", ".in"))
+    assert chat.TURN_GRACE == chat._cc_fast.TURN_GRACE == 10
+
+
 def test_runner_alive_by_identity_and_a_grace_period_before_it(turns):
     log = write(TID)
     assert chat.runner_alive(TID)  # just started: no identity on file yet
