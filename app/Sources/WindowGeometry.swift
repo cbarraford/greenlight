@@ -337,8 +337,8 @@ func isValidDashStatePayload(_ state: [String: Any], maxBytes: Int = 524_288) ->
 // MARK: - App Session & Dashboard View State Persistence
 
 extension App {
-    var sessionFile: URL { support.appendingPathComponent("session.json") }
-    var dashStateFile: URL { support.appendingPathComponent("dash-state.json") }
+    var sessionFile: URL { sessionDir.appendingPathComponent("session.json") }
+    var dashStateFile: URL { sessionDir.appendingPathComponent("dash-state.json") }
 
     /// Single source of truth enumerating all instantiated tracked windows for capture, lookup, and restore.
     func trackedWindows() -> [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)] {
@@ -591,18 +591,31 @@ extension App {
 
     /// Flushes pending JS dashboard state from loaded dashboard WebViews before Quit tears them down.
     func beginQuitDashFlush(for app: NSApplication) -> NSApplication.TerminateReply {
-        guard !selftest, !unittest else { return .terminateNow }
-        return beginQuitDashFlush(webs: loadedDashboardWebs(), timeout: 0.5) { web, done in
-            web.callJS("window.mc?.flushState") { val, _ in done(val as? [String: Any]) }
-        } reply: { ok in
-            app.reply(toApplicationShouldTerminate: ok)
-        }
+        beginQuitDashFlush(reply: { app.reply(toApplicationShouldTerminate: $0) })
+    }
+
+    func beginQuitDashFlush(
+        query: ((WKWebView, @escaping ([String: Any]?) -> Void) -> Void)? = nil,
+        reply: @escaping (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        beginQuitDashFlush(
+            webs: loadedDashboardWebs(),
+            timeout: 0.5,
+            query: query ?? { web, done in
+                web.callJS("window.mc?.flushState") { val, _ in done(val as? [String: Any]) }
+            },
+            save: { [weak self] web, state in
+                self?.saveDashState(for: web, state: state)
+            },
+            reply: reply
+        )
     }
 
     func beginQuitDashFlush(
         webs: [WKWebView],
         timeout: TimeInterval,
         query: (WKWebView, @escaping ([String: Any]?) -> Void) -> Void,
+        save: ((WKWebView, [String: Any]) -> Void)? = nil,
         reply: @escaping (Bool) -> Void
     ) -> NSApplication.TerminateReply {
         guard !restoringSession else { return .terminateNow }
@@ -634,7 +647,9 @@ extension App {
                 let mainLoop = CFRunLoopGetMain()
                 CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
                     guard !gate.replied else { return }
-                    if let self, let state { self.recordDashState(for: web, state: state) }
+                    if let self, let state {
+                        if let save { save(web, state) } else { self.recordDashState(for: web, state: state) }
+                    }
                     gate.remaining -= 1
                     if gate.remaining == 0 { finish() }
                 }

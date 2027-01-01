@@ -4,13 +4,20 @@ import SwiftUI
 import WebKit
 
 private func checkSessionFlush(_ check: (String, Bool) -> Void) {
-    let app = App()
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-session-test-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func makeApp() -> App {
+        let a = App()
+        a.sessionDir = dir
+        return a
+    }
+    let app = makeApp()
     func clearSnapshots() {
         try? FileManager.default.removeItem(at: app.sessionFile)
         try? FileManager.default.removeItem(at: app.dashStateFile)
     }
     clearSnapshots()
-    defer { clearSnapshots() }
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
     let releasedInTime = DispatchSemaphore(value: 0)
@@ -32,7 +39,7 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
     app.writeDashStates()
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release.signal() }
     app.flushSessionState(isHidden: false)
-    let reopened = App()
+    let reopened = makeApp()
     reopened.loadDashStatesFromDisk()
     check("session: blocked replacement waited for release", releasedInTime.wait(timeout: .now()) == .success)
     check("session: quit drained the pending snapshot", reopened.loadSessionState() != nil)
@@ -49,7 +56,7 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
         app.dashStates = ["main": ["hidden": hidden]]
         app.flushSessionState(isHidden: hidden)
         check("session: \(mode) quit preserves earlier session", (try? Data(contentsOf: app.sessionFile)) == prior)
-        let restored = App()
+        let restored = makeApp()
         restored.loadDashStatesFromDisk()
         check("session: \(mode) quit still saves dashboard", restored.dashStates["main"]?["hidden"] as? Bool == hidden)
     }
@@ -76,7 +83,7 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
 
     // Quit dashboard flush: awaits live WebViews, preserves state on nil/timeout, bounds hangs, handles re-entry & restoringSession
     clearSnapshots()
-    let qApp = App()
+    let qApp = makeApp()
     qApp.sessionWriter = SessionWriter()
     let dummyWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
     let dummyWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [], backing: .buffered, defer: false)
@@ -109,7 +116,7 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     qApp.flushSessionState(isHidden: false)
-    let reloaded = App()
+    let reloaded = makeApp()
     reloaded.loadDashStatesFromDisk()
     check("session: quit dash flush saves returned view and replies once",
           replies == 1 && reloaded.dashStates["view:hex"]?["view"] as? String == "list")
@@ -143,6 +150,20 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
     }
     check("session: unarmed nil flush preserves existing dashboard state",
           qApp.dashStates["view:hex"]?["view"] as? String == "list")
+
+    // Production wrapper discovers loadedDashboardWebs(), defers termination, and routes through saveDashState
+    var wrapperQueried = false
+    let doneSave = DispatchSemaphore(value: 0)
+    let rWrapper = qApp.beginQuitDashFlush(query: { web, finish in
+        wrapperQueried = (web === dummyWeb)
+        finish(["view": "blocked-by-saveDashState"])
+    }, reply: { _ in doneSave.signal() })
+    let deadlineSave = Date().addingTimeInterval(2.0)
+    while doneSave.wait(timeout: .now()) != .success && Date() < deadlineSave {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    check("session: quit dash flush wrapper defers and routes through saveDashState without writing in test mode",
+          rWrapper == .terminateLater && wrapperQueried && qApp.dashStates["view:hex"]?["view"] as? String == "list")
 
     // Main-queue nested modal loop (as when NSApp.terminate(nil) is called from DispatchQueue.main):
     // both async completion and timeout must fire via RunLoop.main (.common) without deadlocking.
@@ -182,7 +203,7 @@ private func checkSessionFlush(_ check: (String, Bool) -> Void) {
 }
 
 func runSessionUnitTests(check: (String, Bool) -> Void) {
-    if unittest { checkSessionFlush(check) }  // Only --unittest isolates the support directory.
+    checkSessionFlush(check)
 
     // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
     let snap = SessionSnap(
