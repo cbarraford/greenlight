@@ -132,31 +132,143 @@ func staged(_ s: String) -> Staged {
     return out
 }
 
+struct ExtractedControlMarkers {
+    let text: String
+    let hexes: [String]?
+    let end: Bool
+    let console: String?
+    let open: URL?
+    let reset: Bool
+}
+
+private let controlStageFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,})[ \t]*stage(?![A-Za-z0-9])(.*)$"#, options: [.caseInsensitive])
+
+/// Extracts and strips Greenlight control markers (`[hexes:]`, `[voice: off]`, `[console:]`, `[open:]`,
+/// `[chat: reset]`, `[stage: full|normal]`) strictly outside fenced code and `stage` blocks.
+/// Unterminated streaming markers match only on the final line, never mid-reply.
+func extractControlMarkersOutsideFences(_ raw: String) -> ExtractedControlMarkers {
+    guard raw.contains("[") else {
+        return ExtractedControlMarkers(text: raw, hexes: nil, end: false, console: nil, open: nil, reset: false)
+    }
+    let lines = raw.components(separatedBy: "\n")
+    var out = [String]()
+    out.reserveCapacity(lines.count)
+    var inFence: (ch: Character, len: Int, isStage: Bool)? = nil
+    var hexes: [String]? = nil, end = false, console: String? = nil, link: URL? = nil, reset = false
+    var strippedHexes = false, strippedVoice = false, strippedConsole = false, strippedReset = false, strippedStageMode = false
+
+    func stripMarkers(in line: String, isLast: Bool) -> String {
+        guard line.contains("[") else { return line }
+        var cur = line
+        let hexPat = isLast ? #"\[hexe?s?:([^\]\n]*)(\]|$)"# : #"\[hexe?s?:([^\]\n]*)\]"#
+        if !strippedHexes, let r = cur.range(of: hexPat, options: [.regularExpression, .caseInsensitive]) {
+            let inner = cur[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
+            hexes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.lowercased() != "none" }
+            cur.removeSubrange(r); strippedHexes = true
+        }
+        if !strippedVoice, let r = cur.range(of: #"\[voice: ?off\]"#, options: [.regularExpression, .caseInsensitive]) {
+            end = true; cur.removeSubrange(r); strippedVoice = true
+        }
+        let consolePat = isLast ? #"\[console:([^\]\n]*)(\]|$)"# : #"\[console:([^\]\n]*)\]"#
+        if !strippedConsole, let r = cur.range(of: consolePat, options: [.regularExpression, .caseInsensitive]) {
+            console = cur[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
+            cur.removeSubrange(r); strippedConsole = true
+        }
+        let openPat = isLast
+            ? #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#
+            : #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]"#
+        while let r = cur.range(of: openPat, options: [.regularExpression, .caseInsensitive]) {
+            let closed = cur[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            if link == nil, closed { link = forgeURL(String(cur[r].dropFirst(6).dropLast())) }
+            cur.removeSubrange(r)
+        }
+        if !strippedReset, let r = cur.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]) {
+            reset = true; cur.removeSubrange(r); strippedReset = true
+        }
+        if !strippedStageMode, let r = cur.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) {
+            cur.removeSubrange(r); strippedStageMode = true
+        }
+        return cur
+    }
+
+    func isTrailingMarkerTail(_ rest: String, isLast: Bool) -> Bool {
+        var s = rest
+        let hexPat = isLast ? #"\[hexe?s?:([^\]\n]*)(\]|$)"# : #"\[hexe?s?:([^\]\n]*)\]"#
+        let consolePat = isLast ? #"\[console:([^\]\n]*)(\]|$)"# : #"\[console:([^\]\n]*)\]"#
+        let openPat = isLast
+            ? #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#
+            : #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]"#
+        for pat in [hexPat, #"\[voice: ?off\]"#, consolePat, openPat, #"\[chat: ?reset\]"#, #"\[stage: ?(full|normal)\]"#] {
+            while let r = s.range(of: pat, options: [.regularExpression, .caseInsensitive]) { s.removeSubrange(r) }
+        }
+        return s.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    for (i, line) in lines.enumerated() {
+        let isLast = i == lines.count - 1
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if let f = inFence {
+            let closeTok = String(repeating: f.ch, count: f.len)
+            if t.count >= f.len && t.allSatisfy({ $0 == f.ch }) {
+                out.append(line)
+                inFence = nil
+            } else if f.isStage, let closeRange = line.range(of: closeTok, options: .backwards),
+                      isTrailingMarkerTail(String(line[closeRange.upperBound...]), isLast: isLast) {
+                let prefix = String(line[..<closeRange.upperBound])
+                let rest = String(line[closeRange.upperBound...])
+                out.append(prefix + stripMarkers(in: rest, isLast: isLast))
+                inFence = nil
+            } else {
+                out.append(line)
+            }
+            continue
+        }
+        let nsLine = line as NSString
+        if let m = controlStageFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) {
+            let fenceLen = m.range(at: 1).length
+            let closeTok = String(repeating: "`", count: fenceLen)
+            let tailStart = m.range(at: 2).location
+            let tail = nsLine.substring(with: m.range(at: 2))
+            if let closeRange = tail.range(of: closeTok, options: .backwards),
+               isTrailingMarkerTail(String(tail[closeRange.upperBound...]), isLast: isLast) {
+                let openPrefix = nsLine.substring(to: tailStart)
+                let closedPart = openPrefix + String(tail[..<closeRange.upperBound])
+                let rest = String(tail[closeRange.upperBound...])
+                out.append(closedPart + stripMarkers(in: rest, isLast: isLast))
+            } else {
+                out.append(line)
+                inFence = ("`", fenceLen, true)
+            }
+            continue
+        }
+        if let ch = t.first, ch == "`" || ch == "~" {
+            let n = t.prefix(while: { $0 == ch }).count
+            if n >= 3 && !t.dropFirst(n).contains(ch) {
+                inFence = (ch, n, false)
+                out.append(line)
+                continue
+            }
+        }
+        out.append(stripMarkers(in: line, isLast: isLast))
+    }
+    return ExtractedControlMarkers(
+        text: out.joined(separator: "\n"),
+        hexes: hexes,
+        end: end,
+        console: console,
+        open: link,
+        reset: reset
+    )
+}
+
 private func _stagedUncached(_ s: String) -> Staged {
     if !s.contains("[") && !s.contains("`") {
         return Staged(text: s.trimmingCharacters(in: .whitespacesAndNewlines), stage: nil, end: false, hexes: nil, reset: false,
                       console: nil, open: nil, screen: nil, stageOpen: nil)
     }
-    var text = stripTaskMarkers(s), stage: String?, end = false, hexes: [String]?
-    if let r = text.range(of: #"\[hexe?s?:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief's own pick; unclosed while it streams
-        let inner = text[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
-        hexes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.lowercased() != "none" }
-        text.removeSubrange(r)
-    }
-    if let r = text.range(of: #"\[voice: ?off\]"#, options: [.regularExpression, .caseInsensitive]) { end = true; text.removeSubrange(r) }  // Chief ends voice mode
-    var console: String?
-    if let r = text.range(of: #"\[console:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief brings up a terminal tab
-        console = text[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
-        text.removeSubrange(r)
-    }
-    var link: URL?
-    while let r = text.range(of: #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief opens a PR/MR/issue in the browser: the first allowed one; every one is hidden. One [!3] level inside; possessive, so a stray one can't backtrack
-        let closed = text[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil  // its own ], not a nested one's
-        if link == nil, closed { link = forgeURL(String(text[r].dropFirst(6).dropLast())) }  // closed only: a cut-off one never opens
-        text.removeSubrange(r)
-    }
-    let reset = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]).map { text.removeSubrange($0); return true } ?? false  // asked to start over
-    if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }  // the old size line: no full size any more
+    let extracted = extractControlMarkersOutsideFences(stripTaskMarkers(s))
+    var text = extracted.text, stage: String?
+    let end = extracted.end, hexes = extracted.hexes, console = extracted.console, link = extracted.open, reset = extracted.reset
     var stageOpen: String?
     while let open = text.range(of: #"```[ \t]*stage(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) {  // every one, ```Stage too: never for the transcript
         guard let close = text[open.upperBound...].range(of: "```") else {

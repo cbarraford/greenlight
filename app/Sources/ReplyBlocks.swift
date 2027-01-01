@@ -465,6 +465,24 @@ struct ChartBlock: Codable, Equatable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// Footer text combining computed coverage/mean summary with any chart note so notes never hide measured stats (#1308).
+    func footerText() -> String {
+        let summary: String
+        if series.count > 1 {
+            summary = series.enumerated().map { si, s in
+                let st = stats(seriesIndex: si)
+                let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
+                return "\(name): \(st.summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar"))"
+            }.joined(separator: "  |  ")
+        } else {
+            summary = stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar")
+        }
+        if let note = meta.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return "\(summary)\n\(note)"
+        }
+        return summary
+    }
+
     func csvExport() -> String { asTableBlock(rawNumbers: true).csvExport() }
 
     func stageChartDict() -> [String: Any] {
@@ -1051,16 +1069,9 @@ private func inferRowTone(cells: [String]) -> String {
 private let stageOpenFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,})[ \t]*stage(?![A-Za-z0-9])(.*)$"#, options: [.caseInsensitive])
 private let anyOpenFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})([^`~]*)$"#)
 
-/// Strips hidden Greenlight markers without discarding `stage` blocks so inline parsing sees every block in its exact order.
+/// Strips hidden Greenlight markers outside code and `stage` fences so inline parsing preserves literals and block order.
 func stripMarkersPreservingStage(_ raw: String) -> String {
-    var text = unmood(stripTaskMarkers(raw))
-    if let r = text.range(of: #"\[hexe?s?:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    if let r = text.range(of: #"\[voice: ?off\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    if let r = text.range(of: #"\[console:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    while let r = text.range(of: #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    if let r = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }
-    // Remove [question: …] and [count: …] outside code fences
+    let text = extractControlMarkersOutsideFences(unmood(stripTaskMarkers(raw))).text
     var out = [String](), inFence: (ch: Character, len: Int, isStage: Bool)? = nil
     let lines = text.components(separatedBy: "\n")
     for (i, line) in lines.enumerated() {

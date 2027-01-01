@@ -137,8 +137,11 @@ private extension Looked {
         Button(action: action) {
             HStack(spacing: DS.Space.s4) {
                 if let icon { Image(ds: icon, size: iconSize(DS.TypeRole.caption.size)) }
-                Text(title).font(ui(DS.TypeRole.labelSm))
+                Text(title)
+                    .font(ui(DS.TypeRole.labelSm))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundColor(active ? fg : dim)
             .padding(.horizontal, DS.Space.s8)
             .frame(height: DS.Layout.controlHeightSm)
@@ -154,35 +157,82 @@ private extension Looked {
     }
 
     @ViewBuilder
-    func visualHeader(_ meta: ReplyVisualMeta, fallbackTitle: String? = nil, @ViewBuilder trailing: () -> some View) -> some View {
+    func visualHeader(
+        _ meta: ReplyVisualMeta,
+        fallbackTitle: String? = nil,
+        @ViewBuilder trailing: () -> some View
+    ) -> some View {
+        visualHeader(meta, fallbackTitle: fallbackTitle, hasActions: false, trailing: trailing) { EmptyView() }
+    }
+
+    @ViewBuilder
+    func visualHeader(
+        _ meta: ReplyVisualMeta,
+        fallbackTitle: String? = nil,
+        hasActions: Bool = true,
+        @ViewBuilder trailing: () -> some View,
+        @ViewBuilder actions: () -> some View
+    ) -> some View {
         let title = (meta.title?.isEmpty == false ? meta.title : fallbackTitle)
-        let metaLine = [meta.source, meta.formattedObservedAt(), meta.host].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        HStack(alignment: .center, spacing: DS.Space.s8) {
-            VStack(alignment: .leading, spacing: DS.Space.s2) {
-                if let sub = meta.subtitle, !sub.isEmpty {
-                    Text(sub).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
-                }
-                HStack(spacing: DS.Space.s8) {
+        let sourceHost = [meta.source, meta.host].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let observed = meta.formattedObservedAt()
+        let showPartial = meta.partial || (meta.partialNote?.isEmpty == false)
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            HStack(alignment: .top, spacing: DS.Space.s8) {
+                VStack(alignment: .leading, spacing: DS.Space.s2) {
+                    if let sub = meta.subtitle, !sub.isEmpty {
+                        Text(sub).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                    }
                     if let title, !title.isEmpty {
-                        Text(title).font(ui(DS.TypeRole.strong)).foregroundColor(fg).lineLimit(2)
-                    }
-                    if meta.partial || (meta.partialNote?.isEmpty == false) {
-                        HStack(spacing: DS.Space.s2) {
-                            Image(ds: "info", size: iconSize(DS.TypeRole.caption.size))
-                            Text(meta.partialNote ?? "Partial data").font(ui(DS.TypeRole.caption))
-                        }
-                        .foregroundColor(needsInk)
-                        .padding(.horizontal, DS.Space.s4)
-                        .padding(.vertical, DS.Space.s2)
-                        .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(state(DS.Palette.statusNeedsBg)))
+                        Text(title)
+                            .font(ui(DS.TypeRole.strong))
+                            .foregroundColor(fg)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if !metaLine.isEmpty {
-                    Text(metaLine).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1)
+                .layoutPriority(1)
+                Spacer(minLength: DS.Space.s4)
+                HStack(spacing: DS.Space.s4) { trailing() }
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            if showPartial {
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.s2) {
+                    Image(ds: "info", size: iconSize(DS.TypeRole.caption.size))
+                    Text(meta.partialNote ?? "Partial data")
+                        .font(ui(DS.TypeRole.caption))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundColor(needsInk)
+                .padding(.horizontal, DS.Space.s4)
+                .padding(.vertical, DS.Space.s2)
+                .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(state(DS.Palette.statusNeedsBg)))
+            }
+            if !sourceHost.isEmpty || observed != nil {
+                if let observed, !sourceHost.isEmpty, sourceHost.count <= 32 {
+                    Text("\(sourceHost) · \(observed)")
+                        .font(ui(DS.TypeRole.caption).monospacedDigit())
+                        .foregroundColor(dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    if !sourceHost.isEmpty {
+                        Text(sourceHost)
+                            .font(ui(DS.TypeRole.caption))
+                            .foregroundColor(dim)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let observed {
+                        Text(observed)
+                            .font(ui(DS.TypeRole.caption).monospacedDigit())
+                            .foregroundColor(dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-            Spacer(minLength: DS.Space.s8)
-            HStack(spacing: DS.Space.s4) { trailing() }
+            if hasActions {
+                HStack(spacing: DS.Space.s4) { actions() }
+            }
         }
         .padding(.horizontal, DS.Space.s12)
         .padding(.vertical, DS.Space.s8)
@@ -363,6 +413,13 @@ struct InlineTableView: View, Looked {
         let rows = visibleRows
         return visualCard {
             visualHeader(block.meta, fallbackTitle: block.meta.title == nil ? "\(block.rows.count) rows" : nil) {
+                visualIconButton("expand", help: "Expand in Canvas", label: "Expand table in Canvas") {
+                    c.canvas.inspect(parentBlock, popout: false)
+                }
+                visualIconButton("window", help: "Pop out into floating window", label: "Pop out table") {
+                    c.canvas.inspect(parentBlock, popout: true)
+                }
+            } actions: {
                 visualPillButton(uiState.copiedKind == "md" ? "Copied MD" : "MD", active: uiState.copiedKind == "md") {
                     copyExport("md", block.markdownExport(rowIndices: rows))
                 }
@@ -373,12 +430,6 @@ struct InlineTableView: View, Looked {
                 }
                 .help("Copy visible rows as CSV")
                 .accessibilityLabel("Copy visible rows as CSV")
-                visualIconButton("expand", help: "Expand in Canvas", label: "Expand table in Canvas") {
-                    c.canvas.inspect(parentBlock, popout: false)
-                }
-                visualIconButton("window", help: "Pop out into floating window", label: "Pop out table") {
-                    c.canvas.inspect(parentBlock, popout: true)
-                }
             }
 
             if block.supportsNeedsFilter || block.rows.count > 5 {
@@ -614,6 +665,13 @@ struct InlineChartView: View, Looked {
         let stats = block.stats()
         return visualCard {
             visualHeader(block.meta, fallbackTitle: "Chart") {
+                visualIconButton("expand", help: "Expand in Canvas", label: "Expand chart in Canvas") {
+                    c.canvas.inspect(parentBlock, popout: false)
+                }
+                visualIconButton("window", help: "Pop out into floating window", label: "Pop out chart") {
+                    c.canvas.inspect(parentBlock, popout: true)
+                }
+            } actions: {
                 visualPillButton(uiState.asTable ? "Chart" : "Table", active: uiState.asTable, icon: "grid") {
                     uiState.asTable.toggle()
                 }
@@ -622,15 +680,13 @@ struct InlineChartView: View, Looked {
                 visualPillButton(uiState.copiedKind == "md" ? "Copied MD" : "MD", active: uiState.copiedKind == "md") {
                     copyExport("md", block.markdownExport())
                 }
+                .help("Copy chart data as Markdown")
+                .accessibilityLabel("Copy chart data as Markdown")
                 visualPillButton(uiState.copiedKind == "csv" ? "Copied CSV" : "CSV", active: uiState.copiedKind == "csv") {
                     copyExport("csv", block.csvExport())
                 }
-                visualIconButton("expand", help: "Expand in Canvas", label: "Expand chart in Canvas") {
-                    c.canvas.inspect(parentBlock, popout: false)
-                }
-                visualIconButton("window", help: "Pop out into floating window", label: "Pop out chart") {
-                    c.canvas.inspect(parentBlock, popout: true)
-                }
+                .help("Copy chart data as CSV")
+                .accessibilityLabel("Copy chart data as CSV")
             }
 
             Rectangle().fill(line).frame(height: 1)
@@ -651,20 +707,10 @@ struct InlineChartView: View, Looked {
             }
 
             Rectangle().fill(line).frame(height: 1)
-            let foot: String = {
-                if let note = block.meta.note, !note.isEmpty { return note }
-                if block.series.count > 1 {
-                    return block.series.enumerated().map { si, s in
-                        let st = block.stats(seriesIndex: si)
-                        let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
-                        return "\(name): \(st.summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: block.kind == "bar"))"
-                    }.joined(separator: "  |  ")
-                }
-                return stats.summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: block.kind == "bar")
-            }()
-            Text(foot)
+            Text(block.footerText())
                 .font(ui(DS.TypeRole.caption).monospacedDigit())
                 .foregroundColor(dim)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, DS.Space.s12)
                 .padding(.vertical, DS.Space.s8)
                 .textSelection(.enabled)
@@ -1267,18 +1313,19 @@ struct InlineCardView: View, Looked {
 
     var body: some View {
         visualCard {
-            visualHeader(block.meta, fallbackTitle: block.kind.prefix(1).uppercased() + block.kind.dropFirst()) {
-                if block.isDiagramLike {
-                    visualPillButton(uiState.mode == 0 ? "Visual" : uiState.mode == 1 ? "Outline" : "Source", active: uiState.mode != 0) {
-                        uiState.mode = (uiState.mode + 1) % 3
-                    }
-                    .help("Cycle between diagram, accessible outline, and source")
-                }
+            visualHeader(block.meta, fallbackTitle: block.kind.prefix(1).uppercased() + block.kind.dropFirst(), hasActions: block.isDiagramLike) {
                 visualIconButton("expand", help: "Expand in Canvas", label: "Expand card in Canvas") {
                     c.canvas.inspect(parentBlock, popout: false)
                 }
                 visualIconButton("window", help: "Pop out into floating window", label: "Pop out card") {
                     c.canvas.inspect(parentBlock, popout: true)
+                }
+            } actions: {
+                if block.isDiagramLike {
+                    visualPillButton(uiState.mode == 0 ? "Visual" : uiState.mode == 1 ? "Outline" : "Source", active: uiState.mode != 0) {
+                        uiState.mode = (uiState.mode + 1) % 3
+                    }
+                    .help("Cycle between diagram, accessible outline, and source")
                 }
             }
 
@@ -1438,15 +1485,18 @@ struct InlineFallbackView: View, Looked {
     var body: some View {
         visualCard {
             visualHeader(block.meta, fallbackTitle: block.title) {
+                if block.isHTML {
+                    visualIconButton("window", help: "Pop out in sandboxed window", label: "Pop out HTML") {
+                        c.canvas.inspect(parentBlock, popout: true)
+                    }
+                }
+            } actions: {
                 visualPillButton(uiState.showSource ? "Hide source" : "Source", active: uiState.showSource) {
                     uiState.showSource.toggle()
                 }
                 if block.isHTML {
                     visualPillButton("Open in Canvas", active: true, icon: "expand") {
                         c.canvas.inspect(parentBlock, popout: false)
-                    }
-                    visualIconButton("window", help: "Pop out in sandboxed window", label: "Pop out HTML") {
-                        c.canvas.inspect(parentBlock, popout: true)
                     }
                 }
             }

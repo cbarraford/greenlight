@@ -403,6 +403,58 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.deepEqual(stackCheck.rectHits, [], `guide text must not overlap painted bars or caps (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
   }
   await p.evaluate(() => { delete document.documentElement.dataset.appearance; });
+  // 3b. Noted single-series bar chart keeps computed coverage/mean alongside note,
+  //     and 480px stacked bar with unit preserves unit in labels, legend and aria-label even when guides are absent (#1308).
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "CI", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "ci", values: [10, null, 0] }],
+    note: "Runner outage Tuesday",
+  }));
+  const notedFoot = await p.textContent(".foot") || "";
+  assert.ok(notedFoot.includes("total 10 min") && notedFoot.includes("avg 5 min (2 of 3)") && notedFoot.includes("Runner outage Tuesday"),
+    `noted bar chart must preserve summary alongside note: ${notedFoot}`);
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "series", stacked: true, unit: "seconds",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, null, 0] },
+      { name: "Review", values: [null, 4, 0] },
+    ],
+  }));
+  const unitStack = await p.evaluate(() => {
+    const g = document.querySelector("svg.chart");
+    const vals = [...g.querySelectorAll("text.v")].map(e => e.textContent);
+    const legend = document.querySelector(".legend")?.textContent || "";
+    const aria = g.getAttribute("aria-label") || "";
+    const box = e => [e.textContent || e.tagName, e.getBoundingClientRect()];
+    const ts = [...g.querySelectorAll("text")].map(box);
+    const rs = [...g.querySelectorAll("rect")].map(box);
+    const hit = ([, a], [, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+    const collisions = ts.flatMap((t, i) => [...ts.slice(i + 1), ...rs].filter(o => hit(t, o)).map(o => t[0] + " over " + o[0]));
+    return { vals, legend, aria, collisions };
+  });
+  assert.deepEqual(unitStack.vals, ["10 seconds + ?", "4 seconds + ?", "0 seconds"],
+    `stacked bar labels preserve unit when guides are absent: ${JSON.stringify(unitStack)}`);
+  assert.ok(unitStack.legend.includes("10 seconds + ? Build") && unitStack.legend.includes("4 seconds + ? Review"),
+    `stacked bar legend preserves unit: ${unitStack.legend}`);
+  assert.ok(unitStack.aria.includes("seconds"), `stacked bar aria-label preserves unit: ${unitStack.aria}`);
+  assert.deepEqual(unitStack.collisions, [], `no text/bar collisions on 480px stacked unit bar: ${JSON.stringify(unitStack.collisions)}`);
+  const stackedFoot = await p.textContent(".foot") || "";
+  assert.ok(stackedFoot.includes("Build: total 10 seconds · avg 5 seconds (2 of 3)") && stackedFoot.includes("Review: total 4 seconds · avg 2 seconds (2 of 3)"),
+    `stacked bar footer preserves per-series coverage and mean: ${stackedFoot}`);
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "series", stacked: true, unit: "seconds",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, null, 0] },
+      { name: "Review", values: [null, 4, 0] },
+    ],
+    note: "Runner maintenance",
+  }));
+  const multiNotedFoot = await p.textContent(".foot") || "";
+  assert.ok(multiNotedFoot.includes("Build: total 10 seconds · avg 5 seconds (2 of 3)") && multiNotedFoot.includes("Runner maintenance"),
+    `multi-series noted chart preserves per-series summary alongside note: ${multiNotedFoot}`);
   // 4. Line chart aria-label must identify a missing final bucket as Unknown (never silently announcing a prior value as latest)
   //    and qualify any last measured value by date and series across single-series, unnamed, multi-series, all-null, and history Back.
   await p.evaluate(() => stage.chart({

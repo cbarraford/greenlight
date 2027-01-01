@@ -1433,8 +1433,9 @@ window.stage = {
       const summary = !known.length ? `No measured observations (0 of ${v.length})`
         : known.length < v.length ? `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} (${known.length} of ${v.length}) · peak ${labels[peak] ?? ""}`
         : `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} · peak ${labels[peak] ?? ""}`;
+      const note = str(o.note).trim();
       return show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), rows,
-        $("div", "foot", withNote(o.note ? str(o.note) : summary))]));
+        $("div", "foot", withNote([summary, note].filter(Boolean).join(" · ")))]));
     }
     if (kind === "pie") {  // one series, a slice per label; unknown values stay out of the pie and show as Unknown in the legend
       const v = ser[0]?.v || [], pos = v.map(x => x === null ? null : Math.max(0, x)), tot = pos.reduce((a, b) => a + (b ?? 0), 0) || 1, R = H / 2 - 16, cx = W / 2, cy = H / 2; let a = -Math.PI / 2;
@@ -1450,7 +1451,7 @@ window.stage = {
         stack = kind === "bar" && o.stacked && ser.length > 1 && !lo;  // below zero there's nothing to stack on: side by side
       const sums = labels.map((_, j) => { const ks = ser.map(s => s.v[j]).filter(v => v !== null); return ks.length ? ks.reduce((a, b) => a + Math.max(0, b), 0) : null; });
       const stackMissing = labels.map((_, j) => ser.some(s => s.v[j] === null));
-      const stackLabel = j => sums[j] == null ? "Unknown" : (stackMissing[j] ? `${fmt(sums[j])} + ?` : fmt(sums[j]));
+      const stackLabel = j => sums[j] == null ? "Unknown" : (stackMissing[j] ? `${fmtU(sums[j])} + ?` : fmtU(sums[j]));
       const lim = typeof o.limit === "number" && isFinite(o.limit) ? o.limit : (typeof o.threshold === "number" && isFinite(o.threshold) ? o.threshold : null);
       const scaleVals = (stack ? sums.filter(v => v !== null) : every).concat(lim != null ? [lim] : []);
       const hasExplicitMax = typeof o.max === "number" && isFinite(o.max) && o.max > lo;
@@ -1464,7 +1465,7 @@ window.stage = {
       const lineEnds = kind === "line" ? ser.map(s => { const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1); return lk >= 0 ? fmtU(s.v[lk]) : ""; }).filter(Boolean) : [];
       const R = lineEnds.length ? Math.min(Math.round(W * .32), Math.max(10, Math.ceil(Math.max(...lineEnds.map(t => t.length)) * 7.2) + 14)) : 10;
       let L = 10, bw = (W - L - R) / n;
-      const shownVals = stack ? labels.map((_, j) => stackLabel(j)) : every.map(fmt);
+      const shownVals = stack ? labels.map((_, j) => stackLabel(j)) : every.map(fmtU);
       const vals = kind !== "bar" || wide(shownVals) - 6 <= (stack ? bw : bw * .8 / (ser.length || 1));
       const guides = floorOnly ? [] : (lo ? [lo, max].filter(Boolean) : [max * .5, max]);
       const validPins = kind === "line" ? arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16)
@@ -1635,7 +1636,7 @@ window.stage = {
             const hh = Math.abs(clampedVal - baseVal) / (max - lo || 1) * h;
             const up = clampedVal >= baseVal ? at0 - hh : at0;
             g.append(S("rect", {x: bx, y: stack ? top - hh : up, width: Math.max(1, w - (stack ? 0 : 2)), height: hh, fill: s.c}));
-            if (!stack && vals) g.append(S("text", {class: "v", x: bx + w / 2, y: up - 6, "text-anchor": "middle"}, fmt(val)));
+            if (!stack && vals) g.append(S("text", {class: "v", x: bx + w / 2, y: up - 6, "text-anchor": "middle"}, fmtU(val)));
             if (stack) top -= hh; });
           if (stack) {
             const bx = x(j) - w / 2;
@@ -1652,10 +1653,10 @@ window.stage = {
             if (vals) g.append(S("text", {class: "v", x: x(j), y: Math.max(12, labelTop - 6), "text-anchor": "middle"}, stackLabel(j)));
           }
         });
-        g.setAttribute("aria-label", `${str(o.title) || "Bar chart"}, ${every.length} measured values`);
+        g.setAttribute("aria-label", `${str(o.title) || "Bar chart"}, ${every.length} measured values${unit ? `, in ${unit}` : ""}`);
       }
       ser.forEach(s => { const ks = s.v.filter(v => v !== null);
-        const tot = ks.length ? fmt(ks.reduce((a, b) => a + b, 0)) : "";
+        const tot = ks.length ? fmtU(ks.reduce((a, b) => a + b, 0)) : "";
         const prefix = kind === "bar" ? (!ks.length ? "Unknown " : (ks.length < s.v.length ? `${tot} + ? ` : `${tot} `)) : "";
         legend.push([s.c, prefix + s.name]); });
     }
@@ -1669,7 +1670,15 @@ window.stage = {
       });
     }
     const lg = $("div", "legend"); if (ser.length > 1 || kind === "pie") legend.forEach(([c, t]) => { const d = $("span", null, t), i = $("i"); i.style.background = c; d.prepend(i); lg.append(d) });
-    const footNote = withNote(o.note ? str(o.note) : "");
+    const svgSummary = kind === "pie" ? "" : ser.map((s, si) => {
+      const ks = s.v.filter(v => v !== null);
+      const name = ser.length > 1 ? `${s.name || `Series ${si + 1}`}: ` : "";
+      if (!ks.length) return `${name}No measured observations (0 of ${s.v.length})`;
+      const tot = ks.reduce((a, b) => a + b, 0), avg = tot / ks.length;
+      const cov = ks.length < s.v.length ? ` (${ks.length} of ${s.v.length})` : "";
+      return `${name}${kind === "bar" ? `total ${fmtU(tot)} · ` : ""}avg ${fmtU(avg)}${cov}`;
+    }).join(" · ");
+    const footNote = withNote([svgSummary, str(o.note).trim()].filter(Boolean).join(" · "));
     show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), g], pk.children.length ? [pk] : [], lg.children.length ? [lg] : [], footNote ? [$("div", "foot", footNote)] : []));
   },
   // Chief's [screen] text under the spoken gist: {lead, md, live}. Markdown is read for its structure; everything lands as text.

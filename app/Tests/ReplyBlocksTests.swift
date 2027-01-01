@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 
 // MARK: - Inline Reply Visuals Unit Tests (#1308)
 
@@ -669,5 +671,190 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         core.stageAct(.open, "proj/feature", host: "beta")
         check("reply-blocks: stageAct ignores ambiguous nil-host workspace and routes host-qualified target",
               blockedAmbiguous && openedName == "proj/feature" && (openedTarget?["host"] as? String) == "beta")
+    }
+
+    // 14. Verification round-2 regressions (#1308): chart note keeps computed summary, fenced code & stage preserve marker literals, narrow 300pt header keeps actions identifiable
+    do {
+        let notedChart = ChartBlock(
+            kind: "bar",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [ChartSeries(name: "CI", values: [10, nil, 0])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", source: "Runner", observedAt: observed, note: "Runner outage Tuesday")
+        )
+        let foot = notedChart.footerText()
+        check("reply-blocks: chart note preserves computed coverage, mean and peak alongside note",
+              foot.contains("Total 10 min") && foot.contains("Mean 5 min across 2 of 3 observations")
+              && foot.contains("Peak Mon") && foot.contains("Runner outage Tuesday"))
+
+        let multiNoted = ChartBlock(
+            kind: "bar",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [
+                ChartSeries(name: "Build", values: [10, nil, 0]),
+                ChartSeries(name: "Review", values: [nil, 4, 0]),
+            ],
+            stacked: true,
+            meta: ReplyVisualMeta(title: "Pipeline", unit: "seconds", note: "Runner maintenance")
+        )
+        let mFoot = multiNoted.footerText()
+        check("reply-blocks: multi-series chart note preserves per-series summaries",
+              mFoot.contains("Build: Total 10 seconds · Mean 5 seconds across 2 of 3 observations")
+              && mFoot.contains("Review: Total 4 seconds · Mean 2 seconds across 2 of 3 observations")
+              && mFoot.contains("Runner maintenance"))
+
+        // Literal control markers inside fenced code and ```stage data survive parsing & JSON persistence, while outside markers are stripped.
+        let literalReply = """
+        [stage: normal]
+        [voice: off]
+        Literal check:
+
+        ```python
+        print("[stage: normal]")
+        print("[stage: full]")
+        print("[voice: off]")
+        print("[hexes: alpha]")
+        print("[console: ws]")
+        print("[open: ws]")
+        print("[chat: reset]")
+        ```
+
+        ```stage
+        {"chart":"bar","title":"Keep [stage: normal] literal","unit":"min","labels":["Mon"],"series":[{"name":"CI","values":[5]}],"note":"Ref [open:ws]"}
+        ```
+
+        ```stage {"kind":"list","title":"One-line [stage: full]","items":[{"label":"Ok"}]}```
+        """
+        let litBlocks = parseReplyBlocks(literalReply)
+        let litCode = litBlocks.compactMap { if case .code(_, let c) = $0 { return c } else { return nil } }.first
+        let litChart = litBlocks.compactMap { if case .chart(_, let c) = $0 { return c } else { return nil } }.first
+        let litCard = litBlocks.compactMap { if case .card(_, let c) = $0 { return c } else { return nil } }.first
+        let litProse = litBlocks.compactMap { if case .prose(_, let t) = $0 { return t } else { return nil } }.joined(separator: "\n")
+        let roundTripped = (try? JSONDecoder().decode([ReplyBlock].self, from: JSONEncoder().encode(litBlocks))) ?? []
+        let rtCode = roundTripped.compactMap { if case .code(_, let c) = $0 { return c } else { return nil } }.first
+        let stLit = staged(literalReply)
+        check("reply-blocks: fenced code and stage blocks preserve control-marker literals while outside markers strip",
+              !litProse.contains("[stage: normal]") && !litProse.contains("[voice: off]")
+              && litCode?.code.contains("print(\"[stage: normal]\")") == true
+              && litCode?.code.contains("print(\"[stage: full]\")") == true
+              && litCode?.code.contains("print(\"[voice: off]\")") == true
+              && litCode?.code.contains("print(\"[hexes: alpha]\")") == true
+              && litCode?.code.contains("print(\"[console: ws]\")") == true
+              && litCode?.code.contains("print(\"[open: ws]\")") == true
+              && litCode?.code.contains("print(\"[chat: reset]\")") == true
+              && rtCode?.code == litCode?.code
+              && litChart?.meta.title == "Keep [stage: normal] literal"
+              && litChart?.meta.note == "Ref [open:ws]"
+              && litCard?.meta.title == "One-line [stage: full]"
+              && stLit.end == true && stLit.reset == false && stLit.console == nil && stLit.open == nil && stLit.hexes == nil
+              && stLit.body(count: nil).contains("print(\"[stage: normal]\")")
+              && stLit.body(count: nil).contains("print(\"[chat: reset]\")"))
+
+        // Unterminated markers on intermediate lines must not delete prose; only the final streaming line may strip unclosed markers.
+        let midReply = "Example [open: incomplete\nSecond [console: unfinished\nThird [hexes: partial\nFinal line."
+        let midParsed = parseReplyBlocks(midReply)
+        let midProse = midParsed.compactMap { if case .prose(_, let t) = $0 { return t } else { return nil } }.joined(separator: "\n")
+        let midStaged = staged(midReply)
+        check("reply-blocks: unterminated markers on non-final lines do not truncate prose",
+              midProse.contains("Example [open: incomplete")
+              && midProse.contains("Second [console: unfinished")
+              && midProse.contains("Third [hexes: partial")
+              && midStaged.body(count: nil).contains("Example [open: incomplete"))
+
+        // One-line ```stage {...}``` followed by an outside control marker on the same line still extracts the marker and closes the fence,
+        // while literal triple backticks inside stage JSON followed by [chat: reset] do not close the fence or trigger reset.
+        let sameLineMarker = staged("```stage {\"kind\":\"list\",\"title\":\"One-line [stage: normal]\",\"items\":[{\"label\":\"Ok\"}]}``` [voice: off]\n[chat: reset]")
+        let innerTicks = staged("```stage\n{\"kind\":\"list\",\"title\":\"Use ``` [chat: reset]\",\"items\":[{\"label\":\"Ok\"}]}\n```")
+        check("reply-blocks: one-line stage block followed by outside markers closes fence while inner backticks stay inert",
+              sameLineMarker.end == true && sameLineMarker.reset == true && sameLineMarker.stage?.contains("[stage: normal]") == true
+              && innerTicks.reset == false)
+
+        // Narrow default chat pane (~300pt card width inside 332pt chat): action pills, trailing icons, long partial notes, and observed metadata stay uncollapsed and inside card bounds.
+        NSApp.finishLaunching()
+        let axApp = AXUIElementCreateApplication(getpid())
+        let axEnhanced = "AXEnhancedUserInterface" as CFString
+        AXUIElementSetAttributeValue(axApp, axEnhanced, kCFBooleanTrue)
+        defer { AXUIElementSetAttributeValue(axApp, axEnhanced, kCFBooleanFalse) }
+        let core = Core(session: -1310)
+        let narrowTable = TableBlock(
+            columns: ["Workspace", "Age", "Status"],
+            rows: [["api", "2h", "Needs me"], ["web", "3d", "Done"]],
+            meta: ReplyVisualMeta(title: nil, source: "Runner", observedAt: observed)
+        )
+        let longMetaChart = ChartBlock(
+            kind: "bar",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [ChartSeries(name: "CI", values: [10, nil, 0])],
+            meta: ReplyVisualMeta(
+                title: "CI duration",
+                unit: "min",
+                source: "GitLab CI self-hosted runner pool on eu-central-1 production cluster",
+                observedAt: observed,
+                partial: true,
+                partialNote: "Showing 40 of 120 points · showing 16 of 20 series",
+                note: "Runner outage Tuesday"
+            )
+        )
+        let narrowBlocks: [ReplyBlock] = [
+            .table(id: "t-narrow", block: narrowTable),
+            .chart(id: "c-narrow", block: notedChart),
+            .chart(id: "c-long", block: longMetaChart),
+        ]
+        let hostView = NSHostingView(rootView: ReplyBlocksView(blocks: narrowBlocks, c: core, host: nil, observedAt: observed, failed: false).frame(width: 300))
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 820), styleMask: [.titled], backing: .buffered, defer: false)
+        win.contentView = hostView
+        win.orderBack(nil)
+        defer { win.orderOut(nil) }
+        hostView.layoutSubtreeIfNeeded()
+        let valueSel = NSSelectorFromString("accessibilityValue")
+        func collectA11y(_ node: AnyObject, seen: inout Set<ObjectIdentifier>, into out: inout [(String, NSRect)]) {
+            let oid = ObjectIdentifier(node)
+            guard seen.insert(oid).inserted else { return }
+            let val: String = {
+                if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue() { return v }
+                if let obj = node as? NSObject, obj.responds(to: valueSel),
+                   let s = obj.perform(valueSel)?.takeUnretainedValue() as? String { return s }
+                return ""
+            }()
+            let lbl = (node.accessibilityLabel?() ?? "") + " " + (node.accessibilityTitle?() ?? "") + " " + val
+            let trimmed = lbl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, let frame = node.accessibilityFrame?() {
+                out.append((trimmed, frame))
+            }
+            for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] {
+                collectA11y(child, seen: &seen, into: &out)
+            }
+        }
+        var items = [(String, NSRect)]()
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline {
+            hostView.layoutSubtreeIfNeeded()
+            items = []
+            var seen = Set<ObjectIdentifier>()
+            collectA11y(hostView, seen: &seen, into: &items)
+            if items.filter({ $0.0.contains("Markdown") }).count >= 3 && items.contains(where: { $0.0.contains("Runner · Observed") }) { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let hostFrame = hostView.accessibilityFrame()
+        let insideHost = { (r: NSRect) -> Bool in r.width > 0 && r.minX >= hostFrame.minX - 1 && r.maxX <= hostFrame.maxX + 1 }
+        let mdButtons = items.filter { $0.0.contains("Markdown") }
+        let csvButtons = items.filter { $0.0.contains("CSV") }
+        let tableToggle = items.filter { $0.0.contains("Show as table") }
+        let expandButtons = items.filter { $0.0.contains("Expand") && $0.0.contains("Canvas") }
+        let popoutButtons = items.filter { $0.0.contains("Pop out") }
+        let metaLabels = items.filter { $0.0.contains("Runner · Observed") }
+        let obsOnlyLabels = items.filter { $0.0.hasPrefix("Observed ") }
+        let partialLabels = items.filter { $0.0.contains("Showing 40 of 120 points") }
+        let narrowOK = mdButtons.count == 3 && mdButtons.allSatisfy { $0.1.width >= 24 && insideHost($0.1) }
+            && csvButtons.count == 3 && csvButtons.allSatisfy { $0.1.width >= 24 && insideHost($0.1) }
+            && tableToggle.count == 2 && tableToggle.allSatisfy { $0.1.width >= 48 && insideHost($0.1) }
+            && expandButtons.count == 3 && expandButtons.allSatisfy { insideHost($0.1) }
+            && popoutButtons.count == 3 && popoutButtons.allSatisfy { insideHost($0.1) }
+            && metaLabels.count >= 2 && metaLabels.allSatisfy { $0.1.width >= 90 && insideHost($0.1) }
+            && !obsOnlyLabels.isEmpty && obsOnlyLabels.allSatisfy { $0.1.width >= 60 && insideHost($0.1) }
+            && !partialLabels.isEmpty && partialLabels.allSatisfy { insideHost($0.1) }
+        if !narrowOK {
+            fputs("narrow debug: host=\(hostFrame) md=\(mdButtons.map(\.1)) csv=\(csvButtons.map(\.1)) tbl=\(tableToggle.map(\.1)) exp=\(expandButtons.map(\.1)) pop=\(popoutButtons.map(\.1)) meta=\(metaLabels.map(\.1)) obs=\(obsOnlyLabels.map(\.1)) partial=\(partialLabels.map(\.1))\n", stderr)
+        }
+        check("reply-blocks: narrow 300pt card keeps MD/CSV/Table controls, trailing icons, long partial notes and observation times inside bounds", narrowOK)
     }
 }
