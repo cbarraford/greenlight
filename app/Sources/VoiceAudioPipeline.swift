@@ -648,20 +648,33 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
                         if self.closed && self.played >= self.scheduled { self.finish(voice) }
                     }
                 }
-                if offline, let e = engine, let scratch = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: 4096) {
-                    var rem = o.frameLength
-                    while rem > 0 {
-                        let chunk = min(rem, scratch.frameCapacity)
-                        do {
-                            let status = try e.renderOffline(chunk, to: scratch)
-                            guard status == .success else { return fail(voice, "offline audio render failed (\(status.rawValue))") }
-                        } catch { return fail(voice, "offline audio render failed (\(error.localizedDescription))") }
-                        rem -= chunk
-                    }
-                }
+                if offline, !renderOffline(o.frameLength, voice: voice) { return }
             }
         }
         if done { closeSession(voice) }
+    }
+
+    /// Pulls frames through an offline `AVAudioEngine` so `.dataRendered` callbacks fire without hardware audio.
+    private func renderOffline(_ frames: AVAudioFrameCount, voice: String) -> Bool {
+        guard let e = engine, e.isInManualRenderingMode,
+              let scratch = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: 4096) else { return true }
+        var rem = frames
+        while rem > 0 {
+            let chunk = min(rem, scratch.frameCapacity)
+            do {
+                let status = try e.renderOffline(chunk, to: scratch)
+                guard status == .success else {
+                    fail(voice, "offline audio render failed (\(status.rawValue))")
+                    return false
+                }
+            } catch {
+                fail(voice, "offline audio render failed (\(error.localizedDescription))")
+                return false
+            }
+            let rendered = scratch.frameLength > 0 ? min(rem, scratch.frameLength) : chunk
+            rem -= rendered
+        }
+        return true
     }
 
     /// The line is over: no more audio from it, and the session goes; what's queued still plays out.
@@ -670,6 +683,9 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
         closed = true
         feed?.invalidate(); feed = nil
         live?.close(); live = nil
+        // Offline manual rendering needs one trailing render quantum past the last scheduled frame so
+        // AVAudioPlayerNode retires the final buffer and fires its `.dataRendered` callback.
+        if engine?.isInManualRenderingMode == true, played < scheduled, !renderOffline(4096, voice: voice) { return }
         if played >= scheduled { finish(voice) }
     }
 
