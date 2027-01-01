@@ -3659,7 +3659,7 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 
 def verify_tell_me_when(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Tell me when: asked on a workspace's page with a note, listed in the glance, told once with the note when it merges;
-    Cancel in the glance forgets it; a lost machine asked about says when it's back. Real clicks, dash.py and task watch."""
+    Cancel in the glance forgets it. Real clicks, dash.py and task watch."""
     book, scan = ui1.home / "tasks.json", ui1.home / "last.json"
     name, note = "fix-auth", "Send Priya the new export link"
     rescan(ui1)  # the launch's own scan is over: a later one would drop the MR put on the row below

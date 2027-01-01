@@ -1222,7 +1222,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wgoal textarea{box-sizing:border-box;width:100%;resize:vertical;padding:var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body-copy)}
 .wgoal textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
 .wtell{display:flex;flex-direction:column;gap:var(--sp-2)} .wtell .wrow{gap:var(--sp-3)} .wtell label{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--ds-type-body)} .wtell label:has(:disabled){color:var(--text3)}
-.wtell #wp-tellnote{box-sizing:border-box;width:100%;height:28px;padding:0 var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body)}
+.wtell #wp-tellnote{box-sizing:border-box;width:100%;height:var(--ds-layout-control-height-md);padding:0 var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body)}
 .wtell #wp-tellnote:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wtell .asked small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
@@ -7175,15 +7175,18 @@ function goalBox(p){
       h("button", {type:"submit", id:"wp-goalsave", class:"btn sm primary", disabled: g.saving}, g.saving ? "Saving\u2026" : "Save goal")));
 }
 const TELL_SAY = {agent: "Its agent stops", ci: "CI finishes", merge: "It merges"};
+const tells = new Map();
 /* what you're still waiting to be told about this workspace (the snapshot's `asked`, from dash.py) */
-const askedOf = p => arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p)));
+const askedOf = p => p ? arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p))) : [];
 function tellBox(p){  // "Tell me when": one notification, with your note, then quiet
   const g = ui.page.tell, asked = askedOf(p), mr = p.mr || {};
   const can = {agent: p.agent?.state === "working" || !!p.agent?.settling, ci: CI_LIVE.includes(pipelineOf(p)), merge: !!(mr.iid || mr.ref) && mr.state !== "merged" && mr.state !== "closed"};
   const why = {agent: "No agent is working", ci: "No CI is running", merge: mr.iid || mr.ref ? `${mrRef(mr)} is already ${mr.state}` : forgeSay(p, "No MR yet")};
   const send = o => { if (g.saving) return;
     if (badTreePath(p.path)) return note("Couldn\u2019t set that up", "Greenlight can't act on a workspace at this path (unusual characters).", true);
-    g.saving = true; post({cmd: "tree", op: "tell", path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
+    const req = ++reviewReq;
+    tells.set(req, {key: reviewKey(p), path: p.path, host: reviewHost(p), name: p.name, cancel: !!o.cancel, state: g});
+    g.saving = true; post({cmd: "tree", op: "tell", req, path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
   if (!g.when) g.when = Object.keys(can).find(k => can[k]) || "";
   const any = Object.values(can).some(Boolean), pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
@@ -7191,7 +7194,7 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
       onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
     h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),
     asked.map(a => h("div", {class:"wrow asked"}, icon("bell", 13), h("span", {}, TELL_SAY[a.when] || a.text), h("small", {}, a.note),
-      h("button", {type:"button", class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${TELL_SAY[a.when] || a.text}`, onclick: () => send({cancel: a.id})}, "Cancel"))),
+      h("button", {type:"button", id:`wp-tell-x-${cssId(a.id)}`, class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${TELL_SAY[a.when] || a.text}`, onclick: () => send({cancel: a.id})}, "Cancel"))),
     h("div", {class:"wrow", role:"radiogroup", "aria-labelledby":"wp-tellh"}, Object.entries(TELL_SAY).map(([k, t]) =>
       h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", id:`wp-tell-${k}`, name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
     h("input", {type:"text", id:"wp-tellnote", maxlength:"500", placeholder:"Note to yourself (optional)", "aria-label":"Note to yourself (optional)", value: g.note, disabled: g.saving, oninput: e => { g.note = e.target.value }}),
@@ -7342,14 +7345,29 @@ function pageTree(o){
     note("Goal saved", "Greenlight steers by it from its next scan"); render(); return;
   }
   if (o.op === "tell") {
-    if (mine && pg.tell) pg.tell.saving = false;
-    if (o.error) { note("Couldn\u2019t set that up", o.error, true); render(); return }
-    const same = a => a.path === o.path && (!o.host || !a._runHost || a._runHost === o.host);
-    const was = arr(ui.snap?.asked), got = arr(o.asked).map(a => o.host && !a._runHost ? {...a, _runHost: o.host} : a);
-    const of = l => l.filter(same), more = of(got).length >= of(was).length;
-    if (ui.snap) ui.snap.asked = [...of(got), ...was.filter(a => !same(a))];  // the next snapshot says the same
-    if (mine) pg.tell = null;
-    note(more ? `I\u2019ll tell you once about ${who}` : `Cancelled: I won\u2019t tell you about that`, more ? "Then I go quiet again" : who); render(); return;
+    let t = null;
+    if (o.req != null) {
+      t = tells.get(o.req);
+      if (!t || t.path !== o.path) return;
+      tells.delete(o.req);
+    } else {
+      const hit = [...tells.entries()].find(([, x]) => x.path === o.path && (!o.host || !x.host || x.host === o.host));
+      if (hit) { t = hit[1]; tells.delete(hit[0]); }
+    }
+    const host = o.host || t?.host || (mine ? reviewHost(p) : "");
+    const same = a => a.path === o.path && (!host || !a._runHost || a._runHost === host);
+    const isMine = t ? (pg?.key === t.key && pg?.tell === t.state) : (mine && (!o.host || !reviewHost(p) || o.host === reviewHost(p)));
+    const targetWho = t?.name || who;
+    if (t?.state) t.state.saving = false;
+    else if (isMine && pg.tell) pg.tell.saving = false;
+    if (o.error) { note(t?.cancel ? "Couldn\u2019t cancel that" : "Couldn\u2019t set that up", o.error, true); render(); return }
+    const was = arr(ui.snap?.asked), got = arr(o.asked).filter(a => a.path === o.path).map(a => host && !a._runHost ? {...a, _runHost: host} : a);
+    const nextAsked = l => [...got, ...arr(l).filter(a => !same(a))];
+    if (ui.snap) ui.snap.asked = nextAsked(ui.snap.asked);  // the next snapshot says the same
+    if (ui.raw) ui.raw.asked = nextAsked(ui.raw.asked);
+    const cancelled = typeof o.cancelled === "boolean" ? o.cancelled : t ? t.cancel : got.length < was.filter(same).length;
+    if (isMine) pg.tell = null;
+    note(cancelled ? "Cancelled: I won\u2019t tell you about that" : `I\u2019ll tell you once about ${targetWho}`, cancelled ? targetWho : "Then I go quiet again"); render(); return;
   }
   if (o.op === "hold") {
     if (mine) pg.holding = false;
@@ -11131,6 +11149,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   const prevPageActing = !!(prevPageP && isActing(prevPageP));
   const prevPageParked = !!(prevPageP && isParked(prevPageP));
   const prevPageFs = !!(prevPageP && fsOn(prevPageP));
+  const prevPageAsked = ui.page ? JSON.stringify(askedOf(prevPageP)) : null;
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores
@@ -11178,7 +11197,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
     // Another workspace's tick or a rescan finishing mustn't tear down this page (e.g. its answer box or Goal editor) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(pp || null) === prevPagePuck
         && !!(pp && isActing(pp)) === prevPageActing && !!(pp && isParked(pp)) === prevPageParked
-        && !!(pp && fsOn(pp)) === prevPageFs))) {
+        && !!(pp && fsOn(pp)) === prevPageFs && JSON.stringify(askedOf(pp)) === prevPageAsked))) {
       renderDock(true); renderPark(true); footer(); outHead(); if (stateChanged) { syncCard(); if (ui.dq.open) syncQueue() } return;  // an armed merge over this page still expires with its target
     }
   }

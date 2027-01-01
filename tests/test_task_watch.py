@@ -4,6 +4,8 @@ task-stalled ping per stall, asks once when a task's workspaces are gone, and re
 Most tests pin the "close it with evidence" half: a task closes only on evidence that is its own (its MR, project,
 forge and host; an answer given after it started), because a wrong close loses the user's task silently."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -2137,9 +2139,16 @@ def test_a_workspace_deleted_before_its_pr_ended_is_still_followed(gl_home, stat
     scan(gl_home, row("export"))
     tasks.ask_to_be_told("/wt/export", "merge", now=T0)
     assert told([row("export")], T0 + 60) == []
-    assert told([row("other")], T0 + 120, forge=lambda *a: "opened") == []  # gone, its PR still open: silence, not a question
-    assert told([row("other")], T0 + 180, forge=lambda *a: None) == []  # the forge couldn't say
-    assert [n["title"] for n in told([row("other")], T0 + 240, forge=lambda *a: state)] == [title]
+    calls = []
+    def forge_open(*a):
+        calls.append(a)
+        return "opened"
+    assert told([row("other")], T0 + 120, forge=forge_open) == []  # immediate check on disappearance; PR still open: silence
+    assert len(calls) == 1
+    assert told([row("other")], T0 + 180, forge=forge_open) == []  # within RECHECK: does not hammer the forge every tick
+    assert len(calls) == 1
+    assert told([row("other")], T0 + 120 + HOUR + 1, forge=lambda *a: None) == []  # after RECHECK: forge outage stays silent
+    assert [n["title"] for n in told([row("other")], T0 + 120 + 2 * HOUR + 2, forge=lambda *a: state)] == [title]
 
 
 def test_ci_says_passed_or_failed_and_only_once_it_ended(gl_home):
@@ -2325,3 +2334,60 @@ def test_chat_agent_stopped_linked_by_branch_seeds_ran(gl_home):
     assert (t.get("watch") or {}).get("ran") is True
     [n] = told([row("ws-br") | {"branch": "feat/unique-branch"}], T0 + 60)
     assert "agent stopped" in n["title"] and "check it" in n["body"]
+
+
+def test_ci_done_waits_past_stale_pipeline_and_ignores_stale_forge(gl_home):
+    scan(gl_home, row("a", pipeline="failed", sha="old11111"))
+    tasks.ask_to_be_told("/wt/a", "ci", "check deploy", now=T0)
+    assert told([row("a", pipeline="failed", sha="old11111")], T0 + 60) == []  # pre-existing finished pipeline does not fire
+    assert told([row("a", pipeline="success", sha="new22222") | {"_stale_forge": True}], T0 + 90) == []  # stale forge vetoed
+    assert told([row("a", pipeline="running", sha="new22222")], T0 + 120) == []
+    [n] = told([row("a", pipeline="success", sha="new22222")], T0 + 180)
+    assert n["title"] == "CI passed on a" and "check deploy" in n["body"]
+    # Fast CI finishing on a new SHA between scans still fires
+    scan(gl_home, row("b", pipeline="failed", sha="old33333"))
+    tasks.ask_to_be_told("/wt/b", "ci", now=T0)
+    assert told([row("b", pipeline="failed", sha="old33333")], T0 + 60) == []
+    assert [n["title"] for n in told([row("b", pipeline="success", sha="new44444")], T0 + 120)] == ["CI passed on b"]
+    # Chat ci_done whose first look hits a stale forge outage does not fire on the old pipeline when forge recovers
+    tasks.add("tell me", done_when="ci_done", workspaces=["c"], tell="", now=T0)
+    assert told([row("c", pipeline="failed", sha="old55555") | {"_stale_forge": True}], T0 + 60) == []
+    assert told([row("c", pipeline="failed", sha="old55555")], T0 + 120) == []
+    assert [n["title"] for n in told([row("c", pipeline="success", sha="new66666")], T0 + 180)] == ["CI passed on c"]
+
+
+def test_chat_ci_done_classifies_github_pr_ref_as_mr(gl_home):
+    created = tasks.capture_reply(
+        "On it.\n[task: tell me when #42 CI finishes | done_when: ci_done | links: octo/app#42 | tell: ping QA]",
+        chat="chat1", now=T0,
+    )
+    assert len(created) == 1 and created[0]["links"]["mr"] == "octo/app#42" and not created[0]["links"].get("issue")
+
+
+def test_cli_cancel_path_handles_pathless_chat_ask(gl_home):
+    pathless = tasks.capture_reply(
+        "Sure.\n[task: tell me when #99 merges | done_when: mr_merged | links: octo/app#99 | tell: ship notes]",
+        chat="chat1", now=T0,
+    )[0]
+    assert any(a["id"] == pathless["id"] and a["path"] == "" for a in tasks.asked_to_be_told())
+    cp = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dash.py"), "tree", "tell", "/cancel"],
+        input=json.dumps({"cancel": pathless["id"]}),
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert cp.returncode == 0, cp.stderr
+    res = json.loads(cp.stdout)
+    assert res["ok"] is True and res["cancelled"] is True and tasks.show(pathless["id"])["status"] == "dropped"
+
+
+def test_chat_tell_does_not_mutate_or_expose_ordinary_task(gl_home):
+    plain = tasks.add("watch a", done_when="mr_merged", workspaces=["a"], source="promise", now=T0)
+    created = tasks.capture_reply(
+        "Okay.\n[task: watch a | done_when: mr_merged | links: a | tell: notify me]",
+        chat="chat1", now=T0 + 10,
+    )
+    assert len(created) == 1 and created[0]["id"] != plain["id"]
+    assert "tell" not in tasks.show(plain["id"])
+    trees.tree_tell("/cancel", json.dumps({"cancel": created[0]["id"]}))
+    assert tasks.show(plain["id"])["status"] == "open" and tasks.show(created[0]["id"])["status"] == "dropped"

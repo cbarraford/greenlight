@@ -217,6 +217,7 @@ final class Glance: ObservableObject {
     @Published var connecting: [HostRef] = []
     @Published var heard: Date?  // when the quietest machine last sent anything
     @Published var asked: [AskedTell] = []  // what you asked to be told about
+    @Published var showAllAsked = false  // expanded past the default 4-row cap in Glance
     @Published var uncancelled = [String: String]()  // a Cancel that failed: its ask, and why
     @Published var picked: UUID?  // the question whose notification opened the glance: it comes first
     private var pucks: [[String: Any]] = []
@@ -352,22 +353,39 @@ struct GlanceView: View {
 
     /// What you asked to be told about: the note under it, and a way out.
     var askedAbout: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s4) {
+        let expanded = g.showAllAsked && g.asked.count > 4
+        let rows = expanded ? g.asked : Array(g.asked.prefix(4))
+        return VStack(alignment: .leading, spacing: DS.Space.s4) {
             Text("You asked about").font(ds(DS.TypeRole.label)).foregroundColor(sub).accessibilityAddTraits(.isHeader)
-            ForEach(g.asked.prefix(4)) { a in
+            if expanded && rows.count > 6 {
+                ScrollView { askedRows(rows) }.frame(maxHeight: 220)
+            } else {
+                askedRows(rows)
+            }
+            if g.asked.count > 4 {
+                Button(action: { g.showAllAsked.toggle() }) {
+                    Text(expanded ? "Show fewer" : "+\(g.asked.count - 4) more")
+                        .font(ds(DS.TypeRole.caption)).foregroundColor(sub)
+                }.buttonStyle(.plain).accessibilityLabel(expanded ? "Show fewer asks" : "Show \(g.asked.count - 4) more asks")
+            }
+        }.accessibilityElement(children: .contain).accessibilityLabel("You asked about")
+    }
+
+    private func askedRows(_ rows: [AskedTell]) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            ForEach(rows) { a in
                 HStack(spacing: DS.Space.s8) {
                     Image(ds: "bell", size: 12).foregroundColor(dim).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(a.text).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
-                        if let why = g.uncancelled[a.id] { Text("Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
+                        if let why = g.uncancelled[a.id] { Text(verbatim: "Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
                         else if !a.note.isEmpty { Text(a.note).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).help(a.note) }
                     }
                     Spacer(minLength: DS.Space.s8)
                     GlanceButton(title: "Cancel", glyph: "close") { act(.untell(a)) }.accessibilityLabel("Cancel: \(a.text)")
                 }.frame(minHeight: DS.Layout.controlHeightMd)
             }
-            if g.asked.count > 4 { Text("+\(g.asked.count - 4) more").font(ds(DS.TypeRole.caption)).foregroundColor(sub) }
-        }.accessibilityElement(children: .contain).accessibilityLabel("You asked about")
+        }
     }
 
     private func shown(_ h: String) -> String { isLocalHost(h) ? c.localShown : h }

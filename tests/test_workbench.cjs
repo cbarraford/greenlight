@@ -310,6 +310,16 @@ test("Tell me when: preserves radio focus, never silently switches event on refr
   const asked = await page.evaluate(() => ui.snap.asked);
   assert.equal(asked.length, 2, "both hosts' asks kept");
   assert.deepEqual(asked.map(a => [a.id, a._runHost]).sort(), [["ta", "host-a"], ["tb", "host-b"]]);
+  // Heartbeat preserves optimistic ui.raw.asked, and asked-only snapshots refresh an open workspace page
+  await page.evaluate(() => window.mc.heartbeat({ts: 13}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), true, "heartbeat keeps ask state");
+  await page.click("#wp-tell");
+  assert.equal(await page.textContent(".wtell .asked small"), "host-a note");
+  await page.evaluate(s => window.mc.update({...s, ts: 14, asked: [{id: "ta", path: "/w/feat-x", _runHost: "host-a", when: "merge", text: "Tell me when feat-x merges", note: "updated externally"}]}), ciDone);
+  assert.equal(await page.textContent(".wtell .asked small"), "updated externally", "asked-only snapshot updates open page");
+  // A delayed reply from another host sharing the same path does not close this host's open form
+  await page.evaluate(() => window.mc.tree({op: "tell", host: "host-b", path: "/w/feat-x", ok: true, cancelled: true, asked: []}));
+  assert.ok(await page.$(".wtell"), "other host's reply keeps host-a form open");
 });
 
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {

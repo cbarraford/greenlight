@@ -256,7 +256,7 @@ def _classify_link_token(
     if _HASH_REF_RE.fullmatch(t):
         if done_when == "issue_closed":
             return "issue", t
-        if done_when in ("mr_merged", "ci_green"):
+        if done_when in ("mr_merged", "ci_green", "ci_done"):
             return "mr", t
         refs = mr_refs_cache[0]
         if refs is None:
@@ -595,7 +595,10 @@ def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
 
 def _task_same_active(existing: dict[str, Any], candidate: dict[str, Any]) -> bool:
     """True when candidate duplicates an active task: identical base fields, plus compatible project scope
-    (disjoint explicit projects on bare refs or shared workspace names stay distinct; legacy/unscoped links dedupe)."""
+    (disjoint explicit projects on bare refs or shared workspace names stay distinct; legacy/unscoped links dedupe).
+    Tell watches and ordinary tasks never merge into each other."""
+    if _tell_kind(existing) != _tell_kind(candidate):
+        return False
     ek, ck = _task_dedupe_key(existing), _task_dedupe_key(candidate)
     if _tell_kind(existing) and _tell_kind(candidate) and existing.get("done_when") != "manual":
         if ek[1:] != ck[1:]:
@@ -1634,21 +1637,28 @@ def row_evidence(
 ) -> str | None:
     """Evidence that a task's done_when holds, from the scan rows (and decisions.jsonl) alone, else None. No forge or model."""
     dw = str(task.get("done_when") or "")
-    mr_rows = _mr_rows(task, found, stale=dw == "ci_green")
+    w = task.get("watch") or {}
+    mr_rows = _mr_rows(task, found, stale=dw in ("ci_green", "ci_done"))
     merged = [r for r in mr_rows if (r.get("mr") or {}).get("state") == "merged" and r["mr"].get("merged_at")]
     if dw == "mr_merged" and merged:  # a merged row with no merge time (a scan from before it kept one): the forge's check
         return f"{_mr_label(merged[0])} merged at {merged[0]['mr']['merged_at']}"
     if dw == "ci_green" and mr_rows and all((r["mr"].get("pipeline") == "success" and not r.get("_stale_forge")) for r in mr_rows) \
-            and any(_on_seen_host(r, task.get("watch") or {}) for r in mr_rows):  # a row with no host only vetoes
+            and any(_on_seen_host(r, w) for r in mr_rows):  # a row with no host only vetoes
         # every row on the MR agrees (a micro-tick refreshes one row; another may still hold an older head), and none
         # carries a pipeline over a forge outage
         mr = mr_rows[0]["mr"]
         return f"CI green on {_mr_label(mr_rows[0])} at {str(mr.get('sha') or '')[:8] or 'its head'}"
-    if dw == "ci_done" and (done := [r for r in mr_rows if r["mr"].get("pipeline")]) and not any(r["mr"]["pipeline"] in LIVE_PIPELINE for r in done):
-        ended = "passed" if all(r["mr"]["pipeline"] == "success" for r in done) else "failed" if any(r["mr"]["pipeline"] == "failed" for r in done) \
-            else "stopped"
-        return f"CI {ended} on {_mr_label(done[0])}"
-    if dw == "agent_stopped" and found and (task.get("watch") or {}).get("ran") and not any(_working(r) for r in found):
+    if dw == "ci_done" and mr_rows and all(not r.get("_stale_forge") for r in mr_rows) and any(_on_seen_host(r, w) for r in mr_rows) \
+            and (done := [r for r in mr_rows if r["mr"].get("pipeline")]) and not any(r["mr"]["pipeline"] in LIVE_PIPELINE for r in done):
+        before = w.get("ci_before")
+        new_sha = isinstance(before, list) and bool(before) and bool(before[0]) and all(
+            (sha := str(r["mr"].get("sha") or "")) and sha != before[0] for r in done
+        )
+        if w.get("ci_ran") or new_sha or before == ["", ""]:
+            ended = "passed" if all(r["mr"]["pipeline"] == "success" for r in done) else "failed" if any(r["mr"]["pipeline"] == "failed" for r in done) \
+                else "stopped"
+            return f"CI {ended} on {_mr_label(done[0])}"
+    if dw == "agent_stopped" and found and w.get("ran") and not any(_working(r) for r in found):
         return f"its agent stopped working on {found[0].get('name')}"
     if dw.startswith("step_reached:"):
         step = dw.split(":", 1)[1]
@@ -2042,10 +2052,21 @@ def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict
         w.pop("stalled_at", None)
         if any(_find_ws(str(ws), found, (w.get("paths") or {}).get(str(ws))) for ws in _links(task).get("workspaces") or ()):
             w.pop("gone_at", None)  # a linked workspace came back (not just a row carrying its MR)
+            w.pop("left_checked", None)
         note = "moved: " + ("; ".join(f"{r.get('name')} at {(r.get('next') or {}).get('step')}" for r in found) or "its workspaces left the scan")
     w["sig"] = sig
     if any(_working(r) for r in found):
         w["ran"] = True  # an agent that never worked while watched can't have stopped
+    if task.get("done_when") == "ci_done":
+        fresh_mrs = [r for r in _mr_rows(task, found) if not r.get("_stale_forge")]
+        if any(r["mr"].get("pipeline") in LIVE_PIPELINE for r in fresh_mrs):
+            w["ci_ran"] = True
+            w.pop("ci_before", None)
+        elif fresh_mrs and not w.get("ci_ran") and "ci_before" not in w:
+            if fin := [r for r in fresh_mrs if r["mr"].get("pipeline")]:
+                w["ci_before"] = [str(fin[0]["mr"].get("sha") or ""), str(fin[0]["mr"].get("pipeline") or "")]
+            else:
+                w["ci_before"] = ["", ""]
     _remember_paths(task, rows, w)
     _remember_mrs(task, rows, w)
     _remember_project(task, found, w)
@@ -2193,7 +2214,9 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
     if _tell_kind(task) and (why := _cant_happen(task | {"watch": w}, found, missing, full=full)):
         return _finish(task | {"watch": w}, now, why, hooks, cant=True)
     nc = task.get("next_check")
-    left = _tell_kind(task) and full and missing and not found  # merged and cleaned up between two scans: the forge says, now
+    left = _tell_kind(task) and full and missing and not found and not w.get("left_checked")  # check forge once on disappearance, then honor next_check
+    if left:
+        w["left_checked"] = True
     if isinstance(nc, int | float) and nc > now and not left:  # movement is seen every tick, not only at the hourly check
         if w != (task.get("watch") or {}):
             _save(task, w, note, None, now)
