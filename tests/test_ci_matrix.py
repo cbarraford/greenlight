@@ -13,6 +13,7 @@ import tryout
     (["app/terminal.html", "app/Sources/CommandPalette.swift"], {"floors", "multi"}, None),
     (["app/dashboard.html", "ios/Greenlight/Answer.swift"], {"floors", "multi"}, {"pair-and-answer"}),
     (["scripts/phone_chief.py", "ios/GreenlightUITests/CenterBoard.swift"], None, {"board", "live", "chief"}),
+    (["ios/GreenlightUITests/AnswersOnHome.swift"], None, {"widgets"}),
     (["app/Sources/App.swift", "app/terminal.html", "ios/Greenlight/API.swift"], None, None),
     (["scripts/ci_matrix.py", "app/terminal.html", "ios/Greenlight/Answer.swift"], None, None),
     ([], None, None),
