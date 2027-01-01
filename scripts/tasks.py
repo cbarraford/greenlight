@@ -607,6 +607,10 @@ def _task_same_active(existing: dict[str, Any], candidate: dict[str, Any]) -> bo
         return False
     links = candidate.get("links") or {}
     has_links = bool((links.get("workspaces") or ()) or links.get("mr") or links.get("issue"))
+    epaths = (existing.get("watch") or {}).get("paths") or {}
+    cpaths = (candidate.get("watch") or {}).get("paths") or {}
+    if epaths and cpaths and any(k in cpaths and epaths[k] != cpaths[k] for k in epaths):
+        return False
     ep = {p.lower() for p in task_projects(existing)}
     cp = {p.lower() for p in task_projects(candidate)}
     if not has_links:
@@ -936,14 +940,14 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
+            if scan_cache:
+                _seed_capture_watch(task, scan_cache)
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
                     same["tell"] = task["tell"]
                 if scan_cache:
                     _seed_capture_watch(same, scan_cache)
                 continue
-            if scan_cache:
-                _seed_capture_watch(task, scan_cache)
             active_recs.append(task)
             recs.append(task)
             created.append(dict(task))
@@ -2041,7 +2045,7 @@ def _stall_or_gone(task: dict[str, Any], found: list[dict[str, Any]], missing: l
 
 def _seed_ci_watch(task: dict[str, Any], found: list[dict[str, Any]], w: dict[str, Any]) -> None:
     """Record live CI execution or initial finished-pipeline baseline so ci_done neither misses fast runs nor fires on stale results."""
-    fresh_mrs = [r for r in _mr_rows(task, found) if not r.get("_stale_forge")]
+    fresh_mrs = _mr_rows(task, found)
     if any(r["mr"].get("pipeline") in LIVE_PIPELINE for r in fresh_mrs):
         w["ci_ran"] = True
         w.pop("ci_before", None)

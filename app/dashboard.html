@@ -7175,7 +7175,8 @@ function goalBox(p){
       h("button", {type:"submit", id:"wp-goalsave", class:"btn sm primary", disabled: g.saving}, g.saving ? "Saving\u2026" : "Save goal")));
 }
 const TELL_SAY = {agent: "Its agent stops", ci: "CI finishes", merge: "It merges"};
-const tells = new Map();
+const tells = new Map(), tellLatest = new Map();
+const tellScope = (host, path) => `${host || ""}\0${path}`;
 /* what you're still waiting to be told about this workspace (the snapshot's `asked`, from dash.py) */
 const askedOf = p => p ? arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p))) : [];
 function tellBox(p){  // "Tell me when": one notification, with your note, then quiet
@@ -7184,8 +7185,9 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
   const why = {agent: "No agent is working", ci: "No CI is running", merge: mr.iid || mr.ref ? `${mrRef(mr)} is already ${mr.state}` : forgeSay(p, "No MR yet")};
   const send = o => { if (g.saving) return;
     if (badTreePath(p.path)) return note("Couldn\u2019t set that up", "Greenlight can't act on a workspace at this path (unusual characters).", true);
-    const req = ++reviewReq;
-    tells.set(req, {key: reviewKey(p), path: p.path, host: reviewHost(p), name: p.name, cancel: !!o.cancel, state: g});
+    const req = ++reviewReq, host = reviewHost(p), scope = tellScope(host, p.path);
+    tells.set(req, {key: reviewKey(p), path: p.path, host, name: p.name, cancel: !!o.cancel, state: g, scope});
+    tellLatest.set(scope, req);
     g.saving = true; post({cmd: "tree", op: "tell", req, path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
   if (!g.when) g.when = Object.keys(can).find(k => can[k]) || "";
@@ -7350,6 +7352,8 @@ function pageTree(o){
       t = tells.get(o.req);
       if (!t || t.path !== o.path) return;
       tells.delete(o.req);
+      if (t.state) t.state.saving = false;
+      if (o.req < (tellLatest.get(t.scope) || 0)) { render(); return }
     } else {
       const hit = [...tells.entries()].find(([, x]) => x.path === o.path && (!o.host || !x.host || x.host === o.host));
       if (hit) { t = hit[1]; tells.delete(hit[0]); }

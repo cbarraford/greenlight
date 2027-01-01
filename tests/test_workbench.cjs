@@ -333,6 +333,23 @@ test("Tell me when: preserves radio focus, never silently switches event on refr
   // A delayed reply from another host sharing the same path does not close this host's open form
   await page.evaluate(() => window.mc.tree({op: "tell", host: "host-b", path: "/w/feat-x", ok: true, cancelled: true, asked: []}));
   assert.ok(await page.$(".wtell"), "other host's reply keeps host-a form open");
+  // Correlated req replies: an out-of-order older save reply arriving after a newer cancel must not restore the cancelled ask
+  await page.click("#wp-tell-merge");
+  await page.fill("#wp-tellnote", "new note");
+  await page.click("#wp-tellgo");
+  const req1 = (await lastPost(page, "tree")).req;
+  assert.ok(Number.isInteger(req1), "tell request carries numeric req");
+  await page.click("#wp-tellno");
+  await page.click("#wp-tell");
+  await page.click(".wtell .asked button");
+  const req2 = (await lastPost(page, "tree")).req;
+  assert.ok(req2 > req1, "cancel request gets a higher req");
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-a", path: "/w/feat-x", ok: true, cancelled: true, asked: []}), req2);
+  assert.equal((await page.evaluate(() => ui.snap.asked.filter(a => a._runHost === "host-a"))).length, 0, "cancel cleared host-a ask");
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-a", path: "/w/feat-x", ok: true, cancelled: false,
+    asked: [{id: "ta", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "stale save"}]}), req1);
+  assert.equal((await page.evaluate(() => ui.snap.asked.filter(a => a._runHost === "host-a"))).length, 0, "delayed save does not restore cancelled ask");
+  assert.equal((await page.evaluate(() => ui.raw.asked.filter(a => a._runHost === "host-a"))).length, 0, "delayed save does not restore raw asked");
 });
 
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {

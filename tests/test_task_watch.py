@@ -2483,6 +2483,7 @@ def test_capture_reply_ci_pins_path_preserves_existing_pins_and_seeds_duplicate_
         chat="c1", now=T0 + 50,
     )
     assert (tasks.show(t_ag["id"]).get("watch") or {}).get("paths") == {"feat/ag-pin": "/wt/ws-ag-orig"}
+    assert tasks.show(t_ag["id"])["tell"]["note"] == "note 1"
 
     # 3. Duplicate chat ci_done ask seeds ci_before when the original ask had no fresh CI data yet
     scan(gl_home)
@@ -2497,7 +2498,7 @@ def test_capture_reply_ci_pins_path_preserves_existing_pins_and_seeds_duplicate_
         chat="c1", now=T0 + 70,
     )
     assert (tasks.show(t_dup["id"]).get("watch") or {}).get("ci_before") == ["old99999", "failed"]
-    [n_dup] = told([orig, orig_ag, row("late", pipeline="success", sha="new88888")], T0 + 80)
+    [n_dup] = told([orig, orig_ag, other_ag, row("late", pipeline="success", sha="new88888")], T0 + 80)
     assert n_dup["title"] == "CI passed on late" and "v2" in n_dup["body"]
 
     # 4. Updating an existing ci_done ask via ask_to_be_told while CI is running seeds ci_ran
@@ -2507,5 +2508,23 @@ def test_capture_reply_ci_pins_path_preserves_existing_pins_and_seeds_duplicate_
     scan(gl_home, row("upd", pipeline="running", sha="new77777"))
     t_upd2 = tasks.ask_to_be_told("/wt/upd", "ci", "n2", now=T0 + 100)
     assert t_upd2["id"] == t_upd["id"] and (t_upd2.get("watch") or {}).get("ci_ran") is True
-    [n_upd] = told([orig, orig_ag, row("upd", pipeline="success", sha="new77777")], T0 + 110)
+    [n_upd] = told([orig, orig_ag, other_ag, row("upd", pipeline="success", sha="new77777")], T0 + 110)
     assert n_upd["title"] == "CI passed on upd" and "n2" in n_upd["body"]
+
+
+def test_branch_reuse_on_new_workspace_does_not_overwrite_pinned_watch(gl_home):
+    scan(gl_home, working("ws1") | {"branch": "feat/reused-branch"})
+    [first] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/reused-branch stops | done_when: agent_stopped | links: feat/reused-branch | tell: note1]",
+        chat="c1", now=T0,
+    )
+    scan(gl_home, working("ws2") | {"branch": "feat/reused-branch"})
+    [second] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/reused-branch stops | done_when: agent_stopped | links: feat/reused-branch | tell: note2]",
+        chat="c1", now=T0 + 10,
+    )
+    assert second["id"] != first["id"]
+    assert tasks.show(first["id"])["tell"]["note"] == "note1"
+    assert (tasks.show(first["id"]).get("watch") or {}).get("paths") == {"feat/reused-branch": "/wt/ws1"}
+    assert (tasks.show(second["id"]).get("watch") or {}).get("paths") == {"feat/reused-branch": "/wt/ws2"}
+
