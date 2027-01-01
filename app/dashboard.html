@@ -174,7 +174,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
 /* Coming back: what needs you and what changed since your last visit, beside the board; a narrow window puts it above */
-#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:0 1 auto;max-height:50%;overflow:auto;margin:var(--ds-space-16) var(--ds-space-16) 0;padding:var(--ds-space-16);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:0 0 auto;max-height:50%;overflow:auto;margin:var(--ds-space-16) var(--ds-space-16) 0;padding:var(--ds-space-16);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+#cback>*{flex-shrink:0}
 body.hasdock #cback{margin-right:calc(var(--dock-w) + var(--ds-space-16))}
 body.haspark #cback{margin-left:calc(var(--park-w) + var(--ds-space-16))}
 #cback h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track)} #cback :is(h1,h2,p,ul){margin:0} #cback p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)} #cback .rwycard{gap:var(--ds-space-12);margin:0;padding:0;border:0;background:none} #cback .rwyopt{grid-template-columns:minmax(0,1fr)} #cback .rwyopt>span:empty{display:none} #cback-more{align-self:flex-start}
@@ -3592,10 +3593,18 @@ function deskStatusNode(st){
     icon(glyph, 12), text);
 }
 function setPathFilter(r, repos, dirs){
+  const prev = backFilterSig();
   ui.paths = r; ui.repos = r && arr(repos);
   ui.dirs = r && arr(dirs).map(normWsPath).filter(Boolean);
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
+  const next = backFilterSig();
+  if (next !== prev && ui.back?.begun && backOwn() && ui.snap) {
+    if (ui.back.reqs.size > 0 || Object.values(ui.back.got).some(g => g.more > 0 || g.scoped)) {
+      ui.back.got = {}; ui.back.ready.clear(); ui.back.asked.clear(); ui.back.reqs.clear(); ui.back.on = false;
+      backAsk("look");
+    }
+  }
 }
 function barTail(){  // the chat toggle; what waits on you is in the menu bar and the Decision Queue (⌘⇧U); new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
@@ -7341,17 +7350,70 @@ const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(ra
 /* ---------- Coming back: Center opens with what needs you and what changed since your last visit ----------
    Each machine keeps the last visit and works out what changed (brief.coming_back), so your phone and Mac agree. It's asked only when
    you arrive: at launch, or back after BACK_GAP away. Nothing appears while you sit here. Until Got it, the last visit stays where it was. */
-const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5;
-ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, winKey: null, sig: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved; winKey: native Center window key state (null outside the app)
+const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5, BACK_DISMISSED_KEY = "backDismissed", BACK_DISMISSED_MAX = 200, BACK_SCOPES_MAX = 20, BACK_MEM_BYTES = 32768, BACK_LOOK_MAX = 18000;
+ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, winKey: null, sig: "", askId: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved; winKey: native Center window key state (null outside the app)
 const backOwn = () => !ui.only && shows("hex");
 const backHere = () => (ui.back.winKey === null ? document.hasFocus() : ui.back.winKey) && document.visibilityState === "visible" && !document.body.classList.contains("paused");
 const backScoped = () => Array.isArray(ui.paths);
 const backSending = () => Object.keys(ui.dqSending).length > 0 || Object.keys(ui.dqReturning).length > 0;
+const backNorm = xs => [...new Set(arr(xs).map(String).filter(Boolean))].sort();
+const backUtf8Len = s => new TextEncoder().encode(s).length;
+function backFilterSig(){
+  if (!backScoped()) return "";
+  return JSON.stringify({p: backNorm(ui.paths), r: backNorm(ui.repos), d: backNorm(ui.dirs)});
+}
+function backScopeKey(){
+  if (!backScoped()) return "";
+  const r = backNorm(ui.repos), d = backNorm(ui.dirs);
+  if (r.length || d.length) return JSON.stringify({r, d});
+  return JSON.stringify({p: backNorm(ui.paths)});
+}
+function backMem(v){
+  if (v === undefined) try { v = JSON.parse(localGet(BACK_DISMISSED_KEY)) } catch { v = null }
+  const out = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  const entries = Object.entries(v)
+    .filter(([k, e]) => typeof k === "string" && k && e && typeof e === "object" && Array.isArray(e.keys))
+    .map(([k, e]) => [k, {at: num(e.at), keys: [...new Set(e.keys.filter(x => typeof x === "string" && x))].slice(-BACK_DISMISSED_MAX)}])
+    .filter(([, e]) => e.keys.length > 0)
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, BACK_SCOPES_MAX);
+  for (const [k, e] of entries) {
+    out[k] = e;
+    if (backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) {
+      while (out[k].keys.length > 1 && backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) out[k].keys.shift();
+      if (backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) { delete out[k]; break }
+    }
+  }
+  return out;
+}
+function backKeep(m){ localSet(BACK_DISMISSED_KEY, JSON.stringify(backMem(m))); scheduleDashSave() }
+function backMergeMem(base, incoming){
+  const a = backMem(base), b = backMem(incoming), out = {...a};
+  for (const [k, e] of Object.entries(b)) if (!out[k] || e.at >= out[k].at) out[k] = e;
+  return backMem(out);
+}
+function backDismissedSet(){
+  const s = new Set(ui.back.dismissed), mem = backMem(), sk = backScopeKey();
+  if (sk) { for (const k of mem[sk]?.keys || []) s.add(k) }
+  else { for (const e of Object.values(mem)) for (const k of e.keys) s.add(k) }
+  return s;
+}
+function backLookPayload(){
+  if (!backScoped()) return "look";
+  const repos = arr(ui.repos), dirs = arr(ui.dirs), paths = arr(ui.paths);
+  const full = JSON.stringify({op: "look", paths, repos, dirs});
+  if (full.length <= BACK_LOOK_MAX) return full;
+  const extra = dirs.length ? paths.filter(p => !pathInDirs(normWsPath(p), dirs)) : paths;
+  const trimmed = JSON.stringify({op: "look", paths: extra, repos, dirs});
+  if (trimmed.length <= BACK_LOOK_MAX) return trimmed;
+  return "look";
+}
 function backPrune(now = Date.now()){
   for (const [id, r] of ui.back.reqs) if (now - r.at > 60e3) ui.back.reqs.delete(id);  // that machine never answered
 }
 function backAsk(text, hosts = halves(ui.snap).map(x => x.host || "")){
-  const now = Date.now();
+  const now = Date.now(), payload = text === "look" ? backLookPayload() : text;
   backPrune(now);
   for (const host of hosts) {
     const req = ++ui.back.req;
@@ -7359,13 +7421,14 @@ function backAsk(text, hosts = halves(ui.snap).map(x => x.host || "")){
       for (const [id, r] of ui.back.reqs) if (r.host === host) ui.back.reqs.delete(id);  // superseded look won't linger if Swift cancels it
       ui.back.asked.add(host); ui.back.reqs.set(req, {host, at: now});
     }
-    post({cmd: "tree", op: "back", path: BACK_AT, text, req, ...(host ? {host} : {})});
+    post({cmd: "tree", op: "back", path: BACK_AT, text: payload, req, ...(host ? {host} : {})});
   }
 }
 function backSeen(every = 60e3){  // your visit so far has been seen. ponytail: at most once a minute, so what changed in its last minute may be listed again
   const b = ui.back, now = Date.now();
   backPrune(now);
   if (!b.begun || b.on || b.reqs.size || !ui.decisions || backSending() || backScoped() || now - b.told < every) return;
+  if (Object.values(b.got).some(g => g.away >= BACK_GAP && g.more > 0)) return;
   const hosts = halves(ui.snap).map(x => x.host || "").filter(h => b.ready.has(h));
   if (!hosts.length) return;
   b.told = now; b.got = {}; backAsk("seen", hosts);
@@ -7390,12 +7453,12 @@ function backTold(o){
   b.reqs.delete(o.req);
   if (o.error || !o.ok) return;
   b.ready.add(r.host);
-  b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled)};
+  b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled), scoped: !!o.scoped};
   render();
 }
 const backItemKey = x => x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
 const backAskKey = it => `ask:${it.id}\n${it.sig || ""}`;
-const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info" && !ui.back.dismissed.has(backAskKey(it)));
+const backAsks = (dismissed = backDismissedSet()) => dqRanked(dqLive()).filter(it => it.tier !== "info" && !dismissed.has(backAskKey(it)));
 function backGotFor(it){
   const b = ui.back, h = it.runHost || it.asker?.host || "";
   if (h && b.got[h]) return b.got[h];
@@ -7420,41 +7483,57 @@ function backItemInView(x){
 function backDone(){
   const b = ui.back;
   if (backScoped()) {
-    const got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
-    for (const x of backItems(got)) b.dismissed.add(backItemKey(x));
-    for (const it of backAsks()) b.dismissed.add(backAskKey(it));
+    const dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
+    const added = [
+      ...backItems(got, dismissed).map(backItemKey),
+      ...backAsks(dismissed).map(backAskKey),
+      ...got.filter(g => g.scoped && g.more > 0).map(g => `more:${g.since}`),
+    ];
+    for (const k of added) b.dismissed.add(k);
+    const sk = backScopeKey();
+    if (sk && added.length) {
+      const m = backMem(), prev = m[sk]?.keys || [];
+      m[sk] = {at: Date.now(), keys: [...new Set([...prev, ...added])].slice(-BACK_DISMISSED_MAX)};
+      backKeep(m);
+    }
     b.on = false;
     render(); return;
   }
   const hosts = Object.keys(b.got).filter(h => b.ready.has(h));
   b.on = false; b.got = {}; b.dismissed.clear(); b.told = Date.now();
-  if (hosts.length) backAsk("seen", hosts);
+  if (hosts.length) {
+    if (!b.reqs.size) backKeep({});
+    backAsk("seen", hosts);
+  }
   render();
 }
-function backItems(got){  // newest first; a PR both machines saw merge is one change (a watched note beats a plain merge)
+function backItems(got, dismissed = backDismissedSet()){  // newest first; a PR both machines saw merge is one change (a watched note beats a plain merge)
   const byKey = new Map();
-  for (const x of got.flatMap(g => g.items)) {
-    if (!backItemInView(x)) continue;
+  for (const g of got) for (const x of g.items) {
+    if (!g.scoped && !backItemInView(x)) continue;
     const k = backItemKey(x);
-    if (ui.back.dismissed.has(k)) continue;
+    if (dismissed.has(k)) continue;
     const prev = byKey.get(k);
     if (!prev || (x.kind === "told" && prev.kind !== "told") || (x.kind === prev.kind && num(x.ts) > num(prev.ts))) byKey.set(k, x);
   }
   return [...byKey.values()].sort((a, b) => num(b.ts) - num(a.ts));
 }
 function renderBack(){
-  const b = ui.back, el = document.getElementById("cback"), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got), asks = got.length ? backAsks() : [];
-  if (!b.on && (items.length || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
-  else if (b.on && !items.length && !asks.length && !backSending()) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
-  const show = b.on && (items.length > 0 || asks.length > 0) && !ui.page && ui.view !== "runway" && backOwn();
+  const b = ui.back, el = document.getElementById("cback"), dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got, dismissed), asks = got.length ? backAsks(dismissed) : [];
+  const overflow = got.reduce((t, g) => t + (!backScoped() ? g.more : g.scoped && !dismissed.has(`more:${g.since}`) ? g.more : 0), 0);
+  if (!b.on && (items.length || overflow > 0 || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
+  else if (b.on && !items.length && !overflow && !asks.length && !backSending()) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
+  const show = b.on && (items.length > 0 || overflow > 0 || asks.length > 0) && !ui.page && ui.view !== "runway" && backOwn();
   document.body.classList.toggle("hascback", show);
-  if (!show) { b.sig = ""; return el.replaceChildren() }
+  if (!show) { b.sig = ""; b.askId = ""; return el.replaceChildren() }
   const ask = asks[0], card = ask && runwayDecision(ask, null, false), n = asks.length, since = Math.min(...got.map(g => g.since)), now = Date.now() / 1000;
-  const more = (backScoped() ? 0 : got.reduce((t, g) => t + g.more, 0)) + Math.max(0, items.length - BACK_SHOWN), handled = got.reduce((t, g) => t + g.handled, 0);
-  const sig = JSON.stringify([n, card?.dataset.ask, card?.textContent, ask ? dqDraft(ask) : "", since, items, more, handled]);
+  const more = overflow + Math.max(0, items.length - BACK_SHOWN), handled = got.reduce((t, g) => t + g.handled, 0);
+  const nextAsk = ask ? JSON.stringify([card?.dataset.ask || "", ask.title, ask.text, ask.actions.map(a => [a.label, a.detail || ""])]) : "";
+  const sig = JSON.stringify([n, nextAsk, card?.textContent, ask ? dqDraft(ask) : "", since, items, more, handled]);
   if (sig === b.sig) return;  // an unchanged card keeps your place, your words and the keys
-  const f = document.activeElement, id = el.contains(f) && f.id, caret = id && f.selectionStart != null ? [f.selectionStart, f.selectionEnd] : null;
-  b.sig = sig;
+  const f = document.activeElement, inCard = el.contains(f), id = inCard && f.id, inAsk = inCard && !!f.closest(".rwycard"), prevAsk = b.askId;
+  const caret = id && f.selectionStart != null ? [f.selectionStart, f.selectionEnd] : null;
+  b.sig = sig; b.askId = nextAsk;
   el.replaceChildren(...[
     h("div", {}, h("h1", {}, n ? `${COUNT[n] || n} thing${n > 1 ? "s need" : " needs"} you` : "Here’s what changed"), h("p", {}, `You were last here ${backWhen(since, now, "at ")}.`)),
     card, n > 1 ? h("button", {type: "button", id: "cback-more", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${n - 1} more waiting…`) : null,
@@ -7463,7 +7542,15 @@ function renderBack(){
       x.note ? h("small", {}, x.kind === "told" ? `Your note: ${x.note}` : x.note) : null))) : null,
     h("footer", {}, [more && `${more} more change${more > 1 ? "s" : ""}`, handled && `${handled} handled without you`].filter(Boolean).join(" · "),
       h("button", {type: "button", id: "cback-ok", class: "btn sm", onclick: backDone}, "Got it"))].filter(Boolean));
-  if (id) { const to = document.getElementById(id); to?.focus(); if (caret && to?.setSelectionRange) to.setSelectionRange(...caret) }
+  if (inCard) {
+    const safe = () => { const s = el.querySelector(".rwycard .rwyask h2") || el.querySelector("h1"); if (s) { s.tabIndex = -1; s.focus({preventScroll: true}) } };
+    if (inAsk && nextAsk !== prevAsk) safe();
+    else if (id) {
+      const to = document.getElementById(id);
+      if (to && !to.disabled) { to.focus({preventScroll: true}); if (caret && to.setSelectionRange) to.setSelectionRange(...caret) }
+      else safe();
+    }
+  }
 }
 const backWhen = (t, now, at = "") => { const d = new Date(t * 1000); return (d.toDateString() === new Date(now * 1000).toDateString() ? at : d.toLocaleDateString([], {month: "short", day: "numeric"}) + ", ") + fsClock(t) };
 function pageTree(o){
@@ -9307,6 +9394,7 @@ function dashSnapState(){
     drill: ui.drill || null,
     goal: ui.goal || null,
     runway: rwyMem(),
+    backDismissed: backMem(),
     sel: ringNow() || lastRinged || null,
     page: ui.page ? {name: ui.page.name, key: ui.page.key || null, host: ui.page.host || "", tab: ui.page.tab || "overview", mode: ui.page.diff?.mode || null} : null,
     dq: ui.dq.open ? {open: true, sel: ui.dq.sel || null} : {open: false, sel: null},
@@ -9347,6 +9435,7 @@ function restoreDashState(st){
   ui.drill = typeof st.drill === "string" ? st.drill : null;
   ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = ui.rwyTop = null; ui.floorTop = {}; ui.rwyGoals = /^g:/.test(ui.goal || "");  // a row in the goals' list was open: so was the list
   if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
+  if (st.backDismissed && typeof st.backDismissed === "object") localSet(BACK_DISMISSED_KEY, JSON.stringify(backMergeMem(backMem(), st.backDismissed)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
       if (!r || typeof r !== "object") continue;

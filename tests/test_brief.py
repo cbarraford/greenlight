@@ -1092,6 +1092,67 @@ def test_coming_back_caps_items_counts_handled_and_skips_blank_told():
         assert all(i["text"] for i in got["items"])
 
 
+def test_coming_back_filters_scope_before_cap():
+    with tempfile.TemporaryDirectory(prefix="gl-back-scope-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        rows = [
+            {"name": f"other-{i}", "path": f"/w/other/ws-{i}", "project": "org/other", "repo": "other", "forge": "github",
+             "mr": {"iid": 200 + i, "state": "merged", "title": f"Other PR {i}", "merged_at": _iso(NOW - 60 - i)}}
+            for i in range(brief.BACK_ITEMS + 1)
+        ]
+        rows.append({
+            "name": "billing", "path": "/w/billing/fix-1", "project": "acme/billing", "repo": "billing", "forge": "github",
+            "mr": {"iid": 7, "state": "merged", "title": "Fix invoice rounding", "merged_at": _iso(NOW - 600)},
+        })
+        _write_json(home / "last.json", {"rows": rows})
+
+        # Unscoped truncates at BACK_ITEMS, pushing the older billing merge past the cap
+        unscoped = brief.coming_back(home, now=NOW)
+        assert len(unscoped["items"]) == brief.BACK_ITEMS and unscoped["more"] == 2
+        assert not any(x["ws"] == "billing" for x in unscoped["items"])
+
+        # Scoped by repo, path, or dir filters before the cap and surfaces the billing merge
+        by_repo = brief.coming_back(home, now=NOW, repos=["acme/billing"])
+        assert [x["ws"] for x in by_repo["items"]] == ["billing"]
+        assert by_repo["more"] == 0 and by_repo.get("scoped") is True
+
+        by_ade_repo = brief.coming_back(home, now=NOW, repos=["billing"])
+        assert [x["ws"] for x in by_ade_repo["items"]] == ["billing"]
+
+        by_dir = brief.coming_back(home, now=NOW, dirs=["/w/billing"])
+        assert [x["ws"] for x in by_dir["items"]] == ["billing"]
+
+        by_path = brief.coming_back(home, now=NOW, paths=["/w/billing/fix-1"])
+        assert [x["ws"] for x in by_path["items"]] == ["billing"]
+
+        # Verify dash_rpc.trees.tree_back parses the scoped JSON payload end-to-end and rejects JSON seen/invalid ops
+        import dash_rpc.trees as trees_rpc
+        old_home = os.environ.get("GREENLIGHT_HOME")
+        os.environ["GREENLIGHT_HOME"] = str(home)
+        try:
+            res = trees_rpc.tree_back(json.dumps({"op": "look", "repos": ["acme/billing"], "paths": [], "dirs": []}))
+            for bad in (
+                json.dumps({"op": "seen", "repos": ["acme/billing"]}),
+                json.dumps({"op": "other"}),
+                "{not-json",
+            ):
+                try:
+                    trees_rpc.tree_back(bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"expected ValueError for {bad!r}")
+        finally:
+            if old_home is None:
+                os.environ.pop("GREENLIGHT_HOME", None)
+            else:
+                os.environ["GREENLIGHT_HOME"] = old_home
+        assert res["ok"] is True and res.get("scoped") is True
+        assert [x["ws"] for x in res["items"]] == ["billing"]
+        assert json.loads((home / "visit.json").read_text())["seen"] == NOW - 7200, "rejected JSON seen must not advance visit.json"
+
+
 def test_brief_uses_the_timezone_the_app_saved():
     # 2026-12-16 16:00 UTC is 2026-12-17 01:00 in Asia/Tokyo: a task due 2026-12-17 is due today in Tokyo, not in UTC.
     now_utc = int(datetime(2026, 12, 16, 16, 0, tzinfo=UTC).timestamp())

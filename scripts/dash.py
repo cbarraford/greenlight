@@ -716,7 +716,7 @@ def _cli_tree(a: list[str]) -> None:
         ),
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
         "tell": lambda: tmod.tree_tell(arg, sys.stdin.read(4097)),
-        "back": lambda: tmod.tree_back(sys.stdin.read(8)),
+        "back": lambda: tmod.tree_back(sys.stdin.read(20480)),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
     _cli_json(a, dispatch[op], base, cap=300)

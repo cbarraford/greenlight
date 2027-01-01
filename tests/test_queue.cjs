@@ -2094,7 +2094,8 @@ const SINCE = 1799990000, GONE = 7200, BACK = {op: "back", path: "/center", ok: 
   {text: "search-index merged", note: "Index the archive", ws: "search-index", ts: SINCE + 4000, kind: "merged"}]};
 const ASK = {pings: [{id: "p-new", text: "Drop the old orders table?", options: ["Keep it 7 days", "Drop it now"], ts: SINCE + 500, ws: [], ping: true}], approvals: [], busy: false};
 const QUIET = {pings: [], approvals: [], busy: false}, EMPTY = {ts: 2, scanned: 2, pucks: [puck("idle-ws", "Nothing to do", "working", "working")]};
-const asked = async (page, text) => (await posts(page, "tree")).filter(m => m.op === "back" && m.text === text);
+const isBackLookText = t => t === "look" || (typeof t === "string" && t.startsWith("{") && (() => { try { return JSON.parse(t).op === "look" } catch { return false } })());
+const asked = async (page, text) => (await posts(page, "tree")).filter(m => m.op === "back" && (text === "look" ? isBackLookText(m.text) : m.text === text));
 async function arrive(page, dec, answer, snap = EMPTY){  // a fresh launch, answered by each machine it asks
   await page.reload();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [snap, dec]);
@@ -2451,6 +2452,225 @@ test("coming back: parked rail clearance, 960px top-bar sync, #cback-more, stale
   assert.ok(await page.evaluate(() => ui.back.left > 0), "ui.back.left stays preserved while non-key");
   await page.evaluate(() => window.mc.centerKey(true));
   assert.equal((await asked(page, "look")).length, n1 + 1, "returning key to Center triggers look");
+});
+
+test("coming back: question replacement moves focus to safe text so Enter never answers the replacement", async page => {
+  // 1. Waiting agent menu changes from Run tests? to Delete the data? with identical Yes/No option IDs
+  const agentSnap = (question, menuH) => ({
+    ts: 10, scanned: 10,
+    pucks: [{
+      ...puck("api-ws", "Ship API", "needs", "waiting"),
+      path: "/w/api-ws", project: "acme/api",
+      agent: {...puck("api-ws", "Ship API", "needs", "waiting").agent, since: (SINCE + 300) * 1000, last: question, menu_h: menuH},
+    }],
+  });
+  await arrive(page, QUIET, {...BACK, items: []}, agentSnap("Run tests?", "menu-1"));
+  await page.evaluate(() => {
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "api-ws", path: "/w/api-ws", kind: "menu", question: "Run tests?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]});
+  });
+  const yesBtn = page.locator("#cback .rwyopt:has-text('Yes')");
+  await yesBtn.focus();
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Yes");
+  // Refresh the menu to a dangerous replacement question with the exact same button IDs
+  await page.evaluate(s => {
+    window.mc.update(s);
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "api-ws", path: "/w/api-ws", kind: "menu", question: "Delete the data?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]});
+  }, agentSnap("Delete the data?", "menu-2"));
+  const activeTag = await page.evaluate(() => ({tag: document.activeElement?.tagName, text: document.activeElement?.textContent}));
+  assert.equal(activeTag.tag, "H2", "focus must move to safe question heading on replacement");
+  assert.match(activeTag.text, /Delete the data\?/);
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answer")).length, 0, "Enter on replaced question must not send pick 1");
+
+  // 2. Steward head change while focus is on Confirm and keep watching
+  const driftSnap = sha => ({
+    ts: 11, scanned: 11,
+    pucks: [{
+      ...puck("steward-ws", "Auto merge", "needs", "working"),
+      path: "/w/steward-ws", project: "acme/api",
+      steward_drift: {kind: "head_changed", sha, ts: SINCE + 400},
+    }],
+  });
+  await arrive(page, QUIET, {...BACK, items: []}, driftSnap("aaaa1111"));
+  await page.locator("#cback .rwyopt:has-text('Confirm and keep watching')").focus();
+  await page.evaluate(s => window.mc.update(s), driftSnap("bbbb2222"));
+  const driftFocus = await page.evaluate(() => document.activeElement?.tagName);
+  assert.equal(driftFocus, "H2", "focus must move to safe heading when Steward head changes");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "steward")).length, 0, "Enter after Steward head change must not confirm");
+});
+
+test("coming back: dense board at 900x800 reserves readable card height above sticky Got it footer", async page => {
+  await page.setViewportSize({width: 900, height: 800});
+  const dense = {
+    ts: 20, scanned: 20,
+    pucks: Array.from({length: 100}, (_, i) => puck(`ws-${i}`, `Task ${i}`, "working", "working")),
+  };
+  await arrive(page, ASK, BACK, dense);
+  const metrics = await page.evaluate(() => {
+    const cback = document.getElementById("cback").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const h2 = document.querySelector("#cback .rwycard h2").getBoundingClientRect();
+    const opt = document.querySelector("#cback .rwyopt").getBoundingClientRect();
+    return {cbackH: cback.height, footH: foot.height, usableH: foot.top - cback.top, h2Vis: h2.bottom <= foot.top, optVis: opt.bottom <= foot.top};
+  });
+  assert.ok(metrics.cbackH >= 200, `dense board must not collapse #cback (got ${metrics.cbackH}px)`);
+  assert.ok(metrics.usableH >= 150, `usable height above sticky footer must stay readable (got ${metrics.usableH}px)`);
+  assert.ok(metrics.h2Vis && metrics.optVis, "question heading and first option must be readable above sticky footer");
+  await page.setViewportSize({width: 1280, height: 800});
+});
+
+test("coming back: scoped Got it persists across reopen without advancing other projects, and scope refetches when truncated", async page => {
+  const billingItem = {text: "billing merged", note: "Invoice fix", ws: "billing", path: "/a/billing", repo: "acme/billing", mr: "#7", key: "mr:acme/billing#7", ts: SINCE + 600, kind: "merged"};
+  const secretItem = {text: "secret merged", note: "Other project", ws: "secret", path: "/b/secret", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 700, kind: "merged"};
+  const reply = (req, items, more = 0, scoped = true) => ({op: "back", path: "/center", ok: true, since: SINCE, away: GONE, more, handled: 0, ...(scoped ? {scoped: true} : {}), items, req});
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  const looks = await asked(page, "look");
+  assert.equal(looks.length, 1);
+  assert.deepEqual(JSON.parse(looks[0].text), {op: "look", paths: ["/a/billing"], repos: ["acme/billing"], dirs: []});
+  await page.evaluate(o => window.mc.tree(o), reply(looks[0].req, [billingItem]));
+  assert.match(await card(page) || "", /billing merged/);
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null);
+  assert.equal((await asked(page, "seen")).length, 0, "scoped Got it must not advance global seen");
+
+  // Reopen with the same billing filter: dismissed billing merge stays gone
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem]));
+  assert.equal(await card(page), null, "scoped Got it must persist across close and reopen");
+
+  // Open another project filter: its changes still show
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/b/secret"], ["other/secret"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [secretItem]));
+  assert.match(await card(page) || "", /secret merged/, "other project must remain unacknowledged");
+
+  // Unscoped truncated response (more > 0) refetches with scope when mc.paths narrows the window
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  const firstLooks = await asked(page, "look");
+  assert.equal(firstLooks[0].text, "look");
+  await page.evaluate(o => window.mc.tree(o), reply(firstLooks[0].req, [secretItem], 2, false));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  const allLooks = await asked(page, "look");
+  assert.equal(allLooks.length, 2, "narrowing after a truncated look must trigger a scoped look");
+  assert.deepEqual(JSON.parse(allLooks[1].text), {op: "look", paths: ["/a/billing"], repos: ["acme/billing"], dirs: []});
+  await page.evaluate(o => window.mc.tree(o), reply(allLooks[1].req, [billingItem], 0, true));
+  assert.match(await card(page) || "", /billing merged/, "scoped refetch surfaces in-scope item hidden past the 20-item cap");
+
+  // Switching from scoped to All projects (including via #none-clear) invalidates stale scoped got immediately so no premature seen fires
+  await page.click("#none-clear");
+  assert.equal(await card(page), null, "widening scope clears stale scoped card until All-projects look returns");
+  const afterClearLooks = await asked(page, "look");
+  assert.equal(afterClearLooks.length, 3, "Clear filters triggers a fresh All-projects look");
+  assert.equal(afterClearLooks[2].text, "look");
+  assert.equal((await asked(page, "seen")).length, 0, "Clear filters must not advance global seen before All-projects look lands");
+  await page.evaluate(o => window.mc.tree(o), reply(afterClearLooks[2].req, [billingItem, secretItem], 0, false));
+  assert.match(await card(page) || "", /secret merged/, "All-projects look reveals other project's unread change");
+
+  // Persisted scoped dismissal stays dismissed when reloading into All projects, while other projects still show
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 0, true));
+  await page.click("#cback-ok");
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem, secretItem], 0, false));
+  const reopenedAll = await card(page) || "";
+  assert.match(reopenedAll, /secret merged/, "other project still shows in All projects");
+  assert.ok(!reopenedAll.includes("billing merged"), "persisted scoped dismissal stays dismissed in All projects after reload");
+
+  // Backend-scoped item matched by ADE repo name survives frontend rendering even when item.repo is the forge name and path is absent
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/w/billing/other-ws"], ["billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), reply(m.req, [{...billingItem, path: "/w/billing/deleted-ws", repo: "acme/billing"}], 0, true));
+  }
+  assert.match(await card(page) || "", /billing merged/, "backend-scoped ADE repo match is not dropped by frontend inView");
+
+  // restoreDashState merges persisted backDismissed by timestamp when localStorage is empty or stale
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  const scopeBilling = JSON.stringify({r: ["acme/billing"], d: []});
+  await page.evaluate(([sk, k1, k2]) => {
+    window.mc.restoreState({v: 1, view: "overview", backDismissed: {[sk]: {at: 2000, keys: [k1]}}});
+    // Older incoming state must not overwrite newer entry
+    window.mc.restoreState({v: 1, view: "overview", backDismissed: {[sk]: {at: 1000, keys: [k2]}}});
+  }, [scopeBilling, billingItem.key, secretItem.key]);
+  const restored = await page.evaluate(() => backMem());
+  assert.deepEqual(restored[scopeBilling].keys, [billingItem.key], "restoreDashState restores and preserves newer backDismissed");
+
+  // Boundary checks: huge path list stays under Swift's 20,000-char bridge limit; huge UTF-8 dismissal cache stays under 32 KiB
+  const bounds = await page.evaluate(() => {
+    const hugePaths = [
+      ...Array.from({length: 600}, (_, i) => `/w/worktrees/acme-billing/very-long-workspace-branch-name-${i}`),
+      "/w/extra/outside-dir-ws",
+    ];
+    setPathFilter(hugePaths, ["acme/billing"], ["/w/worktrees/acme-billing"]);
+    const lookText = backLookPayload(), lookObj = JSON.parse(lookText);
+    const hugeMem = {};
+    for (let s = 0; s < 30; s++) {
+      hugeMem[`scope-${s}`] = {at: 1000 + s, keys: Array.from({length: 300}, (_, k) => `mr:acme/ünicode-repo-${s}#${10000 + k}`)};
+    }
+    const memBytes = new TextEncoder().encode(JSON.stringify(backMem(hugeMem))).length;
+    return {lookLen: lookText.length, keptExtra: lookObj.paths.includes("/w/extra/outside-dir-ws"), memBytes};
+  });
+  assert.ok(bounds.lookLen <= 18000, `scoped look payload (${bounds.lookLen}) must stay under Swift 20,000-char bridge cap`);
+  assert.equal(bounds.keptExtra, true, "extra path outside dirs must be preserved when trimming dir-covered paths");
+  assert.ok(bounds.memBytes <= 32768, `backDismissed cache (${bounds.memBytes} UTF-8 bytes) must stay bounded under 32 KiB`);
+
+  // Scoped Got it with overflow (more > 0) closes the card and keeps it closed across reload, without hiding All-projects overflow
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 2, true));
+  assert.match(await card(page) || "", /2 more changes/);
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it with overflow closes card without reopening");
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 2, true));
+  assert.equal(await card(page), null, "scoped overflow dismissal persists across reload");
+
+  // All 20 returned items dismissed + more > 0 in All projects: card stays visible and blur must not post seen
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(([sk, k]) => localStorage.setItem("backDismissed", JSON.stringify({[sk]: {at: Date.now(), keys: [k]}})), [scopeBilling, billingItem.key]);
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 1, false));
+  assert.match(await card(page) || "", /1 more change/, "overflow past cap keeps card open even when all returned items were dismissed");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, 0, "overflow past cap blocks premature seen on blur");
+
+  // Changing only paths (same repos/dirs) invalidates pending requests from absent hosts and refetches
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  const twoHosts = {...EMPTY, halves: [{host: "local", primary: true, ts: 1}, {host: "studio", primary: false, ts: 1}]};
+  await page.evaluate(() => window.mc.paths(["/a/one"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [twoHosts, QUIET]);
+  const oldLooks = await asked(page, "look");
+  assert.equal(oldLooks.length, 2);
+  // Drop studio from snapshot, then change only paths: old studio req must be cleared and ignored if it answers late
+  await page.evaluate(s => window.mc.update(s), {...EMPTY, halves: [{host: "local", primary: true, ts: 2}]});
+  await page.evaluate(() => window.mc.paths(["/a/two"], ["acme/billing"], []));
+  const studioOldReq = oldLooks.find(m => m.host === "studio").req;
+  await page.evaluate(o => window.mc.tree(o), reply(studioOldReq, [secretItem], 0, true));
+  assert.equal(await card(page), null, "late old-scope response from absent host must be ignored");
 });
 
 (async () => {
