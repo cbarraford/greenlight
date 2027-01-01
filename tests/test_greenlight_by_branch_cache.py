@@ -207,6 +207,41 @@ def test_mr_cache_concurrent_branch_saves_are_atomic(gl_home):
     assert not list(gl_home.glob("mr_cache.*.tmp"))
 
 
+def test_cache_replaces_invalid_data_privately_and_cleans_up_failed_replace(gl_home):
+    cache = greenlight.MrCache()
+    cache.file.write_bytes(b"\xff")
+    cache.put_not_found("github:octo/app:1")
+    cache.save(prune=False)
+    before = cache.file.read_bytes()
+    assert "github:octo/app:1" in json.loads(before)["not_found"]
+    assert cache.file.stat().st_mode & 0o777 == 0o600
+
+    cache.clear_not_found("github:octo/app:1")
+    with mock.patch("os.replace", side_effect=OSError("disk full")) as replace:
+        cache.save()
+    replace.assert_called_once()
+    assert cache.file.read_bytes() == before
+    assert not list(gl_home.glob("mr_cache.*.tmp"))
+
+
+def test_prune_spares_unseen_branch_and_not_found_entries_until_ttl(gl_home):
+    ttl = greenlight.NOT_FOUND_CACHE_TTL
+    with mock.patch.object(time, "time", return_value=100):
+        cache = greenlight.MrCache(branch_ttl=ttl)
+        for project in ("keep", "drop"):
+            cache.put_branch("github", project, "topic", "sha", None)
+            cache.put_not_found(f"github:{project}:1")
+        cache.save(prune=False)
+
+    for age in (ttl, ttl + 1):
+        with mock.patch.object(time, "time", return_value=100 + age):
+            cache = greenlight.MrCache(branch_ttl=ttl)
+            cache.save(spare=[("github", "keep")])
+        data = json.loads(cache.file.read_text())
+        assert list(data["branches"]) == (["github:keep:topic"] if age == ttl else [])
+        assert list(data.get("not_found", {})) == (["github:keep:1"] if age == ttl else [])
+
+
 def test_batch_repo_branch_info_populates_heads_out(gl_home, tmp_path):
     repo, sha = _init_branch_repo(tmp_path, "feat/batch-sha")
     heads: dict[str, dict[str, str]] = {}

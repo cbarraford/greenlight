@@ -1056,6 +1056,12 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   await page.click("#hcard .mg .go");
   assert.equal((await posts(page, "signoff")).pop().path, "/w/My Projects/a");
   assert.equal(await page.evaluate(() => badTreePath("/w/app.fix-#123-a=b-50%")), false);  // a branch name's own characters
+  for (const ok of ["/srv/gl/cafe\u0301/repo", "/srv/gl/Alice's Projects/repo", "/srv/gl/R&D/repo", "/srv/gl/[team]/repo", "/srv/gl/v1..v2/repo", "/x&\u0301/repo", "/x/\u0301abc", "/R&D\u00b2/app", "/R&D\u203flab/app"]) {
+    assert.equal(await page.evaluate(p => badTreePath(p), ok), false, ok);
+  }
+  for (const bad of ["/tmp/../etc", "/tmp/../\u0301etc", "../foo", "/tmp/..", "-foo", "", "/", "/tmp/a\0b", "/tmp/a\nb", "/w/a$b", "/w/a;b"]) {
+    assert.equal(await page.evaluate(p => badTreePath(p), bad), true, bad);
+  }
 });
 
 // The open card's Next step label. Missing: say whose card is open (or that none is) rather than wait out a bare 30 s timeout (#453).
@@ -10055,9 +10061,9 @@ test("Agents view Connect (#432): an agent still open (outside Greenlight in any
   const mk = (name, st, extra = {}, ag = {}) => ({...puck(name, name, st), path: "/w/" + name, state: st === "done" ? "quiet" : "working", ...extra,
     agent: {...puck(name, name, st).agent, type: "claude", state: st, session_id: sid, session_harness: "claude", ...ag}});
   const pucks = [
-    mk("outer", "done", {outside: true}),  // idle at its prompt in another terminal: dash.py add_resume's `outside`
-    mk("mine", "working", {resume: {harness: "claude", session: "mc-mine"}}),  // ours, in the Basement's tmux
-    mk("second", "done", {resume: {}, agentSessions: ["mc-second"]}),  // an agent of ours there the record doesn't name
+    mk("outer", "done", {outside: true, agentSessions: {bad: "mc-other"}}),  // idle at its prompt in another terminal: dash.py add_resume's `outside`
+    mk("mine", "working", {resume: {harness: "claude", session: "mc-mine"}, agentSessions: ["mc-other"]}),  // ours, in the Basement's tmux
+    mk("second", "done", {resume: {}, agentSessions: ["bad", "mc-second"]}),  // an agent of ours there the record doesn't name
     mk("forged", "working", {resume: {session: "mc-x; rm -rf /"}}),  // not one of our sessions' names: nothing to attach
     mk("idle", "done"),
   ];
@@ -11532,10 +11538,15 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
       });
     }
     await w1.goto(PAGE + "?win=main");
+    assert.equal(await w1.evaluate(() => mc.flushState()), null, "flushState returns null before snapshot arms persistence");
     await w1.evaluate(s => window.mc.update(s), SNAP);
     await w2.goto(PAGE + "?win=l1:2");
     await w2.evaluate(s => window.mc.update(s), SNAP);
     await w1.click("#bar .seg button[data-view=list]");
+    // View switches flush saveState immediately without waiting for the 200 ms debounce or manual mc.flushState()
+    const immediateSwitch = (await posts(w1, "saveState")).at(-1)?.state;
+    assert.equal(immediateSwitch?.view, "list", "clicking List posts saveState immediately");
+    assert.equal((await w1.evaluate(() => mc.flushState()))?.view, "list", "mc.flushState returns current state when armed");
     await w2.evaluate(() => mc.paletteAction("view", "fullsend"));
     assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
     assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");

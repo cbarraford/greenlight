@@ -79,8 +79,8 @@ COMPAT = (1, 1)  # the state layouts this version can read
 MISFIT = 96  # exit code: this version and the app, or the saved state, don't fit each other (Config.swift's `misfit`)
 # These run whatever the saved state is: what repairs an install or reports on it, the terminals agents live in, and the repo's own tools.
 STATELESS = frozenset({
-    "diag", "update", "hook_setup", "term_bridge", "tmux_server", "pane_log",
-    "contracts", "design_system", "icons", "macos_app", "perf_gate", "prof", "release", "run_js_tests", "tokens", "tryout", "tryout_worker"})
+    "affected_tests", "diag", "fast_check", "update", "hook_setup", "term_bridge", "tmux_server", "pane_log",
+    "contracts", "design_system", "icons", "iphone_ci", "macos_app", "perf_gate", "prof", "release", "run_js_tests", "tokens", "tryout", "tryout_worker"})
 MAX = 5 << 20  # ponytail: size rotation, no compression; enough for a local trail
 KEEP = 3
 # <generated:telemetry>

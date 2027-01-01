@@ -3105,6 +3105,11 @@ const outLine = (p, act, cls, ...kids) => h("button", {class:"aline" + (cls ? " 
   onclick: () => openOut(p)}, ...kids, h("span", {class:"aexp", "aria-hidden":"true"}, icon("expand", 12)));
 // web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
+function connectLiveSession(w){
+  const session = w.resume?.session;
+  if (SESSION_OK(session)) return session;
+  return Array.isArray(w.agentSessions) && w.agentSessions.find(SESSION_OK) || "";
+}
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = HARNESS_RESUME_ID;
 const LOGIN_VAR = HARNESS_LOGIN_VAR;  // scripts/subscriptions.py
@@ -3152,7 +3157,7 @@ const connKey = p => `${p._runHost || ""}\u0000${p.path}`;
 // `outside`) makes it wait, since resuming its session beside it puts two writers on one session; else it resumes in a new terminal
 function connPlan(p){  // {live: a session to attach} | {busy: why it waits} | {s: sessionInfo, its cmd to type} | null
   const s = sessionInfo(p); if (!s) return null;
-  const live = [p.resume && p.resume.session, ...Array.isArray(p.agentSessions) ? p.agentSessions : []].find(SESSION_OK);
+  const live = connectLiveSession(p);
   if (live) return {live};
   if (!s.cmd) return null;  // a harness we can't resume: nothing to wait for either
   const st = p.agent && p.agent.state, opened = ui.connOpened[connKey(p)];
@@ -7066,7 +7071,7 @@ function renderPage(main){
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
-const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),#=%-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
+const badTreePath = path => !/^\/[\p{L}\p{M}\p{N}\p{Pc}\u200c\u200d ./@+~(),#=%'&\[\]-]{1,300}$/u.test(path || "") || String(path).split("/").includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
 const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
@@ -8829,7 +8834,7 @@ function syncScreen(){
   const same = curPage ? samePage(wasPage, curPage) : !wasPage && wasView === curView;
   if (!same) main._screen = (main._screen || 0) + 1;
   main._page = curPage; main._view = curView; main._floor = curFloor;
-  return {main, screen: main._screen, same, wasPage, curPage, wasFloor};
+  return {main, screen: main._screen, same, wasPage, curPage, wasView, curView, wasFloor};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
@@ -9000,7 +9005,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fname && keysAway && navEl(fname, fkey)) { if (document.activeElement === fe) fe.blur(); ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back (a reused cell/row still held focus until blurred)
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false, fkey);  // the same hex (no card replayed), never scrolled
-  scheduleDashSave();
+  if (sc.wasView && sc.curView && sc.wasView !== sc.curView) flushDashSave();
+  else scheduleDashSave();
 }
 // ---------- Per-window Center view, selection, scroll & review persistence ----------
 let dashSaveT = 0, lastDashSaved = "", dashSaveArmed = false, pendingRestore = null, pendingRestoreTries = 0, pendingPageScroll = null;
@@ -9058,11 +9064,13 @@ function dashSnapState(){
 }
 function flushDashSave(){
   clearTimeout(dashSaveT); dashSaveT = 0;
-  if (!dashSaveArmed || !ui.snap) return;
+  if (!dashSaveArmed || !ui.snap) return null;
   const obj = dashSnapState(), s = JSON.stringify(obj);
-  if (s === lastDashSaved) return;
-  lastDashSaved = s;
-  post({cmd: "saveState", state: obj});
+  if (s !== lastDashSaved) {
+    lastDashSaved = s;
+    post({cmd: "saveState", state: obj});
+  }
+  return obj;
 }
 function scheduleDashSave(){
   if (!dashSaveArmed || !ui.snap) return;
@@ -11170,7 +11178,7 @@ let EDITOR = "editor";  // Settings › Editor's name, from the app
 window.mc = {
   editor(name){ EDITOR = name || "editor" },
   restoreState(st){ restoreDashState(st) },
-  flushState(){ flushDashSave() },
+  flushState(){ return flushDashSave() },
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
@@ -11630,7 +11638,7 @@ function afterPress(take){
   press.owed.push(take);
   if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
 }
-for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those three answer the app
+for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction", "flushState"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those answer the app
 addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
 for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
   if (e.pointerId !== press.id) return;

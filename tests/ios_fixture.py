@@ -223,7 +223,7 @@ def _make_handler(phone_api):
         blind = False
         refuse = False
         slow_until = 0.0
-        late = False
+        late_path = ""
         parked: ClassVar[set[int]] = set()  # the threads whose answer `late` holds
 
         def parse_request(self):
@@ -264,11 +264,16 @@ def _make_handler(phone_api):
         def _reply(self, code, obj, etag=""):
             if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
                 raise ConnectionResetError
-            if Handler.late and code == 200 and self.command == "GET" and self.path == "/v1/chief":
+            # A cached questions list is fresh only after the host replies, including a 304.
+            page = self.command == "GET" and (code == 200 or (code == 304 and self.path == "/v1/questions"))
+            failed_send = self.command == "POST" and self.path == "/v1/chief/send" and code == 500
+            if self.path == Handler.late_path and (page or failed_send):
                 Handler.parked.add(threading.get_ident())
-                while Handler.late:
-                    time.sleep(0.02)
-                Handler.parked.discard(threading.get_ident())
+                try:
+                    while Handler.late_path == self.path:
+                        time.sleep(0.02)
+                finally:
+                    Handler.parked.discard(threading.get_ident())
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
@@ -336,7 +341,7 @@ class Control:
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.blind = self.handler_cls.refuse = False
         self.handler_cls.slow_until = 0.0
-        self.handler_cls.late = False
+        self.handler_cls.late_path = ""
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
@@ -504,9 +509,9 @@ class Control:
         """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
         self.handler_cls.blind = on == "yes"
 
-    def late(self, on="yes", **_):
-        """What the host says of a changed conversation with Chief waits from now on, though the phone was let in; or is let go."""
-        self.handler_cls.late = on == "yes"
+    def late(self, on="yes", path="/v1/chief", **_):
+        """Hold a page or a simulated send failure until the test has checked the pending state."""
+        self.handler_cls.late_path = path if on == "yes" else ""
 
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""
@@ -728,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip", default="")
     ap.add_argument("--show-secs", type=int, default=SHOW_SECS[0], help="seconds a test may wait for something to show; more only for a Mac known to be slow")
     ap.add_argument("--device", default="")
+    ap.add_argument("--xctestrun", default="", help="run prebuilt tests via test-without-building instead of compiling")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
@@ -763,7 +769,8 @@ def _run(a: argparse.Namespace) -> int:
                 workers.append(w)
                 urls.append(url)
             real_env[env] = ",".join(urls)
-        subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
+        if not a.xctestrun:
+            subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
         device = ["--device", a.device] if a.device else []
         if a.preboot:
             r = ios(real_env, "sim", "boot", "--cold", "--cwd", project, *device)
@@ -771,7 +778,8 @@ def _run(a: argparse.Namespace) -> int:
                 print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
         if not a.preboot or r.get("ok"):
             r = ios(real_env, "test", "--cold", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
-                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
+                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []),
+                    *(["--xctestrun", a.xctestrun] if a.xctestrun else []), *device)
         counts = r.get("tests") or {}
         if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
             r.update(ok=False, error="Selected iPhone tests did not all run")

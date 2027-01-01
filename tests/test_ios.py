@@ -1,10 +1,13 @@
 """Tests for scripts/ios.py and its Greenlight integrations (lifecycle, doctor, verify screenshots, cleanup, basement)."""
 from __future__ import annotations
 
+import http.client
 import json
 import plistlib
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -170,6 +173,110 @@ def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_pa
                                            "-maximum-test-execution-time-allowance 1200 test")
     with pytest.raises(ValueError, match="suite-secs"):
         ios.test_app(tmp_path, scheme="App", suite_secs=0)
+
+
+def _http_call(url, method, path, body=None, headers=None):
+    port = int(url.rsplit(":", 1)[1])
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, resp.getheader("ETag") or "", (json.loads(raw) if raw else {})
+    finally:
+        conn.close()
+
+
+def _wait_parked(ctrl_url, want, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if _http_call(ctrl_url, "POST", "/state", {})[2]["parked"] == want:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"expected parked == {want}")
+
+
+def test_phone_fixture_holds_only_the_requested_reply(tmp_path):
+    import ios_fixture
+
+    worker, ctrl_url = ios_fixture._spawn_host_worker("studio", ios_fixture._make_owned_home(tmp_path, "studio"))
+
+    def ctrl(what, body=None):
+        code, _, doc = _http_call(ctrl_url, "POST", f"/{what}", body or {})
+        assert code == 200, doc
+        return doc
+
+    def pair():
+        c = ctrl("reset")
+        code, _, doc = _http_call(c["url"], "POST", "/v1/pair", {"code": c["code"], "name": "A"})
+        assert code == 200, doc
+        return c["url"], {"Authorization": f"Bearer {doc['token']}"}
+
+    def start_held(api_url, method, path, hdrs, body=None):
+        out: list[tuple[int, str, dict]] = []
+        t = threading.Thread(target=lambda: out.append(_http_call(api_url, method, path, body=body, headers=hdrs)), daemon=True)
+        t.start()
+        _wait_parked(ctrl_url, 1)
+        assert t.is_alive()
+        return t, out
+
+    try:
+        api_url, auth = pair()
+
+        # /v1/questions 200 held; unrelated /v1/chief 200 and /v1/questions 503 pass through.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth)
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("fail", {"path": "/v1/questions"})
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 503
+        assert t.is_alive()
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        q_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+
+        # /v1/questions 304 (real If-None-Match) is also held until released.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth | {"If-None-Match": q_etag})
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 304
+        _wait_parked(ctrl_url, 0)
+
+        # Default /v1/chief holds 200 (letting /v1/questions pass), does not hold 304, and reset clears it.
+        ctrl("late")
+        t, out = start_held(api_url, "GET", "/v1/chief", auth)
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        c_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+        ctrl("late")
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth | {"If-None-Match": c_etag})[0] == 304
+        api_url, auth = pair()
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+
+        # /v1/chief/send holds real fail_tell 500 (letting /v1/chief pass) and does not hold a 200 send.
+        ctrl("late", {"path": "/v1/chief/send"})
+        ctrl("fail_tell")
+        t, out = start_held(api_url, "POST", "/v1/chief/send", auth, {"id": "msg-0001", "text": "Look at search"})
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 500
+        _wait_parked(ctrl_url, 0)
+        ctrl("late", {"path": "/v1/chief/send"})
+        assert _http_call(api_url, "POST", "/v1/chief/send", {"id": "msg-0002", "text": "Where are we?"}, headers=auth)[0] == 200
+        assert ctrl("state")["parked"] == 0
+    finally:
+        ios_fixture._stop_workers([worker])
 
 
 def test_the_whole_iphone_suite_fits_its_limits():
@@ -577,6 +684,68 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
     with pytest.raises(RuntimeError, match="macOS or a configured Mac bridge"):
         ios.build_app(ws)
+
+
+def test_build_for_testing_and_xctestrun(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "swiftapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))
+
+    devices = [{"udid": "SIM-1", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Shutdown", "isAvailable": True}]
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        seen.append(argv)
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[0] == "xcodebuild" and "-list" in argv:
+            return _cp(argv, 0, json.dumps({"project": {"schemes": ["Demo"]}}))
+        if argv[0] == "xcodebuild" and "build-for-testing" in argv:
+            dd_path = Path(argv[argv.index("-derivedDataPath") + 1])
+            products = dd_path / "Build" / "Products"
+            products.mkdir(parents=True, exist_ok=True)
+            (products / "Demo_iphonesimulator.xctestrun").write_text("<plist/>")
+            return _cp(argv, 0, "** TEST BUILD SUCCEEDED **\n")
+        if argv[0] == "xcodebuild" and "test-without-building" in argv:
+            return _cp(argv, 0, "Executed 1 test, with 0 failures (0 unexpected) in 0.10 (0.12) seconds\n** TEST SUCCEEDED **\n")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    # Default build_for_testing preserves info["spm_cache"] when --derived-data is omitted.
+    custom_spm = str(tmp_path / "custom-spm")
+    orig_inspect = ios.inspect_project
+    monkeypatch.setattr(ios, "inspect_project", lambda p: {**orig_inspect(p), "spm_cache": custom_spm})
+    default_bft = ios.build_for_testing(ws)
+    assert default_bft["ok"] is True
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == custom_spm
+    monkeypatch.setattr(ios, "inspect_project", orig_inspect)
+
+    # Explicit --derived-data uses generic simulator destination and discovers the generated .xctestrun.
+    bft_dd = tmp_path / "bft-dd"
+    bft = ios.build_for_testing(ws, derived_data=str(bft_dd))
+    assert bft["ok"] is True and bft["xctestrun"].endswith("Demo_iphonesimulator.xctestrun")
+    assert "-destination" in seen[-1] and "generic/platform=iOS Simulator" in seen[-1]
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == str(bft_dd / "SourcePackages")
+    assert seen[-1][-1] == "build-for-testing"
+
+    # test_app with xctestrun skips compilation and runs test-without-building.
+    twb = ios.test_app(ws, only="DemoTests/testA", xctestrun=bft["xctestrun"])
+    assert twb["ok"] is True and seen[-1][-1] == "test-without-building"
+    assert "-xctestrun" in seen[-1] and "-only-testing:DemoTests/testA" in seen[-1]
+    with pytest.raises(ValueError, match="xctestrun file not found"):
+        ios.test_app(ws, xctestrun=str(tmp_path / "missing.xctestrun"))
+
+    # parse_xcodebuild_output recognizes ** TEST BUILD FAILED ** as failure.
+    assert ios.parse_xcodebuild_output("** TEST BUILD FAILED **\n")["succeeded"] is False
+    assert ios.parse_xcodebuild_output("** TEST BUILD SUCCEEDED **\n** TEST BUILD FAILED **\n")["succeeded"] is False
+
+    # CLI parser does not accept --device on build-for-testing.
+    with pytest.raises(SystemExit):
+        ios._build_parser().parse_args(["build-for-testing", "--device", "iPhone 18 Pro"])
 
 
 # ---- UI driving, snap visual evidence, and physical devices

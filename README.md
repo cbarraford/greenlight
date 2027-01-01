@@ -111,7 +111,8 @@ You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
-With an enabled `--orchestrator` automation, every minute the timer runs `microtick.py poll`, which queues one when
+Hand-edited `--orchestrator` entries need a valid name, cron schedule and timeout (if set) for polls and answers to trigger work.
+With a valid enabled entry, the timer runs `microtick.py poll` every minute. It queues a micro-tick when
 a scanned workspace's agent stops working (any harness, any ADE; once it has stayed stopped for `settle` seconds,
 default 120, so a pause isn't taken for the end) or a pipeline it was waiting on finishes, then drains the queue.
 Answering one of greenlight's questions queues one too, and so does a step or dispatch the orchestrator left because
@@ -676,6 +677,8 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+make check-fast    # fast inner-loop checks: diff-scoped lint/mypy + affected Python and page tests
+make test-affected # incremental Python and page tests affected by changes since main (pass BASE=<ref> to override)
 python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 

@@ -3593,7 +3593,10 @@ def test_a_parked_rewritten_row_asks_push_it_launches_and_the_gate_takes_it(wait
     monkeypatch.setattr(time, "time", lambda: real() + 200)
     assert audit._recorded_push_allowed(r, head, target)  # also once it has settled
     monkeypatch.setattr(time, "time", real)
+    before_withdrawal = ws_state.decision_records()
+    assert not orchestrate.parked(r, {}, before_withdrawal)
     _edit("@stuck:ws-7:fork", answer="leave it", answered=int(time.time()) + 5, answer_via=next(iter(decisions.REPLY)), choice=1)
+    assert orchestrate.parked(r, {}, before_withdrawal)  # the planner still has its earlier snapshot
     assert orchestrate.parked(r, {}, ws_state.decision_records()) and not audit._recorded_push_allowed(r, head, target)
 
 

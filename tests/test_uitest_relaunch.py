@@ -208,6 +208,28 @@ def main():
         no_web_errors(ui, ("dashboard", f"l1:{a}", f"l1:{b}", f"term:{t1}"))
         print("ok  clean quit+relaunch restored frames, zoom, minimize, stacking order, Settings pane, Center views/diff, split focus, and per-window drafts")
 
+        # 2b. Immediate quit right after a real view click (no mc.flushState(), no sleep) preserves view and terminal session
+        dash_state_file = ui.home / "app-support" / "dash-state.json"
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'overview' && document.querySelector('#bar .seg button[data-view=overview]')?.getAttribute('aria-pressed') === 'true'", timeout=10)
+        wait(lambda: dash_state_file.is_file() and json.loads(dash_state_file.read_text()).get("main", {}).get("view") == "overview",
+             timeout=10.0, what="Overview settled in dash-state.json")
+        t_click = time.monotonic()
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        deadline = time.monotonic() + 5.0
+        while ui.eval("dashboard", "document.querySelector('#bar .seg button[data-view=list]')?.getAttribute('aria-pressed') === 'true'")["result"] is not True:
+            assert time.monotonic() < deadline, "List button never reached aria-pressed=true after native_click"
+            time.sleep(0.01)
+        elapsed = time.monotonic() - t_click
+        assert elapsed < 0.20, f"click-to-quit took {elapsed:.3f}s (>= 200 ms JS debounce)"
+        ui.relaunch(keep_tmux=True)
+        wait(lambda: l1_state(ui)["projectsLoaded"], what="projects loaded after immediate-quit relaunch")
+        saved_dash = json.loads(dash_state_file.read_text())
+        assert saved_dash.get("main", {}).get("view") == "list", saved_dash
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && document.querySelector('#bar .seg button[data-view=list]')?.getAttribute('aria-pressed') === 'true'", timeout=15)
+        ui.wait_for(f"term:{t1}", f"window.term && term.isRestored() && cur?.focus?.session === {focused_split!r}", timeout=15)
+        print("ok  immediate quit after real view click preserves List view on disk/UI and terminal session")
+
         # 3. Crash (SIGKILL) recovery: main on Basement with split focus, L1 A down on its own Basement
         assert ui.action("closeSettings")["ok"]
         assert ui.action("close", window=f"l1:{b}")["ok"]
