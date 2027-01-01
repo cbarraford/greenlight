@@ -311,6 +311,27 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && (byId("p2")?["repos"] as? [String]) == []
           && (byId("")?["paths"] as? [String]) == ["/w/loose"]
           && (byId("")?["repos"] as? [String]) == [])
+    let overlapping: [[String: Any]] = [
+        ["id": "outer", "repos": [String](), "dirs": ["/src"]],
+        ["id": "inner", "repos": ["explicit"], "dirs": ["/src/lib"]],
+    ]
+    let groupedTrees: [[String: Any]] = [
+        ["project": "nested", "main": true, "path": "/src/lib/main"],
+        ["project": "explicit", "main": true, "path": "/src/lib/other"],
+        ["project": "nested", "path": "/elsewhere", "agent": "working"],
+        ["project": "loose", "path": "/src2"],
+        ["project": "loose", "path": "/src/local"],
+    ]
+    let grouped = buildProjectList(saved: overlapping, trees: groupedTrees, dark: true)
+    check("projects: explicit repos win, first folder owns the repo, misses fall back per path",
+          grouped.compactMap { $0["id"] as? String } == ["outer", "inner", ""]
+          && grouped.first?["paths"] as? [String] == ["/src/lib/main", "/elsewhere", "/src/local"]
+          && grouped.first?["busy"] as? Int == 1
+          && grouped.last?["paths"] as? [String] == ["/src2"]
+          && grouped.compactMap { $0["repos"] as? [String] } == [["nested"], ["explicit"], []])
+    let regrouped = buildProjectList(saved: Array(overlapping.reversed()), trees: groupedTrees, dark: true)
+    check("projects: the next refresh respects changed folder precedence",
+          regrouped.first?["repos"] as? [String] == ["nested", "explicit"])
     let fallbackProjs = buildProjectList(saved: savedProjs, trees: [], dark: false, fallback: true)
     check("projects: fallback preserves saved repos/dirs when dash.py trees fails",
           (fallbackProjs.first { $0["id"] as? String == "p1" }?["repos"] as? [String]) == ["acme/widgets"]
