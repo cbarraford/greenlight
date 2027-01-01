@@ -735,8 +735,8 @@ struct ChatView: View, Looked {
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
                 .showsPickedStep(c, sv)
-                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.run?.steps.count ?? -1) { if c.savedScroll == nil { sv.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: c.run?.live.count ?? -1) { if c.savedScroll == nil { sv.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
             }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
@@ -918,26 +918,39 @@ struct ChatView: View, Looked {
     var footer: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             if !c.attached.isEmpty || !c.visualContexts.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: DS.Space.s8) {
-                        ForEach(c.attached) { a in
-                            chipBox(HStack(spacing: DS.Space.s4) {
-                                Image(ds: "hex-fill", size: iconSize(9)).foregroundColor(a.color)  // the MR's state colour, as on the board
-                                tag(a.label, DS.TypeRole.labelSm).lineLimit(1)
-                                Button { c.attached.removeAll { $0.id == a.id }; c.unattach?(a.id) } label: {
-                                    Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
-                                }.buttonStyle(.plain).accessibilityLabel("Remove \(a.label) from the chat")
-                            }).help(a.sent ? "Already sent to \(c.name)" : "Goes to \(c.name) with your next message")
+                ScrollViewReader { chipSV in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: DS.Space.s8) {
+                            ForEach(c.attached) { a in
+                                chipBox(HStack(spacing: DS.Space.s4) {
+                                    Image(ds: "hex-fill", size: iconSize(9)).foregroundColor(a.color)  // the MR's state colour, as on the board
+                                    tag(a.label, DS.TypeRole.labelSm).lineLimit(1)
+                                    Button { c.attached.removeAll { $0.id == a.id }; c.unattach?(a.id) } label: {
+                                        Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
+                                    }.buttonStyle(.plain).accessibilityLabel("Remove \(a.label) from the chat")
+                                }).help(a.sent ? "Already sent to \(c.name)" : "Goes to \(c.name) with your next message")
+                                .id("att:\(a.id)")
+                            }
+                            ForEach(c.visualContexts) { vc in
+                                chipBox(HStack(spacing: DS.Space.s4) {
+                                    Image(ds: "chat-text", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(accent)
+                                    tag(vc.label, DS.TypeRole.labelSm).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
+                                    Button { c.removeVisualContext(vc.id) } label: {
+                                        Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
+                                    }.buttonStyle(.plain).accessibilityLabel("Remove \(vc.label) from follow-up")
+                                }).help("Selected \(vc.kind) — attached to your next message without sending automatically")
+                                .id("vc:\(vc.id)")
+                            }
                         }
-                        ForEach(c.visualContexts) { vc in
-                            chipBox(HStack(spacing: DS.Space.s4) {
-                                Image(ds: "chat-text", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(accent)
-                                tag(vc.label, DS.TypeRole.labelSm).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
-                                Button { c.removeVisualContext(vc.id) } label: {
-                                    Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
-                                }.buttonStyle(.plain).accessibilityLabel("Remove \(vc.label) from follow-up")
-                            }).help("Selected \(vc.kind) — attached to your next message without sending automatically")
+                    }
+                    .onAppear {
+                        if let id = c.visualContextRevealID {
+                            DispatchQueue.main.async { chipSV.scrollTo("vc:\(id)", anchor: .trailing) }
                         }
+                    }
+                    .onChange(of: c.visualContextRevealTick) {
+                        guard let id = c.visualContextRevealID else { return }
+                        DispatchQueue.main.async { chipSV.scrollTo("vc:\(id)", anchor: .trailing) }
                     }
                 }
             }

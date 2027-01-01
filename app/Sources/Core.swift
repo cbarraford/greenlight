@@ -140,6 +140,8 @@ final class Core: ObservableObject {
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     @Published var visualContexts: [VisualContext] = []  // selected inline table rows, chart points, timeline phases or excerpts for follow-up (#1308)
+    @Published var visualContextRevealID: String? = nil  // newest or re-attached visual chip id to scroll into view in the composer strip
+    @Published var visualContextRevealTick = 0
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
 
     /// Attaches a selected visual item to the composer without altering the user's draft or sending automatically (#1308).
@@ -149,10 +151,13 @@ final class Core: ObservableObject {
         } else {
             visualContexts.append(ctx)
         }
+        visualContextRevealID = ctx.id
+        visualContextRevealTick &+= 1
     }
 
     func removeVisualContext(_ id: String) {
         visualContexts.removeAll { $0.id == id }
+        if visualContextRevealID == id { visualContextRevealID = nil }
     }
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
         didSet {
@@ -2028,6 +2033,7 @@ final class Core: ObservableObject {
             for i in attached.indices { attached[i].sent = false }  // the new conversation hasn't seen them
         }
         visualContexts = []
+        visualContextRevealID = nil
         msgs = [Msg(.note, note)]
         savedScroll = nil; scrollSaveWork?.cancel(); scrollSaveWork = nil; ud.removeObject(forKey: scrollKey)
         focusSent = ""  // the new conversation hasn't heard where you are

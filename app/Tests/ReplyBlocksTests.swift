@@ -1,6 +1,8 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
+import WebKit
 
 // MARK: - Inline Reply Visuals Unit Tests (#1308)
 
@@ -1062,5 +1064,368 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
 
         check("reply-blocks: hosted InlineChartView shows 12.34 min on Mon, 12.31 min on Tue, exact values in Table, and 15432 min on Peak",
               monExactOK && tueExactOK && tableExactOK && peakExactOK)
+
+        func findScrollViews(_ v: NSView) -> [NSScrollView] {
+            ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(findScrollViews)
+        }
+        func currentResidentBytes() -> UInt64 {
+            var info = mach_task_basic_info()
+            var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+            let kr = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+                }
+            }
+            return kr == KERN_SUCCESS ? info.resident_size : 0
+        }
+
+        // 18. Narrow 332pt composer chip strip reveals newest (and re-attached) selection without changing the draft
+        do {
+            let chipSession = -1318
+            let chipCore = Core(session: chipSession)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(chipSession))
+                ud.removeObject(forKey: Core.scrollKey(chipSession))
+                try? FileManager.default.removeItem(at: chipCore.transcriptFile)
+                try? FileManager.default.removeItem(at: chipCore.questionsURL)
+            }
+            chipCore.input = "Draft stays intact"
+            let chipView = NSHostingView(rootView: ChatView(c: chipCore))
+            chipView.sizingOptions = []
+            let chipWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 332, height: 520),
+                                   styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            chipWin.contentView = chipView
+            chipWin.orderBack(nil)
+            defer { chipWin.orderOut(nil) }
+            chipWin.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let ctxMon = exactChart.followUpContext(labelIndex: 0)!
+            let ctxTue = exactChart.followUpContext(labelIndex: 1)!
+            let ctxWed = exactChart.followUpContext(labelIndex: 3)!
+            chipCore.attachVisualContext(ctxMon)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            chipCore.attachVisualContext(ctxTue)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            chipCore.attachVisualContext(ctxWed)
+
+            func findA11yFrame(_ root: AnyObject, matching needle: String, excluding: String? = nil) -> (NSRect, AnyObject)? {
+                var found: (NSRect, AnyObject)? = nil
+                var seen = Set<ObjectIdentifier>()
+                func walk(_ node: AnyObject) {
+                    if found != nil { return }
+                    let oid = ObjectIdentifier(node)
+                    guard seen.insert(oid).inserted else { return }
+                    let val: String = {
+                        if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue() { return v }
+                        if let obj = node as? NSObject, obj.responds(to: valueSel),
+                           let s = obj.perform(valueSel)?.takeUnretainedValue() as? String { return s }
+                        return ""
+                    }()
+                    let text = ((node.accessibilityLabel?() ?? "") + " " + (node.accessibilityTitle?() ?? "") + " " + val)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if text.contains(needle), excluding.map({ !text.contains($0) }) ?? true,
+                       let frame = node.accessibilityFrame?(), frame.width > 0 {
+                        found = (frame, node)
+                        return
+                    }
+                    for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { walk(child) }
+                }
+                walk(root)
+                return found
+            }
+            func waitFullChipVisible(label: String, removeLabel: String) -> (visible: Bool, removeNode: AnyObject?, stripFrame: NSRect, labelFrame: NSRect, removeFrame: NSRect) {
+                let until = Date().addingTimeInterval(1.0)
+                var lastStrip = NSRect.zero, lastLabel = NSRect.zero, lastRemove = NSRect.zero
+                var lastNode: AnyObject? = nil
+                while Date() < until {
+                    chipWin.layoutIfNeeded()
+                    let hScrolls = findScrollViews(chipView).filter {
+                        ($0.documentView?.bounds.width ?? 0) > $0.contentView.bounds.width + 8
+                    }
+                    if let strip = hScrolls.first,
+                       let lblHit = findA11yFrame(chipView, matching: label, excluding: "Remove"),
+                       let remHit = findA11yFrame(chipView, matching: removeLabel),
+                       ObjectIdentifier(lblHit.1) != ObjectIdentifier(remHit.1) {
+                        lastStrip = strip.accessibilityFrame()
+                        lastLabel = lblHit.0
+                        lastRemove = remHit.0
+                        lastNode = remHit.1
+                        let chipRect = lastLabel.union(lastRemove)
+                        if chipRect.minX >= lastStrip.minX - 2 && chipRect.maxX <= lastStrip.maxX + 2 {
+                            return (true, lastNode, lastStrip, lastLabel, lastRemove)
+                        }
+                    }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+                return (false, lastNode, lastStrip, lastLabel, lastRemove)
+            }
+            let wedRes = waitFullChipVisible(label: ctxWed.label, removeLabel: "Remove \(ctxWed.label) from follow-up")
+            let monBeforeReattach = findA11yFrame(chipView, matching: ctxMon.label, excluding: "Remove")?.0 ?? .zero
+            let monWasClipped = monBeforeReattach.minX < wedRes.stripFrame.minX - 2 || monBeforeReattach.maxX > wedRes.stripFrame.maxX + 2
+            chipCore.attachVisualContext(ctxMon)
+            let monRes = waitFullChipVisible(label: ctxMon.label, removeLabel: "Remove \(ctxMon.label) from follow-up")
+            let removedMon = (monRes.removeNode?.accessibilityPerformPress?() == true)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if !(wedRes.visible && monWasClipped && monRes.visible && removedMon) {
+                fputs("chip debug: wed=\(wedRes.visible) strip=\(wedRes.stripFrame) wedLbl=\(wedRes.labelFrame) wedRem=\(wedRes.removeFrame) monClipped=\(monWasClipped) monBefore=\(monBeforeReattach) mon=\(monRes.visible) removed=\(removedMon)\n", stderr)
+            }
+            check("reply-blocks: narrow 332pt composer reveals full newest and re-attached visual chip and removes without changing draft",
+                  wedRes.visible && monWasClipped && monRes.visible && removedMon
+                  && chipCore.visualContexts.count == 2
+                  && chipCore.input == "Draft stays intact")
+        }
+
+        // 19. Selection and scroll position survive slow streaming chunks & steps when scrolled up via real scroll view
+        do {
+            let streamSession = -1319
+            let streamCore = Core(session: streamSession)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(streamSession))
+                ud.removeObject(forKey: Core.scrollKey(streamSession))
+                try? FileManager.default.removeItem(at: streamCore.transcriptFile)
+                try? FileManager.default.removeItem(at: streamCore.questionsURL)
+            }
+            let chartMsg = Msg(.greenlight, "Earlier CI chart")
+            chartMsg.blocks = [.chart(id: "c-stream", block: exactChart)]
+            streamCore.msgs = [Msg(.you, "Show CI"), chartMsg]
+            for i in 1...14 {
+                streamCore.msgs.append(Msg(i % 2 == 1 ? .you : .greenlight,
+                                           "History turn \(i)\n" + String(repeating: "context line\n", count: 3)))
+            }
+            let streamView = NSHostingView(rootView: ChatView(c: streamCore))
+            streamView.sizingOptions = []
+            let streamWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 460),
+                                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            streamWin.contentView = streamView
+            streamWin.orderBack(nil)
+            defer { streamWin.orderOut(nil) }
+            streamWin.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+            let chatSV = findScrollViews(streamView).max {
+                ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0)
+            }
+            func currentScrollTop(_ sv: NSScrollView?) -> CGFloat {
+                guard let sv, let doc = sv.documentView else { return 0 }
+                let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+                let rawY = sv.contentView.bounds.origin.y
+                return doc.isFlipped ? rawY : max(0, maxY - rawY)
+            }
+            func distFromBottom(_ sv: NSScrollView?) -> CGFloat {
+                guard let sv, let doc = sv.documentView else { return 0 }
+                let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+                return maxY - currentScrollTop(sv)
+            }
+            let docH = chatSV?.documentView?.bounds.height ?? 0
+            let visH = chatSV?.contentView.bounds.height ?? 0
+            let maxY = max(0, docH - visH)
+            // Scroll up via real NSScrollView so ChatScrollObserver records savedScroll automatically (no manual setChatScroll)
+            if let sv = chatSV, let doc = sv.documentView {
+                let topY: CGFloat = doc.isFlipped ? 0 : maxY
+                sv.contentView.scroll(to: NSPoint(x: 0, y: topY))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            let observerRecordedScroll = streamCore.savedScroll != nil
+            let baselineTop = currentScrollTop(chatSV)
+
+            // Select Mon on the earlier chart
+            var streamNodes = [(String, AnyObject)]()
+            var sSeen = Set<ObjectIdentifier>()
+            collectNodes(streamView, seen: &sSeen, into: &streamNodes)
+            let pressedStreamMon = pressNode(streamNodes, matching: "Mon: 12.3 min")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+
+            // Feed a slow stream (both run.steps and incremental run.live chunks) and assert scroll + selection after EVERY update
+            let slowRun = Run("Slow analysis", on: "local")
+            streamCore.run = slowRun
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            slowRun.steps.append(Step(id: "s1", title: "Read", detail: "Inspecting CI logs"))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            var allChunksHeldScroll = streamCore.savedScroll != nil && abs(currentScrollTop(chatSV) - baselineTop) <= 8 && distFromBottom(chatSV) > 120
+            let chunks = [
+                "Checking runners...\n\n```stage\n{\"chart\":\"bar\",\"title\":\"Live\",",
+                "\"labels\":[\"A\",\"B\"],",
+                "\"series\":[{\"name\":\"Jobs\",\"values\":[3,null]}]}\n```",
+                "\n\nMore prose arriving slowly.",
+                "\nLine two of slow stream.",
+                "\nFinal streamed note."
+            ]
+            var incompleteCalmOK = false
+            var allChunksKeptSelection = true
+            for (idx, chunk) in chunks.enumerated() {
+                slowRun.live += chunk
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                streamWin.layoutIfNeeded()
+                if idx == 0 {
+                    let liveBlocks = parseReplyBlocks(slowRun.live, streaming: true)
+                    incompleteCalmOK = liveBlocks.contains { if case .streamingPlaceholder = $0 { return true }; return false }
+                }
+                if streamCore.savedScroll == nil || abs(currentScrollTop(chatSV) - baselineTop) > 8 || distFromBottom(chatSV) <= 120 { allChunksHeldScroll = false }
+                var chunkNodes = [(String, AnyObject)]()
+                var cSeen = Set<ObjectIdentifier>()
+                collectNodes(streamView, seen: &cSeen, into: &chunkNodes)
+                if !chunkNodes.contains(where: { $0.0.contains("CI: 12.34 min") }) { allChunksKeptSelection = false }
+            }
+            check("reply-blocks: slow streaming steps and chunks preserve observer-tracked scroll position, calm placeholder, and chart selection on every tick",
+                  maxY > 200 && observerRecordedScroll && pressedStreamMon && incompleteCalmOK
+                  && allChunksHeldScroll && allChunksKeptSelection)
+        }
+
+        // 20. Large-thread memory, verified legacy resolvedBlocks cache reuse, transcript round-trip, and zero WKWebViews per message
+        do {
+            func countWebViews(_ v: NSView) -> Int {
+                (v is WKWebView ? 1 : 0) + v.subviews.reduce(0) { $0 + countWebViews($1) }
+            }
+            let bigSession = -1320
+            let bigCore = Core(session: bigSession)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(bigSession))
+                ud.removeObject(forKey: Core.scrollKey(bigSession))
+                try? FileManager.default.removeItem(at: bigCore.transcriptFile)
+                try? FileManager.default.removeItem(at: bigCore.questionsURL)
+            }
+            let rssBefore = currentResidentBytes()
+            var bigMsgs = [Msg]()
+            for i in 0..<60 {
+                if i % 3 == 0 {
+                    let legacy = Msg(.greenlight, "Turn \(i)\n\n| Workspace | Age |\n|---|---|\n| ws-\(i) | \(i + 1)m |")
+                    bigMsgs.append(legacy)
+                } else {
+                    let m = Msg(.greenlight, "Visual turn \(i)")
+                    m.blocks = [
+                        .prose(id: "p-\(i)", text: "Summary \(i)"),
+                        .chart(id: "c-\(i)", block: exactChart),
+                        .code(id: "k-\(i)", block: CodeBlock(language: "bash", code: "echo \(i)")),
+                    ]
+                    bigMsgs.append(m)
+                }
+            }
+            let encoded = try? JSONEncoder().encode(bigMsgs.map(\.saved))
+            let decoded = encoded.flatMap { try? JSONDecoder().decode([Msg.Saved].self, from: $0) }?.map(Msg.init) ?? []
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let cacheReused: Bool = {
+                guard let first = decoded.first else { return false }
+                let a = first.resolvedBlocks
+                let b = first.resolvedBlocks
+                return a == b && first.legacyBlocksParseCount == 1
+            }()
+            bigCore.msgs = decoded
+            let bigView = NSHostingView(rootView: ChatView(c: bigCore))
+            bigView.sizingOptions = []
+            let bigWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 600),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            bigWin.contentView = bigView
+            bigWin.orderBack(nil)
+            defer { bigWin.orderOut(nil) }
+            bigWin.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            // Repeatedly access resolvedBlocks across all 60 messages to confirm zero re-parsing
+            for m in decoded { _ = m.resolvedBlocks }
+            let allLegacyCachedOnce = decoded.enumerated().allSatisfy { idx, m in
+                idx % 3 == 0 ? m.legacyBlocksParseCount == 1 : m.legacyBlocksParseCount == 0
+            }
+            let rssAfter = currentResidentBytes()
+            let rssGrowthMB = rssAfter > rssBefore ? Double(rssAfter - rssBefore) / (1024 * 1024) : 0
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            let webViews = countWebViews(bigView)
+            check("reply-blocks: 60-message visual thread round-trips cleanly, caches legacy resolvedBlocks (parseCount==1), uses bounded memory (<150MB) and zero WKWebViews",
+                  decoded.count == 60 && cacheReused && allLegacyCachedOnce && webViews == 0 && rssBefore > 0 && rssAfter > 0 && rssGrowthMB < 150.0 && elapsed < 5.0)
+        }
+
+        // 21. Full native loading-to-loaded transition and live resize matrix across one mounted view (332 -> 489 -> 900 -> 1280 -> 332 × light/dark/high-contrast)
+        do {
+            final class MatrixState: ObservableObject {
+                @Published var blocks: [ReplyBlock]
+                @Published var cardWidth: CGFloat
+                init(_ blocks: [ReplyBlock], width: CGFloat) { self.blocks = blocks; self.cardWidth = width }
+            }
+            struct MatrixHostView: View {
+                @ObservedObject var state: MatrixState
+                let c: Core
+                let observedAt: Date
+                var body: some View {
+                    ReplyBlocksView(blocks: state.blocks, c: c, host: nil, observedAt: observedAt, failed: false)
+                        .frame(width: state.cardWidth)
+                }
+            }
+            let matrixTimeline = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "10:00", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "10:18", label: "Review", durationMinutes: 47),
+                    TimelineEntry(at: "11:05", label: "Merge", durationMinutes: 11),
+                ],
+                meta: ReplyVisualMeta(title: "Merge lifecycle", source: "CI", observedAt: observed)
+            )
+            let matrixFlow = CardBlock(
+                kind: "flow",
+                items: [CardBlockItem(label: "Check"), CardBlockItem(label: "Merge")],
+                meta: ReplyVisualMeta(title: "Flow", source: "Runner", observedAt: observed)
+            )
+            let loadingBlocks: [ReplyBlock] = [
+                .table(id: "m-tbl", block: narrowTable),
+                .chart(id: "m-chart", block: notedChart),
+                .timeline(id: "m-tl", block: matrixTimeline),
+                .card(id: "m-flow", block: matrixFlow),
+                .code(id: "m-code", block: CodeBlock(language: "swift", code: "let x = 42")),
+                .streamingPlaceholder(id: "m-load", label: "Loading chart…"),
+            ]
+            let loadedBlocks: [ReplyBlock] = Array(loadingBlocks.dropLast()) + [.chart(id: "m-loaded", block: exactChart)]
+            let mState = MatrixState(loadingBlocks, width: 300)
+            let host = NSHostingView(rootView: MatrixHostView(state: mState, c: core, observedAt: observed))
+            let matrixWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 332, height: 1100),
+                                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            matrixWin.contentView = host
+            matrixWin.orderBack(nil)
+            defer { matrixWin.orderOut(nil) }
+
+            let widths: [CGFloat] = [332, 489, 900, 1280, 332]
+            let appearances: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
+            func runMatrixPass(expectLoading: Bool) -> Bool {
+                var ok = true
+                for w in widths {
+                    mState.cardWidth = max(280, w - 32)
+                    matrixWin.setContentSize(NSSize(width: w, height: 1100))
+                    for appName in appearances {
+                        matrixWin.appearance = NSAppearance(named: appName)
+                        matrixWin.layoutIfNeeded()
+                        host.layoutSubtreeIfNeeded()
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        var mItems = [(String, NSRect)]()
+                        var mSeen = Set<ObjectIdentifier>()
+                        collectA11y(host, seen: &mSeen, into: &mItems)
+                        let hf = host.accessibilityFrame()
+                        let fit = { (r: NSRect) -> Bool in r.width > 0 && r.minX >= hf.minX - 1 && r.maxX <= hf.maxX + 1 }
+                        let mds = mItems.filter { $0.0.contains("Markdown") }
+                        let chartToggle = mItems.filter { $0.0.contains("Show as table") }
+                        let flowMode = mItems.filter { $0.0.contains("Visual") }
+                        let codeCopy = mItems.filter { $0.0.contains("Copy code") }
+                        let timelinePhase = mItems.filter { $0.0.contains("Review") }
+                        let loadingItems = mItems.filter { $0.0.contains("Loading chart") }
+                        let peakItems = mItems.filter { $0.0.contains("Peak: 15.4k min") }
+                        let phaseOK = expectLoading
+                            ? (!loadingItems.isEmpty && loadingItems.allSatisfy({ fit($0.1) }) && peakItems.isEmpty)
+                            : (loadingItems.isEmpty && !peakItems.isEmpty && peakItems.allSatisfy({ fit($0.1) }))
+                        if !(mds.count >= (expectLoading ? 2 : 3) && mds.allSatisfy({ fit($0.1) })
+                             && chartToggle.count >= (expectLoading ? 1 : 2) && chartToggle.allSatisfy({ fit($0.1) })
+                             && !flowMode.isEmpty && flowMode.allSatisfy({ fit($0.1) })
+                             && !codeCopy.isEmpty && codeCopy.allSatisfy({ fit($0.1) })
+                             && !timelinePhase.isEmpty && timelinePhase.allSatisfy({ fit($0.1) })
+                             && phaseOK) {
+                            fputs("matrix debug: loading=\(expectLoading) w=\(w) app=\(appName.rawValue) hf=\(hf) mds=\(mds.count) chart=\(chartToggle.count) flow=\(flowMode.count) code=\(codeCopy.count) tl=\(timelinePhase.count) phaseOK=\(phaseOK)\n", stderr)
+                            ok = false
+                        }
+                    }
+                }
+                return ok
+            }
+            let loadingMatrixOK = runMatrixPass(expectLoading: true)
+            // Transition live from loading placeholder to loaded chart on the same mounted host and re-verify full matrix
+            mState.blocks = loadedBlocks
+            let loadedMatrixOK = runMatrixPass(expectLoading: false)
+            check("reply-blocks: live resize matrix (332→489→900→1280→332 × light/dark/high-contrast) keeps all visuals in bounds in both loading and loaded states",
+                  loadingMatrixOK && loadedMatrixOK)
+        }
     }
 }

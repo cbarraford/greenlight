@@ -108,12 +108,18 @@ final class Msg: ObservableObject, Identifiable {
     var start: Date? = nil  // when its run began: dots that come together only as the reply lands
     var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     var blocks: [ReplyBlock] = []  // ordered inline text and visual blocks persisted with this message (#1308)
+    private var legacyBlocksCache: [ReplyBlock]? = nil
+    private(set) var legacyBlocksParseCount = 0
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     /// Persisted inline blocks when available, else parsed from `text` so older transcripts stay readable and render tables/code.
     var resolvedBlocks: [ReplyBlock] {
         if !blocks.isEmpty { return blocks }
-        return parseReplyBlocks(text, streaming: false, host: nil, observedAt: nil)
+        if let cached = legacyBlocksCache { return cached }
+        legacyBlocksParseCount += 1
+        let parsed = parseReplyBlocks(text, streaming: false, host: nil, observedAt: nil)
+        legacyBlocksCache = parsed
+        return parsed
     }
 
     struct Saved: Codable {
