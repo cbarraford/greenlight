@@ -8875,7 +8875,7 @@ function syncScreen(){
   const same = curPage ? samePage(wasPage, curPage) : !wasPage && wasView === curView;
   if (!same) main._screen = (main._screen || 0) + 1;
   main._page = curPage; main._view = curView; main._floor = curFloor;
-  return {main, screen: main._screen, same, wasPage, curPage, wasFloor};
+  return {main, screen: main._screen, same, wasPage, curPage, wasView, curView, wasFloor};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
@@ -9044,7 +9044,8 @@ function renderMain(){
   if (fname && keysAway && navEl(fname, fkey)) { if (document.activeElement === fe) fe.blur(); ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back (a reused cell/row still held focus until blurred)
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false, fkey);  // the same hex (no card replayed), never scrolled
-  scheduleDashSave();
+  if (sc.wasView && sc.curView && sc.wasView !== sc.curView) flushDashSave();
+  else scheduleDashSave();
 }
 // ---------- Per-window Center view, selection, scroll & review persistence ----------
 let dashSaveT = 0, lastDashSaved = "", dashSaveArmed = false, pendingRestore = null, pendingRestoreTries = 0, pendingPageScroll = null;
@@ -9102,11 +9103,13 @@ function dashSnapState(){
 }
 function flushDashSave(){
   clearTimeout(dashSaveT); dashSaveT = 0;
-  if (!dashSaveArmed || !ui.snap) return;
+  if (!dashSaveArmed || !ui.snap) return null;
   const obj = dashSnapState(), s = JSON.stringify(obj);
-  if (s === lastDashSaved) return;
-  lastDashSaved = s;
-  post({cmd: "saveState", state: obj});
+  if (s !== lastDashSaved) {
+    lastDashSaved = s;
+    post({cmd: "saveState", state: obj});
+  }
+  return obj;
 }
 function scheduleDashSave(){
   if (!dashSaveArmed || !ui.snap) return;
@@ -11556,7 +11559,7 @@ let EDITOR = "editor";  // Settings › Editor's name, from the app
 window.mc = {
   editor(name){ EDITOR = name || "editor" },
   restoreState(st){ restoreDashState(st) },
-  flushState(){ flushDashSave() },
+  flushState(){ return flushDashSave() },
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
@@ -12046,7 +12049,7 @@ function afterPress(take){
   press.owed.push(take);
   if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
 }
-for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction", "sendMatch", "sendSay", "offerSend"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those answer the app
+for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction", "flushState", "sendMatch", "sendSay", "offerSend"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those answer the app
 addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
 for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
   if (e.pointerId !== press.id) return;

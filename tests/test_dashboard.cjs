@@ -13404,10 +13404,15 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
       });
     }
     await w1.goto(PAGE + "?win=main");
+    assert.equal(await w1.evaluate(() => mc.flushState()), null, "flushState returns null before snapshot arms persistence");
     await w1.evaluate(s => window.mc.update(s), SNAP);
     await w2.goto(PAGE + "?win=l1:2");
     await w2.evaluate(s => window.mc.update(s), SNAP);
     await w1.click("#bar .seg button[data-view=list]");
+    // View switches flush saveState immediately without waiting for the 200 ms debounce or manual mc.flushState()
+    const immediateSwitch = (await posts(w1, "saveState")).at(-1)?.state;
+    assert.equal(immediateSwitch?.view, "list", "clicking List posts saveState immediately");
+    assert.equal((await w1.evaluate(() => mc.flushState()))?.view, "list", "mc.flushState returns current state when armed");
     await w2.evaluate(() => mc.paletteAction("view", "fullsend"));
     assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
     assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");
