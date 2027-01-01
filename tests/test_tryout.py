@@ -2179,7 +2179,7 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     assert tryout.load_config(tmp_path)["reuse_ci"] is True
     import iphone_ci
 
-    checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
+    checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)", "iphone (widgets)"}
     workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
     assert "python3 scripts/iphone_ci.py" in workflow
     assert {f"iphone ({x})" for x in iphone_ci.ALL_UI_SHARDS} == checks

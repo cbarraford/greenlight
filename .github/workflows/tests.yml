@@ -313,7 +313,7 @@ jobs:
 
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
-  # scripts/iphone_ci.py picks the affected shards (or the full 5-shard matrix on shared/unrecognized diffs).
+  # scripts/iphone_ci.py picks the affected shards (or the full matrix on shared/unrecognized diffs).
   iphone:
     name: iphone (${{ matrix.shard }})
     strategy:
