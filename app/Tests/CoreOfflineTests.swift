@@ -1737,6 +1737,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false }
               && rawSuggestArgs.count == 1 && rawSuggestArgs[0].count >= 2 && rawSuggestArgs[0][1] as? String == "t-fixci-1")
 
+        // Automatic coming-back tree RPCs must not reset idle check-in activity, while user tree actions still do
+        mock.reset()
+        let oldActive = Date(timeIntervalSinceNow: -3600)
+        app.greenlight.lastActive = oldActive
+        app.dashMessage(["cmd": "tree", "op": "back", "path": "/center", "text": "look", "req": 11, "host": "local"], from: web)
+        app.dashMessage(["cmd": "tree", "op": "back", "path": "/center", "text": "seen", "req": 12, "host": "local"], from: web)
+        let afterBackActive = app.greenlight.lastActive
+        app.dashMessage(["cmd": "tree", "op": "hold", "path": "/mac/repoB/twin", "text": "on", "req": 13, "host": "local"], from: web)
+        let afterHoldActive = app.greenlight.lastActive
+        check("bridge: tree op=back (look/seen) does not reset Core.lastActive, while user tree ops still do",
+              mock.calls.count == 3
+              && afterBackActive == oldActive
+              && afterHoldActive > oldActive)
+
         // Background page & suggest queues keep dual-host twins independent by (host, path) and skip removed hosts without falling back
         var twinWork = DashboardWork()
         twinWork.replaceRows([

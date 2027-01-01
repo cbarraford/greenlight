@@ -1071,6 +1071,27 @@ def test_coming_back_preserves_repo_identity_and_skips_short_gap():
         assert short["away"] == 300 and short["items"] == [] and short["handled"] == 0
 
 
+def test_coming_back_caps_items_counts_handled_and_skips_blank_told():
+    with tempfile.TemporaryDirectory(prefix="gl-back-cap-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        rows = [
+            {"name": "billing", "path": f"/w/repo{i}/billing", "project": f"org/repo{i}", "forge": "github",
+             "mr": {"iid": 100 + i, "state": "merged", "title": f"PR {i}", "merged_at": _iso(NOW - 300 - i)}}
+            for i in range(brief.BACK_ITEMS + 3)
+        ]
+        _write_json(home / "last.json", {"rows": rows})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 250, "told": "t-blank", "title": "", "body": "Ignored blank title", "ws": ["/w/repo0/billing"]},
+        ])
+        _write_jsonl(home / "autonomy.jsonl", [
+            {"ts": NOW - 200, "ws": "auto-1", "kind": "agent", "act": "auto", "choice": "Proceed", "text": "Continue?"},
+        ])
+        got = brief.coming_back(home, now=NOW)
+        assert len(got["items"]) == brief.BACK_ITEMS and got["more"] == 3 and got["handled"] == 1
+        assert all(i["text"] for i in got["items"])
+
+
 def test_brief_uses_the_timezone_the_app_saved():
     # 2026-12-16 16:00 UTC is 2026-12-17 01:00 in Asia/Tokyo: a task due 2026-12-17 is due today in Tokyo, not in UTC.
     now_utc = int(datetime(2026, 12, 16, 16, 0, tzinfo=UTC).timestamp())

@@ -2357,6 +2357,70 @@ test("coming back: double-click guard, failed inline answer restore, and visibil
   assert.equal((await asked(page, "look")).length, lookBefore + 2, "keysBack() return triggers look without DOM focus");
 });
 
+test("coming back: parked rail clearance, 960px top-bar sync, #cback-more, stale req expiry, and native centerKey/glSetPaused", async page => {
+  const parkedSnap = {ts: 2, scanned: 2, pucks: [
+    puck("idle-ws", "Nothing to do", "working", "working"),
+    {...puck("parked-ws", "Later", "working", "working"), parked: true},
+  ]};
+  // 1. Wide and narrow #park clearance + #cback-more opens #dq
+  await page.setViewportSize({width: 1280, height: 800});
+  const twoAsks = {...ASK, pings: [...ASK.pings, {...ASK.pings[0], id: "p-2", text: "Another?", ts: SINCE + 900}]};
+  await arrive(page, twoAsks, BACK, parkedSnap);
+  await page.evaluate(() => { ui.parking[parkKey(ui.snap.pucks[1])] = true; render() });
+  const wide = await page.evaluate(() => ({
+    park: document.getElementById("park").getBoundingClientRect().right,
+    cback: document.getElementById("cback").getBoundingClientRect().left,
+    cbackR: document.getElementById("cback").getBoundingClientRect().right,
+    mainL: document.getElementById("main").getBoundingClientRect().left,
+  }));
+  assert.ok(wide.cback >= wide.park, `wide #cback (${wide.cback}) must clear #park (${wide.park})`);
+  assert.ok(wide.mainL >= wide.cbackR - 1, `wide #main (${wide.mainL}) must clear #cback (${wide.cbackR})`);
+  await page.click("#cback-more");
+  await page.waitForSelector("#dq");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+
+  await page.setViewportSize({width: 800, height: 800});
+  const narrow = await page.evaluate(() => ({
+    park: document.getElementById("park").getBoundingClientRect().right,
+    cback: document.getElementById("cback").getBoundingClientRect().left,
+  }));
+  assert.ok(narrow.cback >= narrow.park, `narrow #cback (${narrow.cback}) must clear #park (${narrow.park})`);
+
+  // 2. At 970px (960–983px), toggling #cback crosses narrowBoard() (560px): topBar seg stays in sync with #main
+  await page.setViewportSize({width: 970, height: 800});
+  await arrive(page, QUIET, BACK, EMPTY);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").disabled), true);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='list']").getAttribute("aria-pressed")), "true");
+  await page.click("#cback-ok");
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").disabled), false);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").getAttribute("aria-pressed")), "true");
+  await page.setViewportSize({width: 1280, height: 800});
+
+  // 3. Expired (>60s) in-flight look is pruned inside backSeen so healthy hosts still save without marking hung host seen
+  const two = {...EMPTY, halves: [{host: "local", primary: true, ts: 1800000000}, {host: "studio", primary: false, ts: 1800000000}]};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, QUIET]);
+  const reqs = await asked(page, "look");
+  await page.evaluate(o => window.mc.tree(o), {...BACK, items: [], req: reqs[0].req});
+  await page.evaluate(id => { ui.back.reqs.get(id).at -= 70e3; dispatchEvent(new Event("blur")) }, reqs[1].req);
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local"], "expired studio look unblocks local seen without marking studio seen");
+  assert.equal(await page.evaluate(() => ui.back.reqs.size), 0, "stale request pruned");
+
+  // 4. Native centerKey ignores chat-pane DOM blur/focus; glSetPaused handles display sleep/wake without clobbering visit
+  await arrive(page, QUIET, {...BACK, items: []});
+  await page.evaluate(() => window.mc.centerKey(true));
+  const n0 = (await asked(page, "look")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); ui.back.left = ui.back.left ? ui.back.left - 3600e3 : 0; keysBack() });
+  assert.equal((await asked(page, "look")).length, n0, "chat-pane blur/keysBack while Center window stays key never triggers look");
+  await page.evaluate(() => { window.glSetPaused(true); ui.back.left -= 3600e3; ui.back.told = 0 });
+  const s0 = (await asked(page, "seen")).length;
+  await page.evaluate(s => window.mc.update({...s, ts: 99}), EMPTY);
+  assert.equal((await asked(page, "seen")).length, s0, "snapshot while paused/left must not clobber visit with seen");
+  await page.evaluate(() => window.glSetPaused(false));
+  assert.equal((await asked(page, "look")).length, n0 + 1, "unpausing after >=15m triggers coming-back look");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

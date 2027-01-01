@@ -3162,3 +3162,33 @@ def test_settings_memory_rejects_case_insensitive_index_name(gl_home, monkeypatc
         ws_state.sync_memory(db)
         indexed = [r[0] for r in db.execute("SELECT id FROM docs WHERE kind = 'note'").fetchall()]
     assert indexed == ["note:beta.md"], indexed
+
+
+def test_tree_back_rpc_and_cli_roundtrip(tmp_path, monkeypatch):
+    import subprocess
+    import time
+    from dash_rpc import trees
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    now = int(time.time())
+    (tmp_path / "visit.json").write_text(json.dumps({"seen": now - 7200}))
+    (tmp_path / "last.json").write_text(json.dumps({"rows": [
+        {"name": "billing", "path": "/w/acme/billing", "project": "acme/api", "forge": "github",
+         "mr": {"iid": 7, "state": "merged", "title": "Bill", "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 600))}}
+    ]}))
+
+    got = trees.tree_back("look")
+    assert got["ok"] is True and got["away"] >= 7190
+    assert [i["text"] for i in got["items"]] == ["billing merged"]
+
+    env = {**os.environ, "GREENLIGHT_HOME": str(tmp_path)}
+    p_look = subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "tree", "back", "/center"],
+                            input="look", text=True, capture_output=True, env=env, check=True)
+    out_look = json.loads(p_look.stdout)
+    assert out_look["ok"] is True and [i["text"] for i in out_look["items"]] == ["billing merged"]
+
+    p_seen = subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "tree", "back", "/center"],
+                            input="seen", text=True, capture_output=True, env=env, check=True)
+    out_seen = json.loads(p_seen.stdout)
+    assert out_seen["ok"] is True and out_seen["items"] == [] and out_seen["away"] == 0
+    assert json.loads((tmp_path / "visit.json").read_text())["seen"] >= now - 5

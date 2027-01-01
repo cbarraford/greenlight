@@ -1416,6 +1416,8 @@ def _told_since(state: Path, since: int, now: int, rows: list[dict[str, Any]] | 
         repo = str(hit.get("project") or hit.get("repo") or "").strip() if hit else ""
         mr = _mr_ref_str(_as_dict(hit.get("mr")), str(hit.get("forge") or "")) if hit else ""
         text = _clean_text(e.get("title"), 120)
+        if not text:
+            continue
         key = _merge_key(repo, mr, ws) if ws and text == f"{ws} merged" and (repo or mr) else f"told:{e.get('told') or ''}"
         out.append({"text": text, "note": first.removeprefix("Your note: ") if first.startswith("Your note: ") else "",
                     "ws": ws, "path": raw_ws, "repo": repo, "mr": mr, "key": key, "ts": ts, "kind": "told"})

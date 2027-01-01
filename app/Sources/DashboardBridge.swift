@@ -43,10 +43,11 @@ extension App {
     func dashMessage(_ b: [String: Any], from: WKWebView) {
         guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
-        if !DashboardCommand.silentCommands.contains(rawCmd) {
+        let isBackTree = rawCmd == "tree" && (b["op"] as? String) == "back"
+        if !DashboardCommand.silentCommands.contains(rawCmd) && !isBackTree {
             Diag.event("action", ["cmd": rawCmd])  // the command, never its payload
         }
-        if DashboardCommand.activeCommands.contains(rawCmd) { greenlight.active() }
+        if DashboardCommand.activeCommands.contains(rawCmd) && !isBackTree { greenlight.active() }
         guard let command = DashboardCommand.decode(b) else { return }
 
         let target = center(for: from)  // primary Center (or its detached views) or secondary L1 window
@@ -72,6 +73,10 @@ extension App {
             if !target.isPrimary { target.sync.reset(); target.core.attached = [] }
             painted(from)
             from.dashboardJS.mode(modeJSON(for: from))
+            if target.webLoaded && from === target.web {
+                let isKey = (target.windowLoaded && target.window.isKeyWindow) || (target.chatWindow?.isKeyWindow == true)
+                from.dashboardJS.centerKey(isKey)
+            }
             if let st = dashStateFor(web: from) {
                 from.dashboardJS.restoreState(st)
             }
@@ -516,7 +521,7 @@ extension App {
             let isReadOnly = op == "info" || op == "diff" || op == "back"
             if !isReadOnly { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
             // each machine has its own slot: Center asks them all what changed at once. "seen" is a write: nothing cancels it
-            let slotKey = isReadOnly && text != "seen" ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(h):\(path)" : nil
+            let slotKey = isReadOnly && !(op == "back" && text == "seen") ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(h):\(path)" : nil
             let token = slotKey.map { beginCancelableRPC($0) }
             let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(comparison)\(force ? " --force" : "")", on: h, stdin: text,
                 onFinish: { [weak self, weak from] result in

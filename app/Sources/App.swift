@@ -227,12 +227,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in
-                ($0.object as? NSWindow).map {
-                    self?.noteFocus($0)
+                ($0.object as? NSWindow).map { w in
+                    self?.noteFocus(w)
                     if n == NSWindow.didBecomeKeyNotification {
-                        self?.keepGuestKey($0)
-                        self?.noteKeyWindow($0)
+                        self?.keepGuestKey(w)
+                        self?.noteKeyWindow(w)
                     }
+                    self?.syncCenterPresence(for: w)
                 }
             }
         }
@@ -753,6 +754,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
     /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
+    func syncCenterPresence(for w: NSWindow) {
+        guard let c = allCenters.first(where: { ($0.windowLoaded && $0.window === w) || $0.chatWindow === w }) else { return }
+        DispatchQueue.main.async { [weak self, weak c] in
+            guard let self, let c, c.webLoaded, self.readyDash.contains(ObjectIdentifier(c.web)) else { return }
+            let active = (c.windowLoaded && c.window.isKeyWindow) || (c.chatWindow?.isKeyWindow == true)
+            c.web.dashboardJS.centerKey(active)
+        }
+    }
+
     func noteFocus(_ w: NSWindow) {
         guard !allCenters.contains(where: { $0.chatWindow === w }), let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
         let id = termWins.first { $0.value === w }?.key

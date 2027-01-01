@@ -3663,7 +3663,7 @@ def verify_coming_back(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     scan, visit = ui1.home / "last.json", ui1.home / "visit.json"
     orig, name = scan.read_text(), "fix-auth"
     on = "document.body.classList.contains('hascback')"
-    arrive = "(() => { dispatchEvent(new Event('blur')); ui.back.left = Date.now() - 7200e3; dispatchEvent(new Event('focus')); return true })()"
+    arrive = "(() => { mc.centerKey(false); ui.back.left = Date.now() - 7200e3; mc.centerKey(true); return true })()"
     try:
         ui1.wait_for("dashboard", "ui.back.begun && !ui.back.reqs.size", timeout=20)
         ui1.eval("dashboard", "ui.back.told = Date.now()")  # leaving saves a last visit of its own: not over the one written here
