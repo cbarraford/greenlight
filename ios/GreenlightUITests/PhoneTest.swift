@@ -138,7 +138,9 @@ extension XCUIElement {
 
     func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         try openPairLink(target, open: open)
-        app.buttons["pair"].tap()
+        let button = app.buttons["pair"]
+        try until("pairing button ready", Self.showSecs) { button.isEnabled && button.isHittable }
+        button.tap()
         XCTAssertTrue(app.buttons["pair"].goes(Self.showSecs), "the pairing sheet stayed open")  // it covers the tabs
     }
 
@@ -302,11 +304,16 @@ extension XCUIElement {
         return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
     }
 
+    private func staticTextFrames(_ e: XCUIElementSnapshot) -> [CGRect] {
+        e.children.flatMap(staticTextFrames) + (e.elementType == .staticText ? [e.frame] : [])
+    }
+
     /// Scrolls on until no line is half under the status bar, where iOS blurs it.
     func clearOfTheClock() {
         let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
         for _ in 0..<12 {
-            guard app.staticTexts.allElementsBoundByIndex.map(\.frame).contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
+            let frames = (try? staticTextFrames(app.snapshot())) ?? []
+            guard frames.contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
             let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
             from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
         }

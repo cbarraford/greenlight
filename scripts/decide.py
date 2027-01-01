@@ -53,6 +53,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 
+from _gl import config_store
 from _gl import paths as _paths
 
 
@@ -80,6 +81,10 @@ def conf():
         c = json.loads((_home() / "config.json").read_text()).get("system_one")
     except (OSError, ValueError, AttributeError):
         c = None
+    return _effective_conf(c)
+
+
+def _effective_conf(c):
     c = {"provider": c} if isinstance(c, str) else c if isinstance(c, dict) else {}
     base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
     if base_url.endswith("/v1/messages"):
@@ -130,27 +135,15 @@ def set_key(value):
 
 def set_conf(**kw):
     """Changes config.json's system_one keys (None removes one), keeping everything else in the file."""
-    f = _home() / "config.json"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(f.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            d = json.loads(f.read_text())
-        except FileNotFoundError:
-            d = {}
+    def edit(d):
         cur = d.get("system_one")
         cur = {"provider": cur} if isinstance(cur, str) else dict(cur or {})
         for k, v in kw.items():
             cur.pop(k, None) if v is None else cur.update({k: v})
         d["system_one"] = cur
-        with tempfile.NamedTemporaryFile("w", dir=f.parent, prefix="config-", delete=False) as tmp:
-            tmp.write(json.dumps(d, indent=2) + "\n")
-        try:
-            os.replace(tmp.name, f)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-        return conf()
+
+    saved = config_store.update(edit, path=_home() / "config.json", propagate_read_errors=True)
+    return _effective_conf(saved["system_one"])
 
 
 # ---- questions ----
