@@ -29,6 +29,17 @@ def test_clean_validates_schema_and_rejects_bad_entries():
     good = [
         {"id": "p1", "name": "Commerce", "repos": ["shop", "billing"], "dirs": ["/srv/commerce"], "dir": "/srv/commerce"},
         {"id": "p_docs", "name": "Docs", "repos": ["acme/docs"], "dirs": []},
+        {
+            "id": "p_posix",
+            "name": "Alice's R&D",
+            "repos": ["rd"],
+            "dirs": [
+                "/srv/Alice's Projects/R&D",
+                "/srv/proj[1]/v1..v2",
+                "/srv/Cafe\u0301/mark\u20dd/join\u200c\u200d",
+            ],
+            "dir": "/srv/Alice's Projects/R&D",
+        },
     ]
     assert projects.clean(good) == good
 
@@ -38,7 +49,10 @@ def test_clean_validates_schema_and_rejects_bad_entries():
         [{"id": "p1", "name": "x" * 81, "repos": [], "dirs": []}],
         [{"id": "p1", "name": "Bad dir", "repos": [], "dirs": ["relative/path"]}],
         [{"id": "p1", "name": "Traversal", "repos": [], "dirs": ["/srv/../etc"]}],
+        [{"id": "p1", "name": "Trailing traversal", "repos": [], "dirs": ["/srv/.."]}],
+        [{"id": "p1", "name": "Root traversal", "repos": [], "dirs": ["/.."]}],
         [{"id": "p1", "name": "Bad default dir", "repos": [], "dirs": [], "dir": "/srv/../etc"}],
+        [{"id": "p1", "name": "Shell metachar", "repos": [], "dirs": ["/srv/a;b"]}],
         [{"id": "p1", "name": "Bad repos", "repos": [123], "dirs": []}],
         [{"id": "p1", "name": "Too many repos", "repos": [f"r{i}" for i in range(501)], "dirs": []}],
     ):

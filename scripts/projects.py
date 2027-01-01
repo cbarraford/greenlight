@@ -31,7 +31,7 @@ MAX_REPOS = 500
 MAX_REPO_LEN = 200
 MAX_DIRS = 100
 ID_RE = re.compile(r"^p\w{1,40}$")
-POSIX_PATH_CHAR_RE = re.compile(r"[\w ./@+~(),#=%-]")
+_POSIX_PATH_EXTRA = frozenset(" ./@+~(),#=%'&[]-\u200c\u200d")
 SLUG_RE = re.compile(r"[^a-z0-9_]+")
 NML = "No Man's Land"
 
@@ -40,13 +40,19 @@ _CACHE: tuple[tuple[str, int, int, int, int] | None, list[dict[str, Any]]] = (No
 
 
 def is_valid_posix_path(val: Any) -> bool:
-    """Matches App.swift / InputValidation.swift isValidPosixPath (including macOS NFD combining marks)."""
-    if not isinstance(val, str) or not val.startswith("/") or ".." in val:
+    """Matches App.swift / InputValidation.swift isValidPosixPath (including macOS NFD marks and POSIX path chars)."""
+    if not isinstance(val, str) or not val.startswith("/") or ".." in val.split("/"):
         return False
     rest = val[1:]
     if not 1 <= len(rest) <= 300:
         return False
-    return all(POSIX_PATH_CHAR_RE.fullmatch(ch) or unicodedata.category(ch) in ("Mn", "Mc") for ch in rest)
+    for ch in rest:
+        if ch in _POSIX_PATH_EXTRA:
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] not in ("L", "M", "N") and cat != "Pc":
+            return False
+    return True
 
 
 # Unicode Extended_Pictographic ranges (UAX #29 GB11) for exact ZWJ emoji parity with Swift String.count.
