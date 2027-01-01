@@ -2187,15 +2187,34 @@ test("coming back: pending, late, and failed hosts are never prematurely marked 
   assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"], "failed host is never marked seen");
 });
 
-test("coming back: single-host production pings (host + primary) open question-only card", async page => {
+test("coming back: single-host production pings and named-primary multi-host approvals resolve the primary visit window", async page => {
   for (const host of ["local", "devbox"]) {
     const prodAsk = {pings: [{...ASK.pings[0], host, primary: true}], approvals: [], busy: false};
     await arrive(page, prodAsk, {...BACK, items: []});
     assert.match(await card(page) || "", /Drop the old orders table\?/, `single-host ping (${host}) must open card`);
   }
+  // Multi-host with remote primary (devbox) + secondary (local): hostless Chief approval uses devbox's window, not local's
+  const two = {...EMPTY, halves: [{host: "devbox", label: "devbox", primary: true, ts: 1, scanned: 1}, {host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}]};
+  const approval = {pings: [], approvals: [{id: "ap-1", ts: SINCE + 300, calls: [{tool: "Bash", what: "deploy staging", kind: "exec"}]}], busy: false};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
+  for (const m of await asked(page, "look")) {
+    const away = m.host === "local" ? GONE : 120;
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.equal(await card(page), null, "secondary host away must not open card for hostless primary approval");
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
+  for (const m of await asked(page, "look")) {
+    const away = m.host === "devbox" ? GONE : 120;
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.match(await card(page) || "", /deploy staging/, "remote primary host away opens card for hostless primary approval");
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "Got it closes card for hostless primary approval");
 });
 
-test("coming back: project-scoped window hides other projects, survives scope switches, and preserves unread changes", async page => {
+test("coming back: project-scoped window hides other projects, isolates same-named workspaces, and does not reopen on new questions", async page => {
   const mixed = {...BACK, items: [
     {...BACK.items[0], path: "/a/billing", repo: "acme/api", mr: "#7", key: "mr:acme/api#7"},
     {text: "secret-ws merged", note: "Private note", ws: "secret-ws", path: "/b/secret-ws", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 500, kind: "told"},
@@ -2216,6 +2235,9 @@ test("coming back: project-scoped window hides other projects, survives scope sw
   await page.click("#cback-ok");
   assert.equal(await card(page), null, "scoped Got it hides this project's card");
   assert.equal((await asked(page, "seen")).length, 0, "scoped window must not advance host-wide visit");
+  // A brand-new question arriving while sitting in Center after scoped Got it must not reopen the card
+  await page.evaluate(d => window.mc.decisions(d), {pings: [{...ASK.pings[0], id: "p-later", ts: SINCE + GONE + 30}], approvals: [], busy: false});
+  assert.equal(await card(page), null, "new question after scoped Got it must not reopen the card");
   // Switching back to All projects still reveals the other project's unread change and keeps seen blocked until Got it
   await page.evaluate(() => { setPathFilter(null, null, null); render() });
   const allTxt = await card(page) || "";
@@ -2225,6 +2247,27 @@ test("coming back: project-scoped window hides other projects, survives scope sw
   assert.equal((await asked(page, "seen")).length, 0, "unacknowledged other-project change blocks seen on blur");
   await page.click("#cback-ok");
   assert.equal((await asked(page, "seen")).length, 1, "Got it in All projects advances host-wide visit");
+
+  // Two same-named workspaces in different projects/hosts: dismissing /a/fix must not dismiss /b/fix's waiting question
+  const sameName = {
+    ...EMPTY,
+    halves: [{host: "devbox", label: "devbox", primary: true, ts: 1, scanned: 1}, {host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}],
+    pucks: [
+      {...puck("fix", "Goal A", "needs", "waiting"), path: "/a/fix", project: "acme/a", _runHost: "devbox", agent: {...puck("fix", "Goal A", "needs", "waiting").agent, since: (SINCE + 300) * 1000, last: "Need API key for A?"}},
+      {...puck("fix", "Goal B", "needs", "waiting"), path: "/b/fix", project: "acme/b", _runHost: "local", agent: {...puck("fix", "Goal B", "needs", "waiting").agent, since: (SINCE + 350) * 1000, last: "Need DB port for B?"}},
+    ],
+  };
+  await page.reload();
+  await page.evaluate(() => setPathFilter(["/a/fix"], ["acme/a"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [sameName, QUIET]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.match(await card(page) || "", /Need API key for A\?/, "project A shows /a/fix question");
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it hides project A question");
+  await page.evaluate(() => { setPathFilter(["/b/fix"], ["acme/b"], []); render() });
+  assert.match(await card(page) || "", /Need DB port for B\?/, "dismissing /a/fix must not hide /b/fix in project B");
 });
 
 test("coming back: grouped Runway goal does not break typing and shared draft syncs with Decision Queue", async page => {

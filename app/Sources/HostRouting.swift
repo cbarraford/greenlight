@@ -232,9 +232,9 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
         out["hostMetrics"] = hm
     }
     // each host's own times: the max above would hide a frozen half under "Live", and another host's scan must not settle this one's hexes
-    out["halves"] = [(primary, primaryHost), (secondary, secondaryHost)].compactMap { s, h -> [String: Any]? in
+    out["halves"] = [(primary, primaryHost, true), (secondary, secondaryHost, false)].compactMap { s, h, isPrimary -> [String: Any]? in
         guard let s else { return nil }
-        var m: [String: Any] = ["host": h, "label": hostBadgeName(h, defaultHost: primaryHost), "ts": s["ts"] as? Int ?? 0, "scanned": s["scanned"] as? Int ?? 0]
+        var m: [String: Any] = ["host": h, "label": hostBadgeName(h, defaultHost: primaryHost), "primary": isPrimary, "ts": s["ts"] as? Int ?? 0, "scanned": s["scanned"] as? Int ?? 0]
         m["scan_started"] = s["scan_started"] as? Int  // greenlight.py writes an int; null (an older dash.py) leaves it out
         m["rev"] = s["rev"] as? String  // the host's board signature ("<stream>:<n>"); an older dash.py's integer rev can't be one
         if let askedRev = s["asked_rev"] as? Int { m["asked_rev"] = askedRev }

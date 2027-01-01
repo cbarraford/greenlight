@@ -7385,15 +7385,16 @@ function backTold(o){
   render();
 }
 const backItemKey = x => x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
-const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info" && !ui.back.dismissed.has(it.key));
+const backAskKey = it => `ask:${it.id}\n${it.sig || ""}`;
+const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info" && !ui.back.dismissed.has(backAskKey(it)));
 function backGotFor(it){
   const b = ui.back, h = it.runHost || it.asker?.host || "";
   if (h && b.got[h]) return b.got[h];
   if (b.got[""] && (!h || it.asker?.primary !== false)) return b.got[""];
   if (!h && it.asker?.primary !== false) {
-    const p = (ui.snap?.halves || []).find(x => x.primary)?.host;
-    if (p && b.got[p]) return b.got[p];
-    if (b.got.local) return b.got.local;
+    const hs = arr(ui.snap?.halves), p = hs.find(x => x.primary)?.host;
+    if (p) return b.got[p] || null;
+    if (!hs.some(x => x.primary === false) && b.got.local) return b.got.local;
   }
   return null;
 }
@@ -7412,7 +7413,8 @@ function backDone(){
   if (backScoped()) {
     const got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
     for (const x of backItems(got)) b.dismissed.add(backItemKey(x));
-    for (const it of backAsks()) b.dismissed.add(it.key);
+    for (const it of backAsks()) b.dismissed.add(backAskKey(it));
+    b.on = false;
     render(); return;
   }
   const hosts = Object.keys(b.got).filter(h => b.ready.has(h));
@@ -7434,7 +7436,7 @@ function backItems(got){  // newest first; a PR both machines saw merge is one c
 function renderBack(){
   const b = ui.back, el = document.getElementById("cback"), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got), asks = got.length ? backAsks() : [];
   if (!b.on && (items.length || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
-  else if (b.on && !backScoped() && !items.length && !asks.length && !backSending()) { b.on = false; b.got = {}; b.dismissed.clear(); b.told = 0 }  // its one question is answered: nothing left to read
+  else if (b.on && !items.length && !asks.length && !backSending()) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
   const show = b.on && (items.length > 0 || asks.length > 0) && !ui.page && ui.view !== "runway" && backOwn();
   document.body.classList.toggle("hascback", show);
   if (!show) { b.sig = ""; return el.replaceChildren() }
