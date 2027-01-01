@@ -173,7 +173,11 @@ func unitTest() {
     let plan = selectUnitTestSuites(suites, filter: filter)
     filterChecks = plan.filterChecks
     for suite in plan.selected {
+        let start = Date()
+        print("Starting Swift suite \(suite.name)")
+        fflush(stdout)
         suite.run()
+        print("Finished Swift suite \(suite.name) in \(Date().timeIntervalSince(start))s")
     }
     check("interrupt: none of the questions asked through `asks` or `budgeted` notified before its host said it can't wait (\(Core.notifiedUnmarked.first ?? "-"))",
           Core.notifiedUnmarked.isEmpty)

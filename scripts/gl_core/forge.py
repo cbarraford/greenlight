@@ -469,17 +469,24 @@ def forge_for_host(host: Any, *, config: dict[str, Any], aliases: dict[str, str]
     return None
 
 
-def forge_project(project_id: Any, *, gl: Any) -> tuple[str, str] | None:
-    """Orca projectId -> `(forge, 'owner/repo')`, or None."""
+def decode_project(project_id: Any, *, gl: Any) -> tuple[str, str, str] | None:
+    """Recognize a project without changing the host used for forge requests."""
     kind, _, rest = (project_id or "").partition(":")
     if kind == "github" and rest:
-        gl.PROJECT_HOST[rest] = ""
-        return "github", rest
+        return "github", rest, ""
     host, _, path = rest.partition("/")
     if kind == "git" and path and (forge := gl.forge_for_host(host)):
         h = gl.ade_common.SSH_HOST_ALIASES.get(host.strip().lower(), host.strip().lower())
-        gl.PROJECT_HOST[path] = "" if h in ("github.com", "gitlab.com") else h
-        return str(forge), path
+        return str(forge), path, "" if h in ("github.com", "gitlab.com") else h
+    return None
+
+
+def forge_project(project_id: Any, *, gl: Any) -> tuple[str, str] | None:
+    """Register the host for a scan or preflight and return the forge and project."""
+    if decoded := decode_project(project_id, gl=gl):
+        forge, path, host = decoded
+        gl.PROJECT_HOST[path] = host
+        return forge, path
     return None
 
 

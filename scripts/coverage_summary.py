@@ -8,6 +8,18 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import run_py_tests  # noqa: E402
+
+
+def _python_args(coverage_xml: str | Path, json_path: Path | None = None) -> list[str]:
+    args = ["--fail-under", "85", "--min-file", "80", "--coverage", str(coverage_xml)]
+    if json_path is not None:
+        args.extend(["--json", str(json_path)])
+    return args
 
 
 def _run_json(cmd: list[str], json_path: Path) -> tuple[bool, dict | None]:
@@ -18,9 +30,13 @@ def _run_json(cmd: list[str], json_path: Path) -> tuple[bool, dict | None]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run Python, JS, and Swift coverage harnesses and print a unified summary.")
+    ap.add_argument("--python-only", action="store_true", help="Run just the Python gate and write coverage.xml")
     ap.add_argument("--skip-swift", action="store_true", help="Skip Swift llvm-cov run")
     ap.add_argument("--include-ui", action="store_true", help="Include --uitest in Swift coverage")
     args = ap.parse_args(argv)
+
+    if args.python_only:
+        return run_py_tests.cli(lambda: run_py_tests.main(_python_args(ROOT / "coverage.xml")))
 
     failed = False
     rows: list[tuple[str, str, str]] = []
@@ -28,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         td = Path(tmp)
         py_json = td / "py.json"
         ok_py, py_d = _run_json(
-            [sys.executable, str(ROOT / "scripts/run_py_tests.py"), "--coverage", str(td / "py.xml"), "--json", str(py_json), "--fail-under", "80"],
+            [sys.executable, str(ROOT / "scripts/run_py_tests.py"), *_python_args(td / "py.xml", py_json)],
             py_json,
         )
         failed = failed or not ok_py

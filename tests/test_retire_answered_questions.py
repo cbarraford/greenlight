@@ -389,7 +389,7 @@ def test_peer_host_answer_over_ssh_loopback_broadcasts_outbox(git_repo):
             "{'id': 'park', 'label': 'Leave it', 'does': 'parking'}]}))"
         )
         # Enable orchestrator on beta so land() takes the tick path.
-        (beta.state / "automations.json").write_text(json.dumps({"orch": {"enabled": True, "kind": "orchestrator", "every": 60}}))
+        (beta.state / "automations.json").write_text(json.dumps({"orch": {"enabled": True, "kind": "orchestrator", "schedule": "* * * * *"}}))
         cmd = (
             'GREENLIGHT_HOME="$HOME"/.greenlight python3 "$HOME"/.claude/skills/greenlight/scripts/decisions.py answer'
         )

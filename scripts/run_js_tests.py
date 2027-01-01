@@ -44,7 +44,10 @@ def js_jobs(node, tests_dir, env=None, selected=None):
 def run(jobs_n, node, tests_dir, env=None, label="make test-js", selected=None):
     """Run selected (or all) page tests; returns the failed labels."""
     with host_test_lock(label, slots=default_lock_slots(label)):
-        return run_jobs(js_jobs(node, tests_dir, env, selected=selected), jobs_n, os.environ.get("GITHUB_ACTIONS") == "true")
+        jobs = js_jobs(node, tests_dir, env, selected=selected)
+        if not jobs:
+            return [f"no test_*.cjs suites found in {tests_dir}"]
+        return run_jobs(jobs, jobs_n, os.environ.get("GITHUB_ACTIONS") == "true")
 
 
 def _print_affected_js(sel: affected_tests.AffectedSelection, tests_dir: str) -> int:
