@@ -71,12 +71,39 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
                   && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
                   && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
                   && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
-            let odd = ["'", "\"", "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"]
+            let odd = ["\"", "$", "`", ";", "|", "\\", "\t", "\n", "*", "<", "\0", "\r", "\u{1f}", "\u{7f}"]
             check("InputValidation takes a folder with spaces, and nothing a shell reads",
                   isValidPosixPath("/v/My Projects/Dropbox (Personal)/com~apple~CloudDocs/a, b")
                   && isValidPosixPath("/w/app.fix-#123-a=b-50%") && isValidWorkspaceName("app.fix-#123-a=b-50%")
                   && isValidWorkspaceName("cool app.feat-a") && !isValidWorkspaceName("") && !isValidPosixPath("My Projects")
+                  && !isValidWorkspaceName("a'b") && !isValidWorkspaceName("a&b")
                   && odd.allSatisfy { !isValidPosixPath("/w/a\($0)b") && !isValidWorkspaceName("a\($0)b") })
+            let goodPaths = [
+                "/srv/gl/cafe\u{0301}/repo",
+                "/srv/gl/Alice's Projects/repo",
+                "/srv/gl/Alice'\u{0301}s/repo",
+                "/srv/gl/R&D/repo",
+                "/srv/gl/[team]/repo",
+                "/srv/gl/v1..v2/repo",
+                "/srv/gl/..hidden/repo",
+                "/x&\u{0301}/repo",
+                "/x/\u{0301}abc",
+                "/R&D\u{00b2}/app",
+                "/R&D\u{203f}lab/app",
+            ]
+            let badPaths = [
+                "/tmp/../etc",
+                "/tmp/../\u{0301}etc",
+                "../foo",
+                "/tmp/..",
+                "/..",
+                "-foo",
+                "",
+                "/",
+                "/" + String(repeating: "a", count: 301),
+            ]
+            check("InputValidation accepts NFD accents, apostrophes, ampersands, brackets, and non-traversal '..' in POSIX paths while rejecting traversal and control chars",
+                  goodPaths.allSatisfy(isValidPosixPath) && badPaths.allSatisfy { !isValidPosixPath($0) })
             check("parseCSSColor parses rgb() and color(srgb ...)",
                   parseCSSColor("rgb(255, 0, 128)") != nil
                   && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
