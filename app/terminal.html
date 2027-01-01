@@ -2040,6 +2040,7 @@ function drag(e, dv, down){
     onEnd: () => { panes.forEach(p => p.fit.fit()); save() },
   });
 }
+const listsSession = (w, s) => w.resume?.session === s || Array.isArray(w.agentSessions) && w.agentSessions.includes(s);
 // Chief's console attached this pane to an agent's own session (p.keep): closing it detaches while that agent still runs there
 // (trees' resume.session); once it has quit, or the workspace is deleted (end), the session goes as any tab's does
 // or while that can't be told (no trees yet, tmux didn't answer): a leftover shell beats a killed agent
@@ -2047,7 +2048,8 @@ function drag(e, dv, down){
 // a worktree no trees have listed yet: its host's (a failed fetch) is unknown too; one listed before and gone from fresh trees
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
-  || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
+  || trees.some(w => listsSession(w, p.session)
+    || (w.path === p.tab.ws && w.agentSessions != null && !Array.isArray(w.agentSessions))));
 function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); clearTimeout(p.noCursorT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); releaseCanvas(p, true); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
@@ -3099,7 +3101,7 @@ function renameLocal(){
 // attaches, never resumes twice; after that a quit agent's leftover shell isn't mistaken for it
 function connTarget(w, o){  // {live: a session to attach, cmd: else the resume to type, h: harness, busy} or null
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
-  const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
+  const live = connectLiveSession(w) || (SESSION_OK(mine?.session) ? mine.session : "");
   if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness) && resumeCmd(s.harness, s.id, s.bin, s.home))) return null;
   // h: the harness only where it's known for that session: its resume record's, else what a pane on it shows running now
   // (agentOf: its title or OSC 7501, so an agent swapped in that tab is named as itself). agentSessions carry none: "" is "agent"
@@ -4108,6 +4110,11 @@ const visTrees = () => [...trees.filter(inView), ...allP.filter(p => !activeOnly
 const RESUME = {claude: "claude --continue", codex: "codex resume --last", opencode: "opencode --continue", gemini: "gemini --resume latest", pi: "pi --continue", agy: "agy --continue"};
 // web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
+function connectLiveSession(w){
+  const session = w.resume?.session;
+  if (SESSION_OK(session)) return session;
+  return Array.isArray(w.agentSessions) && w.agentSessions.find(SESSION_OK) || "";
+}
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = HARNESS_RESUME_ID;
 const LOGIN_VAR = HARNESS_LOGIN_VAR;  // scripts/subscriptions.py
@@ -4200,7 +4207,7 @@ function resolveOpen({ws, r}){
   let row = wsInfo(ws);
   if (session) {
     const open = tabs.filter(t => paneOf(t).some(p => p.session === ws));
-    const rows = trees.filter(w => w.agentSessions?.includes(ws) || w.resume?.session === ws);
+    const rows = trees.filter(w => listsSession(w, ws));
     if (new Set([...open.map(t => t.ws), ...rows.map(w => w.path)]).size > 1) return false;
     if (open.length) return show(latestTab(t => open.includes(t))), true;
     row = rows[0];
