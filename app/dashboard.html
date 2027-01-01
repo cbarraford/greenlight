@@ -2453,7 +2453,7 @@ let NEXT = {};  // a send waiting on questions (askNext): {k, name, tw, tok, ps,
 /* the same by question: ui.ansd has one per workspace, and lets go of it as soon as that workspace has another question open. The app takes
    a question off the inbox at the click, so until its host has it this is the only word that it's still open */
 const PINGS = new Map();  // id: {id, ws, host, primary, state: "sending" | "sent", at, ts}
-const pingOut = q => { const x = PINGS.get(q.id); return x && Date.now() - x.at < ANS_HOLD && !(q.ts > x.ts) ? x.state : null };  // a later ts: it was asked again
+const pingOut = q => { const x = PINGS.get(q.id); return x && (x.state === "sending" || Date.now() - x.at < ANS_HOLD) && !(q.ts > x.ts) ? x.state : null };  // a later ts: it was asked again; sending stays held until confirmed or failed
 function pingHeard(q, state){  // false: it's about an earlier asking of a question asked again since
   const was = PINGS.get(q.id), ts = q.ts ?? was?.ts ?? arr(ui.bell.asked).find(x => x.id === q.id)?.ts ?? 0;
   if (was && ts < was.ts) return false;
@@ -2463,15 +2463,15 @@ function pingHeard(q, state){  // false: it's about an earlier asking of a quest
 }
 function ansStart(q, text){  // the click: within this frame, not after a round trip
   pingHeard(q, "sending");
-  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
+  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, ts: q.ts ?? 0, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
   relift(); render();
 }
-const ansQ = (a, name) => ({id: a.id, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
+const ansQ = (a, name) => ({id: a.id, ts: a.ts || 0, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
 function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id, text}) }
 function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
   for (const [n, a] of Object.entries(ui.ansd)) {
     const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
-    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (!p || qs.some(q => q.id !== a.id || (q.ts || 0) > (a.ts || 0)) || (a.state !== "sending" && Date.now() - a.at > ANS_HOLD)) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
     if (a.state === "stale") continue;
     if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
     if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
@@ -10356,13 +10356,13 @@ function landFrom(p, at){  // where it lifts off, and what flies: its own hex wh
 function land(ps, from, wasUp, keys){  // the motion alone: transform and opacity. wasUp: the strip was open already, so nothing waits for it. keys: every copy's hexKey in LAND.away, out of it when this ends. Returns stop(back): back takes its lanes off too (an Undo)
   const still = lessMotion(), main = document.getElementById("main"), max = Math.max(2, Math.floor((main.offsetHeight * .45 - 48) / LANE_H));
   if (!LAND.runs.size) laneClear();
-  const run = {}, clones = [], mine = new Set(), anims = []; LAND.runs.add(run);
+  const run = {}, clones = [], mine = new Map(), anims = []; LAND.runs.add(run);
   stripSync();  // the box is there for the lanes
   const lanes = ps.map((p, i) => {
     let l = LAND.lanes.length < max - 1 || (LAND.lanes.length < max && i === ps.length - 1) ? laneAdd(p.name) : LAND.lanes.find(x => x.more);
     if (!l) { l = laneAdd(""); l.more = true }
     if (l.more) l.el.firstChild.textContent = `${++l.n} more`;
-    mine.add(l); return l;
+    mine.set(l, (mine.get(l) || 0) + 1); return l;
   });
   stripSync();
   let fx = document.getElementById("landfx"); if (!fx) document.body.append(fx = h("div", {id: "landfx", "aria-hidden": "true"}));
@@ -10382,7 +10382,17 @@ function land(ps, from, wasUp, keys){  // the motion alone: transform and opacit
   run.stop = back => {
     if (!LAND.runs.delete(run)) return;
     clearTimeout(run.t); clones.forEach(e => e.remove()); keys.forEach(k => LAND.away.delete(k));
-    if (back && LAND.runs.size) { anims.forEach(a => a.cancel()); mine.forEach(l => l.more || l.el.remove()); LAND.lanes = LAND.lanes.filter(l => l.more || !mine.has(l)) }
+    if (back && LAND.runs.size) {
+      anims.forEach(a => a.cancel());
+      for (const [l, count] of mine) {
+        if (l.more) {
+          l.n -= count;
+          if (l.n > 0) { l.el.firstChild.textContent = `${l.n} more`; continue }
+        }
+        l.el.remove();
+      }
+      LAND.lanes = LAND.lanes.filter(l => l.more ? l.n > 0 : !mine.has(l));
+    }
     stripSync();
   };
   run.t = setTimeout(() => run.stop(), end + LAND_HOLD);
@@ -11880,10 +11890,11 @@ window.mc = {
     if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
-    for (const n of arr(r.ws).map(String)) {
+    const ws = arr(r.ws).map(String), names = ws.length ? ws : ANS_BACK.includes(r.state) ? Object.keys(ui.ansd).filter(n => ui.ansd[n]?.id === r.id) : [];
+    for (const n of names) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
-      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
-        host: r.host, primary: r.primary, state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
+      ui.ansd[n] = {...(a && a.id === r.id ? a : {was: ui.rawPuckMap?.get(n)?.agent?.state}), at: Date.now(), id: r.id, ts: r.ts ?? (a && a.id === r.id ? a.ts : 0) ?? 0, q: String(r.q || (a && a.id === r.id ? a.q : "") || ""), text: String(r.text || ""), options: arr(r.options).map(String),
+        host: r.host ?? (a && a.id === r.id ? a.host : undefined), primary: r.primary ?? (a && a.id === r.id ? a.primary : undefined), state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
       if (ui.pingAns[r.id] && ANS_BACK.includes(r.state)) ui.pingAns[r.id].sending = false;  // Retry is live again
       if (r.state === "done" && !keep) setTimeout(() => { if (ui.ansd[n]?.state === "done" && ui.ansd[n].id === r.id) { delete ui.ansd[n]; relift(); render() } }, ANS_DONE);  // nothing more to wait for
     }

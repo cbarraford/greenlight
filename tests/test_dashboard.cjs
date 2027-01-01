@@ -4171,6 +4171,62 @@ test("landing strip: one with a question from Greenlight goes once that answer i
   await heard("q2", "sent");
   assert.deepEqual(await fsOps(page), ["on plan-b"]);
 });
+test("landing strip: a sending Greenlight answer past 300s still holds the workspace across refresh and repeat send until confirmed or failed", async page => {
+  await page.clock.install();
+  const q = {id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["plan-b"]};
+  const ps = [puck("plan-b", "Beta", "working"), puck("other", "Other", "idle")];
+  await page.evaluate(([pucks, q]) => { mc.update({ts: 1, scanned: 1, pucks}); mc.bell(1, false, [q]) }, [ps, q]);
+  const send = () => page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
+  await send(); await page.waitForSelector(".sheet .pchips button");
+  await page.clock.fastForward(500);
+  await page.click(".sheet .pchips button >> text=Redis");
+  await page.evaluate(q => { mc.bell(0, false, []); mc.answerState({...q, state: "sending", text: "Redis"}) }, q);
+  await page.clock.fastForward(301 * 1000);
+  await page.evaluate(pucks => mc.update({ts: 2, scanned: 2, pucks}), ps);
+  await send();
+  assert.deepEqual(await fsOps(page), [], "repeat send after 301s bypassed unconfirmed sending answer");
+  assert.doesNotMatch((await page.locator(".toast").allTextContents()).join(" "), /Sent to the Runway/);
+  await page.evaluate(q => mc.answerState({...q, state: "failed", text: "Redis", why: "no host"}), q);
+  await page.waitForSelector(".sheet #aretry");
+  assert.deepEqual(await fsOps(page), [], "failed delivery after 301s still sent it");
+  await page.clock.fastForward(500);
+  await page.click(".sheet #aretry");
+  await page.evaluate(q => { mc.bell(0, false, []); mc.answerState({...q, state: "sending", text: "Redis"}) }, q);
+  await page.clock.fastForward(301 * 1000);
+  await page.evaluate(pucks => mc.update({ts: 3, scanned: 3, pucks}), ps);
+  await send();
+  assert.deepEqual(await fsOps(page), [], "retry sending answer past 301s sent before confirmation");
+  // a newer asking with the same id and bumped ts supersedes the stale sending presentation
+  const qNew = {...q, ts: 2, text: "SQLite or MySQL?", options: ["SQLite", "MySQL"]};
+  await page.evaluate(q => mc.bell(1, false, [q]), qNew);
+  assert.equal(await page.evaluate(() => puckOf("plan-b")?.state), "needs", "newer asking with same id stayed hidden behind Sending");
+  assert.equal(await page.evaluate(() => puckOf("plan-b")?.asked?.ts), 2);
+  await send();
+  await page.waitForSelector(".sheet .pchips button >> text=SQLite");
+  await page.clock.fastForward(500);
+  await page.click(".sheet .pchips button >> text=SQLite");
+  await page.evaluate(q => { mc.bell(0, false, []); mc.answerState({...q, state: "sending", text: "SQLite"}) }, qNew);
+  await page.evaluate(q => mc.answerState({...q, state: "sent", text: "SQLite"}), qNew);
+  assert.deepEqual(await fsOps(page), ["on plan-b"]);
+  // a workspace-less stale reply clears a sending entry even past 301s, keeps host isolation, and sends nothing
+  const hostTwins = [
+    {...puck("other", "Other one", "working"), path: "/w/one/other", _runHost: "host-a"},
+    {...puck("other", "Other two", "working"), path: "/w/two/other", _runHost: "host-b"},
+  ];
+  const qStale = {id: "q-stale", text: "Use cache?", options: ["Yes", "No"], ts: 5, ws: ["other"], host: "host-a", primary: false};
+  await page.evaluate(([pucks, q]) => { mc.update({ts: 4, scanned: 4, pucks}); mc.bell(1, false, [q]) }, [hostTwins, qStale]);
+  await page.click("#main .cell[data-name='other'][data-host='host-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .pchips button >> text=Yes");
+  await page.clock.fastForward(500);
+  await page.click(".sheet .pchips button >> text=Yes");
+  await page.evaluate(q => { mc.bell(0, false, []); mc.answerState({...q, state: "sending", text: "Yes"}) }, qStale);
+  await page.clock.fastForward(301 * 1000);
+  await page.evaluate(() => mc.answerState({id: "q-stale", state: "stale", ws: [], text: "Yes", why: "closed elsewhere"}));
+  assert.deepEqual(await fsOps(page), ["on plan-b"], "workspace-less stale reply must not send other");
+  assert.equal(await page.evaluate(() => ui.ansd["other"]?.state), "stale", "workspace-less stale reply left ui.ansd stuck in sending");
+  assert.equal(await page.evaluate(() => ui.ansd["other"]?.host), "host-a", "workspace-less stale reply dropped host isolation");
+  assert.deepEqual(await page.evaluate(() => ui.snap.pucks.map(p => [p._runHost, p.state, !!p.answerErr])), [["host-a", "working", true], ["host-b", "working", false]]);
+});
 test("landing strip: dragging one that asks you something onto it opens its question, and R does too; neither sends it", async page => {
   await fsDrag(page, "#main .cell[data-name='plan-a']"); await page.mouse.up();
   await page.waitForSelector(".sheet .abox"); assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
@@ -4391,11 +4447,14 @@ test("landing strip: an answer on its way holds its workspace with the question 
     await page.evaluate(() => { document.querySelector(".sheet") && closeAnswer(); ui.ansd = {}; ui.fsing = {}; ui.fsTwinOf = {}; relift(); render() }); if (end === "sent") { if (first) return; await page.evaluate(() => { __posts.length = 0 }) }
   }
 });
-test("landing strip: an answer nobody ever confirmed lets go of its workspace in the end", async page => {
+test("landing strip: an unconfirmed sending answer keeps holding its workspace past ANS_HOLD until confirmed", async page => {
   const q = ping("q1", ["ws-a"]);
   await upTo(page, 2, threeWs); await bells(page, q); await page.evaluate(() => openAnswer(puckOf("ws-a"))); await redis(page, q);
   await page.evaluate(() => { const now = Date.now; Date.now = () => now() + ANS_HOLD + 1000; relift(); render() });
-  assert.match(await page.evaluate(() => mc.sendSay("send ws-a", "m1", Date.now() + 2000).reply), /^Sent\./); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+  assert.equal(await page.evaluate(() => mc.sendSay("send ws-a", "m1", Date.now() + 2000).reply), "It goes once your answer is in.");
+  assert.deepEqual(await fsOps(page), [], "unconfirmed sending answer expired into a send");
+  await pingSaid(page, q, "sent");
+  assert.deepEqual(await fsOps(page), ["on ws-a"]);
 });
 test("landing strip: an answer that fails brings its question back with why, and the rest are still asked and sent after it", async page => {
   const q = ping("q1", ["ws-a"]);
@@ -5539,7 +5598,27 @@ test("landing strip: more than it has room for share a last lane that counts the
   await page.waitForSelector("#strip", {state: "hidden"});
   await page.evaluate(() => mc.sendSay("send " + Array.from({length: 30}, (_, i) => "w" + i).join(" "), "m3", Date.now() + 2000));
   const lanes = await laneNames(page); assert.ok(lanes.length > 2 && lanes.length < 30, `${lanes.length} lanes`);
-  assert.equal(lanes.at(-1), `${30 - (lanes.length - 1)} more`);
+  const baseMore = 30 - (lanes.length - 1);
+  assert.equal(lanes.at(-1), `${baseMore} more`);
+  // Command-clicking another hex during landing increments the shared overflow lane; Undo decrements it back
+  await page.click("#main .cell[data-name='ws-c']", {modifiers: ["Meta"]});
+  assert.equal((await laneNames(page)).at(-1), `${baseMore + 1} more`);
+  await page.click("#toast-act");
+  assert.deepEqual((await fsOps(page)).slice(-2), ["on ws-c", "off ws-c"]);
+  assert.equal((await laneNames(page)).at(-1), `${baseMore} more`, "Undo did not decrement the shared overflow lane");
+  await page.waitForSelector("#strip", {state: "hidden"});
+  // Undo of a second send that created the overflow lane removes that lane completely
+  const maxLanes = lanes.length;
+  const fresh = Array.from({length: maxLanes - 1}, (_, i) => ({...puck("u" + i, "u" + i, "working"), step: "u" + i}));
+  const extra = [puck("ex-a", "Ex A", "working"), puck("ex-b", "Ex B", "working")];
+  await page.evaluate(ps => mc.update({ts: 3, scanned: 3, pucks: ps}), [...fresh, ...extra]);
+  await page.evaluate(s => mc.sendSay("send " + s, "m4", Date.now() + 2000), fresh.map(p => p.name).join(" "));
+  assert.equal((await laneNames(page)).length, maxLanes - 1);
+  await page.evaluate(() => mc.sendSay("send ex-a ex-b", "m5", Date.now() + 2000));
+  assert.equal((await laneNames(page)).at(-1), "2 more");
+  await page.click("#toast-act");
+  assert.equal((await laneNames(page)).length, maxLanes - 1, "Undo did not remove the newly-created overflow lane");
+  assert.ok(!(await laneNames(page)).some(t => t.endsWith(" more")));
 });
 test("landing strip: two that ask are asked one after the other, and go together after the last; an answer that didn't arrive sends nothing", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck("plan-a", "Alpha", "waiting"), puck("plan-q", "Quebec", "waiting"), ...threeWs]);
