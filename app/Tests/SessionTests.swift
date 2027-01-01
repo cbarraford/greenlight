@@ -285,6 +285,10 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         check("session: a picked step goes with the line map once the agents' screens take its place: \(open) \(rows().count)",
               open == 1 && tag("runLine") == nil && tag("runPane") != nil && rows().isEmpty)
+        UITestServer.runDemo(c, "parallel")
+        for i in 6...8 { c.run?.steps.append(Step(id: "extra-\(i)", title: "Extra", detail: "", ok: nil, start: Date(), end: nil)) }
+        clickLast()
+        check("session: a stop in the last seven rows still picks its original step", c.run?.picked == 8 && rows().count == 1)
         c.run = nil; UITestServer.runDemo(c, "long")
         let began = c.run?.start
         if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }  // the real end of a run
