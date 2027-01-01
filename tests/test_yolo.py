@@ -18,7 +18,7 @@ SHA = "abc1234"
 
 
 @pytest.fixture
-def env(gl_home, tmp_path, monkeypatch):
+def env(gl_home, tmp_path):
     assert not fullsend.members()
     wt = tmp_path / "ws"
     wt.mkdir()
@@ -27,18 +27,19 @@ def env(gl_home, tmp_path, monkeypatch):
            "mr": {"iid": 42, "ref": "#42", "title": "A change", "state": "opened", "role": "author", "sha": SHA, "web_url": "https://github.com/acme/repo/pull/42"}}
     fullsend.set_member(str(wt), "ws", "ws", True, wid="wt-ws", branch="feat/x")
     fullsend.set_min_confidence("yolo")
-    monkeypatch.setattr(autonomy, "resolve_row", lambda keys: row)
     recs = []
-    monkeypatch.setattr(decisions, "load", lambda: recs)
     written = {"q": None, "calls": 0}
 
     def compose(*a, **k):
         written["calls"] += 1
         return written["q"]
-    monkeypatch.setattr(asks, "compose", compose)
-    monkeypatch.setattr(asks, "diagnostic_ask", lambda *a, **k: {"acts": [{"id": "fresh", "label": "Try another agent", "does": "d", "say": "s"}]})
-    return SimpleNamespace(home=gl_home, row=row, recs=recs, written=written, yolo=yolo, asks=asks, decisions=decisions,
-                           fullsend=fullsend, greenlight=greenlight, orchestrate=orchestrate)
+    with pytest.MonkeyPatch.context() as stubs:
+        stubs.setattr(autonomy, "resolve_row", lambda keys: row)
+        stubs.setattr(decisions, "load", lambda: recs)
+        stubs.setattr(asks, "compose", compose)
+        stubs.setattr(asks, "diagnostic_ask", lambda *a, **k: {"acts": [{"id": "fresh", "label": "Try another agent", "does": "d", "say": "s"}]})
+        yield SimpleNamespace(home=gl_home, row=row, recs=recs, written=written, yolo=yolo, asks=asks, decisions=decisions,
+                              fullsend=fullsend, greenlight=greenlight, orchestrate=orchestrate, undo_stubs=stubs.undo)
 
 
 def ask(env, text="CI failed twice on ws. What now?\nOptions: Retry | Stop", key="@stuck:ws:ci_green@abc1234", kind="agent-stuck", asked=True):
@@ -371,11 +372,13 @@ def test_ping_routes_to_yolo_and_the_dial_turns_it_off(env, monkeypatch):
 
 
 def test_ping_records_the_answer_without_asking(env, monkeypatch):
-    monkeypatch.undo()
-    monkeypatch.setenv("GREENLIGHT_HOME", str(env.home))
+    env.undo_stubs()
+    assert env.home == env.greenlight.STATE
+    assert not (env.home / "outbox.jsonl").exists()
     (env.home / "last.json").write_text(json.dumps({"rows": [env.row]}))
     monkeypatch.setattr(env.asks, "compose", lambda *a, **k: None)
     env.greenlight.ping("CI is stuck\nOptions: a | b", key="@stuck:ws:ci_green@abc1234", ws=["ws"], kind="agent-stuck", ask=True)
+    assert (env.home / "outbox.jsonl").exists()
     rec = env.decisions.load()[-1]
     assert rec["answer_via"] == "auto" and env.decisions.chosen(rec)["id"] == "tell"
     sent = [e for e in env.greenlight.outbox_events() if e.get("record") == rec["id"]]

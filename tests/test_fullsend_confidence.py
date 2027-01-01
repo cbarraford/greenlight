@@ -24,6 +24,35 @@ def fs_env(gl_home: Path):
     return gl_home, fullsend, dash, orchestrate, asks, autonomy, decisions, ws_state, greenlight
 
 
+def test_gl_home_isolates_stale_fullsend_state_override(tmp_path: Path):
+    """gl_home rebinds fullsend.STATE/FILE without leaking via __getattr__ on teardown."""
+    import conftest
+
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (stale / "fullsend.json").write_text(json.dumps({"members": {"stale": {"id": "w-stale"}}}))
+    with pytest.MonkeyPatch.context() as outer:
+        outer.setitem(fullsend.__dict__, "STATE", stale)
+        outer.setitem(fullsend.__dict__, "FILE", stale / "fullsend.json")
+        assert fullsend.members()
+        with pytest.MonkeyPatch.context() as inner:
+            conftest._patch_loaded_modules(inner, fresh)
+            assert fresh == fullsend.STATE
+            assert fresh / "fullsend.json" == fullsend.FILE
+            assert not fullsend.members()
+        assert stale == fullsend.STATE
+    with pytest.MonkeyPatch.context() as clean:
+        clean.delitem(fullsend.__dict__, "STATE", raising=False)
+        clean.delitem(fullsend.__dict__, "FILE", raising=False)
+        with pytest.MonkeyPatch.context() as inner:
+            conftest._patch_loaded_modules(inner, fresh)
+            assert fresh == fullsend.STATE
+        assert "STATE" not in fullsend.__dict__
+        assert "FILE" not in fullsend.__dict__
+
+
 def _make_row(tmp_path: Path, name: str = "ws-conf", *, step: str = "ci_green", owner: str = "agent",
               sha: str = "abc1234", full_send_mod=None) -> dict:
     wt = tmp_path / name
