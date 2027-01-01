@@ -498,6 +498,10 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     assert not (tmp_path / "temp/venv.uv").exists()
 
 
+def test_iphone_catch_all_keeps_the_full_hour():
+    assert "timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}" in job("iphone")
+
+
 def test_only_the_chat_shards_wait_longer_for_a_screen():
     import iphone_ci
 

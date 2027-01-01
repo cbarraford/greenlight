@@ -1846,13 +1846,6 @@ def _skip_detail(r):
     return ""
 
 
-def _open_chief_workspaces():
-    """Workspace names named in the latest open @cleanup outbox question, or empty set."""
-    ev = _open_chief_event()
-    ws = ev.get("ws") if isinstance(ev, dict) else None
-    return {w for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
-
-
 def _merge_chief_lines(rows, left, prev_chief):
     """Build `{row_key: {"name": name, "line": bullet_line}}` for active skips plus carried lookup failures."""
     entries = {}

@@ -435,11 +435,12 @@ class WorkspaceHosts:
                 self.main_paths[repo] = p
                 self.main_paths.setdefault(repo.rsplit("/", 1)[-1], p)
 
-    def misplaced(self, row, w):
+    def misplaced(self, row, w, doc=None):
         repo = row.get("project") or w.get("repo") or ""
         main = self.main_paths
         path = main.get(w.get("repo") or "") or main.get(repo) or main.get(repo.rsplit("/", 1)[-1]) or ""
         key = (repo, path)
         if repo and key not in self.targets:
-            self.targets[key] = greenlight.resolve_repo_host(repo, path=path or None, check_mac=False)["target"]
+            opts = greenlight.lifecycle_opts_from_doc(repo, doc) if doc is not None else None
+            self.targets[key] = greenlight.resolve_repo_host(repo, path=path or None, opts=opts, check_mac=False)["target"]
         return placement.is_misplaced(w, self.machines, self.expected, repo_target=self.targets.get(key, "server"))
