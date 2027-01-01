@@ -4196,7 +4196,8 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     hover = "(id) => document.getElementById(id).matches(':hover')"
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
-        ui.wait_for("dashboard", "Boolean(document.getElementById('uitest-probe').dataset.painted)", timeout=5)
+        painted_via = ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted || null", timeout=5)
+        assert painted_via in ("raf", "timer"), f"unexpected probe paint source: {painted_via!r}"
         ui.wait_for("dashboard", """(() => {
           const s = document.getElementById('up-s');
           return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;

@@ -16,11 +16,32 @@ struct Draft {
     var unsure: Message?  // sent, with no word back: the same again keeps its id
     var mayHaveArrived = false  // true only when `unsure` failed with uncertain delivery (never for .refused or .unpaired)
 
+    /// Records a failed send and whether delivery is uncertain (reachable-error / 5xx) vs explicitly rejected (.refused / .unpaired).
+    mutating func recordFailure(_ message: Message, error: Trouble, hostName: String) {
+        unsure = message
+        switch error {
+        case .unreachable, .notRunning:
+            mayHaveArrived = true
+            note = "Couldn't reach \(hostName), so this may not have arrived. Send it again: it's typed once."
+        case .unpaired:
+            mayHaveArrived = false
+            note = "\(hostName) no longer knows this iPhone. Pair it again."
+        case .refused(let why):
+            mayHaveArrived = false
+            note = why
+        }
+    }
+
+    mutating func clearUnsure(clearNote: Bool = false) {
+        unsure = nil
+        mayHaveArrived = false
+        if clearNote { note = nil }
+    }
+
     /// Promotes an uncertain choice reply once a live refresh observes that the agent moved past that prompt.
     mutating func resolveIfPromptMoved(askSeen: String?) {
         guard mayHaveArrived, let u = unsure, u.key != nil, askSeen != u.seen else { return }
-        unsure = nil
-        mayHaveArrived = false
+        clearUnsure()
         note = "It isn't asking that any more, so your answer probably arrived."
     }
 }

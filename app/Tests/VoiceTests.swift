@@ -1740,47 +1740,68 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
         let failedCreate = duplexDevice(11, 22, ops: AudioDuplexOps(deviceUID: dOps.deviceUID, createAggregate: { _ in nil })) == nil
         check("audio devices: duplexDevice builds a private output-clocked aggregate descriptor with output before mic and handles missing UIDs / creation failures",
               validDesc && missingUID && failedCreate)
+        // Verify hardware-test helper preserves both an existing output pick and absent defaults.
+        AudioPick.output.set(AudioDevice(uid: "user-spk", name: "User Speakers"))
+        preservingAudioOutputPick { AudioPick.output.set(nil) }
+        let keptExisting = ud.string(forKey: "audioOut") == "user-spk" && ud.string(forKey: "audioOutName") == "User Speakers"
+        ud.removeObject(forKey: "audioOut"); ud.removeObject(forKey: "audioOutName")
+        preservingAudioOutputPick { AudioPick.output.set(AudioDevice(uid: "tmp", name: "Tmp")) }
+        let keptAbsent = ud.object(forKey: "audioOut") == nil && ud.object(forKey: "audioOutName") == nil
+        check("audio devices: preservingAudioOutputPick restores existing and absent audioOut preferences", keptExisting && keptAbsent)
     }
+}
+
+/// Saves and restores `audioOut` / `audioOutName` in `ud` (preserving absent keys) so hardware checks never clobber user defaults under `--selftest`.
+private func preservingAudioOutputPick(_ body: () -> Void) {
+    let saved = ["audioOut", "audioOutName"].map { ($0, ud.object(forKey: $0)) }
+    defer {
+        for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
+    }
+    body()
 }
 
 /// Real CoreAudio hardware integration checks for `pinAudio` / `duplexDevice` / `coreAudioDevices` (run via `--selftest` on a hardware Mac, never headless `--unittest`).
 func runAudioDeviceHardwareTests(check: (String, Bool) -> Void) {
-    let def = systemAudioDevice(.output)
-    autoreleasepool {
-        let e = AVAudioEngine()
-        AudioPick.output.set(nil)
-        let none = e.outputNode.pin(.output)
-        ud.set("unplugged-uid", forKey: "audioOut")
-        let gone = e.outputNode.pin(.output)
-        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-        let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
-        check("audio devices (hardware): an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
-              none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
-    }
     let fake = AudioDevices.fake
-    AudioDevices.fake = nil
-    defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
-    autoreleasepool {
-        if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
-            let e2 = AVAudioEngine()
-            AudioPick.output.set(other.1)
-            let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+    defer { AudioDevices.fake = fake }
+    preservingAudioOutputPick {
+        let def = systemAudioDevice(.output)
+        // Supply a fake output device so `AudioPick.output.connected` yields synthetic ID 9000 and exercises real CoreAudio refusal.
+        AudioDevices.fake = ([], [AudioDevice(uid: "test-spk", name: "Built-in Speakers")])
+        autoreleasepool {
+            let e = AVAudioEngine()
             AudioPick.output.set(nil)
-            let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
-            AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+            let none = e.outputNode.pin(.output)
             ud.set("unplugged-uid", forKey: "audioOut")
-            let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
-            check("audio devices (hardware): a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+            let gone = e.outputNode.pin(.output)
+            AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+            let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+            check("audio devices (hardware): an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+                  none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
         }
-    }
-    if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
-        let agg = duplexDevice(mic, out)
-        let ins = { (d: AudioObjectID) in audioChannels(d, kAudioDevicePropertyScopeInput) }
-        let both = agg.map { ins($0) == ins(out) + ins(mic) && ins($0) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
-        let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
-        agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
-        check("audio devices (hardware): a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
-              both == true && listed == false)
+        AudioDevices.fake = nil
+        autoreleasepool {
+            if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+                let e2 = AVAudioEngine()
+                AudioPick.output.set(other.1)
+                let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+                AudioPick.output.set(nil)
+                let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+                AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+                ud.set("unplugged-uid", forKey: "audioOut")
+                let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
+                check("audio devices (hardware): a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+            }
+        }
+        if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
+            let agg = duplexDevice(mic, out)
+            let ins = { (d: AudioObjectID) in audioChannels(d, kAudioDevicePropertyScopeInput) }
+            let both = agg.map { ins($0) == ins(out) + ins(mic) && ins($0) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
+            let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
+            agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
+            check("audio devices (hardware): a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
+                  both == true && listed == false)
+        }
     }
 }
 

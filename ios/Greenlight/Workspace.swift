@@ -17,7 +17,6 @@ struct Workspace: View {
     private var note: String? { get { store.drafts[place]?.note } nonmutating set { store.drafts[place, default: Draft()].note = newValue } }
     private var going: Message? { get { store.drafts[place]?.going } nonmutating set { store.drafts[place, default: Draft()].going = newValue } }
     private var unsure: Message? { get { store.drafts[place]?.unsure } nonmutating set { store.drafts[place, default: Draft()].unsure = newValue } }
-    private var mayHaveArrived: Bool { get { store.drafts[place]?.mayHaveArrived ?? false } nonmutating set { store.drafts[place, default: Draft()].mayHaveArrived = newValue } }
     private var host: Store.HostState? { store.hosts.first { $0.id == place.host } }
 
     var body: some View {
@@ -38,7 +37,7 @@ struct Workspace: View {
         .safeAreaInset(edge: .bottom) { if let p = page, p.terminal, host != nil { line(p) } }
         .onChange(of: words) { old, new in
             if old.isEmpty { about = page?.ask?.seen }
-            if new.isEmpty, unsure?.text != nil { (unsure, mayHaveArrived) = (nil, false) }  // typed afresh, it's another message
+            if new.isEmpty, unsure?.text != nil { store.drafts[place]?.clearUnsure() }  // typed afresh, it's another message
         }
         .onDisappear {
             if words.isEmpty, unsure == nil, note != nil { note = nil }  // nothing left here that it explains
@@ -70,7 +69,7 @@ struct Workspace: View {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
             let wasEtag = etag
-            if wasEtag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note, mayHaveArrived) = (nil, nil, false) }  // opened again, and that choice isn't offered any more
+            if wasEtag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { store.drafts[place]?.clearUnsure(clearNote: true) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
             store.keep(new?.0.kept, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
@@ -202,24 +201,13 @@ struct Workspace: View {
         do throws(Trouble) {
             let no = try await API.tell(h, place.id, m)
             guard going?.id == m.id else { return }  // its host was unpaired meanwhile, and what's here now was begun after
-            (unsure, mayHaveArrived) = (nil, false)
+            store.drafts[place]?.clearUnsure()
             note = no ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
         } catch {
             guard going?.id == m.id else { return }
-            unsure = m
-            switch error {
-            case .unreachable, .notRunning:
-                mayHaveArrived = true
-                note = "Couldn't reach \(h.name), so this may not have arrived. Send it again: it's typed once."
-            case .unpaired:
-                mayHaveArrived = false
-                note = "\(h.name) no longer knows this iPhone. Pair it again."
-            case .refused(let why):
-                mayHaveArrived = false
-                note = why
-            }
+            store.drafts[place, default: Draft()].recordFailure(m, error: error, hostName: h.name)
             await refresh()
             guard going?.id == m.id else { return }
             if trouble == nil { store.drafts[place]?.resolveIfPromptMoved(askSeen: page?.ask?.seen) }

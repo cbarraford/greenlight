@@ -1077,11 +1077,8 @@ def test_ios_fixture_hold_gate_and_ade_isolation(tmp_path):
 
         # cut(times="fail_center") drops a POST /tell reply and arms fail_path for the next GET /v1/center/.
         control("cut", {"times": "fail_center"})
-        try:
+        with pytest.raises((OSError, http.client.HTTPException)):
             call(at(c["url"]), "POST", "/v1/center/demo/tell", {"id": "m1", "text": "hi"}, token=tok)
-            raise AssertionError("expected connection reset on cut")
-        except Exception:  # noqa: BLE001 - ConnectionResetError / RemoteDisconnected expected
-            pass
         assert call(at(c["url"]), "GET", "/v1/center/demo", token=tok).code == 503
 
         # Stopping the host aborts a parked request rather than executing it against a closed/resetting server.
@@ -1138,6 +1135,7 @@ def test_voice_standin_disconnected_and_stalled_reader_reset():
 
             sender_err = []
             stop_flood = threading.Event()
+            sends = [0]
             with v._conn_lock:
                 if v.line is not None:
                     v.line.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
@@ -1146,27 +1144,34 @@ def test_voice_standin_disconnected_and_stalled_reader_reset():
                 big = "x" * 262144
                 try:
                     while not stop_flood.is_set():
+                        sends[0] += 1
                         v._send(type="test.pad", data=big)
                 except (OSError, RuntimeError) as exc:
                     sender_err.append(exc)
 
             t = threading.Thread(target=_flood, daemon=True)
             t.start()
-            # Wait until _flood is actually blocked inside sendall() holding _write_lock.
+            # Wait until _flood is blocked inside a single sendall() call holding _write_lock (counter stops advancing).
+            stalled = False
             end = time.monotonic() + 3
             while time.monotonic() < end:
-                if v._write_lock.locked():
+                before = sends[0]
+                if before > 0 and v._write_lock.locked():
                     time.sleep(0.05)
-                    if v._write_lock.locked():
+                    if v._write_lock.locked() and sends[0] == before:
+                        stalled = True
                         break
                 time.sleep(0.01)
-            assert v._write_lock.locked(), "expected _flood to block inside sendall() with _write_lock held"
+            assert stalled, "expected _flood to block inside sendall() with _write_lock held"
+            # Run reset() on a bounded thread so a deadlock regression fails cleanly instead of hanging pytest.
             t0 = time.monotonic()
-            v.reset()
-            stop_flood.set()
+            rt = threading.Thread(target=v.reset, daemon=True)
+            rt.start()
+            rt.join(2.0)
             elapsed = time.monotonic() - t0
+            stop_flood.set()
+            assert not rt.is_alive(), f"voice.reset() deadlocked for >{elapsed:.2f}s while _write_lock was held"
             t.join(3)
-            assert elapsed < 2.0, f"voice reset stalled for {elapsed:.2f}s"
             assert not t.is_alive(), "blocked _send did not unblock after hang_up"
             assert sender_err, "expected _flood to observe socket error after hang_up"
             assert v.line is None and v._idle.is_set()

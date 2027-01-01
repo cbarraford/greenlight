@@ -112,19 +112,22 @@ import Testing
 
     @Test func uncertainChoicePromotesOnlyWhenDeliveryWasUncertainAndPromptMoved() {
         // Uncertain choice reply whose prompt cleared on a superseding poll promotes to "probably arrived".
-        var d = Draft(note: "Couldn't reach studio, so this may not have arrived.", unsure: Message(seen: "s1", key: "2", text: nil), mayHaveArrived: true)
+        var d = Draft()
+        d.recordFailure(Message(seen: "s1", key: "2", text: nil), error: .unreachable, hostName: "studio")
         d.resolveIfPromptMoved(askSeen: "s1")  // same prompt: stays unsure
         #expect(d.unsure != nil && d.mayHaveArrived && d.note?.contains("probably arrived") != true)
         d.resolveIfPromptMoved(askSeen: nil)   // prompt cleared: promoted
         #expect(d.unsure == nil && !d.mayHaveArrived && d.note == "It isn't asking that any more, so your answer probably arrived.")
 
         // An explicit host refusal whose text happens to include "this may not have arrived" is NEVER promoted.
-        var refused = Draft(note: "Refused: this may not have arrived", unsure: Message(seen: "s1", key: "2", text: nil), mayHaveArrived: false)
+        var refused = Draft()
+        refused.recordFailure(Message(seen: "s1", key: "2", text: nil), error: .refused("Refused: this may not have arrived"), hostName: "studio")
         refused.resolveIfPromptMoved(askSeen: "s2")
-        #expect(refused.unsure != nil && refused.note == "Refused: this may not have arrived")
+        #expect(refused.unsure != nil && !refused.mayHaveArrived && refused.note == "Refused: this may not have arrived")
 
         // Freeform typed messages are never auto-promoted as choice replies.
-        var typed = Draft(words: "hello", note: "Couldn't reach studio, so this may not have arrived.", unsure: Message(seen: "s1", key: nil, text: "hello"), mayHaveArrived: true)
+        var typed = Draft(words: "hello")
+        typed.recordFailure(Message(seen: "s1", key: nil, text: "hello"), error: .notRunning, hostName: "studio")
         typed.resolveIfPromptMoved(askSeen: "s2")
         #expect(typed.unsure != nil && typed.mayHaveArrived)
     }
