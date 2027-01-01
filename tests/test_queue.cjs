@@ -2198,11 +2198,22 @@ test("coming back: single-host production pings and named-primary multi-host app
   const approval = {pings: [], approvals: [{id: "ap-1", ts: SINCE + 300, calls: [{tool: "Bash", what: "deploy staging", kind: "exec"}]}], busy: false};
   await page.reload();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
-  for (const m of await asked(page, "look")) {
-    const away = m.host === "local" ? GONE : 120;
-    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away, items: [], more: 0, handled: 0, req: m.req});
-  }
+  const looks = await asked(page, "look");
+  const localLook = looks.find(m => m.host === "local"), devboxLook = looks.find(m => m.host === "devbox");
+  assert.ok(localLook && devboxLook, "both halves requested back look");
+  // Deliver secondary (local) away BEFORE primary answers so local fallback would trigger if unguarded
+  await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: localLook.req});
+  assert.equal(await card(page), null, "secondary host away before primary answers must not open card for hostless primary approval");
+  await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: 120, items: [], more: 0, handled: 0, req: devboxLook.req});
   assert.equal(await card(page), null, "secondary host away must not open card for hostless primary approval");
+  // Secondary-only snapshot (primary absent) must also not fall back to local for a hostless primary approval
+  const secondaryOnly = {...EMPTY, halves: [{host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}]};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [secondaryOnly, approval]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.equal(await card(page), null, "secondary-only snapshot must not fall back to local for hostless primary approval");
   await page.reload();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
   for (const m of await asked(page, "look")) {
