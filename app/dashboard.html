@@ -7342,7 +7342,7 @@ const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(ra
    Each machine keeps the last visit and works out what changed (brief.coming_back), so your phone and Mac agree. It's asked only when
    you arrive: at launch, or back after BACK_GAP away. Nothing appears while you sit here. Until Got it, the last visit stays where it was. */
 const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5;
-ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, sig: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved
+ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, sig: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved
 const backOwn = () => !ui.only && shows("hex"), backHere = () => document.hasFocus() && document.visibilityState === "visible";
 const backScoped = () => Array.isArray(ui.paths);
 const backSending = () => Object.keys(ui.dqSending).length > 0 || Object.keys(ui.dqReturning).length > 0;
@@ -7365,7 +7365,7 @@ function backLeft(){ if (!ui.back.left) { ui.back.left = Date.now(); if (ui.snap
 function backArrived(){
   const b = ui.back, gone = b.left && Date.now() - b.left;
   b.left = 0;
-  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) { b.asked.clear(); b.ready.clear(); b.reqs.clear(); backAsk("look") }
+  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) { b.asked.clear(); b.ready.clear(); b.dismissed.clear(); b.reqs.clear(); backAsk("look") }
 }
 function backTick(){  // each snapshot
   if (!ui.snap || !backOwn()) return;
@@ -7384,19 +7384,22 @@ function backTold(o){
   b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled)};
   render();
 }
-const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info");
+const backItemKey = x => x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
+const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info" && !ui.back.dismissed.has(it.key));
 function backGotFor(it){
   const b = ui.back, h = it.runHost || it.asker?.host || "";
   if (h && b.got[h]) return b.got[h];
-  if (!h && b.got[""]) return b.got[""];
-  if (!h && it.asker?.primary !== false && b.got.local) return b.got.local;
+  if (b.got[""] && (!h || it.asker?.primary !== false)) return b.got[""];
+  if (!h && it.asker?.primary !== false) {
+    const p = (ui.snap?.halves || []).find(x => x.primary)?.host;
+    if (p && b.got[p]) return b.got[p];
+    if (b.got.local) return b.got.local;
+  }
   return null;
 }
 function backItemInView(x){
   if (!backScoped()) return true;
-  if (x.path && ((ui.pathSet && ui.pathSet.has(x.path)) || pathInDirs(normWsPath(x.path), ui.dirs) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(x.path))))) return true;
-  if (x.repo && ui.repoSet && ui.repoSet.has(x.repo)) return true;
-  if (x.path || x.repo) return false;
+  if (x.path || x.repo) return inView(x);
   if (!x.ws) return false;
   const ps = arr(ui.snap?.pucks).filter(p => p.name === x.ws);
   if (ps.length) return ps.some(inView);
@@ -7405,16 +7408,24 @@ function backItemInView(x){
   return false;
 }
 function backDone(){
-  const b = ui.back, hosts = Object.keys(b.got).filter(h => b.ready.has(h));
-  b.on = false; b.got = {}; b.told = Date.now();
-  if (!backScoped() && hosts.length) backAsk("seen", hosts);
+  const b = ui.back;
+  if (backScoped()) {
+    const got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
+    for (const x of backItems(got)) b.dismissed.add(backItemKey(x));
+    for (const it of backAsks()) b.dismissed.add(it.key);
+    render(); return;
+  }
+  const hosts = Object.keys(b.got).filter(h => b.ready.has(h));
+  b.on = false; b.got = {}; b.dismissed.clear(); b.told = Date.now();
+  if (hosts.length) backAsk("seen", hosts);
   render();
 }
 function backItems(got){  // newest first; a PR both machines saw merge is one change (a watched note beats a plain merge)
   const byKey = new Map();
   for (const x of got.flatMap(g => g.items)) {
     if (!backItemInView(x)) continue;
-    const k = x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
+    const k = backItemKey(x);
+    if (ui.back.dismissed.has(k)) continue;
     const prev = byKey.get(k);
     if (!prev || (x.kind === "told" && prev.kind !== "told") || (x.kind === prev.kind && num(x.ts) > num(prev.ts))) byKey.set(k, x);
   }
@@ -7423,7 +7434,7 @@ function backItems(got){  // newest first; a PR both machines saw merge is one c
 function renderBack(){
   const b = ui.back, el = document.getElementById("cback"), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got), asks = got.length ? backAsks() : [];
   if (!b.on && (items.length || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
-  else if (b.on && !items.length && !asks.length && !backSending()) { b.on = false; b.got = {}; b.told = 0 }  // its one question is answered: nothing left to read
+  else if (b.on && !backScoped() && !items.length && !asks.length && !backSending()) { b.on = false; b.got = {}; b.dismissed.clear(); b.told = 0 }  // its one question is answered: nothing left to read
   const show = b.on && (items.length > 0 || asks.length > 0) && !ui.page && ui.view !== "runway" && backOwn();
   document.body.classList.toggle("hascback", show);
   if (!show) { b.sig = ""; return el.replaceChildren() }
@@ -9082,7 +9093,7 @@ addEventListener("focusin", e => {
   const rn = navName(e.target);
   if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
 });  // something else took the focus: nothing waits any more
-addEventListener("focus", keysBack); addEventListener("focus", backArrived);
+addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 const ringKeyNow = () => navKey(document.activeElement) || (document.activeElement === document.body && ringKeyLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll

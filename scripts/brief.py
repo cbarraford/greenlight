@@ -1400,7 +1400,11 @@ def _told_since(state: Path, since: int, now: int, rows: list[dict[str, Any]] | 
         first = str(e.get("body") or "").split("\n", 1)[0]
         raw_ws = str((_as_list(e.get("ws")) or [""])[0]).rstrip("/")
         ws = raw_ws.rsplit("/", 1)[-1]
-        hit = by_path.get(raw_ws) or (by_name[ws][0] if len(by_name.get(ws, ())) == 1 else None)
+        has_path = "/" in raw_ws or "\\" in raw_ws
+        cands = by_name.get(ws, ())
+        hit = by_path.get(raw_ws) or (
+            cands[0] if len(cands) == 1 and (not has_path or not str(cands[0].get("path") or "").strip()) else None
+        )
         repo = str(hit.get("project") or hit.get("repo") or "").strip() if hit else ""
         mr = _mr_ref_str(_as_dict(hit.get("mr")), str(hit.get("forge") or "")) if hit else ""
         text = _clean_text(e.get("title"), 120)
@@ -1441,7 +1445,10 @@ def coming_back(state: Path | None = None, *, seen: bool = False, now: int | Non
     for t in told:
         if t["ws"] and t["text"] == f"{t['ws']} merged" and not (t["repo"] or t["mr"]):
             cands = by_ws.get(t["ws"], [])
-            hit = next((c for c in cands if t["path"] and c["path"] == t["path"]), cands[0] if len(cands) == 1 else None)
+            t_path = t["path"] if ("/" in t["path"] or "\\" in t["path"]) else ""
+            hit = next((c for c in cands if t_path and c["path"] == t_path), None)
+            if hit is None and len(cands) == 1 and (not t_path or not cands[0]["path"]):
+                hit = cands[0]
             if hit:
                 t["repo"], t["mr"], t["key"] = hit["repo"], hit["mr"], hit["key"]
     said = {t["key"] for t in told}  # one you asked about is listed once, with your note

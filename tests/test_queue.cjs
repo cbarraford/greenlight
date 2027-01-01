@@ -2187,7 +2187,15 @@ test("coming back: pending, late, and failed hosts are never prematurely marked 
   assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"], "failed host is never marked seen");
 });
 
-test("coming back: project-scoped window hides other projects and does not advance host-wide visit", async page => {
+test("coming back: single-host production pings (host + primary) open question-only card", async page => {
+  for (const host of ["local", "devbox"]) {
+    const prodAsk = {pings: [{...ASK.pings[0], host, primary: true}], approvals: [], busy: false};
+    await arrive(page, prodAsk, {...BACK, items: []});
+    assert.match(await card(page) || "", /Drop the old orders table\?/, `single-host ping (${host}) must open card`);
+  }
+});
+
+test("coming back: project-scoped window hides other projects, survives scope switches, and preserves unread changes", async page => {
   const mixed = {...BACK, items: [
     {...BACK.items[0], path: "/a/billing", repo: "acme/api", mr: "#7", key: "mr:acme/api#7"},
     {text: "secret-ws merged", note: "Private note", ws: "secret-ws", path: "/b/secret-ws", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 500, kind: "told"},
@@ -2199,8 +2207,24 @@ test("coming back: project-scoped window hides other projects and does not advan
   const txt = await card(page) || "";
   assert.match(txt, /billing merged/);
   assert.ok(!txt.includes("secret-ws") && !txt.includes("Private note"), "other project's change and note must stay hidden");
+  // Switching to an empty project hides the card without discarding unread changes
+  await page.evaluate(() => { setPathFilter(["/c/empty"], ["other/empty"], []); render() });
+  assert.equal(await card(page), null, "empty project view hides the card");
+  await page.evaluate(() => { setPathFilter(["/a/billing"], ["acme/api"], []); render() });
+  assert.match(await card(page) || "", /billing merged/, "switching back restores unread changes");
+  // Pressing Got it while scoped dismisses only this project's items and does not advance host-wide visit
   await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it hides this project's card");
   assert.equal((await asked(page, "seen")).length, 0, "scoped window must not advance host-wide visit");
+  // Switching back to All projects still reveals the other project's unread change and keeps seen blocked until Got it
+  await page.evaluate(() => { setPathFilter(null, null, null); render() });
+  const allTxt = await card(page) || "";
+  assert.match(allTxt, /secret-ws merged/, "other project's unread change appears when switching to All projects");
+  assert.ok(!allTxt.includes("billing merged"), "already-dismissed project item stays dismissed");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, 0, "unacknowledged other-project change blocks seen on blur");
+  await page.click("#cback-ok");
+  assert.equal((await asked(page, "seen")).length, 1, "Got it in All projects advances host-wide visit");
 });
 
 test("coming back: grouped Runway goal does not break typing and shared draft syncs with Decision Queue", async page => {
@@ -2272,15 +2296,22 @@ test("coming back: double-click guard, failed inline answer restore, and visibil
   await page.evaluate(() => { window.mc.answerState({id: "p-2", ws: [], q: "", text: "Yes", state: "failed", why: "offline"}) });
   assert.match(await card(page) || "", /Second\?/, "failed inline answer restores the card");
 
-  // Dismiss, then simulate visibility-only return (no DOM focus event) after >15m
+  // Dismiss, then simulate visibility-only return (no DOM focus event) and keysBack() return after >15m
   await page.click("#cback-ok");
   const lookBefore = (await asked(page, "look")).length;
   await page.evaluate(() => {
-    ui.back.left = Date.now() - 3600e3;
-    Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
-    document.dispatchEvent(new Event("visibilitychange"));
+    const prev = Object.getOwnPropertyDescriptor(document, "hidden");
+    try {
+      ui.back.left = Date.now() - 3600e3;
+      Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (prev) Object.defineProperty(document, "hidden", prev); else delete document.hidden;
+    }
   });
   assert.equal((await asked(page, "look")).length, lookBefore + 1, "visibility-only return triggers look");
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; keysBack() });
+  assert.equal((await asked(page, "look")).length, lookBefore + 2, "keysBack() return triggers look without DOM focus");
 });
 
 (async () => {

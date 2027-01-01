@@ -1051,6 +1051,20 @@ def test_coming_back_preserves_repo_identity_and_skips_short_gap():
         assert by_repo["acme/api"]["kind"] == "told" and by_repo["acme/api"]["note"] == "Ping ops"
         assert by_repo["acme/api"]["key"] == "mr:acme/api#11" and by_repo["acme/api"]["path"] == "/a/fix-auth"
         assert by_repo["acme/web"]["kind"] == "merged" and by_repo["acme/web"]["key"] == "mr:acme/web#22"
+        # Deleted workspace /a/fix-auth must not hijack surviving /b/fix-auth's repo/MR or suppress its merge
+        _write_json(home / "last.json", {"ts": NOW - 10, "rows": [
+            {"name": "fix-auth", "path": "/b/fix-auth", "project": "other/web", "forge": "github",
+             "mr": {"iid": 22, "state": "merged", "title": "Web auth", "merged_at": _iso(NOW - 400)}},
+        ]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 490, "told": "t-deleted", "title": "fix-auth merged", "body": "Your note: Private A\nMerged.", "ws": ["/a/fix-auth"]},
+        ])
+        cleaned = brief.coming_back(home, now=NOW)
+        assert len(cleaned["items"]) == 2, f"deleted ws note must not suppress surviving repo merge: {cleaned['items']}"
+        told_item = next(i for i in cleaned["items"] if i["kind"] == "told")
+        merged_item = next(i for i in cleaned["items"] if i["kind"] == "merged")
+        assert told_item["path"] == "/a/fix-auth" and told_item["repo"] == "" and told_item["key"] == "told:t-deleted"
+        assert merged_item["repo"] == "other/web" and merged_item["key"] == "mr:other/web#22"
         # Short visit (< BACK_GAP) returns early without reading journals
         _write_json(home / "visit.json", {"seen": NOW - 300})
         short = brief.coming_back(home, now=NOW)
