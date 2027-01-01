@@ -70,13 +70,13 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         if links.connecting != glance.connecting { glance.connecting = links.connecting }
         if let rawAsked = app.dashStream.dashSnapObj?["asked"] as? [[String: Any]] {
             let rawTells = rawAsked.compactMap { AskedTell($0, host: host) }
-            untold.formIntersection(Set(rawTells.map(askKey)))
-            let tells = rawTells.filter { !untold.contains(askKey($0)) }
+            untold.formIntersection(Set(rawTells.map(\.key)))
+            let tells = rawTells.filter { !untold.contains($0.key) }
             if tells != glance.asked { glance.asked = tells }
             if tells.count <= 4 && glance.showAllAsked { glance.showAllAsked = false }
             if !glance.uncancelled.isEmpty {
-                let liveIDs = Set(tells.map(\.id))
-                let pruned = glance.uncancelled.filter { liveIDs.contains($0.key) }
+                let liveKeys = Set(tells.map(\.key))
+                let pruned = glance.uncancelled.filter { liveKeys.contains($0.key) }
                 if pruned != glance.uncancelled { glance.uncancelled = pruned }
             }
         } else if app.dashStream.dashSnapObj != nil {
@@ -152,14 +152,12 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         return true
     }
 
-    private func askKey(_ a: AskedTell) -> String { "\(hostNorm(a.host))|\(a.id)" }
-
     /// Cancel on something you asked about: its machine forgets it, and it stays listed until that machine says so.
     private func untell(_ a: AskedTell) {
-        let key = askKey(a)
+        let key = a.key
         guard !untelling.contains(key) else { return }
         untelling.insert(key)
-        glance.uncancelled[a.id] = nil
+        glance.uncancelled[key] = nil
         guard let d = try? JSONSerialization.data(withJSONObject: ["cancel": a.id]) else { untelling.remove(key); return }
         defaultExecutor.run("\(pyCmd(on: a.host))/dash.py tree tell /cancel", on: a.host, stdin: String(decoding: d, as: UTF8.self), onFinish: { [weak self] r in
             guard let self else { return }
@@ -170,7 +168,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
                 syncGlance(refreshPucks: false)
                 app?.wantTrees(.action, only: treesSide(of: a.host))
             } else {
-                glance.uncancelled[a.id] = o?["error"] as? String ?? "\(isLocalHost(a.host) ? app?.greenlight.localShown ?? a.host : a.host) didn’t answer"
+                glance.uncancelled[key] = o?["error"] as? String ?? "\(isLocalHost(a.host) ? app?.greenlight.localShown ?? a.host : a.host) didn’t answer"
             }
         })
     }

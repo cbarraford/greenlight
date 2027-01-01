@@ -2433,3 +2433,24 @@ def test_partially_pinned_multi_workspace_or_mr_tell_is_not_clobbered(gl_home):
     plain = tasks.ask_to_be_told("/wt/c", "merge", "plain c", now=T0 + 30)
     assert plain["id"] != with_mr["id"]
     assert tasks.show(with_mr["id"])["tell"]["note"] == "mr note"
+
+
+def test_chat_ci_done_seeds_watch_and_catches_fast_completion(gl_home):
+    # CI is running when Chief captures the ask, and finishes on the same SHA before the first watch tick
+    scan(gl_home, row("fast", pipeline="running", sha="aaa11111"))
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when fast CI finishes | done_when: ci_done | links: fast | tell: check build]",
+        chat="c1", now=T0,
+    )
+    assert (t.get("watch") or {}).get("ci_ran") is True
+    [n] = told([row("fast", pipeline="success", sha="aaa11111")], T0 + 30)
+    assert n["title"] == "CI passed on fast" and "check build" in n["body"]
+    # Old SHA had failed at capture time, and a new SHA finishes before the first watch tick
+    scan(gl_home, row("fast2", pipeline="failed", sha="old11111"))
+    [t2] = tasks.capture_reply(
+        "Ok.\n[task: tell me when fast2 CI finishes | done_when: ci_done | links: fast2 | tell: recheck]",
+        chat="c1", now=T0 + 60,
+    )
+    assert (t2.get("watch") or {}).get("ci_before") == ["old11111", "failed"]
+    [n2] = told([row("fast2", pipeline="success", sha="new22222")], T0 + 90)
+    assert n2["title"] == "CI passed on fast2" and "recheck" in n2["body"]

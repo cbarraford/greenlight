@@ -358,7 +358,7 @@ struct GlanceView: View {
         return VStack(alignment: .leading, spacing: DS.Space.s4) {
             Text("You asked about").font(ds(DS.TypeRole.label)).foregroundColor(sub).accessibilityAddTraits(.isHeader)
             if expanded && rows.count > 6 {
-                ScrollView { askedRows(rows) }.frame(maxHeight: 220)
+                ScrollView(.vertical) { askedRows(rows) }.frame(height: 220)
             } else {
                 askedRows(rows)
             }
@@ -366,6 +366,8 @@ struct GlanceView: View {
                 Button(action: { g.showAllAsked.toggle() }) {
                     Text(expanded ? "Show fewer" : "+\(g.asked.count - 4) more")
                         .font(ds(DS.TypeRole.caption)).foregroundColor(sub)
+                        .frame(minHeight: DS.Layout.controlHeightSm, alignment: .leading)
+                        .contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(expanded ? "Show fewer asks" : "Show \(g.asked.count - 4) more asks")
             }
         }.accessibilityElement(children: .contain).accessibilityLabel("You asked about")
@@ -373,12 +375,12 @@ struct GlanceView: View {
 
     private func askedRows(_ rows: [AskedTell]) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s4) {
-            ForEach(rows) { a in
+            ForEach(rows, id: \.key) { a in
                 HStack(spacing: DS.Space.s8) {
                     Image(ds: "bell", size: 12).foregroundColor(dim).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(a.text).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
-                        if let why = g.uncancelled[a.id] { Text(verbatim: "Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
+                        if let why = g.uncancelled[a.key] { Text(verbatim: "Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
                         else if !a.note.isEmpty { Text(a.note).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).help(a.note) }
                     }
                     Spacer(minLength: DS.Space.s8)

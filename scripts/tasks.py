@@ -927,7 +927,7 @@ def capture_reply(
             if chat and not links.get("chat"):
                 links["chat"] = chat
             if ((scope_projects and links.get("workspaces"))
-                    or (spec["done_when"] == "agent_stopped" and (links.get("workspaces") or links.get("mr")))) and scan_cache is None:
+                    or (spec["done_when"] in ("agent_stopped", "ci_done") and (links.get("workspaces") or links.get("mr")))) and scan_cache is None:
                 scan_cache = _scan_rows()
             use_projects = _scope_projects_for_links(links, scope_projects, scan_cache)
             task = _build_task(
@@ -936,20 +936,30 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
-            if spec["done_when"] == "agent_stopped" and scan_cache:
+            if spec["done_when"] in ("agent_stopped", "ci_done") and scan_cache:
                 matched, _ = linked_rows(task, scan_cache)
-                if any(_working(r) for r in matched):
+                if spec["done_when"] == "agent_stopped" and any(_working(r) for r in matched):
                     w = task.setdefault("watch", {})
                     w["ran"] = True
                     _remember_paths(task, scan_cache, w)
+                elif spec["done_when"] == "ci_done":
+                    w_init: dict[str, Any] = {}
+                    _seed_ci_watch(task, matched, w_init)
+                    if w_init:
+                        task.setdefault("watch", {}).update(w_init)
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
                     same["tell"] = task["tell"]
-                if (task.get("watch") or {}).get("ran"):
+                tw = task.get("watch") or {}
+                if tw.get("ran"):
                     sw = same.setdefault("watch", {})
                     sw["ran"] = True
-                    if paths := (task.get("watch") or {}).get("paths"):
+                    if paths := tw.get("paths"):
                         sw.setdefault("paths", {}).update(paths)
+                if tw.get("ci_ran"):
+                    sw = same.setdefault("watch", {})
+                    sw["ci_ran"] = True
+                    sw.pop("ci_before", None)
                 continue
             active_recs.append(task)
             recs.append(task)
@@ -1002,6 +1012,8 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
             task.setdefault("watch", {}).setdefault("paths", {})[str(ws[0]) if ws else name] = path
             if dw == "agent_stopped" and _working(row):
                 task["watch"]["ran"] = True
+            elif dw == "ci_done":
+                _seed_ci_watch(task, [row], task["watch"])
             return dict(task)
         if dw == "agent_stopped" and not _working(row):
             raise ValueError("No agent is working right now")
@@ -2044,6 +2056,19 @@ def _stall_or_gone(task: dict[str, Any], found: list[dict[str, Any]], missing: l
     return f"task {task['id']}: stalled ({stall[0].lower()})"
 
 
+def _seed_ci_watch(task: dict[str, Any], found: list[dict[str, Any]], w: dict[str, Any]) -> None:
+    """Record live CI execution or initial finished-pipeline baseline so ci_done neither misses fast runs nor fires on stale results."""
+    fresh_mrs = [r for r in _mr_rows(task, found) if not r.get("_stale_forge")]
+    if any(r["mr"].get("pipeline") in LIVE_PIPELINE for r in fresh_mrs):
+        w["ci_ran"] = True
+        w.pop("ci_before", None)
+    elif fresh_mrs and not w.get("ci_ran") and "ci_before" not in w:
+        if fin := [r for r in fresh_mrs if r["mr"].get("pipeline")]:
+            w["ci_before"] = [str(fin[0]["mr"].get("sha") or ""), str(fin[0]["mr"].get("pipeline") or "")]
+        else:
+            w["ci_before"] = ["", ""]
+
+
 def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict[str, Any]], now: int) -> tuple[dict[str, Any], str | None]:
     """(the task's new watch state, a history note when its workspaces moved since the last look). It also remembers each
     workspace's folder and the MR it carried, for after the scan stops listing them."""
@@ -2063,15 +2088,7 @@ def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict
     if any(_working(r) for r in found):
         w["ran"] = True  # an agent that never worked while watched can't have stopped
     if task.get("done_when") == "ci_done":
-        fresh_mrs = [r for r in _mr_rows(task, found) if not r.get("_stale_forge")]
-        if any(r["mr"].get("pipeline") in LIVE_PIPELINE for r in fresh_mrs):
-            w["ci_ran"] = True
-            w.pop("ci_before", None)
-        elif fresh_mrs and not w.get("ci_ran") and "ci_before" not in w:
-            if fin := [r for r in fresh_mrs if r["mr"].get("pipeline")]:
-                w["ci_before"] = [str(fin[0]["mr"].get("sha") or ""), str(fin[0]["mr"].get("pipeline") or "")]
-            else:
-                w["ci_before"] = ["", ""]
+        _seed_ci_watch(task, found, w)
     _remember_paths(task, rows, w)
     _remember_mrs(task, rows, w)
     _remember_project(task, found, w)

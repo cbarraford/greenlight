@@ -252,20 +252,33 @@ test("Tell me when: offers what can still happen, sends the note, lists the ask 
   const sent = await lastPost(page, "tree");
   assert.deepEqual([sent.op, sent.path, JSON.parse(sent.text)], ["tell", "/w/feat-x", {when: "merge", note: "Send Priya the new export link"}]);
   assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "sent once");
-  await page.evaluate(() => window.mc.tree({op: "tell", path: "/w/feat-x", error: "that workspace isn't in the last scan yet"}));
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", error: "that workspace isn't in the last scan yet"}), sent.req);
   assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "kept after an error");
   await page.click(".toast .btn.x");
   await page.click("#wp-tellgo");
+  const sent2 = await lastPost(page, "tree");
   const ask = {id: "t1", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "Send Priya <b>the</b> link"};
-  await page.evaluate(a => window.mc.tree({op: "tell", path: "/w/feat-x", ok: true, asked: [a]}), ask);
+  // Stale or unknown req is ignored
+  await page.evaluate(a => window.mc.tree({op: "tell", req: 999999, path: "/w/feat-x", ok: true, cancelled: false, asked: [a]}), ask);
+  assert.ok(await page.$(".wtell"), "unknown req ignored");
+  await page.evaluate(([req, a]) => window.mc.tree({op: "tell", req, path: "/w/feat-x", ok: true, cancelled: false, asked: [a]}), [sent2.req, ask]);
   assert.equal(await page.$(".wtell"), null);
   assert.match(await page.textContent(".toast"), /I’ll tell you once/);
   await page.click("#wp-tell");
   assert.equal(await page.textContent(".wtell .asked small"), "Send Priya <b>the</b> link");
+  // Cancel failure shows cancel-specific error copy; closing and reopening while in flight keeps the reopened form open
   await page.click(".wtell .asked button");
-  assert.deepEqual(JSON.parse((await lastPost(page, "tree")).text), {cancel: "t1"});
-  await page.evaluate(() => window.mc.tree({op: "tell", path: "/w/feat-x", ok: true, asked: []}));
+  const sentCancelFail = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentCancelFail.text), {cancel: "t1"});
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", error: "host offline"}), sentCancelFail.req);
+  assert.match(await page.textContent(".toast"), /Couldn’t cancel that/);
+  await page.click(".toast .btn.x");
+  await page.click(".wtell .asked button");
+  const sentCancel = await lastPost(page, "tree");
+  await page.click("#wp-tellno");
   await page.click("#wp-tell");
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", ok: true, cancelled: true, asked: []}), sentCancel.req);
+  assert.ok(await page.$(".wtell"), "late reply for closed form does not dismiss reopened form");
   assert.equal(await page.$(".wtell .asked"), null);
   await page.focus("#wp-tellnote"); await page.keyboard.press("Escape");
   assert.equal(await page.$(".wtell"), null, "Esc closes it");

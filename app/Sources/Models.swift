@@ -1258,6 +1258,7 @@ struct HostRef: Equatable { let key: String; let name: String }
 /// Something you asked to be told about, and your note (a snapshot's `asked`).
 struct AskedTell: Equatable, Identifiable {
     let id: String, text: String, note: String, path: String, host: String
+    var key: String { "\(hostNorm(host))|\(id)" }
     init?(_ o: [String: Any], host h: String) {
         guard let id = o["id"] as? String, !id.isEmpty, let text = o["text"] as? String else { return nil }
         self.id = id; note = o["note"] as? String ?? ""; path = o["path"] as? String ?? ""
