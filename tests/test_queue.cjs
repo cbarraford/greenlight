@@ -4,7 +4,9 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const path = require("path"), assert = require("assert");
-const { launchBrowser } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE } = require("./js_harness.cjs");
+const TAB_KEY = ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+const SHIFT_TAB_KEY = ENGINE === "webkit" && process.platform === "darwin" ? "Shift+Alt+Tab" : "Shift+Tab";
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 const puck = (name, goal, state, agent = "idle") => ({name, path: "/w/" + name, project: "acme/widgets", goal, state, why: "", progress: 0, steps: [], step_index: 0,
@@ -36,6 +38,7 @@ async function boot(browser){
     window.webkit = {messageHandlers: {mc: {postMessage: m => {
       window.__posts.push(JSON.parse(JSON.stringify(m)));
       if (m.cmd === "answerPing" && !m.dismiss && window.__ack) queueMicrotask(() => window.mc.answerState({id: m.id, ws: [], q: "", text: m.text, state: "sent"}));
+      if (m.cmd === "tree" && m.op === "back" && m.text === "seen" && window.__ack) queueMicrotask(() => window.mc.tree({op: "back", path: m.path, req: m.req, ok: true, since: Math.floor(Date.now() / 1000), away: 0, items: [], more: 0, handled: 0}));
     }}}};
   });
   const errs = []; page.on("pageerror", e => errs.push(e.message)); page._errs = errs;
@@ -2671,6 +2674,255 @@ test("coming back: scoped Got it persists across reopen without advancing other 
   const studioOldReq = oldLooks.find(m => m.host === "studio").req;
   await page.evaluate(o => window.mc.tree(o), reply(studioOldReq, [secretItem], 0, true));
   assert.equal(await card(page), null, "late old-scope response from absent host must be ignored");
+});
+
+test("coming back: dense narrow board reserves usable height and Tab scrolls focused option clear of footer", async page => {
+  await page.setViewportSize({width: 900, height: 800});
+  const manyPucks = [
+    {...puck("parked-ws", "Later", "working", "working"), parked: true},
+    ...Array.from({length: 99}, (_, i) => puck(`work-${i}`, `Task ${i}`, "working", "working")),
+  ];
+  const denseSnap = {ts: 10, scanned: 10, pucks: manyPucks};
+  const twoChoice = {busy: false, pings: [{id: "p-dense", text: "Deploy release now?", options: ["Wait", "Deploy now"], ts: SINCE + 500, ws: [], ping: true}], approvals: []};
+  const fiveChanges = {...BACK, items: Array.from({length: 5}, (_, i) => ({
+    text: `ws-${i} merged`, note: `Change note ${i} with enough detail to fill height`, ws: `ws-${i}`,
+    repo: `acme/repo-${i}`, mr: `#${i + 1}`, key: `mr:acme/repo-${i}#${i + 1}`, ts: SINCE + 400 + i * 20, kind: i === 0 ? "told" : "merged",
+  }))};
+  await arrive(page, twoChoice, fiveChanges, denseSnap);
+  await page.evaluate(() => { ui.parking[parkKey(ui.snap.pucks[0])] = true; render() });
+
+  const geom = await page.evaluate(() => {
+    const cback = document.getElementById("cback").getBoundingClientRect();
+    const body = document.querySelector("#cback .cback-body").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const park = document.getElementById("park").getBoundingClientRect();
+    return {cbackH: cback.height, bodyH: body.height, bodyBot: body.bottom, footTop: foot.top, cbackL: cback.left, parkR: park.right};
+  });
+  assert.ok(geom.bodyH >= 200, `narrow dense board must reserve usable height inside #cback (got ${geom.bodyH}px)`);
+  assert.ok(geom.cbackL >= geom.parkR, `#cback (${geom.cbackL}) must clear #park (${geom.parkR})`);
+  assert.ok(geom.bodyBot <= geom.footTop + 1, `scroll body (${geom.bodyBot}) must end above footer (${geom.footTop})`);
+
+  // Wheel down 145px inside the card body, verify scrollTop actually moved and stays scrolled before Tab reaches Wait
+  const box = await page.locator("#cback .cback-body").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 145);
+  await page.waitForFunction(() => document.querySelector("#cback .cback-body").scrollTop > 0);
+  const scrolledBeforeFocus = await page.evaluate(() => document.querySelector("#cback .cback-body").scrollTop);
+  await page.evaluate(() => document.getElementById("cback-h").focus({preventScroll: true}));
+  assert.equal(await page.evaluate(() => document.querySelector("#cback .cback-body").scrollTop), scrolledBeforeFocus, "preventScroll keeps wheel offset intact before Tab");
+  let hitWait = false;
+  for (let i = 0; i < 10; i++) {
+    await page.keyboard.press(TAB_KEY);
+    const cur = await page.evaluate(() => ({
+      isOpt: !!document.activeElement?.matches?.("#cback .rwyopt"),
+      text: document.activeElement?.textContent || "",
+      rect: document.activeElement?.getBoundingClientRect().toJSON(),
+      body: document.querySelector("#cback .cback-body").getBoundingClientRect().toJSON(),
+      foot: document.querySelector("#cback footer").getBoundingClientRect().toJSON(),
+    }));
+    if (cur.isOpt && cur.text.includes("Wait")) {
+      hitWait = true;
+      assert.ok(cur.rect.top >= cur.body.top - 1, `focused Wait top (${cur.rect.top}) must be inside scroll body (${cur.body.top})`);
+      assert.ok(cur.rect.bottom <= cur.body.bottom + 1, `focused Wait bottom (${cur.rect.bottom}) must be inside scroll body (${cur.body.bottom})`);
+      assert.ok(cur.rect.bottom <= cur.foot.top + 1, `focused Wait bottom (${cur.rect.bottom}) must sit clear above footer (${cur.foot.top})`);
+      break;
+    }
+  }
+  assert.ok(hitWait, "Tab must reach the Wait option");
+
+  // Also check 480x760 narrow width keeps footer visible and focused control clear of footer
+  await page.setViewportSize({width: 480, height: 760});
+  await page.evaluate(() => { const b = document.querySelector("#cback .cback-body"); b.scrollTop = 145; document.getElementById("cback-h").focus({preventScroll: true}) });
+  await page.keyboard.press(TAB_KEY);
+  const narrow = await page.evaluate(() => {
+    const body = document.querySelector("#cback .cback-body").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const active = document.activeElement?.getBoundingClientRect();
+    return {isOpt: !!document.activeElement?.matches?.("#cback .rwyopt"), bodyH: body.height, bodyTop: body.top, bodyBot: body.bottom, footTop: foot.top, activeTop: active?.top || 0, activeBot: active?.bottom || 0};
+  });
+  assert.ok(narrow.isOpt, "480px Tab must land on the Wait option");
+  assert.ok(narrow.bodyH >= 150, `480px narrow #cback body must stay usable (got ${narrow.bodyH}px)`);
+  assert.ok(narrow.bodyBot <= narrow.footTop + 1, `480px body (${narrow.bodyBot}) must end above footer (${narrow.footTop})`);
+  assert.ok(narrow.activeTop >= narrow.bodyTop - 1 && narrow.activeBot <= narrow.footTop + 1, `480px focused option (${narrow.activeTop}..${narrow.activeBot}) must sit clear of footer (${narrow.footTop})`);
+  await page.setViewportSize({width: 1300, height: 900});
+});
+
+test("coming back: updating only agent.session_id invalidates choices and drafts, lands focus on question text, and Enter sends nothing", async page => {
+  const waitBase = puck("ask-ws", "Pick a DB", "needs", "waiting");
+  const snap1 = {ts: 10, scanned: 10, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-1", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await arrive(page, QUIET, {...BACK, items: []}, snap1);
+  await page.evaluate(() => {
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "Postgres"}, {label: "SQLite"}]});
+  });
+  assert.ok(await page.$("#cback .rwyopt:has-text('Postgres')"), "sess-1 suggested option is rendered");
+
+  // Type a draft, then Shift+Tab from reply input to Postgres
+  await page.click("#cback .rwyreply input");
+  await page.keyboard.type("Use Postgres 16");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Use Postgres 16");
+  await page.keyboard.press(SHIFT_TAB_KEY);
+  await page.keyboard.press(SHIFT_TAB_KEY);
+  const focusedBefore = await page.evaluate(() => document.activeElement?.textContent || "");
+  assert.ok(focusedBefore.includes("Postgres"), `expected focus on Postgres before session swap, got: ${focusedBefore}`);
+
+  // Update ONLY agent.session_id (same workspace, words, and since)
+  const snap2 = {ts: 11, scanned: 11, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-2", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap2);
+
+  assert.equal(await page.$("#cback .rwyopt:has-text('Postgres')"), null, "sess-1 suggested option must be invalidated");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "", "sess-1 draft must be invalidated");
+  const activeAfter = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    text: document.activeElement?.textContent || "",
+    inCard: !!document.activeElement?.closest("#cback .rwycard"),
+  }));
+  assert.equal(activeAfter.tag, "H2", `focus must land on question text H2, got ${activeAfter.tag}`);
+  assert.ok(activeAfter.inCard && activeAfter.text.includes("Which database should I use?"), "focused element must be the question text");
+
+  // Pressing Enter must emit NO cmd: "answer"
+  const answersBefore = (await posts(page, "answer")).length;
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answer")).length, answersBefore, "Enter on question text after session swap must not emit answer");
+
+  // Even when sess-2 also gets its own Postgres suggestion, replacing sess-2 -> sess-3 while focused on Postgres still lands on H2
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "Postgres"}]});
+  });
+  await page.locator("#cback .rwyopt:has-text('Postgres')").focus();
+  const snap3 = {ts: 12, scanned: 12, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-3", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap3);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "H2");
+  assert.equal((await posts(page, "answer")).length, answersBefore, "second session swap must also emit no answer");
+
+  // Session swap while a suggestion request is in flight: late suggestion from old session must never populate new session's choices
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [], suggest: true});
+    kickSuggest(ui.snap.pucks[0]);
+  });
+  const snap4 = {ts: 13, scanned: 13, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-4", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap4);
+  await page.evaluate(() => window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "OldDB"}]}));
+  assert.equal(await page.$("#cback .rwyopt:has-text('OldDB')"), null, "late suggestion from sess-3 must not leak into #cback");
+  await open(page);
+  assert.equal(await page.$("#dq .dqsel .dqa .btn:has-text('OldDB')"), null, "late suggestion from sess-3 must never populate sess-4 choices");
+  await page.keyboard.press("Escape");
+
+  // Stale menu choice on session swap is also invalidated in #cback
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "menu", question: "Which database should I use?", options: [{key: "1", label: "Postgres"}]});
+  });
+  assert.ok(await page.$("#cback .rwyopt:has-text('Postgres')"), "sess-4 menu option is rendered");
+  const snap5 = {ts: 14, scanned: 14, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-5", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap5);
+  assert.equal(await page.$("#cback .rwyopt:has-text('Postgres')"), null, "sess-4 menu option must be invalidated in #cback after session swap");
+});
+
+test("coming back: failed seen write keeps card open with alert and Retry until receipt confirms", async page => {
+  await arrive(page, QUIET, BACK);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback-ok");
+
+  assert.ok(await card(page), "card must stay visible until seen receipt arrives");
+  assert.equal(await page.textContent("#cback-ok"), "Saving…");
+  assert.equal(await page.isDisabled("#cback-ok"), true);
+  const firstSeen = (await asked(page, "seen")).at(-1);
+  assert.ok(firstSeen, "Got it sent seen RPC");
+
+  // Deliver ENOSPC error from real dash.py tree back /center seen write
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "[Errno 28] No space left on device"}), firstSeen.req);
+  assert.ok(await card(page), "card must stay visible after failed seen write");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /No space left on device/, "error alert must explain failure");
+  assert.equal(await page.textContent("#cback-ok"), "Retry");
+  assert.equal(await page.isDisabled("#cback-ok"), false);
+
+  const seenCount = (await asked(page, "seen")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, seenCount, "blur must not fire background seen while card is still open");
+
+  // Retry succeeds -> card closes and stays gone
+  await page.click("#cback-ok");
+  const retrySeen = (await asked(page, "seen")).at(-1);
+  assert.notEqual(retrySeen.req, firstSeen.req, "Retry sends a new seen request");
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [retrySeen.req, SINCE + GONE]);
+  assert.equal(await card(page), null, "card closes once seen receipt confirms ok");
+
+  // Multi-host partial failure: local succeeds, studio fails -> only studio remains and is retried
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {local: {...BACK, items: [BACK.items[1]]}, studio: {...BACK, items: [BACK.items[0]]}}, two);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback-ok");
+  const seenBoth = (await asked(page, "seen")).slice(-2);
+  assert.deepEqual(seenBoth.map(m => m.host), ["local", "studio"]);
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [seenBoth[0].req, SINCE + GONE]);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "disk full"}), seenBoth[1].req);
+  const partialTxt = await card(page) || "";
+  assert.ok(partialTxt.includes("billing merged") && !partialTxt.includes("search-index merged"), "only failed host's items remain");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /disk full/);
+  await page.click("#cback-ok");
+  const retryOnly = (await asked(page, "seen")).at(-1);
+  assert.equal(retryOnly.host, "studio", "Retry only resends seen to failed host");
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [retryOnly.req, SINCE + GONE]);
+  assert.equal(await card(page), null, "card closes after studio retry succeeds");
+
+  // Regression checks: malformed ok:"false", timeout expiry + ignored late receipt, keyboard Retry focus with question card, failed return look recovery, and background seen throttle preservation
+  await arrive(page, ASK, BACK);
+  await page.evaluate(() => { window.__ack = false });
+  await page.locator("#cback-ok").focus();
+  await page.keyboard.press("Enter");
+  const malformedSeen = (await asked(page, "seen")).at(-1);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, ok: "false"}), malformedSeen.req);
+  assert.ok(await card(page), "truthy string ok:'false' must not dismiss the card");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "cback-ok", "keyboard Got it with a question card restores focus to Retry on failure");
+
+  await page.keyboard.press("Enter");
+  const hungSeen = (await asked(page, "seen")).at(-1);
+  assert.equal(await page.textContent("#cback-ok"), "Saving…");
+  await page.evaluate(req => { ui.back.reqs.get(req).at -= 65e3; render() }, hungSeen.req);
+  assert.match(await page.textContent("#cback [role='alert']") || "", /No response when saving your last visit/);
+  assert.equal(await page.textContent("#cback-ok"), "Retry");
+  assert.equal(await page.isDisabled("#cback-ok"), false);
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [hungSeen.req, SINCE + GONE]);
+  assert.ok(await card(page), "late receipt from expired seen request must not close card");
+
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; backArrived() });
+  const failedLook = (await asked(page, "look")).at(-1);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "offline"}), failedLook.req);
+  const looksBeforeRetry = (await asked(page, "look")).length;
+  await page.click("#cback-ok");
+  assert.ok(await card(page), "Got it with no ready hosts must keep card open until look completes");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /Still checking what changed/);
+  assert.equal((await asked(page, "look")).length, looksBeforeRetry + 1, "Retry after failed return look re-issues look");
+
+  const freshLook = (await asked(page, "look")).at(-1);
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [freshLook.req, {...BACK, items: []}]);
+  assert.equal(await page.$("#cback [role='alert']"), null, "successful retried look clears the temporary checking alert");
+  await page.evaluate(() => { window.__ack = true });
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null);
+  await page.evaluate(() => { window.__ack = false; ui.back.told = 0; dispatchEvent(new Event("blur")) });
+  const bgSeen = (await asked(page, "seen")).at(-1);
+  const bgCountBefore = (await asked(page, "seen")).length;
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "disk full"}), bgSeen.req);
+  await page.evaluate(s => { ui.back.left = 0; window.mc.update({...s, ts: 77}) }, EMPTY);
+  assert.equal((await asked(page, "seen")).length, bgCountBefore, "failed background seen must preserve throttle and not spam on next snapshot");
 });
 
 (async () => {

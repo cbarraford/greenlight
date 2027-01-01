@@ -174,14 +174,15 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
 /* Coming back: what needs you and what changed since your last visit, beside the board; a narrow window puts it above */
-#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:0 0 auto;max-height:50%;overflow:auto;margin:var(--ds-space-16) var(--ds-space-16) 0;padding:var(--ds-space-16);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
-#cback>*{flex-shrink:0}
+#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;flex:0 0 auto;max-height:50%;overflow:hidden;margin:var(--ds-space-16) var(--ds-space-16) 0;border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
 body.hasdock #cback{margin-right:calc(var(--dock-w) + var(--ds-space-16))}
 body.haspark #cback{margin-left:calc(var(--park-w) + var(--ds-space-16))}
+#cback .cback-body{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:1 1 auto;min-height:0;overflow:auto;padding:var(--ds-space-16);scroll-padding-block:var(--ds-space-12)}
+#cback .cback-body>*{flex-shrink:0}
 #cback h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track)} #cback :is(h1,h2,p,ul){margin:0} #cback p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)} #cback .rwycard{gap:var(--ds-space-12);margin:0;padding:0;border:0;background:none} #cback .rwyopt{grid-template-columns:minmax(0,1fr)} #cback .rwyopt>span:empty{display:none} #cback-more{align-self:flex-start}
 #cback ul{display:flex;flex-direction:column;gap:var(--ds-space-12);padding:0;list-style:none} #cback li{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:0 var(--ds-space-8);align-items:baseline;font:var(--ds-type-body)} #cback li .ic,#cback li time,#cback li small{color:var(--ds-fg-muted)}
 #cback li time{font:var(--ds-type-caption);font-variant-numeric:tabular-nums} #cback li small{grid-column:2/-1;font:var(--ds-type-caption);overflow-wrap:anywhere} #cback li span{overflow-wrap:anywhere}
-#cback hr{width:100%;margin:0;border:0;border-top:1px solid var(--ds-border-subtle)} #cback footer{position:sticky;bottom:calc(-1*var(--ds-space-16));margin:0 0 calc(-1*var(--ds-space-16));padding:var(--ds-space-12) 0;background:var(--ds-bg-surface);display:flex;align-items:center;gap:var(--ds-space-8);color:var(--ds-fg-muted);font:var(--ds-type-caption)} #cback footer .btn:first-of-type{margin-left:auto}
+#cback hr{width:100%;margin:0;border:0;border-top:1px solid var(--ds-border-subtle)} #cback .cback-err{flex-shrink:0;padding:var(--ds-space-8) var(--ds-space-16) 0;font:var(--ds-type-caption);color:var(--ds-status-crashed-fg);overflow-wrap:anywhere} #cback footer{flex-shrink:0;padding:var(--ds-space-12) var(--ds-space-16);border-top:1px solid var(--ds-border-subtle);background:var(--ds-bg-surface);display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);color:var(--ds-fg-muted);font:var(--ds-type-caption)} #cback footer .btn:first-of-type{margin-left:auto}
 @media (min-width:960px){body.hascback #cback{position:absolute;z-index:2;top:calc(var(--bar-h) + var(--ds-space-24));left:var(--ds-space-24);width:400px;max-height:calc(100% - var(--bar-h) - var(--foot-h) - 2 * var(--ds-space-24));box-sizing:border-box;margin:0} body.hascback #main{margin-left:424px} body.haspark.hascback #cback{left:calc(var(--park-w) + var(--ds-space-24))} body.haspark.hascback #main{margin-left:calc(var(--park-w) + 424px)}}
 
 /* footer: status only */
@@ -3601,6 +3602,7 @@ function setPathFilter(r, repos, dirs){
   const next = backFilterSig();
   if (next !== prev && ui.back?.begun && backOwn() && ui.snap) {
     if (ui.back.reqs.size > 0 || Object.values(ui.back.got).some(g => g.more > 0 || g.scoped)) {
+      clearTimeout(ui.back.saveT); ui.back.saveT = 0; ui.back.saving = false; ui.back.seenErr = ""; ui.back.okFocus = false;
       ui.back.got = {}; ui.back.ready.clear(); ui.back.asked.clear(); ui.back.reqs.clear(); ui.back.on = false;
       backAsk("look");
     }
@@ -6466,16 +6468,16 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
       titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
-      h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
+      h("h2", {tabindex: "-1"}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
       q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
       facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
       it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
       err ? h("p", {class: "rwydue", role: "alert"}, err) : null),
     h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
-          h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
+      : [...safe.map((a, i) => Object.assign(h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
+          h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null)), {_focusKey: JSON.stringify([askSame(it), it.menu || "", a.label])})),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), Object.assign(h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send"), {_focusKey: JSON.stringify([askSame(it), "send"])})) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -7351,11 +7353,12 @@ const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(ra
    Each machine keeps the last visit and works out what changed (brief.coming_back), so your phone and Mac agree. It's asked only when
    you arrive: at launch, or back after BACK_GAP away. Nothing appears while you sit here. Until Got it, the last visit stays where it was. */
 const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5, BACK_DISMISSED_KEY = "backDismissed", BACK_DISMISSED_MAX = 200, BACK_SCOPES_MAX = 20, BACK_MEM_BYTES = 32768, BACK_LOOK_MAX = 18000;
-ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, winKey: null, sig: "", askId: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved; winKey: native Center window key state (null outside the app)
+ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, winKey: null, sig: "", askId: "", saving: false, seenErr: "", okFocus: false, saveT: 0};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved; winKey: native Center window key state (null outside the app)
 const backOwn = () => !ui.only && shows("hex");
 const backHere = () => (ui.back.winKey === null ? document.hasFocus() : ui.back.winKey) && document.visibilityState === "visible" && !document.body.classList.contains("paused");
 const backScoped = () => Array.isArray(ui.paths);
 const backSending = () => Object.keys(ui.dqSending).length > 0 || Object.keys(ui.dqReturning).length > 0;
+const backHasDone = () => [...ui.back.reqs.values()].some(r => r.kind === "seen" && r.done);
 const backNorm = xs => [...new Set(arr(xs).map(String).filter(Boolean))].sort();
 const backUtf8Len = s => new TextEncoder().encode(s).length;
 function backFilterSig(){
@@ -7410,16 +7413,29 @@ function backLookPayload(){
   return "look";
 }
 function backPrune(now = Date.now()){
-  for (const [id, r] of ui.back.reqs) if (now - r.at > 60e3) ui.back.reqs.delete(id);  // that machine never answered
+  const b = ui.back;
+  let droppedDone = false;
+  for (const [id, r] of b.reqs) if (now - r.at > 60e3) {  // that machine never answered
+    b.reqs.delete(id);
+    if (r.kind === "seen" && r.done) droppedDone = true;
+  }
+  if (droppedDone && !backHasDone()) {
+    clearTimeout(b.saveT); b.saveT = 0;
+    b.saving = false; b.seenErr ||= "No response when saving your last visit.";
+    return true;
+  }
+  return false;
 }
-function backAsk(text, hosts = halves(ui.snap).map(x => x.host || "")){
+function backAsk(text, hosts = halves(ui.snap).map(x => x.host || ""), done = false){
   const now = Date.now(), payload = text === "look" ? backLookPayload() : text;
   backPrune(now);
   for (const host of hosts) {
     const req = ++ui.back.req;
     if (text === "look") {
-      for (const [id, r] of ui.back.reqs) if (r.host === host) ui.back.reqs.delete(id);  // superseded look won't linger if Swift cancels it
-      ui.back.asked.add(host); ui.back.reqs.set(req, {host, at: now});
+      for (const [id, r] of ui.back.reqs) if (r.kind === "look" && r.host === host) ui.back.reqs.delete(id);  // superseded look won't linger if Swift cancels it
+      ui.back.asked.add(host); ui.back.reqs.set(req, {host, kind: "look", at: now});
+    } else if (text === "seen") {
+      ui.back.reqs.set(req, {host, kind: "seen", done: !!done, at: now});
     }
     post({cmd: "tree", op: "back", path: BACK_AT, text: payload, req, ...(host ? {host} : {})});
   }
@@ -7427,17 +7443,17 @@ function backAsk(text, hosts = halves(ui.snap).map(x => x.host || "")){
 function backSeen(every = 60e3){  // your visit so far has been seen. ponytail: at most once a minute, so what changed in its last minute may be listed again
   const b = ui.back, now = Date.now();
   backPrune(now);
-  if (!b.begun || b.on || b.reqs.size || !ui.decisions || backSending() || backScoped() || now - b.told < every) return;
+  if (!b.begun || b.on || b.saving || b.reqs.size || !ui.decisions || backSending() || backScoped() || now - b.told < every) return;
   if (Object.values(b.got).some(g => g.away >= BACK_GAP && g.more > 0)) return;
   const hosts = halves(ui.snap).map(x => x.host || "").filter(h => b.ready.has(h));
   if (!hosts.length) return;
-  b.told = now; b.got = {}; backAsk("seen", hosts);
+  b.told = now; backAsk("seen", hosts);
 }
 function backLeft(){ if (!ui.back.left) { ui.back.left = Date.now(); if (ui.snap && backOwn()) backSeen() } }
 function backArrived(){
   const b = ui.back, gone = b.left && Date.now() - b.left;
   b.left = 0;
-  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) { b.asked.clear(); b.ready.clear(); b.dismissed.clear(); b.reqs.clear(); backAsk("look") }
+  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) { clearTimeout(b.saveT); b.saveT = 0; b.asked.clear(); b.ready.clear(); b.dismissed.clear(); b.reqs.clear(); b.saving = false; b.seenErr = ""; b.okFocus = false; backAsk("look") }
 }
 function backTick(){  // each snapshot
   if (!ui.snap || !backOwn()) return;
@@ -7451,14 +7467,36 @@ function backTold(o){
   const b = ui.back, r = b.reqs.get(o.req);
   if (!r) return;
   b.reqs.delete(o.req);
-  if (o.error || !o.ok) return;
+  if (r.kind === "seen") {
+    if (o.error || o.ok !== true) {
+      if (r.done) {
+        b.seenErr = o.error ? `Couldn’t save your last visit: ${short(String(o.error), 160)}` : "Couldn’t save your last visit.";
+        if (!backHasDone()) { clearTimeout(b.saveT); b.saveT = 0; b.saving = false }
+        render();
+      }
+      return;
+    }
+    delete b.got[r.host];
+    b.told = Date.now();
+    if (r.done && !backHasDone()) {
+      clearTimeout(b.saveT); b.saveT = 0; b.saving = false;
+      if (!b.seenErr && !Object.values(b.got).some(g => g.away >= BACK_GAP)) {
+        b.on = false; b.okFocus = false; b.dismissed.clear();
+        if (!b.reqs.size) backKeep({});
+      }
+      render();
+    }
+    return;
+  }
+  if (o.error || o.ok !== true) return;
   b.ready.add(r.host);
+  if (!b.saving && b.seenErr === "Still checking what changed — try again in a moment.") b.seenErr = "";
   b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled), scoped: !!o.scoped};
   render();
 }
 const backItemKey = x => x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
 const backAskKey = it => `ask:${it.id}\n${it.sig || ""}`;
-const backAsks = (dismissed = backDismissedSet()) => dqRanked(dqLive()).filter(it => it.tier !== "info" && !dismissed.has(backAskKey(it)));
+const backAsks = (dismissed = backDismissedSet()) => dqRanked(dqLive()).filter(it => it.tier !== "info" && !dismissed.has(backAskKey(it))).map(it => it.staleSession ? {...it, actions: []} : it);
 function backGotFor(it){
   const b = ui.back, h = it.runHost || it.asker?.host || "";
   if (h && b.got[h]) return b.got[h];
@@ -7482,6 +7520,7 @@ function backItemInView(x){
 }
 function backDone(){
   const b = ui.back;
+  if (b.saving) return;
   if (backScoped()) {
     const dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
     const added = [
@@ -7496,15 +7535,25 @@ function backDone(){
       m[sk] = {at: Date.now(), keys: [...new Set([...prev, ...added])].slice(-BACK_DISMISSED_MAX)};
       backKeep(m);
     }
-    b.on = false;
+    b.on = false; b.seenErr = ""; b.okFocus = false;
     render(); return;
   }
   const hosts = Object.keys(b.got).filter(h => b.ready.has(h));
-  b.on = false; b.got = {}; b.dismissed.clear(); b.told = Date.now();
-  if (hosts.length) {
-    if (!b.reqs.size) backKeep({});
-    backAsk("seen", hosts);
+  b.seenErr = "";
+  if (!hosts.length) {
+    const stale = Object.keys(b.got);
+    if (stale.length) {
+      const retryLook = stale.filter(h => ![...b.reqs.values()].some(r => r.kind === "look" && r.host === h));
+      if (retryLook.length) backAsk("look", retryLook);
+      b.seenErr = "Still checking what changed — try again in a moment.";
+      render(); return;
+    }
+    b.on = false; b.okFocus = false; b.dismissed.clear(); render(); return;
   }
+  b.okFocus = document.activeElement?.id === "cback-ok";
+  b.saving = true;
+  clearTimeout(b.saveT); b.saveT = setTimeout(() => { if (backPrune()) render() }, 61e3);
+  backAsk("seen", hosts, true);
   render();
 }
 function backItems(got, dismissed = backDismissedSet()){  // newest first; a PR both machines saw merge is one change (a watched note beats a plain merge)
@@ -7519,37 +7568,56 @@ function backItems(got, dismissed = backDismissedSet()){  // newest first; a PR 
   return [...byKey.values()].sort((a, b) => num(b.ts) - num(a.ts));
 }
 function renderBack(){
+  backPrune();
   const b = ui.back, el = document.getElementById("cback"), dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got, dismissed), asks = got.length ? backAsks(dismissed) : [];
   const overflow = got.reduce((t, g) => t + (!backScoped() ? g.more : g.scoped && !dismissed.has(`more:${g.since}`) ? g.more : 0), 0);
   if (!b.on && (items.length || overflow > 0 || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
-  else if (b.on && !items.length && !overflow && !asks.length && !backSending()) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
-  const show = b.on && (items.length > 0 || overflow > 0 || asks.length > 0) && !ui.page && ui.view !== "runway" && backOwn();
+  else if (b.on && !items.length && !overflow && !asks.length && !backSending() && !b.saving && !b.seenErr) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
+  const show = b.on && (items.length > 0 || overflow > 0 || asks.length > 0 || b.saving || !!b.seenErr) && !ui.page && ui.view !== "runway" && backOwn();
   document.body.classList.toggle("hascback", show);
-  if (!show) { b.sig = ""; b.askId = ""; return el.replaceChildren() }
-  const ask = asks[0], card = ask && runwayDecision(ask, null, false), n = asks.length, since = Math.min(...got.map(g => g.since)), now = Date.now() / 1000;
+  if (!show) { b.sig = ""; b.askId = ""; b.okFocus = false; return el.replaceChildren() }
+  const ask = asks[0], card = ask && runwayDecision(ask, null, false), n = asks.length, sinceList = (got.length ? got : Object.values(b.got)).map(g => g.since).filter(x => x > 0), since = sinceList.length ? Math.min(...sinceList) : 0, now = Date.now() / 1000;
   const more = overflow + Math.max(0, items.length - BACK_SHOWN), handled = got.reduce((t, g) => t + g.handled, 0);
   const nextAsk = ask ? JSON.stringify([card?.dataset.ask || "", ask.title, ask.text, ask.actions.map(a => [a.label, a.detail || ""])]) : "";
-  const sig = JSON.stringify([n, nextAsk, card?.textContent, ask ? dqDraft(ask) : "", since, items, more, handled]);
+  const sig = JSON.stringify([n, nextAsk, card?.textContent, ask ? dqDraft(ask) : "", since, items, more, handled, b.saving, b.seenErr]);
   if (sig === b.sig) return;  // an unchanged card keeps your place, your words and the keys
-  const f = document.activeElement, inCard = el.contains(f), id = inCard && f.id, inAsk = inCard && !!f.closest(".rwycard"), prevAsk = b.askId;
+  const prevBody = el.querySelector(".cback-body"), prevTop = prevBody ? prevBody.scrollTop : 0;
+  const f = document.activeElement, inBack = !!f && el.contains(f), id = inBack ? f.id : "", inAsk = inBack && !!f.closest(".rwycard"), prevAsk = b.askId, fKey = inBack ? f._focusKey : undefined;
+  const parked = inBack && (id === "cback-h" || (inAsk && f.tagName === "H2"));
   const caret = id && f.selectionStart != null ? [f.selectionStart, f.selectionEnd] : null;
   b.sig = sig; b.askId = nextAsk;
   el.replaceChildren(...[
-    h("div", {}, h("h1", {}, n ? `${COUNT[n] || n} thing${n > 1 ? "s need" : " needs"} you` : "Here’s what changed"), h("p", {}, `You were last here ${backWhen(since, now, "at ")}.`)),
-    card, n > 1 ? h("button", {type: "button", id: "cback-more", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${n - 1} more waiting…`) : null,
-    card && items.length ? h("hr") : null,
-    items.length ? h("ul", {}, items.slice(0, BACK_SHOWN).map(x => h("li", {}, x.kind === "told" ? icon("bell", 12) : icon("merge", 12), h("span", {}, x.text), h("time", {}, backWhen(num(x.ts), now)),
-      x.note ? h("small", {}, x.kind === "told" ? `Your note: ${x.note}` : x.note) : null))) : null,
+    h("div", {class: "cback-body"}, ...[
+      h("div", {}, h("h1", {id: "cback-h", tabindex: "-1"}, n ? `${COUNT[n] || n} thing${n > 1 ? "s need" : " needs"} you` : "Here’s what changed"),
+        since ? h("p", {}, `You were last here ${backWhen(since, now, "at ")}.`) : null),
+      card, n > 1 ? h("button", {type: "button", id: "cback-more", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${n - 1} more waiting…`) : null,
+      card && items.length ? h("hr") : null,
+      items.length ? h("ul", {}, items.slice(0, BACK_SHOWN).map(x => h("li", {}, x.kind === "told" ? icon("bell", 12) : icon("merge", 12), h("span", {}, x.text), h("time", {}, backWhen(num(x.ts), now)),
+        x.note ? h("small", {}, x.kind === "told" ? `Your note: ${x.note}` : x.note) : null))) : null].filter(Boolean)),
+    b.seenErr ? h("p", {class: "cback-err", role: "alert"}, b.seenErr) : null,
     h("footer", {}, [more && `${more} more change${more > 1 ? "s" : ""}`, handled && `${handled} handled without you`].filter(Boolean).join(" · "),
-      h("button", {type: "button", id: "cback-ok", class: "btn sm", onclick: backDone}, "Got it"))].filter(Boolean));
-  if (inCard) {
-    const safe = () => { const s = el.querySelector(".rwycard .rwyask h2") || el.querySelector("h1"); if (s) { s.tabIndex = -1; s.focus({preventScroll: true}) } };
-    if (inAsk && nextAsk !== prevAsk) safe();
-    else if (id) {
-      const to = document.getElementById(id);
-      if (to && !to.disabled) { to.focus({preventScroll: true}); if (caret && to.setSelectionRange) to.setSelectionRange(...caret) }
-      else safe();
+      h("button", {type: "button", id: "cback-ok", class: "btn sm", disabled: b.saving, onclick: backDone}, b.saving ? "Saving…" : b.seenErr ? "Retry" : "Got it"))].filter(Boolean));
+  const nextBody = el.querySelector(".cback-body");
+  if (nextBody && nextAsk === prevAsk) nextBody.scrollTop = prevTop;
+  if (!inBack || (!b.saving && !parked && id !== "cback-ok")) b.okFocus = false;
+  if (inBack) {
+    let to = null;
+    if (b.okFocus && b.seenErr && !b.saving && parked) {
+      b.okFocus = false;
+      to = document.getElementById("cback-ok");
+    } else if (inAsk) {
+      if (nextAsk === prevAsk && id) {
+        const cand = document.getElementById(id);
+        if (cand && !cand.disabled && cand._focusKey === fKey) to = cand;
+      }
+      if (!to) to = el.querySelector(".rwycard .rwyask h2") || document.getElementById("cback-h");
+    } else if (id) {
+      const cand = document.getElementById(id);
+      if (cand && !cand.disabled) to = cand;
+      else to = el.querySelector(".rwycard .rwyask h2") || document.getElementById("cback-h");
     }
+    to?.focus({preventScroll: true});
+    if (to && to.id === id && caret && to.setSelectionRange) to.setSelectionRange(...caret);
   }
 }
 const backWhen = (t, now, at = "") => { const d = new Date(t * 1000); return (d.toDateString() === new Date(now * 1000).toDateString() ? at : d.toLocaleDateString([], {month: "short", day: "numeric"}) + ", ") + fsClock(t) };
@@ -7673,6 +7741,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
+const agentSession = a => a?.session_id || a?.sid || "";
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
@@ -7683,7 +7752,7 @@ function askState(p){
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
+    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", session: agentSession(a), agentType: a.type || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[k] || {};
@@ -9585,7 +9654,7 @@ function syncToast(){
 }
 function kickSuggest(p){
   const st = p && askOf(p);
-  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name: p.name, suggest: true, ...onHost({_runHost: st.host})}) }
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; st.sugSession = agentSession(p.agent); st.sugType = p.agent?.type || ""; post({cmd: "ask", name: p.name, suggest: true, ...onHost({_runHost: st.host})}) }
 }
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
@@ -10768,19 +10837,20 @@ function dqApprovalItem(a){
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
-  const key = "w:" + p.name, id = dqWsId("w", p);
-  if (trustSheet(p)) { const a = p.agent;  // answered in the workspace, never from here: no reply, and the item stays until it's done
-    return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+  const key = "w:" + p.name, id = dqWsId("w", p), a = p.agent, sid = agentSession(a), aType = a.type || "", sig = sid ? [a.since, a.last, aType, sid].join("|") : [a.since, a.last].join("|");
+  if (trustSheet(p)) {  // answered in the workspace, never from here: no reply, and the item stays until it's done
+    return {key, id, sig, tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
       text: String((trustAsking(p) ? a.asking.text : askOf(p).resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
       meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
-  const a = p.agent, on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
-  if (on) kickSuggest(p);  // its suggested replies, now that it's the one shown
-  return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
-    loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
+  const on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
+  const sessionOk = !st.resp || ((st.session ?? sid) === sid && (st.agentType ?? aType) === aType);
+  if (on && sessionOk) kickSuggest(p);  // its suggested replies, now that it's the one shown
+  return {key, id, sig, tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p), staleSession: !sessionOk,
+    text: String((sessionOk ? rs.question : "") || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
+    loading: !!st.loading, actions: (sessionOk || menu ? arr(rs.options) : []).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p), reply: t => sendAnswer(p, t), read: () => askState(p),
-    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
+    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, aType, sid, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, aType, sid, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
 }
 function dqDriftItem(p){
   const key = "d:" + p.name, id = dqWsId("d", p);
@@ -11916,13 +11986,15 @@ window.mc = {
     render();
   },
   asked(r){
-    const targets = askTargets(r, st => st.loading || st.suggesting).map(([, st]) => st);
+    const pairs = askTargets(r, st => st.loading || st.suggesting), targets = pairs.map(([, st]) => st);
     if (!targets.length) return;
     let chatFocus = false;
-    for (const st of targets) {
+    for (const [k, st] of pairs) {
       if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
         st.suggesting = false;
-        if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
+        const live = ui.puckByKey?.get(k);
+        const sameSug = !live?.agent || (agentSession(live.agent) === (st.sugSession ?? st.session ?? "") && (live.agent.type || "") === (st.sugType ?? st.agentType ?? ""));
+        if (!r.error && sameSug && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
         continue;
       }
       if (st.b && !r.error) {  // picks are kept by place: each goes along with its own question, and one whose question is gone goes too
@@ -11930,7 +12002,7 @@ window.mc = {
         const carry = was => Object.fromEntries(from.flatMap((j, i) => was[j] === undefined ? [] : [[i, was[j]]]));
         Object.assign(b, {qs, picks: carry(b.picks), other: carry(b.other), step: fresh < 0 ? b.step : Math.min(b.step, fresh)});  // back at the first new one
       }
-      st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
+      st.loading = false; st.suggesting = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
       st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch
       if (r.kind === "menu" && !r.chat) st.chat = null;  // a permission prompt, not its question asked again: the chat is over
       if (st.chat) chatFocus = true;
