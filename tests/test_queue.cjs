@@ -2430,6 +2430,27 @@ test("coming back: parked rail clearance, 960px top-bar sync, #cback-more, stale
   assert.equal((await asked(page, "seen")).length, s0, "snapshot while paused/left must not clobber visit with seen");
   await page.evaluate(() => window.glSetPaused(false));
   assert.equal((await asked(page, "look")).length, n0 + 1, "unpausing after >=15m triggers coming-back look");
+
+  // visibilitychange while paused (even with winKey true) must not trigger look or clear ui.back.left
+  const n1 = (await asked(page, "look")).length;
+  await page.evaluate(() => { window.glSetPaused(true); ui.back.left -= 3600e3 });
+  await page.evaluate(() => {
+    const prev = Object.getOwnPropertyDescriptor(document, "hidden");
+    try {
+      Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (prev) Object.defineProperty(document, "hidden", prev); else delete document.hidden;
+    }
+  });
+  assert.equal((await asked(page, "look")).length, n1, "visibilitychange while paused must not trigger look");
+  assert.ok(await page.evaluate(() => ui.back.left > 0), "ui.back.left stays preserved while paused");
+  // Unpausing while non-key (centerKey false) must not trigger look until centerKey(true)
+  await page.evaluate(() => { window.mc.centerKey(false); window.glSetPaused(false) });
+  assert.equal((await asked(page, "look")).length, n1, "unpausing while Center is non-key must not trigger look");
+  assert.ok(await page.evaluate(() => ui.back.left > 0), "ui.back.left stays preserved while non-key");
+  await page.evaluate(() => window.mc.centerKey(true));
+  assert.equal((await asked(page, "look")).length, n1 + 1, "returning key to Center triggers look");
 });
 
 (async () => {

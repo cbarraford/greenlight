@@ -74,8 +74,7 @@ extension App {
             painted(from)
             from.dashboardJS.mode(modeJSON(for: from))
             if target.webLoaded && from === target.web {
-                let isKey = (target.windowLoaded && target.window.isKeyWindow) || (target.chatWindow?.isKeyWindow == true)
-                from.dashboardJS.centerKey(isKey)
+                from.dashboardJS.centerKey(target.isKey)
             }
             if let st = dashStateFor(web: from) {
                 from.dashboardJS.restoreState(st)

@@ -3165,8 +3165,6 @@ def test_settings_memory_rejects_case_insensitive_index_name(gl_home, monkeypatc
 
 
 def test_tree_back_rpc_and_cli_roundtrip(tmp_path, monkeypatch):
-    import subprocess
-    import time
     from dash_rpc import trees
 
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))

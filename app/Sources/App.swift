@@ -752,17 +752,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return #"{"only":"\#(v)"}"# }
         return #"{"away":[\#(viewWindows.keys.map { "\"\($0)\"" }.joined(separator: ","))]}"#
     }
-    /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
-    /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
+    /// Tells a Center dashboard whether its window (or popped-out chat) is key, coalescing cross-window transitions on the next runloop turn.
     func syncCenterPresence(for w: NSWindow) {
         guard let c = allCenters.first(where: { ($0.windowLoaded && $0.window === w) || $0.chatWindow === w }) else { return }
         DispatchQueue.main.async { [weak self, weak c] in
-            guard let self, let c, c.webLoaded, self.readyDash.contains(ObjectIdentifier(c.web)) else { return }
-            let active = (c.windowLoaded && c.window.isKeyWindow) || (c.chatWindow?.isKeyWindow == true)
-            c.web.dashboardJS.centerKey(active)
+            guard let self, let c, c.webLoaded else { return }
+            let id = ObjectIdentifier(c.web)
+            guard self.readyDash.contains(id) || self.waitingDash.contains(id) else { return }
+            c.web.dashboardJS.centerKey(c.isKey)
         }
     }
 
+    /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
+    /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
     func noteFocus(_ w: NSWindow) {
         guard !allCenters.contains(where: { $0.chatWindow === w }), let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
         let id = termWins.first { $0.value === w }?.key

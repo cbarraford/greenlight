@@ -97,6 +97,8 @@ final class CenterWindowController {
     var chatShown: Bool {
         core.chatOut ? (chatWindow?.isVisible == true) : (windowLoaded && window.isVisible && !chatSlot.isHidden)
     }
+    /// Whether this Center window (or its popped-out chat window) is currently key.
+    var isKey: Bool { (windowLoaded && window.isKeyWindow) || (chatWindow?.isKeyWindow == true) }
 
     init(
         id: Int,
