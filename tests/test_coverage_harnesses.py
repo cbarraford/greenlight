@@ -404,8 +404,9 @@ def test_js_discovery_requires_suites(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("rc", [0, 1])
 @pytest.mark.parametrize("gh", ["true", "false"])
 def test_closed_stdout_preserves_suite_result(tmp_path, rc, gh):
-    (tmp_path / "test_first.cjs").write_text("print('first passed')\n")
-    (tmp_path / "test_next.cjs").write_text(f"raise SystemExit({rc})")
+    # js_jobs runs the largest file first.
+    (tmp_path / "test_first.cjs").write_text("print('first passed')\n" * 5)
+    (tmp_path / "test_next.cjs").write_text(f"from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\nraise SystemExit({rc})")
     env = dict(os.environ, GREENLIGHT_HOME=str(tmp_path), GITHUB_ACTIONS=gh)
     env[run_py_tests.LOCK_ENV] = "held"
     reader, writer = os.pipe()
@@ -416,7 +417,9 @@ def test_closed_stdout_preserves_suite_result(tmp_path, rc, gh):
             env=env, stdout=pipe, stderr=subprocess.PIPE, text=True, timeout=30,
         )
     assert result.returncode == rc, result.stderr
+    assert (tmp_path / "test_next.ran").exists()
     assert "BrokenPipeError" not in result.stderr
+    assert "Traceback" not in result.stderr and "Exception ignored" not in result.stderr
     if rc:
         assert "FAILED 1" in result.stderr and "test_next.cjs" in result.stderr
         if gh == "false":
