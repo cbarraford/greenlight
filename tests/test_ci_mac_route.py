@@ -154,7 +154,8 @@ def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
     chosen = route('[{"shard":"unit"},{"shard":"chief"}]')["iphone"]
     assert [name for name, labels in chosen.items() if labels != "xcode-27"] == ["chief"]
     assert route('[{"shard":"unit"}]')["iphone"]["unit"] == ci_mac_route.SELF_HEADLESS
-    assert route("invalid") == ci_mac_route.default_routes()
+    for malformed in ("invalid", "[{}]", "null"):
+        assert route(malformed) == ci_mac_route.default_routes()
     runners[1]["busy"] = True
     assert route('[{"shard":"board"}]')["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
     runners[1]["status"] = "offline"
@@ -499,7 +500,12 @@ def test_workflow_fork_isolation_and_shard_parity():
     assert "github.job == 'iphone-test-route' && needs.changes.outputs.iphone_matrix" in route_steps
     assert "iphone-build-route:\n    needs: [changes, python-and-lint]" in WORKFLOW
     assert "iphone-test-route:\n    needs: [changes, iphone-build]" in WORKFLOW
-    assert "steps: *iphone-routing" in WORKFLOW
+    for name in ("iphone-build-route", "iphone-test-route"):
+        section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
+        assert "runs-on: ${{ " + SAME_REPO_GUARD + " && " in section
+        assert "|| 'ubuntu-latest' }}" in section
+        if name == "iphone-test-route":
+            assert "steps: *iphone-routing" in section
     assert "needs: [changes, iphone-build, iphone-test-route]" in WORKFLOW
     assert "needs: [changes, python-and-lint, iphone-build-route]" in WORKFLOW
 
