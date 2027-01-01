@@ -712,6 +712,16 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The stack fan opens at `base`/`out` with a 30ms stagger (6 at most).
 - **Bell and agent dot:** the "Greenlight asked" bell (12, `status.needs.fg`) sits top-left and the working-agent dot top-right. Both use glyphs from the set.
 - **Shelf** (waiting / done): chips by the §10.5 filter-chip recipe, neutral.
+- **Landing strip** (`#strip`): how a workspace goes to the Runway.
+  - It sits above the board, `bg.raised` with a 1.5px dashed `border.hover` foot. The board slides down (transform only) to uncover it for a drag or a landing, then back.
+  - One 24 lane per workspace: its name in `label`, then a track of the five stages. Reached stages fill in `fg.muted`; the dot is `fg.default`. Stage names in `caption` head the lanes, and go under 520 wide.
+  - A drag adds an empty lane, "Drop to send". Over it, the strip is `accent.subtle` with an `accent.ring` foot.
+  - ⌘-click, R, a drop, "send …" in the chat and Chief's offer all play the same landing: the hex flies to its lane, touches down and rolls to its stage. Several leave one after the other.
+  - One that asks you something opens its question instead, and lands once you answer.
+  - With a page over the board, or on another view, there is nothing to land on: only the toast says it went.
+  - No hover card opens on a hex that slid under a still pointer.
+  - Reduced motion: nothing flies or slides; the lanes fade in (150ms).
+- **Offered and named:** a hex Chief offers (§10.17), or one "send …" names, has a 2px `accent.solid` outline just outside its body, drawn once in 260ms. While you type a "send …", the rest dim to 40%. It is its own line; the hover, focus and picked outline is 4px over it, so it still shows.
 - **Dock and park rail:**
   - A workspace is on the floor, in the park rail or in Full send, never in two. Its copies on every host count as one: with one in Full send it is only there, also when it needs you; else with one on the floor it isn't in the rail. "Show parked" moves the rail's hexes to the floor.
   - A `ci` hex carries its hourglass (10) under the number: the 44px hexes have no room for the label.
@@ -799,7 +809,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.14 Toast and tooltip
 - **Toast:**
-  - Bottom-centre, 8px above the footer; where it would cover the Full send box, 8px above the box. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
+  - Bottom-centre, 8px above the footer. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
   - Radius `md`, `label`, at most 1 quiet action plus close. Enters at `base`/`out`, rising 8px.
   - Lasts 5s, or 10s with an action, paused on hover. The error tone adds the crashed glyph; it never turns the toast red.
 - **Tooltip:**
@@ -871,6 +881,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Empty:** the §10.21 empty state, centred in the conversation. Its line names the first action. Once there are sent prompts, a `caption` line under it shows ⌃R as a Kbd; the pane has no key hints elsewhere.
 - **Composer:** a §10.4 textarea with radius `md`, like the bubbles, and no rule over it: the text runs the full width, two lines growing to ten, over a row of controls: attach (quiet icon) on the left, mic and send on the right. The placeholder is `fg.faint`. Send is primary only when there's text; otherwise it's a bare `fg.faint` arrow.
 - **Footer:** a §10.11 footer on the dashboard footer's line, shared by typed chat and the live voice view (under its quick-type bar): the model on the left margin, Context and a secondary Clear button on the right.
+- **Chief's offer:** one card (§10.7) after the last message when work needs nothing from you: a `title-sm` line, a checkbox row per workspace with its stage in `caption` `fg.muted`, then "Send N" (primary) and "Not now" (quiet). Past 6 rows the list scrolls, with half a row showing. "Not now" is quiet until something new is ready. It waits while a run is on.
 - **Looks:** the 7 chat looks become token-override sets on the same components, not separate palettes and fonts. Phase one ships **Default** (this spec) and **Phosphor** (a mono, green-on-near-black homage that keeps the terminal's spirit). The other five are parked until someone asks for them back. See §14.
 
 ### 10.18 Voice stage (`stage.html`)

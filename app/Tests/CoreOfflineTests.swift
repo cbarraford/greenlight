@@ -410,6 +410,89 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && dwimCandidate("fix for CI #42") && dwimCandidate("put #42 on ice")
           && !dwimCandidate("what's on fire?") && !dwimCandidate("merge #42") && !dwimCandidate("parking lot ideas") && !dwimCandidate("")
           && !dwimCandidate("park\nthe auth ones") && voiceCommand("Undo that.") == .undo && voiceCommand("undo #42") == nil && voiceCommand("cancel #42") == nil && voiceCommand("undo the deploy") == nil)
+    check("runway: only one line starting “send …” goes to the page", sendWords("send tile-cache") && sendWords("  Send everything in review") && !sendWords("send")
+          && !sendWords("sender is wrong") && !sendWords("please send it") && !sendWords("send a\nand b") && !sendWords("send " + String(repeating: "x", count: 400)))
+    do {
+        let ask: [String: Any] = ["cmd": "offer", "items": [["key": "k1", "name": "a", "word": "In review", "on": true], ["key": "k2", "name": "b", "word": "In checks", "on": false], ["key": "k3", "name": "bad\nname"], ["name": "no-key"]]]
+        guard case .offer(let items)? = DashboardCommand.decode(ask) else { return check("runway: an offer decodes", false) }
+        check("runway: an offer keeps the workspaces it can name", items.map(\.id) == ["k1", "k2"] && items.map(\.on) == [true, false] && DashboardCommand.decode(["cmd": "offer"]) == nil)
+        let id = UUID().uuidString
+        if case .sendBack(let got)? = DashboardCommand.decode(["cmd": "sendBack", "id": id]) { check("runway: an Undo names its send", got == id) } else { check("runway: an Undo names its send", false) }
+        check("runway: an Undo without a real id is dropped", DashboardCommand.decode(["cmd": "sendBack", "id": "x"]) == nil && DashboardCommand.decode(["cmd": "sendBack"]) == nil)
+        let core = Core(), web = WKWebView(), savedJS = callJSObserver
+        var calls = [String]()
+        callJSObserver = { w, fn, json in if w === web { calls.append(fn + " " + json) } }
+        defer { callJSObserver = savedJS }
+        core.board = { web.dashboardJS }
+        core.offered(items)
+        let first = core.offerPicked
+        core.offerTick("k1", false); core.offerTick("k2", true)
+        core.offered(items)  // the page posts the list again after a scan
+        check("runway: one you kept back starts unticked, and a new list keeps your ticks", first == ["k1"] && core.offerPicked == ["k2"])
+        core.offered([items[1]]); core.offered(items)
+        check("runway: one you unticked stays so when it leaves the card a while and comes back", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([items[1]])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, items[1]])  // sent by hand meanwhile, and taken back
+        check("runway: one you took back from the Runway comes back unticked", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([RunwayOffer(["key": "k1", "name": "a", "on": true])!])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, RunwayOffer(["key": "k3", "name": "c", "on": true])!])  // Not now, just as another got ready
+        check("runway: one you said Not now to is unticked, though the card stays for another", core.offerPicked == ["k3"])
+        core.offered([]); core.offered(items)
+        check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
+        calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
+        check("runway: nothing ticked sends nothing", calls.isEmpty)
+        let showed = core.offerShows; core.queue = [Core.Queued(text: "next")]
+        check("runway: the offer waits while Chief has a message to get to", showed && !core.offerShows); core.queue = []
+        core.offerOff = []; core.offerSend(); core.offerSend()
+        check("runway: a double-click on the offer's Send sends once", calls.filter { $0.contains("offerSend") }.count == 1)
+        core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
+        check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
+        core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []
+        core.pointed = Pointed(path: "/w/a", name: "a", host: "h")
+        let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
+        check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
+        check("runway: a “send …” the page reads is a newer message: an earlier reply doesn't carry on by itself", core.pointed == nil)
+        core.attachVisualContext(VisualContext(id: "vc-send", label: "Row 1", kind: "row", summary: "Row 1 summary"))
+        let withVisual = core.sendSaid("send a"); core.visualContexts = []; core.visualContextRevealID = nil
+        check("runway: a “send …” with visual context attached goes to Chief instead of the page", !withVisual && calls.filter { $0.contains("sendSay") }.count == 1)
+        var pageUp = false  // the page is up before the stall, as in the app: a WebContent process still starting would answer late whatever the order
+        web.evaluateJavaScript("window.mc = {sendMatch: () => 1, sendSay: () => ({reply: 'Sent.'})}; true") { _, _ in pageUp = true }
+        let upBy = Date() + 30
+        while !pageUp && Date() < upBy { RunLoop.main.run(until: Date() + 0.02) }
+        check("runway: the test page is up", pageUp)
+        core.msgs = []; core.input = "send a"
+        let stall = Timer(timeInterval: 0, repeats: false) { _ in _ = core.sendSaid("send a"); Thread.sleep(forTimeInterval: 2.2) }  // the app's main thread, held past the page's time
+        RunLoop.main.add(stall, forMode: .default)
+        let until = Date() + 10
+        while core.msgs.isEmpty && Date() < until { RunLoop.main.run(until: Date() + 0.02) }
+        check("runway: after a stall of the app's own, the page's answer still comes before giving up on it (\(core.msgs.map(\.text)))", core.msgs.map(\.text) == ["send a", "Sent."])
+        core.msgs = []; let m = Msg(.greenlight, "Sent 2."); core.msgs = [m]; core.offerSaid = ["o": m.id]
+        core.sentBack("o"); let offerGone = core.msgs.isEmpty
+        core.sentBack("typed")
+        check("runway: Undo takes an offer's reply away, and leaves a line under what you typed", offerGone && core.msgs.count == 1 && core.msgs[0].role == .note)
+        let app = App(); var ran = [String](), done = [() -> Void]()
+        for n in ["on", "off"] { app.inOrder("h\na") { next in ran.append(n); done.append(next) } }
+        app.inOrder("h\nb") { _ in ran.append("other") }
+        let held = ran; done[0]()
+        let after = ran; done[1]()
+        check("runway: an Undo waits for its own send to finish, and holds no other workspace up", held == ["on", "other"] && after == ["on", "other", "off"] && app.fsRuns["h\na"] == nil)
+        let mine = NSObject(), other = NSObject()
+        app.wsHostByName["ws-u"] = "srv"
+        let to = { (op: String, named: String?, undo: Bool, page: NSObject) in app.fullSendTo(op, "ws-u", named: named, undo: undo, page: ObjectIdentifier(page), fallback: "srv") }
+        let went = to("on", nil, false, mine)
+        app.wsHostByName["ws-u"] = "local"  // the second host loaded, with one of that name
+        let theirs = to("on", nil, false, other)
+        check("runway: an Undo goes to the host its page's send went to, whoever has the name by then", went?.host == "srv" && theirs?.host == "local"
+              && to("off", nil, true, mine)?.host == "srv" && to("off", nil, false, mine)?.host == "local" && to("off", "local", true, mine)?.host == "local")
+        let undone = to("off", nil, true, mine), again = to("on", nil, false, mine)  // sent, undone and sent again, all before the first has an answer
+        went?.over = true
+        check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.over == true && to("off", nil, true, mine) === again && again != nil)
+        again?.over = true
+        check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", to("off", nil, true, mine) == nil && to("off", nil, true, other)?.host == "local")
+        let namedOn = to("on", "srv", false, mine), namedOff = to("off", "srv", true, mine); namedOn?.over = true
+        check("runway: an Undo that names its host goes nowhere either once its send failed, and after a relaunch goes where it says",
+              namedOff?.over == true && to("off", "srv", true, mine) == nil && to("off", "srv", true, other)?.host == "srv")
+    }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)
     check("dwim: scope excludes other projects", dwimScopedPucks([["name": "a", "path": "/a", "repo": "A"], ["name": "b", "path": "/b", "repo": "B"]], #"{"paths":["/a"],"repos":["A"]}"#).count == 1)
@@ -1604,6 +1687,57 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
     } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // two windows: this one's send is taken back in the other, and goes again from there
+        let saved = defaultExecutor, app = App(), here = WKWebView(), there = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0) }
+        defaultExecutor = mock
+        defer { defaultExecutor = saved }
+        let say = { (op: String, w: WKWebView, undo: Bool) in app.dashMessage(["cmd": "fullsend", "op": op, "name": "ws-two", "host": "local", "undo": undo], from: w) }
+        say("on", here, false); say("off", there, false); say("on", there, false); say("off", here, true)
+        let old = mock.calls.count; say("off", there, true)
+        check("runway: an old Undo leaves another window's newer send alone, and that one's own Undo works (\(old), \(mock.calls.count))", old == 3 && mock.calls.count == 4)
+        // Undone and sent again before the Undo's answer: the new send waits behind it, and its own Undo still works
+        var ran = [String](), waiting = [(RPCResult) -> Void]()
+        final class Held: RemoteExecutor {  // answers when the test says so, as a slow host would
+            let onRun: (String, @escaping (RPCResult) -> Void) -> Void
+            init(_ onRun: @escaping (String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process { onRun(remote, onFinish); return Process() }
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process { onFinish(RPCResult(stdout: "", exitCode: 0)); return Process() }
+        }
+        defaultExecutor = Held { cmd, done in ran.append(cmd.contains("fullsend on") ? "on" : "off"); waiting.append(done) }
+        let finish = { if !waiting.isEmpty { waiting.removeFirst()(RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0)) } }
+        say("on", here, false); finish(); say("off", here, true); say("on", here, false); say("off", here, true)
+        finish(); finish(); finish()
+        check("runway: an Undo still on its way doesn't count against the send after it (\(ran))", ran == ["on", "off", "on", "off"])
+        // Send -> Undo -> resend before first reply: first fails, queued undo is refused, second succeeds; origin gets seq on each reply, peer gets peer:true without seq
+        let savedJS = callJSObserver
+        defer { callJSObserver = savedJS }
+        var originReplies = [[String: Any]](), peerReplies = [[String: Any]]()
+        let firstObj: (String) -> [String: Any]? = { ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [Any])?.first as? [String: Any] }
+        let origin = app.fluid
+        let peerWin = NSWindow(); peerWin.contentView = there
+        app.viewWindows["agents"] = peerWin
+        app.readyDash.insert(ObjectIdentifier(origin)); app.readyDash.insert(ObjectIdentifier(there))
+        callJSObserver = { w, fn, json in
+            guard fn.contains("mc.fullsend"), let obj = firstObj(json) else { return }
+            if w === origin { originReplies.append(obj) } else if w === there { peerReplies.append(obj) }
+        }
+        ran = []; waiting = []
+        let popRun: (RPCResult) -> Void = { res in if !waiting.isEmpty { waiting.removeFirst()(res) } }
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 1], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 2], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 3], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": false, "op": "on", "name": "ws-seq", "error": "network timed out"}"#, exitCode: 1))
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "on", "name": "ws-seq", "full_send": true}"#, exitCode: 0))
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 4], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "off", "name": "ws-seq", "full_send": false}"#, exitCode: 0))
+        let oSeqs = originReplies.compactMap { $0["seq"] as? Int }
+        let pHasSeq = peerReplies.contains { $0["seq"] != nil }
+        let pAllPeer = !peerReplies.isEmpty && peerReplies.allSatisfy { ($0["peer"] as? Bool) == true }
+        check("runway: fullsend replies echo seq to origin across error/notGone/success and broadcast peer:true without seq (\(oSeqs), ran=\(ran), peers=\(peerReplies.count))",
+              oSeqs == [1, 2, 3, 4] && ran == ["on", "on", "off"] && !pHasSeq && pAllPeer && peerReplies.count == 2)
+    }
     do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
         let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
         let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
@@ -1612,6 +1746,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
         defer { defaultExecutor = saved; callJSObserver = savedJS }
         let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        let refusedObs = callJSObserver; var refused = [String]()
+        callJSObserver = { w, fn, json in if fn.contains("fullsend") { refused.append(json) } }
+        app.fullSendTo("on", "ws-refused", named: "local", undo: false, page: ObjectIdentifier(web), fallback: "srv")?.over = true
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-refused", "host": "local", "undo": true], from: web)
+        callJSObserver = refusedObs
+        check("runway: an Undo with nothing to undo says so for the host it named (\(refused))", refused.count == 1 && refused[0].contains("\"host\":\"local\"") && refused[0].contains("nothing to undo"))
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
         let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
         check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
