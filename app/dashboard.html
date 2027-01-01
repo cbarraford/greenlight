@@ -172,14 +172,29 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   font-size:var(--fs-1);line-height:16px;font-weight:600;font-style:normal;text-align:center;box-shadow:0 0 0 2px var(--bar)}
 .btn.ico .badge.needs{background:var(--orange);color:var(--on-orange)}
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
-main{flex-grow:1;position:relative;overflow:auto}
+main{flex-grow:1;position:relative;overflow:auto;background:var(--bg);transition:transform var(--strip-ms) var(--ds-easing-drawer)}
+/* the landing strip (DESIGN.md §10.9): under the board, which slides down to uncover it */
+:root{--strip-ms:320ms}
+body.stripon main{transform:translateY(var(--strip-h))}
+#strip{position:absolute;overflow:hidden;pointer-events:none;background:var(--ds-bg-raised);border-bottom:1.5px dashed var(--ds-border-hover);container-type:inline-size;transition:background-color var(--t-fast) ease}
+#strip[hidden]{display:none} body.dragging:not(.hasdock) #strip{--strip-dock:var(--dock-w)} body.dragging:not(.haspark) #strip{--strip-park:var(--park-w)} body.striphot #strip{background:var(--ds-accent-subtle);border-bottom-color:var(--ds-accent-ring)}
+#strip .shead,#strip .slane{position:absolute;left:calc(var(--strip-park,0px) + var(--sp-3));right:calc(var(--strip-dock,0px) + var(--sp-3));display:grid;grid-template-columns:clamp(88px,24%,180px) 1fr;column-gap:var(--sp-4);align-items:center;height:24px}
+#strip .shead{top:8px;font:var(--ds-type-caption);color:var(--ds-fg-muted)} #strip .shead>div{display:grid;grid-template-columns:repeat(5,1fr);text-align:center;white-space:nowrap}
+@container (max-width:520px){#strip .shead{display:none}}
+#strip .sname{font:var(--ds-type-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#strip .strk{position:relative;height:12px;display:flex;align-items:center}
+#strip .sbar{flex:1;height:4px;background:var(--ds-element-hover);-webkit-mask-image:linear-gradient(90deg,var(--ds-fg-default) calc(100% - 4px),transparent 0);mask-image:linear-gradient(90deg,var(--ds-fg-default) calc(100% - 4px),transparent 0);-webkit-mask-size:20% 100%;mask-size:20% 100%}
+#strip .sbar i{display:block;height:4px;background:var(--ds-fg-muted);transform-origin:left;transform:scaleX(0)}
+#strip .sdot{position:absolute;left:-6px;top:0;width:12px;height:12px;border-radius:var(--ds-radius-full);background:var(--ds-fg-default);opacity:0}
+#landfx{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:17} #landfx:empty{display:none} #landfx>*{position:absolute;margin:0;transform-origin:center}
+@media (prefers-reduced-motion:reduce){:root{--strip-ms:0ms}}
 body.hasdock main{padding-right:var(--dock-w)}
 
 /* footer: status only */
 .foot .fst{display:inline-flex;align-items:center;gap:var(--sp-1);white-space:pre} .foot .fst .sh,.foot.tight .fst .lbl{display:none} .foot.tight .fst .sh{display:inline} .foot.tighter .fst:not(.ask),.foot.tightest .scan,.foot.tightest .scanerr .scanfix{display:none}
 .foot .scanerr{flex-shrink:0;color:var(--red-ink)} .foot.tightest .scanerr{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .foot .fscope{color:var(--text3)} .foot.tighter .fscope .w{display:none}
-.foot{height:var(--foot-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-top:1px solid var(--hair);
+.foot{position:relative;height:var(--foot-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-top:1px solid var(--hair);
   font-size:var(--fs-1);color:var(--text3);white-space:nowrap;overflow:hidden}
 .foot .ic{width:12px;height:12px;vertical-align:-2px}
 /* usage-meters:start */
@@ -516,7 +531,11 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .hx .back{fill:var(--hexbody);stroke:var(--hexline);stroke-width:1}
 .hx .track{fill:none;stroke:var(--htrack);stroke-linejoin:round}
 .hx .prog{fill:none;stroke:var(--hprog);stroke-linejoin:round}
-.hx .halo{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;opacity:0;transition:opacity var(--t-fast) ease}
+main.naming [data-dock]:not(.named):not(.fan:not(.open) .fp){opacity:.4}
+.hx .pickline{display:none;fill:none;stroke:var(--ds-accent-solid);stroke-width:2;stroke-linejoin:round;stroke-dasharray:640;pointer-events:none} .offered .hx .pickline,.named .hx .pickline{display:inline;animation:hdraw 260ms var(--ds-easing-out) backwards} .lrow.offered,.lrow.named{border-color:var(--ds-accent-solid)}
+@keyframes hdraw{from{stroke-dashoffset:640}}
+@media (prefers-reduced-motion:reduce){.offered .hx .pickline,.named .hx .pickline{animation:none}}
+.hx .halo{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;opacity:0;transition:opacity var(--t-fast) ease} .offered .hx .halo,.named .hx .halo{stroke-width:4}
 .cell:focus-visible{box-shadow:none}  /* the hex's halo is its focus ring */
 .cell:hover .halo,.cell:focus-visible .halo,.cell.hl .halo,.fan:not(.open) .hub.hl .halo,.fp:hover .halo,.fp.hl .halo{opacity:1}
 .cell:hover .halo{stroke:var(--line-hover)} .cell:focus-visible .halo,.cell.hl .halo,.fan:not(.open) .hub.hl .halo,.fp.hl .halo{stroke:var(--accent)}
@@ -599,21 +618,9 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
-/* Full send: the box at the bottom right (its way in, and the drop target), the view's rows and its log panel */
+/* Full send: the view's rows and its log panel */
 .fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-#fsbox{position:fixed;right:calc(var(--dock-w) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
-  max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
-#fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
-body:not(.hasdock):not(.dragging) #fsbox{right:var(--sp-4)}
-#fsbox:hover{border-color:var(--ds-border-hover)}
-#fsbox .fsbi{color:var(--ds-fg-muted)}
-#fsbox .fsbt{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
-#fsbox .fsbt b{font:var(--ds-type-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#fsbox .fsbm{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-body.fsdrag #fsbox{border:1.5px dashed var(--ds-accent-ring);padding:0 calc(var(--sp-3) - .5px);background:var(--ds-accent-subtle);color:var(--ds-accent-fg)}  /* the drop socket (§10.9) */
-body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
-body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
 .fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) var(--sp-5)}
@@ -2421,11 +2428,12 @@ function cleanupSkipLabel(cs){
   if (cs.code === "outside_agent") return "agent active";
   return "cleanup skipped";
 }
+const pingFor = (q, p) => askedHere(q, p) && !(p.state === "done" && q.kind === "cleanup");
 function lift(p, questions){
   const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
-  if (mine && !back) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
+  if (mine && !back && !(NEXT.k === wsKey(p) && (asking(p) || chatOn(p)))) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
     answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
-  const q = questions.get(p.name)?.find(q => askedHere(q, p) && !(p.state === "done" && q.kind === "cleanup")) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
+  const q = questions.get(p.name)?.find(q => pingFor(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
   const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
   return back ? {...l, answerErr: a} : l;
 }
@@ -2441,16 +2449,29 @@ function ansSay(a){
     : a.state === "failed" ? `Didn't send ${t}: ${short(a.why || "", 160)}` : `Sent ${t}`;
 }
 const ansPuck = (n, a) => arr(ui.raw?.pucks).find(p => p.name === n && askedHere(a, p));  // this frame's, on the asking host: never its twin on another
+let NEXT = {};  // a send waiting on questions (askNext): {k, name, tw, tok, ps, o, seen}. k, name, tw: the copy it's on and its workspace; tok: the question. ps: the copies to send. seen: every question that came up in it, and whether it was answered
+/* the same by question: ui.ansd has one per workspace, and lets go of it as soon as that workspace has another question open. The app takes
+   a question off the inbox at the click, so until its host has it this is the only word that it's still open */
+const PINGS = new Map();  // id: {id, ws, host, primary, state: "sending" | "sent", at, ts}
+const pingOut = q => { const x = PINGS.get(q.id); return x && (x.state === "sending" || Date.now() - x.at < ANS_HOLD) && !(q.ts > x.ts) ? x.state : null };  // a later ts: it was asked again; sending stays held until confirmed or failed
+function pingHeard(q, state){  // false: it's about an earlier asking of a question asked again since
+  const was = PINGS.get(q.id), ts = q.ts ?? was?.ts ?? arr(ui.bell.asked).find(x => x.id === q.id)?.ts ?? 0;
+  if (was && ts < was.ts) return false;
+  if (ANS_BACK.includes(state)) PINGS.delete(q.id);
+  else PINGS.set(q.id, {id: q.id, ws: arr(q.ws).map(String), host: q.host, primary: q.primary, state: state === "sending" ? "sending" : "sent", at: Date.now(), ts});
+  return true;
+}
 function ansStart(q, text){  // the click: within this frame, not after a round trip
-  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
+  pingHeard(q, "sending");
+  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, ts: q.ts ?? 0, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
   relift(); render();
 }
-const ansQ = (a, name) => ({id: a.id, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
+const ansQ = (a, name) => ({id: a.id, ts: a.ts || 0, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
 function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id, text}) }
 function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
   for (const [n, a] of Object.entries(ui.ansd)) {
     const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
-    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (!p || qs.some(q => q.id !== a.id || (q.ts || 0) > (a.ts || 0)) || (a.state !== "sending" && Date.now() - a.at > ANS_HOLD)) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
     if (a.state === "stale") continue;
     if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
     if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
@@ -2476,7 +2497,8 @@ const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ?
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
   const hit = all.filter(([, st]) => pick(st));
-  return hit.length ? hit : all;
+  const got = hit.length ? hit : all, own = r.host ? got.filter(([, st]) => st.host === r.host) : [];  // one sent before its host was known waits for its own word
+  return own.length ? own : got;
 }
 const isActing = p => !!(p && wsKey(p) in ui.acting);
 function relift(){
@@ -2522,7 +2544,7 @@ function relift(){
   const dupRepo = new Set();
   for (const [n, rs] of reposByName) if (rs.size > 1) dupRepo.add(n);
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
-  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup; ui.nameCount = nc; ui.dupRepoNames = dupRepo;
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup; ui.nameCount = nc; ui.dupRepoNames = dupRepo; nextWatch();
 }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
@@ -2780,7 +2802,7 @@ function hexEl(p, R, opts = {}){
     const o = R * .06;
     return h("div", {class:"hx dockhx st-" + bst, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
       ...(opts.stacked ? [2, 1].map(k => s("polygon", {class:"back", points: hpoly(R * .9), transform: `translate(${k * o} ${-k * o})`})) : []),
-      s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
+      s("polygon", {class:"pickline", points: hpoly(R * 1.04)}), s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
       s("polygon", {class:"body", points: hpoly(R * .9)})),
       bst === "ci" ? h("span", {class:"cimark"}, icon(STATE.ci.glyph, 10, "")) : null);
   }
@@ -2790,7 +2812,7 @@ function hexEl(p, R, opts = {}){
   const svg = s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${2 * o} ${-2 * o})`}) : null,
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${o} ${-o})`}) : null,
-    s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
+    s("polygon", {class:"pickline", points: hpoly(R * 1.05)}), s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
     bst === "needs" || bst === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
     s("polygon", {class:"body", points: hpoly(R * .97)}),
     i ? s("polygon", {class:"track", points: hpoly(R * .92), "stroke-width": 2}) : null,  // no step done: one edge, no empty ring inside it (§10.9)
@@ -4222,7 +4244,7 @@ function hexAfter(main, was){
   if (!was || !main._ov || was.drill !== main._ov.drill) { fx.replaceChildren(); return }
   const still = lessMotion(), all = [...main.querySelectorAll(HEX_ON)], here = hexNames(main), at = fieldAt(main);
   const fresh = all.filter(el => !isStack(el) && !was.names.has(el._key)), left = [...was.cells].filter(([k, o]) => !isStack(o.el) && !here.has(k));  // into or out of a stack is still on the board
-  if (left.length) hexLeave(main, fx, left, still);
+  if (left.length) hexLeave(main, fx, left.filter(([k]) => !LAND.away.has(k)), still);  // on its way to the strip: that is its leaving
   for (const o of was.cells.values()) { o.x -= at.x; o.y -= at.y; o.x0 -= at.x; o.y0 -= at.y }  // from here on, in the field as it stands now
   const moved = [];
   let lead = null;
@@ -4978,8 +5000,14 @@ function fsDial(){
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, parked there or not (an Undo). Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
-  const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
+const fsPendingMap = new WeakMap();  // keyed by ui.fsing so tests that reset ui.fsing = {} start clean
+const fsPending = () => { let xs = fsPendingMap.get(ui.fsing); if (!xs) { xs = []; fsPendingMap.set(ui.fsing, xs) } return xs };
+const fsPageEpoch = (Date.now() % 1_000_000_000) * 100_000 + Math.floor(Math.random() * 90_000);
+let fsSendSeq = 0;
+function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows' own hosts, parked there or not; off, the send's own sent.to. Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+  const undo = exact && !on && {undo: true};  // the app knows where this page's send went, and whether it failed
+  if (on && NEXT.k) { const went = new Set(rows.filter(Boolean).map(fsTwin)); NEXT.ps = NEXT.ps.filter(p => !went.has(fsTwin(p))) }  // sent by itself: a send still waiting on a question lets it go, or an Undo of this one wouldn't last
+  const sent = [], to = sent.to = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
@@ -4990,41 +5018,32 @@ function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, p
     if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
     if (k) ws.add(k);
     const targets = on ? (w ? [w] : [])
+      : exact ? exact.filter(x => x.k === k).map(x => ({_runHost: x.host, path: x.path}))  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
       : k ? arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p)) : (clicked ? [clicked] : []);
     const byHost = [], seenH = new Set();
     for (const tp of targets) if (tp._runHost && !seenH.has(tp._runHost)) { seenH.add(tp._runHost); byHost.push(tp) }
-    const hosts = byHost.map(tp => tp._runHost);  // isFS: one held on, not yet in a snapshot, too
+    const hosts = byHost.map(tp => tp._runHost), op = on ? "on" : "off";  // isFS: one held on, not yet in a snapshot, too
+    const sendOne = (tp, host) => {
+      const seq = fsPageEpoch + (++fsSendSeq), path = tp?.path;
+      fsPending().push({seq, op, name: n, host, path, k});
+      if (on) to.push({k, name: n, host, path, seq});
+      post({cmd: "fullsend", op, name: n, ...(host ? {host} : {}), ...(path ? {path} : {}), ...undo, seq});
+    };
     ui.fsing[n] = on;
-    const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
+    const kept = (hosts.length || on || !exact) && ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold. An Undo that names no host holds them all until the app's word
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
-    if (byHost.length) for (const tp of byHost) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host: tp._runHost, ...(tp.path ? {path: tp.path} : {})});
-    else { const tp = targets[0] || clicked; post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...(tp?.path ? {path: tp.path} : {})}) }
+    if (byHost.length) for (const tp of byHost) sendOne(tp, tp._runHost);
+    else sendOne(targets[0] || clicked, undefined);
   }
-  if (!on) for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k);
+  if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(fsTwin(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
+  if (on && OFFER.sent && OFFER.sent !== "[]") offerSync(true);  // sent from its page or the Runway: it leaves Chief's card at once
   return sent;
 }
 function fsDrop(...ids){ for (const id of ids) { delete ui.fsRanges[id]; if (id && ui.fsSel === id) ui.fsSel = null } }  // back on the board: its log closes, its range goes
 function fsMergedToday(ps){
   const t = Date.now() / 1000 - 86400;
   return ps.reduce((n, p) => n + arr(p.activity).filter(e => e && e.kind === "merge" && e.ok !== false && num(e.ts) >= t).length, 0);
-}
-function renderFsBox(ps = fsPucks()){
-  let b = document.getElementById("fsbox");
-  if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
-  // Keep the idle list clear: shown while Chief drives something (it's the way into Full send) or a drag needs the drop target.
-  const dr = ui.drag?.fs ? ui.drag : null;
-  const on = !!ui.snap && !ui.page && shows("hex") && onBoard() && (!!dr || ps.length > 0);
-  b.hidden = !on;
-  if (!on) return;
-  const asks = dr ? 0 : ps.filter(fsNeeds).length, merged = dr || asks ? 0 : fsMergedToday(ps), need = `${asks} need${asks === 1 ? "s" : ""} you`;  // an ask takes the merges' room
-  const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}:${asks}`;
-  if (b._sig === sig) return;
-  b._sig = sig;
-  const who = dr && (dr.it.members ? `${dr.it.members.length} workspaces` : dr.it.name);
-  b.title = dr ? "" : "Open Full send. Drag a workspace here, or ⌘-click it, to hand it to Chief";
-  b.replaceChildren(icon("bolt", 16, "fsbi"), dr ? h("span", {class: "fsbt"}, h("b", {}, `Drop to hand ${who} to Chief`))
-    : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : "")), asks ? h("span", {class: "fsgc asks", role: "img", title: need, "aria-label": need}, String(asks)) : null));
 }
 const FS_KEPT = 500;  // ws_state.CAPS["activity"]: a full-send workspace's whole kept log
 const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kind === "decided"],
@@ -6264,7 +6283,7 @@ function renderFullSend(main, liveFs){
     } else {
       main.replaceChildren(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, makeHead(), fsDial(),
         h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
-          h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
+          h("p", {}, "On the board, drag a workspace up to the landing strip or ⌘-click it. Chief drives it to merge and asks you only when it has to."),
           h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
     }
     if (ui.fsConfPop) fsConfPopRender();
@@ -6501,8 +6520,9 @@ function rwyPos(p, step){  // {stage, at}: at is 0 to 1 along the track, null fo
   const same = st.filter(x => x === st[i]).length, k = i - st.indexOf(st[i]);
   return {stage: st[i], at: (st[i] + (k + 1) / (same + 1)) / 5};
 }
+function rwyHere(p){ const c = fsCur(p); return rwyPos(p, p.step) || rwyPos(p, c.steps[c.cur]) || {stage: 0, at: .05} }  // where it is now, without reading its log
 function rwyTrack(p, since){  // {stage, now, was, at, back}: was is where it stood at `since`, at is when it last changed step
-  const c = fsCur(p), here = rwyPos(p, p.step) || rwyPos(p, c.steps[c.cur]) || {stage: 0, at: .05};
+  const here = rwyHere(p);
   let was = null, at = 0;
   for (const e of fsAsc(arr(p.activity))) {
     const m = e?.kind === "stage" && FS_ST.exec(String(e.summary || ""));
@@ -7071,7 +7091,7 @@ function renderPage(main){
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
-const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),#=%-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
+const badTreePath = path => !/^\/[\p{L}\p{M}\p{N}\p{Pc}\u200c\u200d ./@+~(),#=%'&\[\]-]{1,300}$/u.test(path || "") || String(path).split("/").includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
 const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
@@ -7124,9 +7144,9 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", forgeSay(p, open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge"),
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name, ...onTarget(p)}), !open && !p.steward),
-      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
-        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
-        () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
+      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "On the Runway" : "Send to the Runway",
+        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Chief drives it to merge"),
+        () => fsOn(p) ? fullSend([p.name], false, [p]) : runwaySend([p]), finished(p) && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
@@ -7339,16 +7359,31 @@ function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || "", a.pane_key || "", a.created ?? ""]) : "" };
+function staleAsk(st, asker){
+  const keepDraft = st.draft && st.draftAsker === asker ? st.draft : "";
+  Object.assign(st, {stale: true, loading: true, resp: null, draft: keepDraft, draftAsker: keepDraft ? asker : "", chat: null, wantSug: false, b: null, err: null, errAt: 0, asker});
+}
+function dropStaleAsk(p){
+  const k = p && wsKey(p), st = k && ui.ask[k], asker = p && agentAsker(ui.rawPuckByKey?.get(k) || p);
+  if (!st || st.sending || !st.asker || !asker || st.asker === asker) return;
+  const keepDraft = st.draft && st.draftAsker === asker ? st.draft : "";
+  if (st.loading || st.suggesting) staleAsk(st, asker);
+  else if (keepDraft) Object.assign(st, {key: "", resp: null, draft: keepDraft, draftAsker: asker, chat: null, wantSug: false, b: null, err: null, errAt: 0, asker});
+  else delete ui.ask[k];
+}
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
-  const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p);
-  if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
+  const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p), asker = agentAsker(ui.rawPuckByKey?.get(k) || p), sameAsker = !st?.asker || !asker || st.asker === asker;
+  if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
+  if (st && !st.sending && !sameAsker && (st.loading || st.suggesting)) { staleAsk(st, asker); return st }  // earlier session's ask/suggest in flight: discard its reply before asking the new one
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
-    const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
+  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.suggesting && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && (!(Date.now() - st.sentAt < ANS_HOLD) || !sameAsker)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+    const chat = !sameAsker || !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
+    const draftOwner = st?.draftAsker || st?.asker || "", keepDraft = st && st.host === p._runHost && (!draftOwner || !asker || draftOwner === asker) ? st.draft : "";
+    ui.ask[k] = {key, asker, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: keepDraft, draftAsker: keepDraft ? draftOwner || asker : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[k] || {};
@@ -7374,7 +7409,7 @@ function focusAnswer(next){
 }
 function askNow(p){
   const k = wsKey(p), st = ui.ask[k], rs = st?.resp || {}, live = ui.puckByKey?.get(k);
-  return JSON.stringify([live?.agent && askKey(live), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
+  return JSON.stringify([live?.agent && askKey(live), agentAsker(live), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
 }  // a prompt's options are only suggestions, which can come late
 function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
   const was = asks(); takeOwed(); if (asks() === was) return true;
@@ -7386,7 +7421,8 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   const sameHostSending = Object.entries(ui.ask).some(([ok, ost]) => ok !== k && ost?.sending && ost.name === name && (ost.host || "") === (st?.host || ""));
   if (!st || st.sending || sameHostSending || text == null || !String(text).trim()) return false;
   if (!stillAsked(() => askNow(p0), name) || !(st = ui.ask[k]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
-  st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
+  const raw = ui.rawPuckByKey?.get(k) || p0;
+  st.sending = true; st.told = askKey(raw); st.asker = agentAsker(raw); st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
@@ -7400,6 +7436,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
 const justSwapped = () => Date.now() - (ui.answerAt || 0) < 400;  // the sheet changed agent a moment ago: a second tap or click was meant for the last one
 function waitingQueue(){ return arr(ui.snap && ui.snap.pucks).filter(p => asksYou(p) && !isActing(p)).sort((a, b) => (waitMins(b) ?? 0) - (waitMins(a) ?? 0)) }  // oldest question first
 function nextWaiting(p){
+  if (NEXT.k === wsKey(p)) return null;  // a send's own questions come up by themselves; stepping off would drop it
   const k = wsKey(p), all = waitingQueue(), i = all.findIndex(x => wsKey(x) === k);
   return (i < 0 ? all : all.slice(i + 1).concat(all.slice(0, i))).find(x => wsKey(x) !== k) || null;
 }
@@ -7417,7 +7454,7 @@ function answerNoteEl(){
     icon(NOTE_ICON[n.state] || "done", 16, "ic" + (n.state === "sending" ? " wk" : "")),
     h("span", {class: "anm"}, bad ? `${n.name} didn't get ${n.what}: ${short(String(n.err || ""), 160).replace(/\.$/, "")}.` : n.state === "sending" ? `Sending ${n.what} to ${n.name}…` : `Sent ${n.what} to ${n.name}.`),
     bad ? h("button", {type: "button", class: "btn sm", onclick: () => { const st = ui.ask[n.wsKey], p = ui.puckByKey?.get(n.wsKey);
-      if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p) || askKey(p) !== n.key) { ui.answerNote = null; return render() }  // it moved on or left: nothing to retry
+      if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p) || askKey(p) !== n.key || (st.asker && agentAsker(ui.rawPuckByKey?.get(n.wsKey) || p) !== st.asker)) { ui.answerNote = null; return render() }  // it moved on or left: nothing to retry
       ui.answerNote = {...n, state: "sending", err: null}; if (!sendAnswer(p, st.sentText, null, st.batch, null, st.pick)) { ui.answerNote = null; render() } document.getElementById("ahead")?.focus() }}, "Retry") : null);
 }
 /* Several questions in one picker (Claude Code's AskUserQuestion, agy's ask_question; or one multi-select): a tab each, then
@@ -7600,7 +7637,7 @@ function answerBox(p, onPage){
     menu && !(talking && rs.chat) ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); reply() }},  // a picker takes text only through its "Chat about this"
       Object.assign(h("textarea", {id:"areply", rows:"1", placeholder: fresh ? "Ask the agent about this question…" : talking ? "Keep chatting, or give your answer…" : opts.length ? "Or write a reply…" : "Reply to the agent…",
         "aria-label": talking ? "Your message about this question" : opts.length ? "Or write a reply" : "Your reply", title:"Enter sends · Shift+Enter for a new line",
-        disabled: locked, oninput: e => { st.draft = e.target.value; if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
+        disabled: locked, oninput: e => { st.draft = e.target.value; st.draftAsker = agentAsker(ui.rawPuckByKey?.get(wsKey(p)) || p); if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
         onkeydown: e => {  // as the input did: Enter sends, Shift+Enter is a new line
           if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
@@ -7621,10 +7658,10 @@ function askParts(q){
 }
 const askPara = (x, linkId, focusKey) => safeHttpUrl(x) && !/\s/.test(x) ? h("p", {}, Object.assign(h("a", {id: linkId || null, href: x}, x), focusKey ? {_focusKey: focusKey} : {})) : h("p", {}, x.split("\n").flatMap((l, i) => { const m = ASK_PART.exec(l), nl = i ? "\n" : ""; return m ? [nl, h("b", {}, m[1] + ":"), l.slice(m[0].trimEnd().length)] : [nl + l] }));
 function pingBox(q, name){
-  const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
+  const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name && !ui.page, rich = Object.keys(does).length > 0;
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
-    if (st.sending || !String(t).trim()) return;
-    st.sending = true; st.sentText = t; ansPost(q, t); if (inSheet) closeAnswer();
+    if (st.sending || !String(t).trim() || inSheet && justSwapped()) return;
+    st.sending = true; st.sentText = t; NEXT.busy = true; ansPost(q, t); NEXT.busy = false; if (inSheet) closeAnswer();
   }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
   const pSig = `${q.id || ""}\0${head}`, pk = h32(pSig), seenOpt = new Set();
   const optId = o => uniqId(seenOpt, `ap-opt-${pk}-${h32(String(o))}`);
@@ -7633,11 +7670,11 @@ function pingBox(q, name){
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
       Object.assign(h("button", {id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
+        onclick: () => { if (inSheet && justSwapped()) return; st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq", id:"ap-q-" + pk, tabindex:"-1"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      Object.assign(h("button", {id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
+      Object.assign(h("button", {id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
         h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null)), {_focusKey: `${pSig}\0opt\0${o}`})))
       : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       Object.assign(h("button", {id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
@@ -7652,7 +7689,7 @@ function openAnswer(target, trigger = null){
   if (!ui.answering) {
     ui.answerBackEl = (trigger instanceof HTMLElement && trigger) || (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
   }
-  fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
+  dropStaleAsk(p || puckOf(name)); fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
   const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust");
   if (i) i.focus();  // options: read the question first, nothing sends by accident
 }
@@ -7690,7 +7727,8 @@ function fsNeedsBox(p){
 }
 // a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
 // asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
-const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || fsOn(p) && arr(p.asked.ws).length < 2);
+const askedIn = p => NEXT.k === wsKey(p) ? pingsOf(p).find(x => !x.out && x.tok === NEXT.tok)?.q || null : p.asked;  // a send's sheet shows the question that send waits for
+const pingAsks = p => { const q = askedIn(p); return !!q && !trustSheet(p) && (NEXT.k === wsKey(p) || !asking(p) || fsOn(p) && arr(q.ws).length < 2) };
 function answerSheet(){
   const p = answeringPuck();
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
@@ -7705,10 +7743,13 @@ function answerSheet(){
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPuck(p) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
-      ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
+      NEXT.k === wsKey(p) && !trustSheet(p) ? h("p", {class:"ast", id:"asend-next"}, "It goes to the Runway once you answer.") : null,
+      ping ? pingBox(askedIn(p), p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
-  const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
+  const ap = answeringPuck(), n = ui.answering;
+  if (ap) dropStaleAsk(ap);
+  if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
   const back = ui.answerBack, backEl = ui.answerBackEl;
   ui.answering = ui.answeringKey = ui.answerBack = ui.answerBackEl = ui.answerNote = null; render();
   if (back) ringBack(back);  // a (from j/k): back where it was
@@ -8787,7 +8828,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   main.classList.add("ov");
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
-    h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
+    h("h2", {class:"eh"}, "Everything is on the Runway"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
     h("button", {id:"none-fs", class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
@@ -8834,7 +8875,7 @@ function syncScreen(){
   const same = curPage ? samePage(wasPage, curPage) : !wasPage && wasView === curView;
   if (!same) main._screen = (main._screen || 0) + 1;
   main._page = curPage; main._view = curView; main._floor = curFloor;
-  return {main, screen: main._screen, same, wasPage, curPage, wasFloor};
+  return {main, screen: main._screen, same, wasPage, curPage, wasView, curView, wasFloor};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
@@ -8870,7 +8911,7 @@ function rwyKeepPlace(m, top){
   const end = scrollEnd(m);
   ui.rwyTop = top > end + 1 ? {top, at: clampScroll(m, end), end} : null;
 }  // an open goal keeps its own (goalAway)
-function renderMain(hasFullSend = fsPucks().length > 0){
+function renderMain(){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const floor = ui.view === "runway" ? "runway" : "greenlight", switchedFloor = !!sc.wasFloor && sc.wasFloor !== floor;
@@ -8918,9 +8959,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     && wasRunway && main.firstElementChild?.classList.contains("rwy") ? main.firstElementChild : null;
   ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a refresh
   const liveView = liveList || liveOv || liveAgentsOnly || liveFs || liveRwy;
-  const prevGap = liveView ? main.querySelector(":scope > .fsgap") : null;
-  if (liveView) { if (prevGap) prevGap.remove() }
-  else {
+  if (!liveView) {
     main.firstElementChild?._observer?.disconnect();
     main.replaceChildren();
   }
@@ -8956,8 +8995,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
   if (ui.fsDrag && !fsDragOn(ui.fsDrag)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
-  if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = top; rwyKeepPlace(main, top); syncBarEdge(main);
+  offerSync(); offerMarks();
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -9005,7 +9044,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fname && keysAway && navEl(fname, fkey)) { if (document.activeElement === fe) fe.blur(); ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back (a reused cell/row still held focus until blurred)
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false, fkey);  // the same hex (no card replayed), never scrolled
-  scheduleDashSave();
+  if (sc.wasView && sc.curView && sc.wasView !== sc.curView) flushDashSave();
+  else scheduleDashSave();
 }
 // ---------- Per-window Center view, selection, scroll & review persistence ----------
 let dashSaveT = 0, lastDashSaved = "", dashSaveArmed = false, pendingRestore = null, pendingRestoreTries = 0, pendingPageScroll = null;
@@ -9063,11 +9103,13 @@ function dashSnapState(){
 }
 function flushDashSave(){
   clearTimeout(dashSaveT); dashSaveT = 0;
-  if (!dashSaveArmed || !ui.snap) return;
+  if (!dashSaveArmed || !ui.snap) return null;
   const obj = dashSnapState(), s = JSON.stringify(obj);
-  if (s === lastDashSaved) return;
-  lastDashSaved = s;
-  post({cmd: "saveState", state: obj});
+  if (s !== lastDashSaved) {
+    lastDashSaved = s;
+    post({cmd: "saveState", state: obj});
+  }
+  return obj;
 }
 function scheduleDashSave(){
   if (!dashSaveArmed || !ui.snap) return;
@@ -9186,7 +9228,7 @@ function sheetSpec(){
       return {key: "ans:" + wsKey(p), sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         askerOf(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), pingAsks(p), (q => q ? [q.id, q.ts, q.text, !!ui.pingAns[q.id]?.sending] : 0)(askedIn(p)),
         ui.fsWrite[p.name] || null])};
     }
   }
@@ -9229,9 +9271,9 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.toast.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
-    const fb = document.getElementById("fsbox"), b = fb && !fb.hidden && fb.getBoundingClientRect(), lift = b && x + half + 8 > b.left && x - half - 8 < b.right;  // the Full send box is the way in: a toast that would cover it sits above it
-    el.style.bottom = `${innerHeight - (lift ? b.top - 8 : m.bottom - 12)}px`;
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = (el.offsetWidth + 1) / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
+    const main = document.getElementById("main"); el.style.bottom = `${innerHeight - main.offsetTop - main.offsetHeight + 12}px`;  // not its rect: the board may be down for the landing strip
+    const err = el.querySelector("code"); if (err) { err.style.maxHeight = ""; const strip = document.body.classList.contains("stripon") ? document.getElementById("strip").offsetHeight : 0, over = el.offsetHeight + 24 + strip - main.offsetHeight; if (strip && over > 0) err.style.maxHeight = `${Math.max(0, err.offsetHeight - over)}px` }  // a long error scrolls sooner, clear of the strip
     el.style.left = `${x}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
@@ -9247,14 +9289,14 @@ function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(answeringPuck()); kickSuggest(pagePuck());
   const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
-  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "runway" && !!ae && (main.contains(ae) || ae.id === "fsbox");
+  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "runway" && !!ae && (main.contains(ae));
   if (!ui.page) main._shown = ui.view;  // a page open over it hasn't drawn the view
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  renderPark(true); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  renderPark(true); renderDock(true); topBar(driving); renderMain(); footer(); stripSync();
   syncToast();
-  syncSheet();
+  nextTok(); syncSheet(); sendNextDrop();
   syncQueue();
   syncCard();
   // The search field outlives a refresh, so only the keys leaving takes its focus; a page opened meanwhile draws another bar, which never gets it.
@@ -9298,6 +9340,7 @@ function openPage(name, target = {}){
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
   const same = arr(ui.snap?.pucks).filter(x => x.name === name && (!target.host || reviewHost(x) === target.host));
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
+  if (p) dropStaleAsk(p);
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
   ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), backKey: ringKeyNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
@@ -9810,9 +9853,11 @@ function aiming(){
   const card = hcFrom && cardEl();
   return !!(card && aimingAtRect(hcFrom, hcPt, card.getBoundingClientRect(), 8));
 }
+const landStill = () => !!LAND.at && Math.hypot(hcPt[0] - LAND.at[0], hcPt[1] - LAND.at[1]) < 4;
 function wantCard(el, p, ms){ clearTimeout(hcT); hcT = setTimeout(() => { hcPend = null; showCard(el, p) }, ms) }
 addEventListener("pointermove", e => {
   hcPt = [e.clientX, e.clientY];
+  if (LAND.at && !landStill()) { LAND.at = null; const p0 = hcOn && dkAt(hcOn), n = hcOn?.dataset.dock, el = hcOn?.isConnected ? hcOn : (n && (p0 ? !p0.members && [...document.querySelectorAll(hexSel(n))].find(x => wsKey(dkAt(x)) === wsKey(p0)) : hexOn(n))), p = el && dkAt(el); if (p && !p.members) wantCard(el, p, HC.open) }
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
 const hexSel = n => `.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`;
@@ -9857,6 +9902,7 @@ document.addEventListener("mouseover", e => {
   // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
   if (!el) { if (hcOn) leaveHex(hcOn); return }
   hcOn = el;
+  if (landStill()) return;  // a hex left for the Runway and its neighbour slid under a still pointer: no card until it moves
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
@@ -10072,33 +10118,33 @@ document.addEventListener("pointerdown", e => {
         hexEl(it, DOCK_R, {num: "", sub: "", stacked: !!it.members, dock: true}),
         h("span", {class: "dlab", style: `height:${2 * DOCK_R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : "")), say)};
       ui.drag.fs = !out && !unpark && !auto;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
-      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox(); syncToast();
+      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); renderDock(); renderPark(); stripSync(); syncToast();
     }
     const gw = ui.drag.ghost.offsetWidth || 160, flip = ev.clientX - DOCK_R + gw > innerWidth - 8;  // the hex stays under the pointer; near the right edge its caption goes to its left
     ui.drag.ghost.classList.toggle("flip", flip);
     const gx = Math.max(8, flip ? ev.clientX + DOCK_R - gw : ev.clientX - DOCK_R), gy = Math.max(52, Math.min(ev.clientY - DOCK_R, innerHeight - 32 - 2 * DOCK_R));  // drawn inside the window; the hit test below uses the pointer
-    ui.drag.ghost.style.transform = `translate(${gx}px,${gy}px)`;
+    ui.drag.ghost.style.transform = `translate(${gx}px,${gy}px)`; ui.drag.x = flip ? gx + gw - DOCK_R : gx + DOCK_R; ui.drag.y = gy + DOCK_R;
     const over = id => { const r = document.getElementById(id), b = r && !r.hidden && r.getBoundingClientRect();  // the rail you can see is the drop target
       return !!b && ev.clientX >= b.left && ev.clientX <= b.right && ev.clientY >= b.top && ev.clientY <= b.bottom };
-    const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("fsbox");
+    const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("strip");
     const L = ui.drag.label, inChat = !out && ui.dock.some(x => x.key === it.name);  // what letting go here does, and nothing it doesn't
-    ui.drag.say.textContent = fshot ? `Release to hand ${L} to Chief` : phot ? (unpark || auto ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
-      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : auto ? "Drag to chat · Esc cancels" : "Drag to chat or Park · Esc cancels";
+    ui.drag.say.textContent = fshot ? `Release to send ${L} to the Runway` : phot ? (unpark || auto ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
+      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : auto ? "Drag to chat · Esc cancels" : "Drag to the Runway, chat or Park · Esc cancels";
     if (hot !== ui.drag.hot) { ui.drag.hot = hot; document.body.classList.toggle("dockhot", hot) }
     if (phot !== ui.drag.phot) { ui.drag.phot = phot; document.body.classList.toggle("parkhot", phot) }
-    if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("fshot", fshot) }
+    if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("striphot", fshot) }
   };
   let dead = false;
   const off = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", cancelDrag); removeEventListener("blur", cancelDrag); removeEventListener("keydown", esc, true) };
   const cancelDrag = () => {
     off();
     if (!ui.drag) return;
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot"); renderDock(); renderPark(); stripSync(); syncToast();
   };
   const esc = ev => {  // Esc drops it back where it came from: nothing moves
     if (ev.key !== "Escape" || !ui.drag) return;
     ev.preventDefault(); ev.stopImmediatePropagation(); removeEventListener("pointermove", move);
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot"); renderDock(); renderPark(); stripSync(); syncToast();
   };
   const up = () => {
     off();
@@ -10106,14 +10152,14 @@ document.addEventListener("pointerdown", e => {
     const eat = ev => { ev.stopPropagation(); ev.preventDefault() };  // the drop isn't a click
     if (dead) { addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0) }
     if (!d) return;
-    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
+    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
-    if (d.fshot) { renderDock(); renderPark(); return fsSent(d.it) }  // to Chief: one per workspace, a stack's each
+    if (d.fshot) { renderDock(); renderPark(); runwaySend(d.it.members || [d.it], {at: {x: d.x, y: d.y}, title: d.it.members && stackTitle(d.it)}); return stripSync() }  // one per workspace, a stack's each
     if (d.phot && !d.unpark && !d.auto) park(d.it.members || [d.it], true);
     else if (!d.phot && !d.hot && d.unpark) park([d.it], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
     else if (!d.hot && d.out) ui.dock = ui.dock.filter(x => x.key !== d.out);
-    dockSync(); renderPark();  // the drag's sockets go
+    dockSync(); renderPark(); stripSync();  // the drag's sockets go, and the strip
   };
   addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", cancelDrag); addEventListener("blur", cancelDrag); addEventListener("keydown", esc, true);
 });
@@ -10252,28 +10298,364 @@ function settle(snap){  // after mc.update: the hexes whose fresh state has land
   }
   if (Object.values(ui.acting).some(a => a.done)) rescanFor();  // a scan already running when it answered may predate it: one more
 }
-document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click hands it to Chief (Full send), ⌘⌥-click puts it in the chat's context or takes it out
+document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click sends it to the Runway, ⌘⌥-click puts it in the chat's context or takes it out
   const el = e.metaKey && !e.shiftKey && !e.ctrlKey && e.target.closest && e.target.closest("[data-dock]"), it = el && dkAt(el);
   if (!it || el.contains(e.target.closest("a,button"))) return;  // a row's own button (Answer, the next step) keeps its click
   e.preventDefault(); e.stopPropagation();
   if (e.altKey) return dockToggle(it);
   if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
-  fsSent(it);
+  const r = el.getBoundingClientRect(), row = el.matches(".lrow");  // it lifts off from where it was clicked, a row from its hex's end
+  runwaySend(it.members || [it], {at: it.members || row ? {x: r.left + (row ? DOCK_R : r.width / 2), y: r.top + r.height / 2} : null, title: it.members && stackTitle(it)});
 }, true);
-function fsSent(it){  // a hex, row or stack to Chief (a ⌘-click, a drop on the Full send box), and a word on what went
-  const ms = it.members || [it], sent = fullSend(ms.map(p => p.name), true, ms), who = it.members ? stackTitle(it) : it.name;  // a stack: every member
-  if (!sent.length) return note("Already in Full send", `${who}: Chief drives its working copy. Return it from Full send.`);
-  note("Sent to Full send", `${sent.length > 1 ? `${sent.length} workspaces` : sent[0]}: Chief drives it to merge. Return it from Full send.`);
+/* ---------- the landing strip (DESIGN.md §10.9): every way to the Runway ends here ----------
+   A drag, ⌘-click, R, "send …" in the chat and Chief's offer all call runwaySend: the board slides down to uncover the strip, each
+   workspace flies to its own lane, touches down and rolls to the part it has reached. The send itself is fullSend's (dash.py fullsend). */
+const LAND = {lanes: [], runs: new Set(), away: new Set(), t: 0, at: null, late: 1000};  // away: hexKeys in flight, whose own leaving animation is this one
+const LAND_FLY = 380, LAND_HOLD = 1250, LANE_H = 24;
+const stripSeen = () => !!ui.snap && !ui.page && shows("hex") && onBoard();
+function stripSync(){  // as tall as its lanes need. While a drag can use it, a socket lane more
+  const main = document.getElementById("main"), body = document.body, held = !!ui.drag?.fs, up = stripSeen() && (held || LAND.runs.size > 0);
+  let box = document.getElementById("strip");
+  if (!up && !box) return;
+  if (!box) {
+    box = h("div", {id: "strip", hidden: true, "aria-hidden": "true"}, h("div", {class: "shead"}, h("span", {}), h("div", {}, RWY_STAGES.map(x => h("span", {}, x)))));  // the toast says it aloud
+    main.before(box);
+  }
+  const drop = box.querySelector(".slane.drop");
+  if (held && !drop && !LAND.runs.size) laneClear();  // the last send's, still closing
+  if (held && up && !drop) box.append(h("div", {class: "slane drop"}, h("span", {class: "sname"}, "Drop to send"), h("div", {class: "strk"}, h("div", {class: "sbar"}))));
+  else if (!held && drop) drop.remove();
+  const fx = document.getElementById("landfx"); if (fx) fx.hidden = !up;
+  if (!up) {
+    if (!body.classList.contains("stripon")) return;
+    body.classList.remove("stripon"); clearTimeout(LAND.t);
+    LAND.t = setTimeout(() => { box.hidden = true; laneClear(); syncToast() }, lessMotion() ? 0 : 320);  // under the board until it has closed
+    return;
+  }
+  clearTimeout(LAND.t);
+  const rows = [...box.querySelectorAll(".slane")], tall = 48 + LANE_H * Math.max(1, rows.length);
+  rows.forEach((e, i) => { e.style.top = `${34 + LANE_H * i}px` });
+  Object.assign(box.style, {left: `${main.offsetLeft}px`, top: `${main.offsetTop}px`, width: `${main.offsetWidth - (body.classList.contains("hasdock") ? parseFloat(getComputedStyle(main).paddingRight) || 0 : 0)}px`, height: `${tall}px`});
+  box.hidden = false; body.style.setProperty("--strip-h", `${tall}px`); body.classList.add("stripon");
+}
+function laneClear(){ for (const l of LAND.lanes) l.el.remove(); LAND.lanes = [] }
+function laneAdd(name){
+  const bar = h("i", {}), dot = h("span", {class: "sdot"}), trk = h("div", {class: "strk"}, h("div", {class: "sbar"}, bar), dot), l = {el: h("div", {class: "slane"}, h("span", {class: "sname"}, name), trk), trk, bar, dot, n: 0};
+  const box = document.getElementById("strip"); box.insertBefore(l.el, box.querySelector(".slane.drop")); LAND.lanes.push(l);
+  return l;
+}
+function landFrom(p, at){  // where it lifts off, and what flies: its own hex when it's on the board alone, else the 44px one
+  const main = document.getElementById("main"), m = main.getBoundingClientRect(), small = () => h("div", {style: `width:${2 * DOCK_R}px;height:${2 * DOCK_R}px`}, hexEl(p, DOCK_R, {num: "", sub: "", dock: true}));
+  if (at) return {x: at.x, y: at.y, size: 2 * DOCK_R, el: small()};
+  const el = [...main.querySelectorAll("[data-dock]")].find(e => { const it = dkAt(e); return it && (it.members || [it]).some(q => wsKey(q) === wsKey(p)) }), r = el?.getBoundingClientRect();
+  if (!r || !r.width) return {x: m.left + m.width / 2, y: m.top + m.height / 2, size: 2 * DOCK_R, el: small()};  // not drawn: a search or a stack hid it
+  const y = Math.max(m.top, Math.min(r.top + r.height / 2, m.bottom));  // scrolled away: from the edge it's behind
+  if (!el.matches(".cell")) return {x: el.matches(".lrow") ? r.left + DOCK_R : r.left + r.width / 2, y, size: 2 * DOCK_R, el: small()};
+  const c = el.cloneNode(true);
+  for (const e of [c, ...c.querySelectorAll("[id]")]) e.removeAttribute("id");
+  for (const a of [...c.attributes]) if (/^data-|^tabindex$|^role$/.test(a.name)) c.removeAttribute(a.name);
+  return {x: r.left + r.width / 2, y, size: r.width, w: r.width, h: r.height, el: c};
+}
+function land(ps, from, wasUp, keys){  // the motion alone: transform and opacity. wasUp: the strip was open already, so nothing waits for it. keys: every copy's hexKey in LAND.away, out of it when this ends. Returns stop(back): back takes its lanes off too (an Undo)
+  const still = lessMotion(), main = document.getElementById("main"), max = Math.max(2, Math.floor((main.offsetHeight * .45 - 48) / LANE_H));
+  if (!LAND.runs.size) laneClear();
+  const run = {}, clones = [], mine = new Map(), anims = []; LAND.runs.add(run);
+  stripSync();  // the box is there for the lanes
+  const lanes = ps.map((p, i) => {
+    let l = LAND.lanes.length < max - 1 || (LAND.lanes.length < max && i === ps.length - 1) ? laneAdd(p.name) : LAND.lanes.find(x => x.more);
+    if (!l) { l = laneAdd(""); l.more = true }
+    if (l.more) l.el.firstChild.textContent = `${++l.n} more`;
+    mine.set(l, (mine.get(l) || 0) + 1); return l;
+  });
+  stripSync();
+  let fx = document.getElementById("landfx"); if (!fx) document.body.append(fx = h("div", {id: "landfx", "aria-hidden": "true"}));
+  const drawer = getComputedStyle(document.documentElement).getPropertyValue("--ds-easing-drawer").trim() || "ease-out", gap = Math.min(140, 900 / ps.length), both = {fill: "both"};
+  const at0 = lanes.map(l => l.trk.getBoundingClientRect());  // before the clones: each one added would lay the page out again
+  let end = 0;
+  ps.forEach((p, i) => {
+    const l = lanes[i], f = from[i], r = at0[i], t = rwyHere(p), at = still ? 0 : (wasUp ? 0 : 260) + i * gap, down = at + (still ? 0 : LAND_FLY - 40), w = f.w || f.size, hgt = f.h || f.size;
+    Object.assign(f.el.style, {left: `${f.x - w / 2}px`, top: `${f.y - hgt / 2}px`, width: `${w}px`, height: `${hgt}px`}); fx.append(f.el); clones.push(f.el);
+    if (still) anims.push(play(f.el, {opacity: [1, 0]}, 150, {easing: "ease", ...both}));
+    else anims.push(play(f.el, {transform: ["none", `translate(${r.left - f.x}px,${r.top + r.height / 2 - f.y}px) scale(${12 / f.size})`]}, LAND_FLY, {delay: at, easing: drawer, ...both}),
+      play(f.el, {opacity: [1, 0]}, 300, {delay: at + 80, easing: "ease", ...both}));
+    const now = l.more ? 0 : t.at, ms = still || l.more ? 0 : 260 + t.stage * 160, roll = {delay: down + 100, easing: "cubic-bezier(.3,.3,.3,1)", ...both}, to = `translateX(${now * r.width}px)`;
+    anims.push(play(l.dot, {opacity: [0, 1]}, still ? 150 : 80, {delay: down, easing: "ease", ...both}), play(l.dot, {transform: [ms ? "none" : to, to]}, ms, roll), play(l.bar, {transform: [`scaleX(${ms ? 0 : now})`, `scaleX(${now})`]}, ms, roll));
+    end = Math.max(end, down + 100 + ms);
+  });
+  run.stop = back => {
+    if (!LAND.runs.delete(run)) return;
+    clearTimeout(run.t); clones.forEach(e => e.remove()); keys.forEach(k => LAND.away.delete(k));
+    if (back && LAND.runs.size) {
+      anims.forEach(a => a.cancel());
+      for (const [l, count] of mine) {
+        if (l.more) {
+          l.n -= count;
+          if (l.n > 0) { l.el.firstChild.textContent = `${l.n} more`; continue }
+        }
+        l.el.remove();
+      }
+      LAND.lanes = LAND.lanes.filter(l => l.more ? l.n > 0 : !mine.has(l));
+    }
+    stripSync();
+  };
+  run.t = setTimeout(() => run.stop(), end + LAND_HOLD);
+  return run.stop;
+}
+const finished = p => ["merged", "closed"].includes(p.mr?.state) || p.step === "done";
+/* what's open on one copy, off the live frame: its agent's question, and each of Greenlight's. [{p, tok, trust, id, ts, out}]: tok: which question; trust: only its terminal
+   can answer; id, ts: Greenlight's question; out: its answer is on its way, so nothing to ask, but it can still fail */
+const agentTold = p => { const st = askOf(p); return !!st?.sent && !st.chat && !st.err && !st.sending && st.told === askKey(p) && (!st.asker || st.asker === agentAsker(p)) && Date.now() - st.sentAt < ANS_HOLD };  // answered: it reads as asking until a scan. Longer than that, it still asks (askState)
+function opens(p){
+  const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];  // raw: off Chief's hands, an answer to Greenlight's question doesn't answer its agent's, only hides it
+  if (trustSheet(r)) return [{p: up, trust: true}];
+  const st = ui.ask[k];
+  if ((asking(r) || chatOn(r) || st?.sending) && !agentTold(r)) out.push({p: up, tok: `agent\n${st?.sending ? st.told : askKey(r)}\n${st?.sending ? st.asker || "" : agentAsker(r)}`, out: !!st?.sending});  // a scan can show it at work before word of your answer, or while it replies in a chat about its question
+  return [...out, ...pingsOf(p)];
+}
+function pingsOf(p){
+  const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];
+  const about = q => arr(q.ws).includes(p.name) && pingFor(q, r), qs = new Map([...[...PINGS.values()].filter(q => pingOut(q) && about(q)), up.asked, ...arr(ui.bell.asked).filter(about)].filter(Boolean).map(q => [`${q.id}\n${q.ts || 0}`, q]));  // one asked again while its first answer is on its way is two
+  for (const q of qs.values()) { const st = pingOut(q); if (st !== "sent") out.push({p: up, q, tok: `${q.id}\n${q.ts || 0}`, id: q.id, ts: q.ts || 0, out: st === "sending"}) }
+  return out;
+}
+let twinsOf = {};
+function twinsOn(p){  // every copy of its workspace on the board
+  if (twinsOf.snap !== ui.snap) { twinsOf = {snap: ui.snap, by: new Map()}; for (const q of arr(ui.snap?.pucks)) { const k = fsTwin(q); if (!twinsOf.by.has(k)) twinsOf.by.set(k, []); twinsOf.by.get(k).push(q) } }
+  return arr(twinsOf.by.get(fsTwin(p)));
+}
+const copiesOf = p => { const w = fsWorker(p); return [w, ...twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))] };  // its workspace, whole: the copy a send goes to, then the others not parked
+const parkedOf = p => { const w = fsWorker(p); return twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && isParked(q)) };
+const asksOf = p => copiesOf(p).flatMap(opens).concat(parkedOf(p).flatMap(q => { const xs = pingsOf(q); return xs.length && trustSheet(q) ? opens(q) : xs }));  // a workspace goes, or is offered, only when none of its copies asks. A parked one's agent can wait; Greenlight's question about it can't
+const broken = p => copiesOf(p).some(q => isDown(wsKey(q)) || fsNeeds(q) && !opens(q).length);  // crashed, though an answer on its way hides that, or needs you with nothing to answer
+const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
+const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
+const nowOf = ps => ps.map(p => ui.puckByKey?.get(wsKey(p))).filter(Boolean);  // as the board has them now. One that left isn't sent: another repo's can have its name
+const nextOk = (p, o) => !!p && !fsOn(p) && (!isParked(p) || !!o?.parked?.has(wsKey(p)));  // still to go: Chief may have it, or it may have been parked since
+function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered, parked}. Returns {sent, asks}
+  const parked = o.parked || new Set(ps.filter(isParked).map(wsKey));
+  takeOwed(); const was = ps, now = nowOf(ps); ps = now.filter(p => !isParked(p) || parked.has(wsKey(p)));  // a question that came in during the click is asked first; one parked since stays
+  if (!ps.length && was.length) { note("Nothing sent", `${o.title || was[0].name} ${now.length ? "is parked." : "left the board."}`); return {sent: 0, asks: []} }
+  const free = ps.filter(p => !fsOn(p));
+  if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
+  if (NEXT.o?.trust) NEXT.o = {...NEXT.o, trust: NEXT.o.trust.filter(n => !free.some(p => p.name === n))};  // sent again: its trust prompt isn't an earlier send's to name
+  const asks = o.answered ? [] : free.flatMap(asksOf);
+  if (asks.length) {
+    const held = new Set(asks.map(x => fsTwin(x.p)));
+    const tws = new Set(free.map(fsTwin)), waiting = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
+    const kept = new Set([...waiting.map(wsKey).filter(k => NEXT.o?.parked?.has(k)), ...parked]);
+    askNext([...waiting, ...free], {...(waiting.length ? NEXT.o : {trust: NEXT.o?.trust}), ...o, parked: kept}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
+    return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks, waits: !!NEXT.k};
+  }
+  const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
+  const seen = stripSeen(), up = document.body.classList.contains("stripon"), from = seen ? one.map(p => landFrom(p, o.at)) : [];
+  if (seen) { free.forEach(p => LAND.away.add(hexKey(p))); LAND.at = hcPt }
+  const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(one, from, up, free.map(hexKey)) : () => {};
+  const left = sent.to, live = () => one.filter(p => left.some(x => x.k === fsTwin(p)));
+  const say = () => { const ws = live(); return ws.length ? `${ws.length === 1 ? ws[0].name : nWs(ws.length)}: Chief drives ${ws.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}` : "" };
+  note("Sent to the Runway", say(), false, {label: "Undo",
+    line: () => { const s = say(); return s && `Sent to the Runway: ${s}` },
+    drop: (name, host, path, seq) => {
+      const matchTarget = x => x.name === name && (!x.host || !host || x.host === host) && (!x.path || !path || x.path === path);
+      const i = seq != null
+        ? left.findIndex(x => x.seq === seq && matchTarget(x))
+        : left.findIndex(matchTarget);
+      if (i >= 0) left.splice(i, 1);
+      return left.length > 0;
+    },
+    go: () => {
+      const ws = live(); if (!ws.length) return;
+      stop(true); fullSend(ws.map(p => p.name), false, ws, left);
+      if (o.offer) { for (const p of ws) OFFER.no.delete(fsTwin(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
+      if (o.id) post({cmd: "sendBack", id: o.id});
+      if (ws.length === 1) ringBack(ws[0].name);
+    }});
+  return {sent: sent.length, asks: []};
+}
+function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
+  const p = puckOf(name); if (!p) return;
+  const el = ui.page ? null : document.activeElement?.closest?.("[data-dock]"), q = ui.page ? pagePuck() : el && dkAt(el) || p;  // never a stack: the keys go to its members
+  if (!q || finished(q)) return;  // it left the board, or nothing is left to drive: as its page's button, off then
+  if (ui.page) return runwaySend([q]);
+  hideCard();
+  if (!asksOf(q).length) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
+  runwaySend([q]);
+}
+
+/* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
+   with it goes when the questions are done with; closing one unanswered leaves it on the board */
+const sheetOn = k => !!ui.answering && (ui.answeringKey || wsKey(puckOf(ui.answering))) === k;  // the answer sheet is on this copy, by A (by name) or by a click, also behind a page
+function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
+  const was = NEXT; takeOwed(); if (NEXT !== was) return;  // a question held by a press is asked too. If taking them moved this on, that's done
+  ps = nowOf(ps).filter(p => nextOk(p, o));
+  const asks = new Map(), of = p => asks.get(fsTwin(p)); hideCard();
+  for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
+  const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);
+  if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
+  ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen) && !nextDown(p, seen));
+  const todo = ps.flatMap(of), x = todo.find(x => !x.out) || todo[0]; NEXT = {};
+  if ((!x || x.out) && was.k && sheetOn(was.k)) closeAnswer();  // nothing more to ask: its sheet goes, and the landing shows
+  if (!x) {
+    if (ps.length) return void runwaySend(ps, {...o, answered: true});
+    if (!trust.length) return void (arr(o.trust).length && note("Answer its trust prompt first", trustSay(o.trust)));  // each stays: its row says why
+    note("Answer its trust prompt first", `${trust[0].name} waits for it in its terminal. Send it again after.`);
+    return openPuck(trust[0]);
+  }
+  const p = x.p, next = {k: wsKey(p), name: p.name, tw: fsTwin(p), tok: x.tok, ps, o, seen};
+  if (x.out) { NEXT = {...next, wait: true}; if (!was.k) note("It goes once your answer is in", `${p.name}: your answer is on its way.`); return }
+  if (was.k === next.k && was.tok === next.tok && sheetOn(next.k) && !ui.page) { NEXT = next; return }  // it's up
+  ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
+  if (was.k) ui.answerAt = Date.now();  // a double-click's second was meant for the one before
+  NEXT = next; relift();  // lift shows what its own agent asks
+  openAnswer(ui.puckByKey?.get(next.k) || p);
+}
+const isDown = k => ui.rawPuckByKey?.get(k)?.state === "crashed";
+const nextCopyKeys = (s, p) => [s.copy, ...(p ? copiesOf(p).map(wsKey) : [])];
+const nextDown = (p, seen) => [...seen.values()].some(s => s.tw === fsTwin(p) && s.id && (s.crashed || nextCopyKeys(s, p).some(k => isDown(k) && !s.down.has(k))));  // a copy of it crashed since it was asked: it stays, whatever the answer
+/* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
+   workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
+   its last answer delivered (bad: it wasn't; lost: its agent or host was lost before it settled) */
+const agentReplaced = (r, s) => { const a = agentAsker(r); return !!s.asker && !!a && a !== s.asker };
+const nextReplaced = (tw, seen) => [...seen.values()].some(s => s.tw === tw && !s.id && (s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)));
+function nextSaw(xs, seen){
+  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p), s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, asker: id ? "" : ui.ask[k]?.sending && ui.ask[k].asker || agentAsker(ui.rawPuckByKey?.get(k) || p), down: new Set([p, ...copiesOf(p)].map(wsKey).filter(isDown))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
+}
+const agentLost = r => (r?.state ?? "crashed") === "crashed" || (r?.agent?.state ?? "none") === "none";
+const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id)
+  : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)
+    || s.lost || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
+const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => nextOk(p, n.o));  // what's still to go: Chief may have it by now, or it may have been parked since
+const asksIn = (ps, tw) => [...new Map(ps.filter(p => fsTwin(p) === tw).flatMap(asksOf).map(x => [`${wsKey(x.p)}\n${x.tok || ""}`, x])).values()];  // all one workspace asks, judged from each copy sent: a parked one sees only itself
+const nextOpen = n => asksIn(nextLive(n), n.tw);
+function nextHeard(q){  // word of any answer. q: Greenlight's question, once its answer was recorded
+  if (!NEXT.k) return;
+  if (q) for (const s of NEXT.seen.values()) if (s.id === q.id && s.ts <= (PINGS.get(q.id)?.ts ?? 0)) s.ok = true;
+  const it = ui.puckByKey?.get(NEXT.k);
+  if (sheetOn(NEXT.k) && it && trustSheet(it)) return;  // sendNextDrop's
+  const all = nextOpen(NEXT);
+  if (sheetOn(NEXT.k) && all.some(x => !(x.id && x.out) && x.tok === NEXT.tok) && !nextLost(NEXT.tw, all, NEXT.seen)) return;  // its question is still up
+  askNext(nextLive(), {...NEXT.o, at: null});
+}
+function nextTok(){  // before its sheet draws: which of its open questions that shows. Its agent's comes first; one that closed makes way
+  if (!NEXT.k || NEXT.busy || !sheetOn(NEXT.k)) return;
+  if (nextReplaced(NEXT.tw, NEXT.seen)) return;
+  const on = nextOpen(NEXT).filter(x => wsKey(x.p) === NEXT.k && x.tok), own = on.filter(x => !x.out), cur = on.find(x => x.tok === NEXT.tok && !(x.id && x.out));
+  const x = own.find(x => !x.id) || cur || own[0]; if (x && x.tok !== NEXT.tok) { NEXT.tok = x.tok; ui.answerAt = Date.now() }
+}
+function nextWatch(){  // at every frame, drawn or not: a page or a pause can hide the one that shows a crash
+  if (!NEXT.seen) return;
+  for (const p of nextLive()) nextSaw(asksOf(p), NEXT.seen);
+  for (const s of NEXT.seen.values()) if (s.id) {  // a copy that crashes before the answer settles stays, though it's back at work by the next scan
+    const p = ui.puckByKey?.get(s.copy) || nextLive().find(q => fsTwin(q) === s.tw) || arr(ui.snap?.pucks).find(q => fsTwin(q) === s.tw);
+    for (const k of nextCopyKeys(s, p)) {
+      if (isDown(k)) { if (!s.down.has(k)) s.crashed = true }
+      else if (ui.rawPuckByKey?.has(k)) s.down.delete(k);
+    }
+  } else {  // each agent that asked. A crash, gone agent, replacement session, or host gone, before its answer is in loses the question, though it's back at work by the next scan
+    const r = ui.rawPuckByKey?.get(s.copy);
+    if (agentReplaced(r, s)) { s.replaced = true; continue }
+    if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
+    else if (((r?.state ?? "crashed") === "crashed" || !ui.ask[s.copy]?.sending && (r?.agent?.state ?? "none") === "none") && !s.told) s.lost = true;
+  }
+}
+function sendNextDrop(){  // after each draw
+  if (!NEXT.k || NEXT.busy) return;
+  const was = NEXT, {k, tw, seen} = was, o = {...was.o, at: null}, it = ui.puckByKey?.get(k);
+  const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
+  if (sheetOn(k)) {
+    was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
+    const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && (!lost(all) || nextReplaced(tw, seen));
+    if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else { NEXT = {}; if (arr(o.trust).length) queueMicrotask(() => note("Answer its trust prompt first", trustSay(o.trust))) } }  // can't be answered there: the rest go on, and it's to be sent again
+    else if (on.some(x => x.out && x.id && x.tok === was.tok)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // answered from the inbox: on to the next
+    else if ((!up(all) || lost(all)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
+      was.late = 0; const now = nextOpen(was); if (NEXT === was && sheetOn(k) && (!up(now) || lost(now))) askNext(nextLive(), o);
+    }, mine ? 0 : LAND.late);  // its agent's closes with word of the answer, never before
+    return;
+  }
+  if (on.some(x => x.out && x.tok === was.tok)) { was.wait = true; return }  // its answer is on the way
+  if (was.wait || !it || !nextLive().some(p => fsTwin(p) === tw)) return queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // you didn't close it: something came up, or it left the board or went to Chief. Look again
+  const live = nextLive(), rest = live.filter(p => fsTwin(p) !== tw && asksIn(live, fsTwin(p)).every(x => x.out)); NEXT = {};  // closed unanswered, or gone: it stays, and so does what else asks
+  if (rest.length || arr(o.trust).length) queueMicrotask(() => askNext(rest, o, seen));
+}
+
+/* ---------- Chief's offer, and "send …" in the chat: the page knows the workspaces, the app draws the chat ---------- */
+const OFFER = {no: new Set(), off: new Set(), on: new Set(), sent: null, lit: null};  // sent: the list the chat has (null: a new page doesn't know, and says so even when it has none)
+try { OFFER.no = new Set(arr(JSON.parse(localGet("offerNo") || "[]"))) } catch {}
+const offerKeep = () => localSet("offerNo", JSON.stringify([...OFFER.no].slice(-5000)));  // what you kept back, or took back: not offered again
+const sendable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !finished(p) && !isParked(p);  // yours, with a goal, not held or parked
+const offerable = p => sendable(p) && !asksOf(p).length && !broken(p);  // and nothing on it needs you
+function offerSync(now){  // one card while something new is ready; quiet after "Not now" until there is. now: a button on it, which works from any view
+  if (!ui.snap || !now && (ui.page || !shows("hex") || !onBoard())) return;
+  const seen = new Set(), ps = shown().filter(p => offerable(p) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))), up = ps.some(p => !OFFER.no.has(fsTwin(p)));  // by workspace: whichever copy stands for it, your ticks hold
+  const items = up ? ps.map(p => ({key: fsTwin(p), name: p.name, word: `In ${RWY_STAGES[rwyHere(p).stage].toLowerCase()}`, on: !OFFER.no.has(fsTwin(p))})) : [], sig = JSON.stringify(items);
+  if (sig === OFFER.sent) return;
+  OFFER.sent = sig; OFFER.on = new Set(items.filter(x => x.on && !OFFER.off.has(x.key)).map(x => x.key)); post({cmd: "offer", items});
+}
+function offerMarks(){  // the board's side of the chat: what Chief offers is outlined, what "send …" names stays lit
+  if (OFFER.say) OFFER.lit = (ps => ps && new Set(ps.map(wsKey)))(sendNamed(OFFER.say));  // read again at every draw, as Return will: a scan, another project, a send
+  const main = document.getElementById("main"), lit = OFFER.lit, on = lit || !ui.chat.open ? new Set() : OFFER.on;  // its card is in the chat
+  main.classList.toggle("naming", !!lit);
+  for (const el of main.querySelectorAll("[data-dock]")) {
+    const it = dkAt(el), ps = it ? it.members || [it] : [];
+    el.classList.toggle("offered", ps.some(p => on.has(fsTwin(p)))); el.classList.toggle("named", !!lit && ps.flatMap(copiesOf).some(p => lit.has(wsKey(p))));
+  }
+}
+const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(fsTwin(p)) && sendable(p) && !broken(p) && !isActing(p) && ks.delete(fsTwin(p))) };  // the card can be older than the board: one held, parked or crashed since stays
+const SEND_PART = [/^build(ing)?$/, /^reviews?$/, /^(checks?|ci)$/, /^(try|trying|try(ing)? it out|testing)$/, /^merg(e|ing)$/];
+const SEND_SOME = /^(everything|all|(?:all )?(?:of )?(?:the |my )?(?:ones|workspaces|changes|them))(?: that(?:'s|’s| is| are))?(?: in (?:the )?(.+))?$/;
+function sendNamed(text){  // "send tile-cache and everything in review" → its workspaces, or null when it says anything else: that is Chief's to read
+  const m = /^\s*send\s+(.+?)[\s.!]*$/is.exec(String(text)); if (!m || !ui.snap) return null;
+  const said = m[1].toLowerCase().replace(/\s+/g, " ").replace(/ please$/, "").replace(/ (on )?to the runway$/, "").replace(/ please$/, "");
+  const flat = s => String(s).toLowerCase().replace(/\s+/g, " "), raw = flat(text);
+  if (arr(ui.snap.pucks).some(p => /[\s,]|[.!]$/.test(p.name) && raw.includes(flat(p.name)))) return null;  // "red fox" can be one workspace or two
+  if (/(^|[ ,])(not|except|but|without|skip)([ ,]|$)/.test(said)) return null;  // it leaves something out
+  const live = p => !gone(p) && !finished(p), pool = shown().filter(live), hit = new Set(), stageOf = w => SEND_PART.findIndex(re => re.test(w)); let staged = false;  // staged: the last part named a stage, so "and review" is another
+  const parts = said.split(/ ?, ?(?:and )?| and /);
+  for (const part of parts) {
+    const some = SEND_SOME.exec(part), taken = w => arr(ui.snap.pucks).some(p => p.name.toLowerCase() === w), named = taken(part);
+    if (named && (some || stageOf(part) >= 0) || some?.[2] && taken(some[2])) return null;  // a workspace called "review" or "all"
+    const st = some ? some[2] == null ? null : stageOf(some[2]) : staged ? stageOf(part) : -1;
+    if (some ? st === -1 || st === null && !/^(everything|all|all .*(workspaces|changes))$/.test(part) : !(st >= 0)) {
+      if (some) return null;
+      const ws = part.split(" "); if (ws.length > 1 && (parts.length > 1 || ws.some(w => /^[a-z]+$/.test(w)))) return null;  // "a, later b" and "a to b" say something about b, whatever is called "later" or "to"
+      for (const w of ws) {
+        const is = p => p.name.toLowerCase() === w || p.mr?.iid && [`#${p.mr.iid}`, `!${p.mr.iid}`].includes(w), ps = pool.filter(is);
+        if (!ps.length || stageOf(w) >= 0 || SEND_SOME.test(w) || new Set(arr(ui.snap.pucks).filter(p => live(p) && is(p)).map(fsTwin)).size > 1) return null;  // not a name, or two repos' #42: which one isn't ours to guess
+        ps.forEach(p => hit.add(p));
+      }
+      staged = false; continue;
+    }
+    staged = st !== null;
+    for (const p of pool) if (sendable(p) && !broken(p) && (st === null || rwyHere(p).stage === st)) hit.add(p);
+  }
+  return hit.size ? [...hit] : null;
+}
+function sendReply(ps, o){  // sends, and what Chief says about it in the chat
+  const {sent, asks, waits} = runwaySend(ps, o), names = xs => [...new Set(xs.map(x => x.p.name))], held = new Set(asks.filter(x => x.trust).map(x => fsTwin(x.p))), stuck = names(asks.filter(x => x.trust)), left = asks.filter(x => !held.has(fsTwin(x.p))), qs = names(left), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
+  const also = sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : "", trust = stuck.length ? trustSay(stuck) : "", and = s => ({reply: [s, trust].filter(Boolean).join(" ")});
+  if (qs.length && left.every(x => x.out)) return and(`${one ? "It goes" : "They go"} once your answer is in${also}.`);
+  if (!qs.length && sent && waits) return and(`${sent === 1 ? "It goes" : "They go"} once you’ve answered what’s open.`);  // behind what an earlier send asks
+  if (qs.length) return and(`${qs.slice(0, 3).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${also}.`);
+  return and(!sent ? trust ? "" : "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`);
 }
 
 /* ---------- the toast: a card action's outcome (new tasks start from Chief, in the chat) ---------- */
 ui.toast = {done: null, t: 0};
-function note(title, detail, bad){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
-  const was = ui.toast.done?.error ? ui.toast.done : null;
+let noteSeq = 0;  // act: {label, go}, the toast's one button (Undo); each such toast is its own, however alike they read
+function note(title, detail, bad, act){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
+  const prev = ui.toast.done, was = prev?.error ? prev : null;
   if (bad) detail = detail.length > 600 ? "…" + detail.slice(-600) : detail;  // each error's end (stderr's cause), before any join
-  if (!bad && was) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
-  if (bad && was) [title, detail] = [`${(was.n || 1) + 1} actions failed`, `${was.n ? "" : was.title + ": "}${was.error}\n${title}: ${detail}`];  // and a second joins it
-  ui.toast.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0}; toastTimer(NOTE_MS); render();
+  if (!bad && was && !act) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
+  if (bad) act = prev?.act;
+  let errs = was ? was.errs ?? was.error : null, n = was?.n || 0;
+  const actLine = act ? (act.line ? act.line() : bad ? prev?.actLine || "" : `${title}: ${detail}`) : "";
+  if (bad) {
+    if (was) { errs = `${was.n ? "" : was.title + ": "}${errs}\n${title}: ${detail}`; title = `${(was.n || 1) + 1} actions failed`; n = (was.n || 1) + 1 }
+    else errs = detail;
+  } else if (was) {
+    title = was.title;
+  }
+  const error = errs ? (actLine ? `${errs}\n${actLine}` : errs) : null;
+  ui.toast.done = {title, detail: error || detail, error, errs, n, ...(act ? {act, actLine, id: ++noteSeq} : {})}; toastTimer(act ? 2 * NOTE_MS : NOTE_MS); render();
 }
 function toastEl(){
   const d = ui.toast.done; if (!d) return null;
@@ -10281,6 +10663,7 @@ function toastEl(){
     h("span", {class:"tbadge"}, icon(d.error ? "alert" : "check", 14)),
     h("span", {class:"tmsg"}, h("b", {}, d.title), d.error ? h("code", {}, d.error)  // cut per error in note(); a long join scrolls
       : d.detail ? h("span", {}, short(d.detail, 160)) : null),
+    d.act ? h("button", {type:"button", id:"toast-act", class:"btn", onclick: () => { clearTimeout(ui.toast.t); ui.toast.done = null; d.act.go(); render() }}, d.act.label) : null,
     h("button", {class:"btn x", "aria-label":"Dismiss", title:"Dismiss", onclick: () => { clearTimeout(ui.toast.t); ui.toast.done = null; render() }}, icon("close")));
 }
 function toastTimer(ms){  // read at your pace: hovered or focused when it's due, it waits (render() rebuilds the toast, so no leave/blur event can be trusted)
@@ -10290,7 +10673,7 @@ function toastTimer(ms){  // read at your pace: hovered or focused when it's due
     if (held) { ui.toast.t = setTimeout(() => due(false), ms); return }
     ui.toast.done = null; render() }, ms);
 }
-const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s, paused on hover or focus
+const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s (one with an Undo twice that), paused on hover or focus
 
 /* ---------- Decision Queue (⌘⇧U): every gate waiting on you, in one keyboard list ----------
    Five sources, grouped by urgency: Chief's denied calls and greenlight's questions (mc.decisions: the app's pings and approvals),
@@ -10925,7 +11308,7 @@ function kdialog(label, body, foot, opts = {}){
 }
 const KEYS = [
   ["J  K  ↓  ↑", "Move between workspaces"], ["↵", "Open the workspace's page"], ["B", "Open it in Basement"], ["A", "Answer its waiting agent"],
-  ["⌘-click", "Send it to Full send"], ["⌘⌥-click", "Add it to chat, or take it out"],
+  ["R  ⌘-click", "Send it to the Runway"], ["⌘⌥-click", "Add it to chat, or take it out"],
   ["G", "Edit its goal"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
 function keysSheet(){
   if (document.querySelector(".kdlg")) return;
@@ -10976,9 +11359,10 @@ function centerKeys(e){  // true: handled
     return false;
   }
   if (!name || e.shiftKey) return false;
-  const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name)}[k];
+  const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name), r: () => runwayFor(name)}[k];
   if (!act) return false;
-  e.preventDefault(); act(); return true;
+  e.preventDefault(); if (k !== "r" || !e.repeat) act();  // R moves the ring on: held down, it would send the next ones too
+  return true;
 }
 
 addEventListener("keydown", e => {
@@ -11175,7 +11559,7 @@ let EDITOR = "editor";  // Settings › Editor's name, from the app
 window.mc = {
   editor(name){ EDITOR = name || "editor" },
   restoreState(st){ restoreDashState(st) },
-  flushState(){ flushDashSave() },
+  flushState(){ return flushDashSave() },
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
@@ -11202,6 +11586,7 @@ window.mc = {
   bell(n, open, asked){  // asked: waiting pings that name workspaces [{id, text, options, ts, ws}]
     ui.bell = {n, open, asked: arr(asked)};
     const ids = new Set(ui.bell.asked.map(q => q.id));
+    for (const [id, x] of PINGS) if (x.state === "sent" && !ids.has(id)) PINGS.delete(id);  // closed: if it comes back, it's asked again
     for (const id in ui.pingAns) if (!ids.has(id)) delete ui.pingAns[id];  // answered, superseded or resolved: its lift drops
     for (const id in ui.pingAns) ui.pingAns[id].sending = false;  // still waiting after a send: it didn't land, let them retry
     relift();
@@ -11374,16 +11759,24 @@ window.mc = {
   fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
-    if (typeof r.name !== "string" || !r.name) { if (bad) note("Full send didn't change", String(r.error || "no reason given"), true); return }
+    if (typeof r.name !== "string" || !r.name) { if (bad) note("The Runway didn't change", String(r.error || "no reason given"), true); return }
+    const pend = fsPending(), rOp = r.op || (bad ? null : r.full_send ? "on" : "off");
+    const sameReq = x => x.name === r.name && (!x.host || !r.host || x.host === r.host) && (!x.path || !r.path || x.path === r.path);
+    let seq = typeof r.seq === "number" ? r.seq : null;
+    if (seq != null) { const i = pend.findIndex(x => x.seq === seq && sameReq(x) && (!rOp || x.op === rOp)); if (i >= 0) pend.splice(i, 1) }
+    else if (!r.peer) { const i = pend.findIndex(x => sameReq(x) && (!rOp || x.op === rOp)); if (i >= 0) seq = pend.splice(i, 1)[0].seq }
+    const fromThisPage = seq != null && seq > fsPageEpoch && seq <= fsPageEpoch + fsSendSeq;
+    const superseded = pend.some(x => sameReq(x) && (seq == null || !fromThisPage || x.seq > seq));
     const t = ui.fsTwinOf[r.name];
     if (bad) {  // one host failed: its twin is as it was (a Return's comes back as the row); the other hosts' holds stand
       const at = t?.at, h = r.host;
       const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
-      if (!otherOp) {
+      if (!otherOp && !superseded) {
         if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
         else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
       }
-      note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
+      if (r.op !== "off" && ui.toast.done?.act?.drop && !ui.toast.done.act.drop(r.name, r.host, r.path, seq)) ui.toast.done.act = null;
+      note("The Runway didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
@@ -11394,7 +11787,7 @@ window.mc = {
     ui.fsing[r.name] = !!r.full_send;  // held until a snapshot agrees: one built before the change would put it back
     if (p && r.host) {  // each host's twin held at its own answer: another window's, an on's (held by name until now), or one that turns around
       if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
-      else if (t.at && fsTwin(p) === t.k) t.at[r.host] = !!r.full_send;
+      else if (fsTwin(p) === t.k && (t.at || p._runHost)) (t.at ||= {})[r.host] = !!r.full_send;  // sent before its host was known: now it is, and the other host's isn't held
     }
     if (!r.full_send) fsDrop(r.name, p && fsTwin(p));
     relift(); render();
@@ -11503,17 +11896,19 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    if (!pingHeard(r, String(r.state))) return;
     if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
-    for (const n of arr(r.ws).map(String)) {
+    const ws = arr(r.ws).map(String), names = ws.length ? ws : ANS_BACK.includes(r.state) ? Object.keys(ui.ansd).filter(n => ui.ansd[n]?.id === r.id) : [];
+    for (const n of names) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
-      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
-        host: r.host, primary: r.primary, state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
+      ui.ansd[n] = {...(a && a.id === r.id ? a : {was: ui.rawPuckMap?.get(n)?.agent?.state}), at: Date.now(), id: r.id, ts: r.ts ?? (a && a.id === r.id ? a.ts : 0) ?? 0, q: String(r.q || (a && a.id === r.id ? a.q : "") || ""), text: String(r.text || ""), options: arr(r.options).map(String),
+        host: r.host ?? (a && a.id === r.id ? a.host : undefined), primary: r.primary ?? (a && a.id === r.id ? a.primary : undefined), state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
       if (ui.pingAns[r.id] && ANS_BACK.includes(r.state)) ui.pingAns[r.id].sending = false;  // Retry is live again
       if (r.state === "done" && !keep) setTimeout(() => { if (ui.ansd[n]?.state === "done" && ui.ansd[n].id === r.id) { delete ui.ansd[n]; relift(); render() } }, ANS_DONE);  // nothing more to wait for
     }
-    relift(); render();
+    relift(); if (r.state !== "sending") nextHeard(ANS_BACK.includes(r.state) ? null : r); render();  // after every workspace it's about has heard
   },
   fsWrote(r){  // dash.py ask --write's reply to fsNeedsBox, with its seq: "written" only when a question went out for this puck
     const w = r && typeof r === "object" && ui.fsWrite[r.name];
@@ -11528,6 +11923,8 @@ window.mc = {
     if (!targets.length) return;
     let chatFocus = false;
     for (const st of targets) {
+      if (st.stale) { st.stale = false; st.loading = st.suggesting = false; st.key = ""; continue }  // earlier session's in-flight reply: discard and let render() ask the new one
+      if (r.error && st.sent && !st.chat) { st.loading = st.suggesting = false; continue }  // answered before it loaded: nothing is missing
       if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
         st.suggesting = false;
         if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
@@ -11548,28 +11945,45 @@ window.mc = {
     const t = chatFocus && ap && targets.includes(askOf(ap)) && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
   },
   answered(r){
-    const queued = dqHeard("w:" + r.name, r.error, r.host);
+    if (!r || typeof r !== "object") return;
+    const rawErr = typeof r.error === "string" ? r.error.trim() : "";
+    const hasErr = !!r.error && (typeof r.error !== "string" || !!rawErr);
+    const ok = r.ok === true && !hasErr;
+    const err = ok ? null : (rawErr || "the answer wasn't confirmed");
+    const queued = dqHeard("w:" + r.name, err, r.host);
     const targets = askTargets(r, st => st.sending);
     if (!targets.length) return;
     const ap = answeringPuck(), pp = pagePuck(), fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel ? fsFind(ui.fsSel) : null;
+    NEXT.busy = true;  // it settles first: a draw on the way would take a failed one as closed
     for (const [k, st] of targets) {
-      if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
+      if (!queued && ok) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
       st.sending = false;
       const nt = ui.answerNote && ui.answerNote.wsKey === k ? ui.answerNote : null;
-      if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
+      if (nt) { nt.state = ok ? "sent" : "failed"; nt.err = err }
       const shownInline = (ap && wsKey(ap) === k) || (pp && wsKey(pp) === k) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
         || (!!fp && wsKey(fp) === k && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
       const ansAct = ui.acting[k]?.kind === "answer";
-      if (r.error && !ansAct && !shownInline) note("The answer didn't send", String(r.error), true);
-      if (ansAct) acted(k, r.error, null, shownInline);  // the sheet or page shows its own error
-      if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
+      if (!ok && !ansAct && !shownInline) note("The answer didn't send", err, true);
+      if (ansAct) acted(k, err, null, shownInline);  // the sheet or page shows its own error
+      if (!ok) { st.err = err; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
       else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
-      else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
+      else { st.sent = true; st.loading = st.suggesting = false; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && (askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told || (st.asker && agentAsker(ui.rawPuckByKey?.get(k) || cur) !== st.asker))) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
+    for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !ok; x.told = ok }
+    NEXT.busy = false; nextHeard();
     render();
+  },
+  sendMatch(text){ OFFER.say = String(text || ""); if (!OFFER.say) OFFER.lit = null; offerMarks(); return OFFER.lit?.size || 0 },  // as it's typed in the chat
+  sendSay(text, id, by){ takeOwed(); const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; OFFER.say = ""; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
+  offerPick(keys){ OFFER.on = new Set(arr(keys)); OFFER.off = new Set(JSON.parse(OFFER.sent || "[]").map(x => x.key).filter(k => !OFFER.on.has(k))); offerMarks() },
+  offerNo(shown = JSON.parse(OFFER.sent || "[]").map(x => x.key)){ for (const k of arr(shown)) OFFER.no.add(k); offerKeep(); offerSync(true); render() },
+  offerSend(keys, id, shown = JSON.parse(OFFER.sent || "[]").map(x => x.key)){  // shown: what the card had, which can be older than the list here. The ones left unticked stay, and aren't offered again
+    for (const k of arr(shown)) if (!arr(keys).includes(k)) OFFER.no.add(k);
+    takeOwed(); offerKeep(); const ps = offered(keys), r = ps.length ? sendReply(ps, {id, offer: true}) : {reply: "They are no longer on the board."};
+    offerSync(true); return r;
   },
   transcript(r){ gotOut(r) },  // All output's pages
   logextras(r){ gotExtras(r) },  // All output's cost and files touched
@@ -11635,7 +12049,7 @@ function afterPress(take){
   press.owed.push(take);
   if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
 }
-for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those three answer the app
+for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction", "flushState", "sendMatch", "sendSay", "offerSend"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those answer the app
 addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
 for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
   if (e.pointerId !== press.id) return;
@@ -11655,7 +12069,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);
-  else if (e.key === "Escape" && ui.answering) closeAnswer();
+  else if (e.key === "Escape" && ui.answering && !ui.page) closeAnswer();  // behind a page it isn't what Esc is for: it's back once the page closes
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
@@ -11678,8 +12092,8 @@ let rt; addEventListener("resize", () => {
     renderPark(true); renderDock(true);
     if (!ui.page) topBar(driving);
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else renderMain(driving.length > 0);
-    footer();
+    else renderMain();
+    footer(); stripSync(); syncToast();
   }), 60);
 });
 syncTimers();

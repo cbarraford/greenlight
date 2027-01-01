@@ -17,7 +17,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import affected_tests  # noqa: E402
 import diag  # noqa: E402
-from run_py_tests import ROOT, cli, default_jobs, default_lock_slots, host_test_lock, run_jobs  # noqa: E402
+from run_py_tests import ROOT, cli, default_jobs, default_lock_slots, host_test_lock, report_output, run_jobs  # noqa: E402
 
 SHARDS = {"test_dashboard.cjs": 3, "test_terminal.cjs": 3}  # ~210 s each on CI WebKit, alone; every other file is under 60 s
 
@@ -53,7 +53,7 @@ def run(jobs_n, node, tests_dir, env=None, label="make test-js", selected=None):
 def _print_affected_js(sel: affected_tests.AffectedSelection, tests_dir: str) -> int:
     all_suites = [_rel(p) for p in sorted(Path(tests_dir).glob("test_*.cjs"))]
     for line in affected_tests.format_selection_lines(sel, all_suites, unit="page test file(s)", suite_label="full page suite"):
-        print(line)
+        report_output(line)
     return 0
 
 
@@ -71,15 +71,15 @@ def _resolve_js_selection(args, ap, engine: str):
             print(f"note: --affected falling back to full page suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
             return None, None
         if not sel.tests:
-            print(f"ok  0 affected page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
+            report_output(f"ok  0 affected page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
             return set(), 0
-        print(f"affected: running {len(sel.tests)} page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))", flush=True)
+        report_output(f"affected: running {len(sel.tests)} page test file(s) on {engine} (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
         return {Path(rel).name for rel in sel.tests}, None
     if args.list:
         suites = sorted(Path(args.tests_dir).glob("test_*.cjs"))
         for p in suites:
-            print(_rel(p))
-        print(f"total: {len(suites)} page test file(s)")
+            report_output(_rel(p))
+        report_output(f"total: {len(suites)} page test file(s)")
         return None, 0
     return None, None
 
@@ -102,7 +102,7 @@ def main(argv=None):
     if failed:
         print(f"FAILED {len(failed)} page test file(s) on {engine}: {', '.join(failed)}", file=sys.stderr)
         return 1
-    print(f"ok  page tests passed on {engine}")
+    report_output(f"ok  page tests passed on {engine}")
     return 0
 
 

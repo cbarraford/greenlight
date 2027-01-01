@@ -84,9 +84,10 @@ WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|
 ON_MAC = "This one is answered on your Mac."
 NEEDS_CHIEF = "Chief acts on this answer, and Chief can't take this one from the phone. Answer it on your Mac."
 MAX_TEXT = 4000
+# Include even a missing answer_gen so queued pre-upgrade replies must be reviewed once.
 SEEN_FIELDS = (
     "id", "question", "options", "shown", "acts", "key", "kind", "fs_generation",
-    "workspaces", "loop_snapshot", "user_reopened", *decisions.FIELDS,
+    "workspaces", "loop_snapshot", "user_reopened", "answer_gen", *decisions.FIELDS,
 )
 
 
@@ -226,5 +227,7 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
                 return {"did": "changed", "why": "the question changed since you saw it"}
             if why := held(r, text):
                 return {"did": "held", "why": why}
+        elif r.get("device") == device and r.get("answer_seen", shown) != shown:
+            return {"did": "stale", "why": "that question changed or was reopened before it was answered"}
         return r, text
-    return decisions.land(find, "inbox", device, relay=lambda r, a: held(r, a, for_chief=True))  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() tells the other screens
+    return decisions.land(find, "inbox", device, shown=shown, relay=lambda r, a: held(r, a, for_chief=True))  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() tells the other screens

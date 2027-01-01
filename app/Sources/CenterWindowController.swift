@@ -447,11 +447,8 @@ extension App {
         c.onActive = { [weak self] in self?.noteCheckInAction() }
         c.onAnswer = { [weak self, weak l] q, text, state, why in
             guard let self, let l else { return }
-            let ws = q.targetWorkspaces
             self.syncQuestionsUI()
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                          "why": why as Any? ?? NSNull()].merging(l.core.hostFields(q)) { $1 }
-            l.web.dashboardJS.answerState(payload)
+            l.web.dashboardJS.answerState(l.core.answerPayload(q, text, state, why))
         }
         c.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
@@ -472,6 +469,7 @@ extension App {
             guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.dock(name)
         }
+        c.board = { [weak l] in l?.loadedWeb?.dashboardJS }
         c.unattach = { [weak l] key in
             l?.web.dashboardJS.undock(key)
         }

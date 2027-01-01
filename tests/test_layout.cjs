@@ -11,7 +11,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const assert = require("assert");
-const { launchBrowser } = require("./js_harness.cjs");
+const { launchBrowser, openFullSend } = require("./js_harness.cjs");
 
 const VIEWPORTS = [
   { name: "compact", width: 760, height: 520 },
@@ -237,7 +237,7 @@ async function checkDashboard(browser) {
       );
 
       // Full send mode: the rows scroll in their own box, the log in a panel along the bottom, open and folded
-      await page.click("#fsbox");
+      await openFullSend(page);
       await page.waitForTimeout(40);
       await assertLayoutInvariants(  // nothing picked: every workspace's lane (issue 616)
         page,
