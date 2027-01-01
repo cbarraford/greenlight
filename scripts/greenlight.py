@@ -5586,7 +5586,7 @@ def asking_holds(rows):
     for i in idx:
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
-            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
+            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card):
                 _, v = orchestrate.fork_entry(r, card)
                 if not v:
                     continue
