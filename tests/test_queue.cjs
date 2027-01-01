@@ -2163,6 +2163,126 @@ test("coming back: words typed on the card survive a refresh", async page => {
   assert.equal(await page.inputValue("#cback .rwyreply input"), "Ask Priya first"); assert.match(await card(page), /^Two things need you/);
 });
 
+test("coming back: pending, late, and failed hosts are never prematurely marked seen", async page => {
+  await page.reload();
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  // Only local answers before Got it: studio's look stays alive and is NOT marked seen
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, QUIET]);
+  const looks = await asked(page, "look");
+  assert.deepEqual(looks.map(m => m.host), ["local", "studio"]);
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [looks[0].req, {...BACK, items: [BACK.items[1]]}]);
+  assert.ok(await card(page));
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local"], "only the received host is marked seen");
+  // Studio answers later: its unread changes still appear
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [looks[1].req, {...BACK, items: [BACK.items[0]]}]);
+  assert.match(await card(page) || "", /billing merged/, "pending host's late reply still shows");
+  // A failed host is never marked seen
+  const three = {...EMPTY, halves: [{host: "local", ts: 1800000001}, {host: "studio", ts: 1800000001}, {host: "mini", ts: 1800000001}]};
+  await page.evaluate(s => window.mc.update(s), three);
+  const lateLook = (await asked(page, "look")).find(m => m.host === "mini");
+  assert.ok(lateLook, "late-arriving host gets its own look");
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "offline"}), lateLook.req);
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"], "failed host is never marked seen");
+});
+
+test("coming back: project-scoped window hides other projects and does not advance host-wide visit", async page => {
+  const mixed = {...BACK, items: [
+    {...BACK.items[0], path: "/a/billing", repo: "acme/api", mr: "#7", key: "mr:acme/api#7"},
+    {text: "secret-ws merged", note: "Private note", ws: "secret-ws", path: "/b/secret-ws", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 500, kind: "told"},
+  ]};
+  await page.reload();
+  await page.evaluate(() => setPathFilter(["/a/billing"], ["acme/api"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), {...mixed, req: m.req});
+  const txt = await card(page) || "";
+  assert.match(txt, /billing merged/);
+  assert.ok(!txt.includes("secret-ws") && !txt.includes("Private note"), "other project's change and note must stay hidden");
+  await page.click("#cback-ok");
+  assert.equal((await asked(page, "seen")).length, 0, "scoped window must not advance host-wide visit");
+});
+
+test("coming back: grouped Runway goal does not break typing and shared draft syncs with Decision Queue", async page => {
+  await arrive(page, ASK, BACK);
+  await page.evaluate(() => { ui.goal = "g:grouped-goal" });
+  await page.click("#cback .rwyreply input");
+  await page.keyboard.type("Ship it");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Ship it");
+  // Edit the same draft in Decision Queue, then close it: #cback input must sync
+  await page.click("#cback .rwyacts button:has-text('Details')");
+  await page.keyboard.press("r");
+  await page.fill("#dq-reply", "Updated in queue");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Updated in queue");
+  await page.click("#cback .rwyreply button[type=submit]");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["p-new", "Updated in queue"]]);
+});
+
+test("coming back: dedup keeps distinct repos, prefers told note, scopes questions per host, guards double-click, and restores failed answers", async page => {
+  // 1. Distinct repos with same ws name + told note beats newer plain merged with same key
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {
+    local: {...BACK, items: [
+      {text: "fix merged", note: "Ask ops", ws: "fix", repo: "acme/api", mr: "#1", key: "mr:acme/api#1", ts: SINCE + 300, kind: "told"},
+      {text: "fix merged", note: "Web fix", ws: "fix", repo: "acme/web", mr: "#2", key: "mr:acme/web#2", ts: SINCE + 350, kind: "merged"},
+    ]},
+    studio: {...BACK, items: [
+      {text: "fix merged", note: "Plain merge", ws: "fix", repo: "acme/api", mr: "#1", key: "mr:acme/api#1", ts: SINCE + 400, kind: "merged"},
+    ]},
+  }, two);
+  const txt = await card(page) || "";
+  assert.equal((await page.$$("#cback li")).length, 2, "two distinct repos with same ws name both appear");
+  assert.match(txt, /Your note: Ask ops/, "watched told note beats newer plain merge");
+  await page.click("#cback-ok");
+
+  // 2. Per-host visit window for questions: local visited 2m ago, studio visited 2h ago -> local ping does NOT reopen card
+  const localPing = {busy: false, pings: [{id: "p-loc", text: "Local old?", options: ["Yes"], ts: SINCE + 500, host: "local"}], approvals: []};
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; dispatchEvent(new Event("focus")) });
+  const looks = (await asked(page, "look")).slice(-2);
+  await page.evaluate(([ls, d, s]) => {
+    window.mc.decisions(d);
+    window.mc.tree({op: "back", path: "/center", ok: true, req: ls[0].req, since: s + 7080, away: 120, items: [], more: 0, handled: 0});
+    window.mc.tree({op: "back", path: "/center", ok: true, req: ls[1].req, since: s, away: 7200, items: [], more: 0, handled: 0});
+  }, [looks, localPing, SINCE]);
+  assert.equal(await card(page), null, "recently-visited host's question does not reopen card via another host's long gap");
+});
+
+test("coming back: double-click guard, failed inline answer restore, and visibility-only return", async page => {
+  const twoAsks = {busy: false, pings: [
+    {id: "p-1", text: "First?", options: ["Yes", "No"], ts: SINCE + 100},
+    {id: "p-2", text: "Second?", options: ["Yes", "No"], ts: SINCE + 200},
+  ], approvals: []};
+  await arrive(page, twoAsks, {...BACK, items: []});
+  // Rapid double-click at same coordinates must only answer the first question
+  const box = await page.locator("#cback .rwyopt").first().boundingBox();
+  await page.mouse.click(box.x + 10, box.y + 10);
+  await page.mouse.click(box.x + 10, box.y + 10);
+  assert.deepEqual((await posts(page, "answerPing")).map(m => m.id), ["p-1"], "second rapid click must not answer p-2");
+
+  // Answer p-2 after guard window with delivery held in flight, then fail delivery: card must stay backed and restore with error
+  await page.waitForTimeout(450);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback .rwyopt:has-text('Yes')");
+  assert.equal(await card(page), null, "card hides visually while answer is in-flight");
+  const seenBefore = (await asked(page, "seen")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, seenBefore, "in-flight answer must not save seen on blur");
+  await page.evaluate(() => { window.mc.answerState({id: "p-2", ws: [], q: "", text: "Yes", state: "failed", why: "offline"}) });
+  assert.match(await card(page) || "", /Second\?/, "failed inline answer restores the card");
+
+  // Dismiss, then simulate visibility-only return (no DOM focus event) after >15m
+  await page.click("#cback-ok");
+  const lookBefore = (await asked(page, "look")).length;
+  await page.evaluate(() => {
+    ui.back.left = Date.now() - 3600e3;
+    Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal((await asked(page, "look")).length, lookBefore + 1, "visibility-only return triggers look");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

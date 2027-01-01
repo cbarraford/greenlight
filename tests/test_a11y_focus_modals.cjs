@@ -269,12 +269,12 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
       assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), `${key} from body should re-enter #pp form`);
     }
 
-    const origOpenerDetached = await page.evaluate(d => {
+    const origOpenerDetached = await page.evaluate(() => {
       const orig = document.getElementById("bar-chat");
-      window.mc.decisions(d);
+      window.mc.chat(false, 1);
       return !orig.isConnected && !!document.getElementById("bar-chat");
-    }, DECISIONS);
-    assert.ok(origOpenerDetached, "mc.decisions() should rebuild #bar-chat to exercise detached-opener fallback");
+    });
+    assert.ok(origOpenerDetached, "mc.chat() should rebuild #bar-chat to exercise detached-opener fallback");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close #pp");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-chat", "Escape on #pp should restore focus to replaced #bar-chat");

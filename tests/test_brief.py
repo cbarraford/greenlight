@@ -1029,6 +1029,32 @@ def test_coming_back_lists_what_changed_since_the_last_visit():
         assert brief.coming_back(home, now=NOW + 5)["items"] == got["items"], "looking doesn't move the last visit"
         assert brief.coming_back(home, seen=True, now=NOW + 9)["items"] == []
         assert brief.coming_back(home, now=NOW + 99)["items"] == [], "Got it does"
+        assert brief.coming_back(home, seen=True, now=NOW - 500)["since"] == NOW + 9, "seen advances monotonically"
+
+
+def test_coming_back_preserves_repo_identity_and_skips_short_gap():
+    with tempfile.TemporaryDirectory(prefix="gl-back-id-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        _write_json(home / "last.json", {"ts": NOW - 10, "rows": [
+            {"name": "fix-auth", "path": "/a/fix-auth", "project": "acme/api", "forge": "github",
+             "mr": {"iid": 11, "state": "merged", "title": "API auth", "merged_at": _iso(NOW - 500)}},
+            {"name": "fix-auth", "path": "/b/fix-auth", "project": "acme/web", "forge": "github",
+             "mr": {"iid": 22, "state": "merged", "title": "Web auth", "merged_at": _iso(NOW - 400)}},
+        ]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 490, "told": "t-api", "title": "fix-auth merged", "body": "Your note: Ping ops\nMerged.", "ws": ["/a/fix-auth"]},
+        ])
+        got = brief.coming_back(home, now=NOW)
+        assert len(got["items"]) == 2, f"two repos with same ws name must both survive: {got['items']}"
+        by_repo = {i["repo"]: i for i in got["items"]}
+        assert by_repo["acme/api"]["kind"] == "told" and by_repo["acme/api"]["note"] == "Ping ops"
+        assert by_repo["acme/api"]["key"] == "mr:acme/api#11" and by_repo["acme/api"]["path"] == "/a/fix-auth"
+        assert by_repo["acme/web"]["kind"] == "merged" and by_repo["acme/web"]["key"] == "mr:acme/web#22"
+        # Short visit (< BACK_GAP) returns early without reading journals
+        _write_json(home / "visit.json", {"seen": NOW - 300})
+        short = brief.coming_back(home, now=NOW)
+        assert short["away"] == 300 and short["items"] == [] and short["handled"] == 0
 
 
 def test_brief_uses_the_timezone_the_app_saved():

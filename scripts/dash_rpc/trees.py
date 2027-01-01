@@ -2334,7 +2334,7 @@ def tree_tell(path: str, raw: str) -> dict[str, Any]:
 
 
 def tree_back(raw: str) -> dict[str, Any]:
-    """Center's "since you were last here": what changed on this host; {"seen": true} makes now the last visit."""
+    """Center's "since you were last here": what changed on this host; "seen" makes now the last visit."""
     import brief  # noqa: PLC0415
 
     return {"ok": True, **brief.coming_back(seen=raw.strip() == "seen")}
