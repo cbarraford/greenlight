@@ -5000,6 +5000,10 @@ function fsDial(){
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
+const fsPendingMap = new WeakMap();  // keyed by ui.fsing so tests that reset ui.fsing = {} start clean
+const fsPending = () => { let xs = fsPendingMap.get(ui.fsing); if (!xs) { xs = []; fsPendingMap.set(ui.fsing, xs) } return xs };
+const fsPageEpoch = (Date.now() % 1_000_000_000) * 100_000 + Math.floor(Math.random() * 90_000);
+let fsSendSeq = 0;
 function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows' own hosts, parked there or not; off, the send's own sent.to. Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const undo = exact && !on && {undo: true};  // the app knows where this page's send went, and whether it failed
   if (on && NEXT.k) { const went = new Set(rows.filter(Boolean).map(fsTwin)); NEXT.ps = NEXT.ps.filter(p => !went.has(fsTwin(p))) }  // sent by itself: a send still waiting on a question lets it go, or an Undo of this one wouldn't last
@@ -5018,13 +5022,18 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
       : k ? arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p)) : (clicked ? [clicked] : []);
     const byHost = [], seenH = new Set();
     for (const tp of targets) if (tp._runHost && !seenH.has(tp._runHost)) { seenH.add(tp._runHost); byHost.push(tp) }
-    const hosts = byHost.map(tp => tp._runHost);  // isFS: one held on, not yet in a snapshot, too
-    if (on) to.push({k, name: n, host: hosts[0], path: (byHost[0] || w)?.path});
+    const hosts = byHost.map(tp => tp._runHost), op = on ? "on" : "off";  // isFS: one held on, not yet in a snapshot, too
+    const sendOne = (tp, host) => {
+      const seq = fsPageEpoch + (++fsSendSeq), path = tp?.path;
+      fsPending().push({seq, op, name: n, host, path, k});
+      if (on) to.push({k, name: n, host, path, seq});
+      post({cmd: "fullsend", op, name: n, ...(host ? {host} : {}), ...(path ? {path} : {}), ...undo, seq});
+    };
     ui.fsing[n] = on;
     const kept = (hosts.length || on || !exact) && ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold. An Undo that names no host holds them all until the app's word
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
-    if (byHost.length) for (const tp of byHost) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host: tp._runHost, ...(tp.path ? {path: tp.path} : {}), ...undo});
-    else { const tp = targets[0] || clicked; post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...(tp?.path ? {path: tp.path} : {}), ...undo}) }
+    if (byHost.length) for (const tp of byHost) sendOne(tp, tp._runHost);
+    else sendOne(targets[0] || clicked, undefined);
   }
   if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(fsTwin(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
@@ -10432,7 +10441,14 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   const say = () => { const ws = live(); return ws.length ? `${ws.length === 1 ? ws[0].name : nWs(ws.length)}: Chief drives ${ws.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}` : "" };
   note("Sent to the Runway", say(), false, {label: "Undo",
     line: () => { const s = say(); return s && `Sent to the Runway: ${s}` },
-    drop: (name, host, path) => { const i = left.findIndex(x => x.name === name && (!x.host || !host || x.host === host) && (!x.path || !path || x.path === path)); if (i >= 0) left.splice(i, 1); return left.length > 0 },
+    drop: (name, host, path, seq) => {
+      const matchTarget = x => x.name === name && (!x.host || !host || x.host === host) && (!x.path || !path || x.path === path);
+      const i = seq != null
+        ? left.findIndex(x => x.seq === seq && matchTarget(x))
+        : left.findIndex(matchTarget);
+      if (i >= 0) left.splice(i, 1);
+      return left.length > 0;
+    },
     go: () => {
       const ws = live(); if (!ws.length) return;
       stop(true); fullSend(ws.map(p => p.name), false, ws, left);
@@ -11724,15 +11740,22 @@ window.mc = {
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
     if (typeof r.name !== "string" || !r.name) { if (bad) note("The Runway didn't change", String(r.error || "no reason given"), true); return }
+    const pend = fsPending(), rOp = r.op || (bad ? null : r.full_send ? "on" : "off");
+    const sameReq = x => x.name === r.name && (!x.host || !r.host || x.host === r.host) && (!x.path || !r.path || x.path === r.path);
+    let seq = typeof r.seq === "number" ? r.seq : null;
+    if (seq != null) { const i = pend.findIndex(x => x.seq === seq && sameReq(x) && (!rOp || x.op === rOp)); if (i >= 0) pend.splice(i, 1) }
+    else if (!r.peer) { const i = pend.findIndex(x => sameReq(x) && (!rOp || x.op === rOp)); if (i >= 0) seq = pend.splice(i, 1)[0].seq }
+    const fromThisPage = seq != null && seq > fsPageEpoch && seq <= fsPageEpoch + fsSendSeq;
+    const superseded = pend.some(x => sameReq(x) && (seq == null || !fromThisPage || x.seq > seq));
     const t = ui.fsTwinOf[r.name];
     if (bad) {  // one host failed: its twin is as it was (a Return's comes back as the row); the other hosts' holds stand
       const at = t?.at, h = r.host;
       const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
-      if (!otherOp) {
+      if (!otherOp && !superseded) {
         if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
         else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
       }
-      if (r.op !== "off" && ui.toast.done?.act?.drop && !ui.toast.done.act.drop(r.name, r.host, r.path)) ui.toast.done.act = null;
+      if (r.op !== "off" && ui.toast.done?.act?.drop && !ui.toast.done.act.drop(r.name, r.host, r.path, seq)) ui.toast.done.act = null;
       note("The Runway didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to

@@ -148,7 +148,7 @@ struct PayloadDecoder {
 enum DashboardFullSendOp {
     case settings
     case confidence(rawValue: Any?, seq: Int?)
-    case toggle(op: String, name: String, host: String?, path: String?, undo: Bool)
+    case toggle(op: String, name: String, host: String?, path: String?, undo: Bool, seq: Int?)
 }
 
 struct MergeTarget: Equatable {
@@ -419,12 +419,12 @@ enum DashboardCommand {
         case "fullsend":
             guard let op = d.string("op") else { return nil }
             if op == "settings" { return .fullsend(.settings) }
+            let seq = (d.raw["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
             if op == "confidence" {
-                let seq = (d.raw["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
                 return .fullsend(.confidence(rawValue: d.raw["value"], seq: seq))
             }
             guard ["on", "off"].contains(op), let name = d.string("name") else { return nil }
-            return .fullsend(.toggle(op: op, name: name, host: d.string("host", maxLength: 120), path: d.optionalPath(), undo: d.bool("undo")))
+            return .fullsend(.toggle(op: op, name: name, host: d.string("host", maxLength: 120), path: d.optionalPath(), undo: d.bool("undo"), seq: seq))
         case "suggest":
             guard let name = d.string("name") else { return nil }
             return .suggest(name: name, retry: d.string("retry") ?? "", host: d.string("host", maxLength: 120), path: d.optionalPath())

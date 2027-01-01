@@ -1693,6 +1693,33 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         say("on", here, false); finish(); say("off", here, true); say("on", here, false); say("off", here, true)
         finish(); finish(); finish()
         check("runway: an Undo still on its way doesn't count against the send after it (\(ran))", ran == ["on", "off", "on", "off"])
+        // Send -> Undo -> resend before first reply: first fails, queued undo is refused, second succeeds; origin gets seq on each reply, peer gets peer:true without seq
+        let savedJS = callJSObserver
+        defer { callJSObserver = savedJS }
+        var originReplies = [[String: Any]](), peerReplies = [[String: Any]]()
+        let firstObj: (String) -> [String: Any]? = { ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [Any])?.first as? [String: Any] }
+        let origin = app.fluid
+        let peerWin = NSWindow(); peerWin.contentView = there
+        app.viewWindows["agents"] = peerWin
+        app.readyDash.insert(ObjectIdentifier(origin)); app.readyDash.insert(ObjectIdentifier(there))
+        callJSObserver = { w, fn, json in
+            guard fn.contains("mc.fullsend"), let obj = firstObj(json) else { return }
+            if w === origin { originReplies.append(obj) } else if w === there { peerReplies.append(obj) }
+        }
+        ran = []; waiting = []
+        let popRun: (RPCResult) -> Void = { res in if !waiting.isEmpty { waiting.removeFirst()(res) } }
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 1], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 2], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 3], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": false, "op": "on", "name": "ws-seq", "error": "network timed out"}"#, exitCode: 1))
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "on", "name": "ws-seq", "full_send": true}"#, exitCode: 0))
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 4], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "off", "name": "ws-seq", "full_send": false}"#, exitCode: 0))
+        let oSeqs = originReplies.compactMap { $0["seq"] as? Int }
+        let pHasSeq = peerReplies.contains { $0["seq"] != nil }
+        let pAllPeer = !peerReplies.isEmpty && peerReplies.allSatisfy { ($0["peer"] as? Bool) == true }
+        check("runway: fullsend replies echo seq to origin across error/notGone/success and broadcast peer:true without seq (\(oSeqs), ran=\(ran), peers=\(peerReplies.count))",
+              oSeqs == [1, 2, 3, 4] && ran == ["on", "on", "off"] && !pHasSeq && pAllPeer && peerReplies.count == 2)
     }
     do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
         let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()

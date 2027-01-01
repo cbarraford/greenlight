@@ -468,16 +468,21 @@ extension App {
                 if let item = fsConfQueue.enqueue(valStr: valStr, seq: seq, originID: originID) {
                     runFullSendConfSave(item)
                 }
-            case .toggle(let op, let name, let rawHost, let path, let undo):
+            case .toggle(let op, let name, let rawHost, let path, let undo, let seq):
+                let attachSeq: (inout [String: Any]) -> Void = { obj in
+                    if let seq { obj["seq"] = seq }
+                }
                 if let why = targetError(name, rawHost, path) {
                     var err: [String: Any] = ["ok": false, "op": op, "name": name, "error": why]
                     attachTarget(&err, rawHost, path)
+                    attachSeq(&err)
                     from.dashboardJS.fullsend(err)
                     return
                 }
                 let notGone = { (h: String) in
                     var err: [String: Any] = ["ok": false, "op": op, "name": name, "error": "there was nothing to undo: it hadn't gone, or it came back since"]
                     attachTarget(&err, h, path)
+                    attachSeq(&err)
                     from.dashboardJS.fullsend(err)
                 }
                 guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), path: path, undo: undo, page: ObjectIdentifier(from), fallback: winHost) else {
@@ -496,6 +501,7 @@ extension App {
                         attachTarget(&obj, h, path)  // which twin changed
                         guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
                             if op == "on" { to.over = true }
+                            attachSeq(&obj)
                             from.dashboardJS.fullsend(obj)
                             return  // only the asker's toast
                         }
@@ -504,8 +510,12 @@ extension App {
                                 s.over = true
                             }
                         }  // not one waiting behind this
+                        var originObj = obj
+                        attachSeq(&originObj)
+                        var peerObj = obj
+                        peerObj["peer"] = true
                         for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
-                            w.dashboardJS.fullsend(obj)
+                            w.dashboardJS.fullsend(w === from ? originObj : peerObj)
                         }
                     })
                 }

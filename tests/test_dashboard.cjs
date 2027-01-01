@@ -36,6 +36,7 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
+const noSeq = xs => xs.map(({seq, ...rest}) => { assert.equal(typeof seq, "number"); return rest });
 function failedSnapshot(){
   const snap = structuredClone(SNAP), p = snap.pucks[0];
   Object.assign(p, {step:"ci_green", steps:["ci_green", "threads"], suggest_key:"ci", advice:"",
@@ -4024,7 +4025,7 @@ test("full send: dropping a hex on the landing strip sends it to the Runway and 
   assert.equal(await page.textContent("#strip .slane.drop .sname"), "Drop to send");
   assert.equal(await page.textContent(".ghost .gl"), "Release to send plan-b to the Runway");
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.deepEqual(await page.$$eval("#strip .sname", es => es.map(e => e.textContent)), ["plan-b"], "it landed on a lane of its own, and the drop lane went");
   assert.equal(await page.evaluate(() => document.body.classList.contains("dragging") || document.body.classList.contains("striphot")), false);
@@ -4051,12 +4052,12 @@ test("full send: a List row drops on the strip too", async page => {
   assert.deepEqual(await posts(page, "fullsend"), []);
   await fsDrag(page, ".lrow[data-name='plan-b']");
   await page.mouse.up();
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-b']").count(), 0);
 });
 test("full send: ⌘-click on a hex hands it to Chief without opening it, says so, and ⌘⌥ on a stack docks it whole (#419)", async page => {
   await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.equal(await page.evaluate(() => ui.page), null, "⌘-click opened the page");
   assert.deepEqual(await posts(page, "context"), [], "⌘-click docked it");
@@ -4761,6 +4762,77 @@ test("landing strip: an error after a send keeps Undo for what went, and drops a
   assert.match(await page.locator(".toast").innerText(), /Sent to the Runway: fix:/);
   await page.click("#toast-act");
   assert.deepEqual((await posts(page, "fullsend")).filter(m => m.op === "off").map(m => `${m.name}@${m.host}:${m.path}:${!!m.undo}`), ["fix@srv:/w/repoA/fix:true"]);
+});
+test("landing strip: send, undo, and resend before first reply retains Undo for the successful retry", async page => {
+  const sendCmd = () => page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]});
+  for (const withSeq of [true, false]) {
+    await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.view = "overview" });
+    await upTo(page, withSeq ? 10 : 11, [{...threeWs[0], path: "/w/ws-a"}, threeWs[1]]);
+    await sendCmd();
+    await page.click("#toast-act");
+    await page.waitForSelector("#strip", {state: "hidden"});
+    await sendCmd();
+    const sent = await posts(page, "fullsend");
+    assert.deepEqual(sent.map(m => [m.op, !!m.undo]), [["on", false], ["off", true], ["on", false]]);
+    const seqs = sent.map(m => m.seq);
+    assert.ok(seqs.every(s => typeof s === "number") && seqs[0] < seqs[1] && seqs[1] < seqs[2], "each fullsend carries a monotonic seq");
+    const reply = (op, ok, extra, seq) => page.evaluate(o => mc.fullsend(o), {
+      host: "local", path: "/w/ws-a", op, name: "ws-a", ok, ...extra, ...(withSeq ? {seq} : {}),
+    });
+    // Deliver in DashboardBridge inOrder sequence: first on fails, queued undo off has nothing to undo, second on succeeds
+    await reply("on", false, {error: "network timed out"}, seqs[0]);
+    await reply("off", false, {error: "there was nothing to undo: it hadn't gone, or it came back since"}, seqs[1]);
+    await reply("on", true, {full_send: true}, seqs[2]);
+    assert.equal(await page.locator("#main .cell[data-name='ws-a']").count(), 0, "retry keeps workspace off the board");
+    const toast = await page.locator(".toast").innerText();
+    assert.match(toast, /2 actions failed/);
+    assert.match(toast, /Sent to the Runway: ws-a:/);
+    assert.ok(await page.isVisible("#toast-act"), `Undo remains visible (${withSeq ? "with seq" : "without seq"})`);
+    await page.click("#toast-act");
+    const after = await posts(page, "fullsend");
+    assert.deepEqual(after.map(m => [m.op, !!m.undo]), [["on", false], ["off", true], ["on", false], ["off", true]], "Undo sends one off for the successful retry");
+    assert.equal(await page.locator("#main .cell[data-name='ws-a']").count(), 1, "Undo brings workspace back to the board");
+  }
+  // Failing retry after Send -> Undo -> resend DOES drop Undo and return the workspace to the board
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.view = "overview" });
+  await upTo(page, 12, [{...threeWs[0], path: "/w/ws-a"}, threeWs[1]]);
+  await sendCmd();
+  await page.click("#toast-act");
+  await page.waitForSelector("#strip", {state: "hidden"});
+  await sendCmd();
+  const retrySeqs = (await posts(page, "fullsend")).map(m => m.seq);
+  await page.evaluate(s => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: false, error: "network timed out", seq: s}), retrySeqs[0]);
+  await page.evaluate(s => mc.fullsend({host: "local", path: "/w/ws-a", op: "off", name: "ws-a", ok: false, error: "nothing to undo", seq: s}), retrySeqs[1]);
+  await page.evaluate(s => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: false, error: "denied", seq: s}), retrySeqs[2]);
+  assert.equal(await page.locator("#toast-act").count(), 0, "failing retry removes Undo");
+  assert.equal(await page.locator("#main .cell[data-name='ws-a']").count(), 1, "failing retry returns workspace to board");
+  // Same-target peer broadcast must not consume our local pending seq
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.view = "overview" });
+  await upTo(page, 13, [{...threeWs[0], path: "/w/ws-a"}, {...threeWs[1], path: "/w/ws-b"}]);
+  await sendCmd();
+  const localSeq = (await posts(page, "fullsend"))[0].seq;
+  await page.evaluate(() => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: true, full_send: true, peer: true}));
+  assert.deepEqual(await page.evaluate(() => fsPending().map(x => x.seq)), [localSeq], "same-target peer broadcast leaves local pending seq intact");
+  await page.evaluate(() => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: false, error: "local denied"}));
+  assert.equal(await page.locator("#toast-act").count(), 0, "local failure still matches local pending seq after peer broadcast");
+  assert.deepEqual(await page.evaluate(() => fsPending().map(x => x.seq)), [], "local failure consumes local pending seq");
+  // Real dashboard reload: delayed pre-reload seq must not collide with or drop Undo for the first send after reload
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.view = "overview" });
+  await upTo(page, 14, [{...threeWs[0], path: "/w/ws-a"}, {...threeWs[1], path: "/w/ws-b"}]);
+  await sendCmd();
+  const preReloadSeq = (await posts(page, "fullsend"))[0].seq;
+  await page.reload();
+  await upTo(page, 15, [{...threeWs[0], path: "/w/ws-a"}, {...threeWs[1], path: "/w/ws-b"}]);
+  await sendCmd();
+  const postReloadSeq = (await posts(page, "fullsend"))[0].seq;
+  assert.notEqual(postReloadSeq, preReloadSeq, "reloaded dashboard allocates a distinct seq epoch");
+  await page.evaluate(s => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: false, error: "stale pre-reload timeout", seq: s}), preReloadSeq);
+  assert.ok(await page.isVisible("#toast-act"), "pre-reload failure keeps post-reload Undo");
+  assert.equal(await page.locator("#main .cell[data-name='ws-a']").count(), 0, "pre-reload failure keeps post-reload optimistic hold");
+  assert.deepEqual(await page.evaluate(() => fsPending().map(x => x.seq)), [postReloadSeq], "pre-reload failure does not consume post-reload pending seq");
+  await page.evaluate(s => mc.fullsend({host: "local", path: "/w/ws-a", op: "on", name: "ws-a", ok: true, full_send: true, seq: s}), postReloadSeq);
+  await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, !!m.undo]), [["on", false], ["off", true]]);
 });
 const pressA = async (page, n) => { await page.focus(`#main .cell[data-name='${n}']`); await page.keyboard.press("a"); await page.waitForSelector(".sheet .abox") };
 test("landing strip: a sheet opened with A is the send's as well: closed, it stays closed and the rest go", async page => {
@@ -5669,7 +5741,7 @@ test("full send: ⌘-click on a List row hands it over, but its own button keeps
   assert.deepEqual(await posts(page, "fullsend"), [], "⌘-click on the row's Answer handed it to Chief");
   await page.keyboard.press("Escape");
   await page.click(".lrow[data-name='plan-b'] .lmain", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-b']").count(), 0);
 });
 test("full send: the row's return button gives it back; the app's answer keeps it on the board, and a failure puts it back", async page => {
@@ -5679,7 +5751,7 @@ test("full send: the row's return button gives it back; the app's answer keeps i
   await page.focus(".fsrow[data-fs='plan-c'] .fsret");
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".fsrow[data-fs='plan-c'] .fsret")).opacity), "1", "keyboard focus doesn't show the row action");
   await page.click("button[aria-label='Return plan-c to the board']");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", path: "/w/plan-c"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "off", name: "plan-c", path: "/w/plan-c"}]);
   assert.match(await page.textContent("#main"), /Nothing in full send/);
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", full_send: false, full_send_since: null, activity: [{ts: 1, kind: "full_send", summary: "Left full send"}]}));
   await page.click("#bar .seg button:has-text('Overview')");
@@ -5716,7 +5788,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.equal(await fsBox(page), "1 driving, no asks", "the view counts the twin twice");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}]);
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 0, "a twin's row came back after Return");
   await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: false, full_send_since: null}));
   assert.deepEqual(await page.evaluate(() => arr(ui.raw.pucks).filter(p => p.name === "plan-c").map(p => [p._runHost, p.path, !!p.full_send])),
@@ -5730,7 +5802,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   await page.click(".fsrow[data-fs='plan-c'] >> nth=0");
   await page.click("#fs-pret");
-  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "Return reached another repo's workspace");
+  assert.deepEqual(noSeq((await posts(page, "fullsend")).slice(2)), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "Return reached another repo's workspace");
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the hold hid another repo's same-named row too");
   await page.evaluate(s => mc.update(s), twins(false, false, "local"));
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
@@ -5757,7 +5829,7 @@ test("full send: two repos' workspaces of one name are two rows: each has its ow
   await row("web").locator("[id^=fsans-]").click();
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/web/plan-c"], "Answer opened another repo's workspace");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/web/plan-c"}], "Return gave back another repo's workspace");
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/web/plan-c"}], "Return gave back another repo's workspace");
   assert.deepEqual(await page.locator(".fsrow").evaluateAll(rs => rs.map(r => r._p.project)), ["acme/api"]);
   await page.evaluate(s => { s.pucks.pop(); mc.update({...s, ts: 3, scanned: 3}) }, same(false));  // the name is one repo's again
   await row("api").click();
@@ -5781,7 +5853,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   // the bug: the Mac's copy parked, the server's working. A hand-over by name went to the Mac's (the app's name index is last-wins)
   await page.evaluate(s => mc.update(s), twins(false, false, "", parkedMac));
   await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the ⌘-click didn't name the working twin's host");
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the ⌘-click didn't name the working twin's host");
   assert.equal(await page.locator(".cell[data-name='plan-c']").count(), 0, "the working twin stayed on the board after its hand-over");
   // held on that host only: the parked Mac twin's own state stands, and a snapshot agreeing settles the hold
   assert.deepEqual(await page.evaluate(() => ui.fsTwinOf["plan-c"].at), {devbox: true});
@@ -5853,7 +5925,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   assert.deepEqual(await page.evaluate(() => shown().filter(p => p.name === "plan-c").map(p => p._runHost)), [], "in full send and on the board at once");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}], "Return missed the twin actually in full send");
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/mac/w/plan-c"}], "Return missed the twin actually in full send");
   // the server's copy outside full send asks you, the Mac's in it: one question, counted once
   let scan = 10;
   const count = async (mac) => { await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, (() => {
@@ -5989,7 +6061,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
   assert.equal(await rows(), 2);
   await page.locator(".fsrow[data-fs='plan-c']").filter({hasNotText: "#441"}).locator(".fsret").click();  // acme/other's row
-  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/other/plan-c"}], "the second row's Return went to the first row's workspace");
+  assert.deepEqual(noSeq((await posts(page, "fullsend")).slice(before)), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local", path: "/w/other/plan-c"}], "the second row's Return went to the first row's workspace");
 
   assert.equal(await rows(), 1, "Return on one repo's row hid the other's");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row left is the wrong repo's");
@@ -5997,7 +6069,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.paths = ["/w/other/plan-c"]; mc.update(s); openPage("plan-c") }, twins(true, false, "local"));
   const atPage = (await posts(page, "fullsend")).length;
   await page.click("#wp-fullsend");
-  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the page's toggle returned another repo's same-named workspace");
+  assert.deepEqual(noSeq((await posts(page, "fullsend")).slice(atPage)), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox", path: "/w/plan-c"}], "the page's toggle returned another repo's same-named workspace");
   await page.evaluate(() => { ui.paths = null; closePage() });
   // another repo's plan-c on the same host as the row's twin: Return holds only the twin
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true, "devbox"));
@@ -8330,7 +8402,7 @@ test("full send: the workspace page's toggle hands it to Chief and back from the
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true");
   await page.focus("#wp-fullsend"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["on", "plan-b"], ["off", "plan-b"]]);
-  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b", path: "/w/plan-b"}]);
+  assert.deepEqual(noSeq(await posts(page, "fullsend")), [{cmd: "fullsend", op: "on", name: "plan-b", path: "/w/plan-b"}, {cmd: "fullsend", op: "off", name: "plan-b", path: "/w/plan-b"}]);
 });
 test("full send: a failed return puts the row back", async page => {
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
@@ -15032,7 +15104,7 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   assert.equal(await page.evaluate(() => ui.raw.pucks.find(p => p.path === "/srv/repoA/fix-ci").steward), undefined, "repoA untouched");
 
   await page.click("#wp-fullsend");
-  const fsPage = (await posts(page, "fullsend")).at(-1);
+  const fsPage = noSeq([(await posts(page, "fullsend")).at(-1)])[0];
   assert.deepEqual(fsPage, {cmd: "fullsend", op: "on", name: "fix-ci", path: "/srv/repoB/fix-ci", host: "box"});
 
   await page.click("#wp-park");
