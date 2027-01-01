@@ -1,36 +1,27 @@
 """Tests for Full send confidence dial persistence, live orchestrator gating, and YOLO safety boundaries (#743)."""
 from __future__ import annotations
 
-import importlib
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
+import asks
+import autonomy
+import dash
+import decisions
+import fullsend
+import greenlight
+import orchestrate
+import ws_state
+from conftest import SCRIPTS
 
 
 @pytest.fixture
-def fs_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Isolated GREENLIGHT_HOME with reloaded fullsend, dash, orchestrate, asks, autonomy, decisions, ws_state."""
-    home = tmp_path / "gl-home"
-    home.mkdir()
-    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
-    import asks
-    import autonomy
-    import dash
-    import decisions
-    import fullsend
-    import greenlight
-    import orchestrate
-    import ws_state
-
-    for mod in (greenlight, decisions, autonomy, fullsend, ws_state, asks, orchestrate, dash):
-        importlib.reload(mod)
-    return home, fullsend, dash, orchestrate, asks, autonomy, decisions, ws_state, greenlight
+def fs_env(gl_home: Path):
+    assert not fullsend.members()
+    return gl_home, fullsend, dash, orchestrate, asks, autonomy, decisions, ws_state, greenlight
 
 
 def _make_row(tmp_path: Path, name: str = "ws-conf", *, step: str = "ci_green", owner: str = "agent",
@@ -518,12 +509,6 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
 
 def test_asked_why_persisted_through_ping_and_send_composed(gl_home, tmp_path, monkeypatch):
     """Real-path persistence of asked_why through greenlight.ping, _send_composed, reuse, loop, never_auto and late holds."""
-    import asks
-    import autonomy
-    import decisions
-    import fullsend
-    import greenlight
-
     wt = tmp_path / "wt-why"
     wt.mkdir()
     row = {
