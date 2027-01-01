@@ -768,7 +768,10 @@ def lifecycle_opts(project):
     """The lifecycle's Options with the config files' knobs slotted in (_gl/repo_config.py lifecycle_options): the repo's
     approved lifecycle section beneath your global config.json beneath the lifecycle document's Options beneath your
     per-repo override's lifecycle section."""
-    doc = lifecycle_doc(project)
+    return lifecycle_opts_from_doc(project, lifecycle_doc(project))
+
+
+def lifecycle_opts_from_doc(project, doc):
     repo_lc = {} if own_options(doc) else doc.get("config_lifecycle") or {}
     own = _repo_config.override_for(repo_main(project), project).get("lifecycle") or {}
     if not repo_lc and not own:
