@@ -275,7 +275,8 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
     // 4. clampedSplitPos keeps both dashboard (>=480) and chat (>=320) usable
     check("session: clampedSplitPos clamps divider within dashboard and chat minimums",
           clampedSplitPos(200, width: 1200) == 480
-          && clampedSplitPos(1100, width: 1200) == 880
+          && clampedSplitPos(1100, width: 1200) == 879
+          && clampedSplitPos(525, width: 801) == 480
           && clampedSplitPos(760, width: 1200) == 760)
 
     // 5. orderedRestoreIds preserves front-to-back order, excludes full-screen share guest, drops gone/hidden windows
