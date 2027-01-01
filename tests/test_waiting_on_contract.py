@@ -52,7 +52,7 @@ def _make_puck(
         "agents": [],
     }
     frame = snapshot.DisplayFrame()
-    frame.checklists = {row["project"]: []}
+    frame.checklists = {row["project"]: {"stages": [], "options": {}}}
     hosts = mock.MagicMock()
     hosts.machines = {}
     hosts.misplaced.return_value = False

@@ -81,6 +81,7 @@ ALL_SHARDS_EXACT: frozenset[str] = frozenset({
     "ios/Greenlight/Pair.swift",
     "ios/Greenlight/Loft.swift",
     "ios/GreenlightUITests/PhoneTest.swift",
+    "scripts/ci_mac_route.py",
     "scripts/ci_matrix.py",
     "scripts/ios.py",
     "scripts/iphone_ci.py",

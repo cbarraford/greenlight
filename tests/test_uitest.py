@@ -3006,7 +3006,8 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
     def menu(sess: str, opts: str) -> None:  # the agent's screen: a picker (a respawn, as a new question repaints it)
         body = "".join(f"{'  ❯' if i == 0 else '   '} {i + 1}. {o}\\n" for i, o in enumerate(opts.split("/")))
         cmd = f"printf '\\033]2;✳ Claude\\007{body}'; exec {fake} 600"
-        subprocess.run(["tmux", "-L", ui.tmux_socket, "respawn-pane", "-k", "-t", sess, "sh", "-c", cmd], check=True, capture_output=True)
+        cp = subprocess.run(["tmux", "-L", ui.tmux_socket, "respawn-pane", "-k", "-t", f"={sess}:", "sh", "-c", cmd], capture_output=True, text=True)
+        assert cp.returncode == 0, f"tmux respawn-pane failed (rc={cp.returncode}, sess={sess!r}): {cp.stderr.strip()}"
 
     for n in names:
         ui._seed_pane(f"uitest-ask-{n}", str(ui.root / "worktrees" / n), "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=fake)

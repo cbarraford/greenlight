@@ -72,7 +72,6 @@ struct StepRow: View, Looked {
     let s: Step
     let now: Date
     let current: Bool
-    var n = 0  // 1-based; unused by the two looks, kept for the callers
     var body: some View {
         let (tag, icon, tint): (String, String, Color) = switch s.state {
         case .done: ("[ok]", "done", dim)
@@ -233,7 +232,7 @@ struct RunCard: View, Looked {
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
-                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning, n: i + 1)
+                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning)
                 }
             }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
                 .padding(.top, DS.Space.s8)
@@ -543,7 +542,7 @@ struct MsgView: View, Looked {
         if !m.steps.isEmpty || m.duration > 0 {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain).background(UITestTag(id: "replyWorked"))
             if m.expanded && !m.steps.isEmpty {
-                VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
+                VStack(spacing: 0) { ForEach(m.steps) { s in StepRow(s: s, now: Date(), current: false) } }
                     .padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(card)).background(UITestTag(id: "replySteps"))
             }
         }

@@ -678,6 +678,27 @@ def test_deploy_never_overwrites_an_ignored_file(git_skill):
     assert _git_at(skill, "rev-parse", "HEAD") == new
 
 
+def test_invalid_source_does_not_delay_a_corrected_deploy(env, monkeypatch):
+    config = env["gl"] / "config.json"
+    mark = env["gl"] / "deploy.mark"
+    started = []
+    monkeypatch.setattr(auto, "STATE", env["gl"])
+    monkeypatch.setattr(auto.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    for section in (None, {}, {"source": "  \t"}, {"source": 42}):
+        config.write_text(json.dumps({"self_update": section}))
+        assert update._self_update_config() is None
+        assert not auto.deploy_copy(now=1000)
+        assert not mark.exists() and not started
+
+    source = " ~/a checkout "
+    config.write_text(json.dumps({"self_update": {"source": source}}))
+    assert update._self_update_config() == (Path(source), "origin/main")
+    assert auto.deploy_copy(now=1000)
+    os.utime(mark, (1000, 1000))
+    assert not auto.deploy_copy(now=1599)
+    assert len(started) == 1
+
+
 def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
     started = []
     monkeypatch.setattr(auto, "STATE", env["gl"])
