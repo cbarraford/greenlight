@@ -3212,7 +3212,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", on_page, timeout=5)
         print("ok  the card of an agent at a trust prompt says Open, and opens the workspace")
         ok("closePage()")
-        assert ui1.eval("dashboard", "(window.mc.queue(true), true)")["ok"]  # what the menu's ⌘⇧U sends
+        press(ui1, "queue")
         ui1.wait_for("dashboard", "ui.dq.open && Boolean(document.querySelector('#dq'))", timeout=5)
         ui1.wait_for("dashboard", f"dqItems().some(i => i.key === 'w:{TRUST}')", timeout=5)
         for k in "j" * 12 + "k" * 24:  # j (then k) to the probe's item

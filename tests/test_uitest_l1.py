@@ -281,7 +281,7 @@ def queue_to_basement(ui, a):
     def down_and_up(target, back):
         base = "terminal" if target == "dashboard" else f"{target}:basement"  # its own Basement (issue 450)
         ui.wait_for(target, "Boolean(document.querySelector('#bar-chat'))", timeout=20)
-        assert ui.eval(target, "(window.mc.queue(true), true)")["ok"]  # what the menu's ⌘⇧U sends
+        assert ui.key(target, "u", shift=True, cmd=True, equiv=True)["ok"]
         ui.wait_for(target, "ui.dq.open", timeout=10)
         cur = ui.eval(target, "dqCur(dqItems())?.path")["result"]
         assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
