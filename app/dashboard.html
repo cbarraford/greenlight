@@ -11942,29 +11942,34 @@ window.mc = {
     const t = chatFocus && ap && targets.includes(askOf(ap)) && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
   },
   answered(r){
-    const queued = dqHeard("w:" + r.name, r.error, r.host);
+    if (!r || typeof r !== "object") return;
+    const rawErr = typeof r.error === "string" ? r.error.trim() : "";
+    const hasErr = !!r.error && (typeof r.error !== "string" || !!rawErr);
+    const ok = r.ok === true && !hasErr;
+    const err = ok ? null : (rawErr || "the answer wasn't confirmed");
+    const queued = dqHeard("w:" + r.name, err, r.host);
     const targets = askTargets(r, st => st.sending);
     if (!targets.length) return;
     const ap = answeringPuck(), pp = pagePuck(), fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel ? fsFind(ui.fsSel) : null;
     NEXT.busy = true;  // it settles first: a draw on the way would take a failed one as closed
     for (const [k, st] of targets) {
-      if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
+      if (!queued && ok) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
       st.sending = false;
       const nt = ui.answerNote && ui.answerNote.wsKey === k ? ui.answerNote : null;
-      if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
+      if (nt) { nt.state = ok ? "sent" : "failed"; nt.err = err }
       const shownInline = (ap && wsKey(ap) === k) || (pp && wsKey(pp) === k) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
         || (!!fp && wsKey(fp) === k && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
       const ansAct = ui.acting[k]?.kind === "answer";
-      if (r.error && !ansAct && !shownInline) note("The answer didn't send", String(r.error), true);
-      if (ansAct) acted(k, r.error, null, shownInline);  // the sheet or page shows its own error
-      if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
+      if (!ok && !ansAct && !shownInline) note("The answer didn't send", err, true);
+      if (ansAct) acted(k, err, null, shownInline);  // the sheet or page shows its own error
+      if (!ok) { st.err = err; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
       else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
       else { st.sent = true; st.loading = st.suggesting = false; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && (askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told || (st.asker && agentAsker(ui.rawPuckByKey?.get(k) || cur) !== st.asker))) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
-    for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !!r.error; x.told = !r.error }
+    for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !ok; x.told = ok }
     NEXT.busy = false; nextHeard();
     render();
   },

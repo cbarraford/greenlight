@@ -5254,6 +5254,57 @@ test("landing strip: a workspace whose agent crashes and recovers while its repl
   await page.waitForTimeout(150);
   assert.deepEqual(await fsOps(page), ["on cache"], "fresh Command-click after recovery sends");
 });
+test("landing strip: negative or incomplete mc.answered payloads hold the workspace and retain retry until ok:true", async page => {
+  const aux = threeWs[2];
+  for (const [mode, payload] of Object.entries({
+    negative: {ok: false},
+    missing: {},
+    blank: {error: ""},
+    whitespace: {error: "   "},
+    okWithErr: {ok: true, error: "offline"},
+    malformedErr: {ok: true, error: {toString: "offline"}},
+    offline: {error: "offline"},
+  })) {
+    await page.reload();
+    const a = puck("cache", "Pick a store", "waiting"); a.agent.sid = "session-a";
+    await upTo(page, 2, [a, aux]);
+    await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    await page.evaluate(() => mc.asked({name: "cache", kind: "prompt", question: "Which store?", options: []}));
+    await page.fill(".sheet .abox textarea", "Redis");
+    await page.keyboard.press("Meta+Enter");
+    assert.equal((await posts(page, "answer")).length, 1, `${mode}: initial answer posted`);
+    await page.evaluate(r => mc.answered(r), {name: "cache", ...payload});
+    await page.waitForTimeout(150);
+    assert.deepEqual(await fsOps(page), [], `${mode}: unconfirmed ack must not send`);
+    assert.deepEqual(await laneNames(page), [], `${mode}: unconfirmed ack must not draw a lane`);
+    assert.ok(!(await page.locator(".toast").allTextContents()).some(t => t.includes("Sent to the Runway")), `${mode}: no Sent toast`);
+    assert.equal(await page.inputValue(".sheet .abox textarea"), "Redis", `${mode}: draft preserved for retry`);
+    assert.ok(await page.locator(".sheet .ast.err").isVisible(), `${mode}: inline error shown`);
+    await page.focus(".sheet .abox textarea");
+    await page.keyboard.press("Meta+Enter");
+    assert.equal((await posts(page, "answer")).length, 2, `${mode}: retry answer posted`);
+    await page.evaluate(() => mc.answered({name: "cache", ok: true}));
+    await page.waitForTimeout(150);
+    assert.deepEqual(await fsOps(page), ["on cache"], `${mode}: confirmed retry sends once`);
+    assert.ok((await page.locator(".toast").allTextContents()).some(t => t.includes("Sent to the Runway")), `${mode}: Sent toast after ok:true`);
+  }
+  // If the agent stops waiting after an unconfirmed ack without a confirmed retry, it still stays back
+  await page.reload();
+  const a = puck("cache", "Pick a store", "waiting"); a.agent.sid = "session-a";
+  const work = puck("cache", "Pick a store", "working"); work.agent.sid = "session-a";
+  await upTo(page, 2, [a, aux]);
+  await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+  await page.waitForSelector(".sheet .abox textarea");
+  await page.evaluate(() => mc.asked({name: "cache", kind: "prompt", question: "Which store?", options: []}));
+  await page.fill(".sheet .abox textarea", "Redis");
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "cache", ok: false}));
+  await upTo(page, 3, [work, aux]);
+  await page.waitForTimeout(150);
+  assert.deepEqual(await fsOps(page), [], "unconfirmed ack followed by working scan must not send");
+  assert.deepEqual(await laneNames(page), [], "unconfirmed ack followed by working scan draws no lane");
+});
 test("landing strip: one you sent by itself and took back stays, when the question it was waiting behind is answered or closed", async page => {
   const a = puck("ws-a", "A", "waiting"), rest = threeWs.slice(1, 3), q = ping("q1", ["ws-a"]), undone = ["on ws-b", "off ws-b"];
   const undo = async () => { await page.click("#toast-act"); assert.deepEqual(await fsOps(page), undone) };
