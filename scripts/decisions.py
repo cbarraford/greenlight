@@ -480,6 +480,12 @@ def _next_attention_gen(rec):
     return (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else 0) + 1
 
 
+def _restart_ping(rec):
+    """Only reopening starts a new answer occurrence. Deadline refreshes reset attention alone."""
+    rec["attention"] = None
+    rec["answer_gen"] = rec["attention_gen"] = _next_attention_gen(rec)
+
+
 def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None, infer_ws=True):
     """Match a ping against prior records by situation fingerprint.
 
@@ -512,8 +518,7 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
                 latest.pop("user_reopened", None)
-                latest["attention"] = None
-                latest["attention_gen"] = _next_attention_gen(latest)
+                _restart_ping(latest)
                 if deadline:
                     latest["deadline"] = deadline
                 else:
@@ -883,11 +888,10 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
 def undo_answer(r: dict[str, Any]) -> None:
     """Undo a recorded answer that was never acted on, returning the record to open."""
     r.update(answer=None, answered=None, answer_via=None, choice=None)
-    for k in ("answered_ns", "answered_head", "chief", "device", "picked", "retired"):
+    for k in ("answered_ns", "answered_head", "chief", "device", "answer_seen", "picked", "retired"):
         r.pop(k, None)
     if r.get("via") == "ping":
-        r["attention"] = None
-        r["attention_gen"] = _next_attention_gen(r)
+        _restart_ping(r)
 
 
 def emit_revoked_reopen(rec: dict[str, Any]) -> bool:
@@ -1150,7 +1154,7 @@ def _settle_open(r, answer, via, device, relay):
     return None, chosen(r), tick, tick and enabled
 
 
-def land(find, via, device=None, *, relay=None):
+def land(find, via, device=None, *, relay=None, shown=None):
     """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
@@ -1170,9 +1174,12 @@ def land(find, via, device=None, *, relay=None):
         if not relay and (promo := _apply_promotion_reply(r, answer, via)) is not None:
             promo_done = (r["id"], promo[0], promo[1])
         if promo_done is None:
+            first = r["answer"] is None
             early, act, tick, drain = _settle_open(r, answer, via, device, relay)
             if early is not None:
                 return early
+            if first and shown is not None:
+                r["answer_seen"] = shown
     if promo_done is not None:
         rid, said = _finish_promotion(promo_done)
         _retire_outbox(rid, reason, answered=answer)
@@ -2338,8 +2345,7 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 target["closed"] = None
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
-                target["attention"] = None
-                target["attention_gen"] = _next_attention_gen(target)
+                _restart_ping(target)
                 target["user_reopened"] = True
                 target["last_ts"] = now_ts
                 return {"ok": True, "id": target["id"], "key": tkey}

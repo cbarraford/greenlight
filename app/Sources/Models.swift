@@ -924,7 +924,14 @@ func fmt(_ t: TimeInterval) -> String {
     return s < 60 ? "\(s)s" : String(format: "%d:%02d", s / 60, s % 60)
 }
 
-func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+func shellQuote(_ s: String) -> String {
+    var out = "'"
+    for scalar in s.unicodeScalars {
+        if scalar == "'" { out += "'\\''" } else { out.unicodeScalars.append(scalar) }
+    }
+    out += "'"
+    return out
+}
 
 /// Open in editor's way into a workspace: the folder itself on this Mac; on a remote host Zed's cli takes ssh://host/path,
 /// VS Code and Cursor their vscode-remote URL (VS Code asks once whether to let it open), the path percent-encoded.
