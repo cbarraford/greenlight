@@ -39,6 +39,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
+    /// One full send on, and the host it went to. Each page's last one is kept for its Undo, by the host it named: none, when it was sent before the second host loaded, and its Undo goes where it went.
+    final class SentTo { let name: String, host: String, path: String?; var ran = false, over = false; init(_ name: String, _ host: String, path: String? = nil) { self.name = name; self.host = host; self.path = path } }  // ran: its turn came; over: it failed, or its workspace came back since
+    var fsSentTo = [String: SentTo]()
+    var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send
     var fsConfWebs = [String: WKWebView]()
 
     override init() {
@@ -325,12 +329,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
-            let ws = q.targetWorkspaces
             self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                          "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
+            let payload = self.greenlight.answerPayload(q, text, state, why)
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
+        greenlight.board = { [weak self] in self?.primaryCenter.loadedWeb?.dashboardJS }  // never makes one
         greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
             self?.forwardResolveRecord(rid, from: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
