@@ -461,7 +461,7 @@ def run_jobs(jobs, workers, gh, budget=None, left_out=None):
             return None
         if timed_out and left < JOB_TIMEOUT:
             left_out.append(label)
-            print("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]), flush=True)
+            report_output("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]))
             return None
         return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
@@ -502,9 +502,18 @@ def _drain(jobs, one, workers, gh, failed, live, stop, tell):
     ex.shutdown(wait=True)
 
 
+def report_output(text: str, *, end: str = "\n") -> None:
+    try:
+        print(text, end=end, flush=True)
+    except BrokenPipeError:
+        # Keep running tests and prevent a second failure on Python's shutdown flush.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
 def _report(label, rc, out, secs, gh, failed):
-    print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
-    print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
+    report_output(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)")
+    report_output(out, end="" if out.endswith("\n") or not out else "\n")
     if rc != 0:
         # WebKit tryouts only retain a short tail, often many successes after the failing case.
         if not gh and ".cjs" in label:
@@ -513,11 +522,11 @@ def _report(label, rc, out, secs, gh, failed):
                 label = f"{label} ({case[:70]})"
         failed.append(label)
         if gh:
-            print(f"::error::{label} failed", flush=True)
+            report_output(f"::error::{label} failed")
         else:  # stderr is all a try-out gate keeps: the end of the failure, not just its name
             print("\n".join([f"FAIL {label}:", *out.rstrip().splitlines()[-6:]]), file=sys.stderr, flush=True)
     if gh:
-        print("::endgroup::", flush=True)
+        report_output("::endgroup::")
 
 
 def _child_env(env, n):
@@ -635,15 +644,15 @@ def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
 
     all_suites = [_rel(p) for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
     for line in affected_tests.format_selection_lines(selection, all_suites):
-        print(line)
+        report_output(line)
     return 0
 
 
 def _print_suite_list(tests_dir: str, include_ui: bool) -> int:
     suites = [p for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
     for p in suites:
-        print(_rel(p))
-    print(f"total: {len(suites)} suite(s)")
+        report_output(_rel(p))
+    report_output(f"total: {len(suites)} suite(s)")
     return 0
 
 
@@ -673,9 +682,9 @@ def _resolve_affected_mode(args, ap):
             print(f"note: --affected falling back to full suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
             return None, None, None
         if not sel.tests:
-            print(f"ok  0 affected Python test suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
+            report_output(f"ok  0 affected Python test suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
             return set(), "affected", 0
-        print(f"affected: running {len(sel.tests)} suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))", flush=True)
+        report_output(f"affected: running {len(sel.tests)} suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
         unqueued = None if (args.include_ui or len(sel.tests) > AFFECTED_UNQUEUED_MAX) else "affected"
         return {Path(rel).name for rel in sel.tests}, unqueued, None
     if args.list:
@@ -723,7 +732,7 @@ def main(argv=None):
             return early_rc
     scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui, selected)
     if args.changed and not (scripts or pytests or bad):
-        print("left to CI: every test, none is named after this diff's files")
+        report_output("left to CI: every test, none is named after this diff's files")
         return 0
     ran = {p.name for p in (*scripts, *pytests, *(p for p, _ in bad))}
     untested = [f for f in files if (names := _focused_tests([f])) and not names & ran]
@@ -752,12 +761,12 @@ def main(argv=None):
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
             [(lbl, cmd, _child_env(env, i) | ({} if lbl.startswith("pytest ") else {"TMPDIR": str(script_tmp)}) | unqueued)
              for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh, FOCUS_SECS if args.changed else None, left_out)]
-        print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
+        report_output(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s")
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 
     for label in [*left_out, *(f"{f}, none of its tests ran here" for f in untested)]:  # local_gates.py counts these lines, at the end of our output
-        print(f"left to CI: {label}", flush=True)
+        report_output(f"left to CI: {label}")
     if failed:
         print(f"FAILED {len(failed)} test suite(s): {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -766,9 +775,9 @@ def main(argv=None):
             print(f"COVERAGE FAIL: {e}", file=sys.stderr)
         return 1
     if left_out:
-        print(f"ok  {len(jobs) - len(left_out)} of {len(jobs)} job(s) passed, the rest ran out of time")
+        report_output(f"ok  {len(jobs) - len(left_out)} of {len(jobs)} job(s) passed, the rest ran out of time")
         return 0
-    print(f"ok  {len(scripts)} script suite(s) + {len(pytests)} pytest suite(s) passed")
+    report_output(f"ok  {len(scripts)} script suite(s) + {len(pytests)} pytest suite(s) passed")
     return 0
 
 
