@@ -102,14 +102,18 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         }
     }
     func under(_ path: String, _ dir: String) -> Bool { path == dir || path.hasPrefix(dir + "/") }
+    var repoIndices = [String: Int?]()
     func repoIn(_ repo: String) -> Int? {
-        if let i = allP.firstIndex(where: { $0.repos.contains(repo) }) { return i }
-        return allP.firstIndex { p in
+        if let cached = repoIndices[repo] { return cached }
+        let index = allP.firstIndex(where: { $0.repos.contains(repo) }) ?? allP.firstIndex { p in
             trees.contains { w in
                 w["main"] as? Bool == true && w["project"] as? String == repo
                     && p.dirs.contains { d in under(w["path"] as? String ?? "", d) }
             }
         }
+        // Keep misses too. Individual worktrees can still match different folders.
+        repoIndices.updateValue(index, forKey: repo)
+        return index
     }
     func projIndex(_ w: [String: Any]) -> Int? {
         if let r = w["project"] as? String, !r.isEmpty, let i = repoIn(r) { return i }

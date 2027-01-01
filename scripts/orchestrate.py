@@ -2257,7 +2257,7 @@ def parked(r, cards, records):
     answered = fork_answer(v, records)
     return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
             and not _released_by_dial(r, v, answered, fullsend.generation(r))
-            and not publish_unparks(r, card, records))
+            and not publish_unparks(r, card))
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
@@ -4048,12 +4048,12 @@ def waiting_publish(r, card, parked_row=False):
     return {**a, "hold": {**a["hold"], "human": True}} if parked_row else a
 
 
-def publish_unparks(r, card, records=None):
+def publish_unparks(r, card):
     """Your own "Push it" on the publish question for this rewritten head, answered after your every answer to the row's
     own question and with no re-ask of it (an undone automatic answer) newer than it: the row no longer waits on that
     question, so the push it approved launches and its gate takes it while it runs. The next attempt needs its own yes
     (_recover_local matches the attempt's key). A model's yes never overrides your stop; a re-review hold stays its own.
-    Reads the decisions afresh, after the Git checks, so a withdrawal meanwhile counts. records: unused (callers' snapshot)."""
+    Reads the decisions afresh, after the Git checks, so a withdrawal meanwhile counts."""
     v = (card.get("forks") or {}).get(sig(r)) if r.get("card") and fullsend.is_member(r) else None
     if not v or fullsend.relation(r) != "diverged":
         return False
