@@ -2040,6 +2040,7 @@ function drag(e, dv, down){
     onEnd: () => { panes.forEach(p => p.fit.fit()); save() },
   });
 }
+const listsSession = (w, s) => w.resume?.session === s || Array.isArray(w.agentSessions) && w.agentSessions.includes(s);
 // Chief's console attached this pane to an agent's own session (p.keep): closing it detaches while that agent still runs there
 // (trees' resume.session); once it has quit, or the workspace is deleted (end), the session goes as any tab's does
 // or while that can't be told (no trees yet, tmux didn't answer): a leftover shell beats a killed agent
@@ -2047,7 +2048,8 @@ function drag(e, dv, down){
 // a worktree no trees have listed yet: its host's (a failed fetch) is unknown too; one listed before and gone from fresh trees
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
-  || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
+  || trees.some(w => listsSession(w, p.session)
+    || (w.path === p.tab.ws && w.agentSessions != null && !Array.isArray(w.agentSessions))));
 function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); clearTimeout(p.noCursorT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); releaseCanvas(p, true); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
@@ -3099,7 +3101,7 @@ function renameLocal(){
 // attaches, never resumes twice; after that a quit agent's leftover shell isn't mistaken for it
 function connTarget(w, o){  // {live: a session to attach, cmd: else the resume to type, h: harness, busy} or null
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
-  const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
+  const live = connectLiveSession(w) || (SESSION_OK(mine?.session) ? mine.session : "");
   if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness) && resumeCmd(s.harness, s.id, s.bin, s.home))) return null;
   // h: the harness only where it's known for that session: its resume record's, else what a pane on it shows running now
   // (agentOf: its title or OSC 7501, so an agent swapped in that tab is named as itself). agentSessions carry none: "" is "agent"
@@ -3117,7 +3119,7 @@ function connBtn(ws, w, o){
   b.onclick = () => {  // again from what's known now: a trees poll while the card stayed open may have started its agent
     const W = wsInfo(ws), n = W && connTarget(W, facts.get(ws));  // a workspace gone from trees: nothing to resume into
     if (!n || n.busy) return connSync(ws, true);
-    $("card").hidden = true;
+    hideCard();
     if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, at: Date.now()} }
   };
   return b;
@@ -3200,7 +3202,7 @@ function wsMenu(e, ws, w, into){
   const c = into || $("card"), m = w.mr || {}, open = m.state === "opened", busy = ["working", "waiting"].includes(w.agent) && "Its agent is " + w.agent, n = wsTabs(ws).length;
   const [k, label, glyph] = AGENT[w.agent] || [];
   const btn = (cls, content, fn, off) => { const b = el("button", cls, content); b.type = "button"; if (off) { b.disabled = true; b.title = off } b.onclick = fn; return b };
-  const act = fn => () => { $("card").hidden = true; fn() };
+  const act = fn => () => { hideCard(); fn() };
   const tag = (k, glyph, text, t = "") => h("span", {class: `tag k-${k}`, title: t}, g16(glyph), text);
   const thN = Number(m.threads) | 0;
   const tags = [m.ref && tag(open ? (m.draft ? "dim" : "g") : m.state === "merged" ? "p" : "dim", G.mr, m.ref + (open ? "" : " " + (m.state || "")), m.title || ""),
@@ -3691,7 +3693,10 @@ async function treeDone(o){
   else if (o.error) askLater({icon: "warn", title: `Couldn't delete ${wsName(o.path)}`, text: o.error, cancel: false});
   else if (o.op === "rm") { if (o.warn) toast(o.warn); facts.delete(o.path); wsTabs(o.path).forEach(t => closeTab(t, {end: true})); if (cardWs === o.path) $("card").hidden = true }
 }
-addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").hidden = true; if (!e.target.closest("#card, #menu, #dlg")) { clearTimeout(hoverT); $("card").hidden = true; cardHost = null } else cardHover = false }, true);
+addEventListener("mousedown", e => {
+  if (!e.target.closest("#menu") && !$("menu").hidden) { $("menu").hidden = true; syncHoverRow() }
+  if (!e.target.closest("#card, #menu, #dlg")) { if (!$("card").hidden) hideCard(); else clearTimeout(hoverT) } else cardHover = false;
+}, true);
 // host resource metrics: keyed by host name ("local" or ssh host), piggybacked on trees/snapshot & bridge updates
 let hostMetrics = {};
 const hostNameOf = h => !h ? HOST : h[0] === "@" ? h.slice(1) : h;
@@ -3784,7 +3789,7 @@ function hostCardContent(c, hostName){
     const isSecondaryClosed = hn !== HOST && hn !== "local" && !hTabs.length;
     if (isSecondaryClosed) {
       const openBtn = Object.assign(el("button", "", "Open shell"), {type: "button"});
-      openBtn.onclick = e => { e.stopPropagation(); $("card").hidden = true; cardHost = null; cardBack = null; openWs(hostKey(hn)) };
+      openBtn.onclick = e => { e.stopPropagation(); hideCard(); openWs(hostKey(hn)) };
       c.append(el("div", "hm-why k-o", ico("needs-fill", 12), h("span", null, "Open a shell to refresh metrics"), openBtn));
     } else {
       const retry = Object.assign(el("button", "", "Retry"), {type: "button"});
@@ -3846,9 +3851,11 @@ const aiming = () => {
   const b = c.getBoundingClientRect();
   return pt[0] > was[0] && pt[0] < b.left && aimingAtRect(was, pt, b, 0);
 };
-const unhover = () => { clearTimeout(hoverT); if (cardHover && !$("card").hidden) hoverT = setTimeout(() => { if (cardHover) { $("card").hidden = true; cardHost = null } }, 250) };
+const syncHoverRow = () => { hoverRow = document.elementFromPoint?.(pt[0], pt[1])?.closest?.(".ws, .hchip, #shead .host") || null };
+function hideCard(){ clearTimeout(hoverT); $("card").hidden = true; cardWs = null; cardHost = null; cardBack = null; syncHoverRow() }
+const unhover = () => { clearTimeout(hoverT); if (cardHover && !$("card").hidden) hoverT = setTimeout(() => { if (cardHover) hideCard() }, 250) };
 addEventListener("mouseover", e => {
-  if (e.target.closest("#card, #menu")) return clearTimeout(hoverT);
+  if (e.target.closest("#card, #menu")) { hoverRow = null; return clearTimeout(hoverT); }
   if (!e.target.closest("#side, #sdv")) { hoverRow = null; return unhover() }  // the terminal, its tabs: not where the card belongs
   const r = e.target.closest(".ws, .hchip, #shead .host"); if (r && r === hoverRow) return;  // on a gap it goes on: clearing hoverT drops a pending close
   hoverRow = r; clearTimeout(hoverT);
@@ -4103,6 +4110,11 @@ const visTrees = () => [...trees.filter(inView), ...allP.filter(p => !activeOnly
 const RESUME = {claude: "claude --continue", codex: "codex resume --last", opencode: "opencode --continue", gemini: "gemini --resume latest", pi: "pi --continue", agy: "agy --continue"};
 // web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
+function connectLiveSession(w){
+  const session = w.resume?.session;
+  if (SESSION_OK(session)) return session;
+  return Array.isArray(w.agentSessions) && w.agentSessions.find(SESSION_OK) || "";
+}
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = HARNESS_RESUME_ID;
 const LOGIN_VAR = HARNESS_LOGIN_VAR;  // scripts/subscriptions.py
@@ -4195,7 +4207,7 @@ function resolveOpen({ws, r}){
   let row = wsInfo(ws);
   if (session) {
     const open = tabs.filter(t => paneOf(t).some(p => p.session === ws));
-    const rows = trees.filter(w => w.agentSessions?.includes(ws) || w.resume?.session === ws);
+    const rows = trees.filter(w => listsSession(w, ws));
     if (new Set([...open.map(t => t.ws), ...rows.map(w => w.path)]).size > 1) return false;
     if (open.length) return show(latestTab(t => open.includes(t))), true;
     row = rows[0];
@@ -5790,10 +5802,11 @@ addEventListener("keydown", e => {
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden) && !fsOwnsEsc()) {  // a count's list open with the keys: Esc closes the list first (its own listener)
     e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
-    const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
+    const c = $("card"), m = !$("menu").hidden, prevBack = cardBack;
+    if (m) { $("menu").hidden = true; syncHoverRow() } else hideCard();
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
-    const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
-    if (!m) { cardBack = null; cardHost = null } back ? back.focus() : cur && cur.focus.t.focus(); return }
+    const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(prevBack) && !document.body.classList.contains("noside") && prevBack.getClientRects().length && prevBack;  // not a row ⌘B hides
+    back ? back.focus() : cur && cur.focus.t.focus(); return }
   if (e.key === "Escape" && !dlg && !$("find").hidden && !fsOwnsEsc()) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey && !FS.pop) { if (copyModeKey(e)) return }  // a count's list open has the keys (focus is in it, on its count or nowhere)

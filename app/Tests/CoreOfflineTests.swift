@@ -193,8 +193,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
         let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
         check("line map: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
-              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
-        check("line map: a clock behind a step's start gives no negative time", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
+              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1)
+              && stepBounds(st(10, nil), start: t0, now: t0 + 30) == (10, 30))
+        check("line map: a clock behind a step's start gives no negative time",
+              stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0)]
+              && stepBounds(st(5, nil), start: t0, now: t0 + 4) == (5, 5))
+        check("line map: exactly one second of overlap still shares a lane",
+              stepBars([st(0, 5), st(4, nil)], start: t0, now: t0 + 8).map(\.lane) == [0, 0])
         let same = stepBars((0..<5).map { _ in st(0, nil) }, start: t0, now: t0 + 40)
         check("line map: at most four lanes: \(same.map(\.lane))", same.map(\.lane) == [0, 1, 2, 3, 3])
         var named = [st(0, 1), st(1, nil)]; named[1].title = "Run the tests"
@@ -311,6 +316,27 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && (byId("p2")?["repos"] as? [String]) == []
           && (byId("")?["paths"] as? [String]) == ["/w/loose"]
           && (byId("")?["repos"] as? [String]) == [])
+    let overlapping: [[String: Any]] = [
+        ["id": "outer", "repos": [String](), "dirs": ["/src"]],
+        ["id": "inner", "repos": ["explicit"], "dirs": ["/src/lib"]],
+    ]
+    let groupedTrees: [[String: Any]] = [
+        ["project": "nested", "main": true, "path": "/src/lib/main"],
+        ["project": "explicit", "main": true, "path": "/src/lib/other"],
+        ["project": "nested", "path": "/elsewhere", "agent": "working"],
+        ["project": "loose", "path": "/src2"],
+        ["project": "loose", "path": "/src/local"],
+    ]
+    let grouped = buildProjectList(saved: overlapping, trees: groupedTrees, dark: true)
+    check("projects: explicit repos win, first folder owns the repo, misses fall back per path",
+          grouped.compactMap { $0["id"] as? String } == ["outer", "inner", ""]
+          && grouped.first?["paths"] as? [String] == ["/src/lib/main", "/elsewhere", "/src/local"]
+          && grouped.first?["busy"] as? Int == 1
+          && grouped.last?["paths"] as? [String] == ["/src2"]
+          && grouped.compactMap { $0["repos"] as? [String] } == [["nested"], ["explicit"], []])
+    let regrouped = buildProjectList(saved: Array(overlapping.reversed()), trees: groupedTrees, dark: true)
+    check("projects: the next refresh respects changed folder precedence",
+          regrouped.first?["repos"] as? [String] == ["nested", "explicit"])
     let fallbackProjs = buildProjectList(saved: savedProjs, trees: [], dark: false, fallback: true)
     check("projects: fallback preserves saved repos/dirs when dash.py trees fails",
           (fallbackProjs.first { $0["id"] as? String == "p1" }?["repos"] as? [String]) == ["acme/widgets"]

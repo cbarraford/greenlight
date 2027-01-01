@@ -11609,9 +11609,9 @@ test("Agents view Connect (#432): an agent still open (outside Greenlight in any
   const mk = (name, st, extra = {}, ag = {}) => ({...puck(name, name, st), path: "/w/" + name, state: st === "done" ? "quiet" : "working", ...extra,
     agent: {...puck(name, name, st).agent, type: "claude", state: st, session_id: sid, session_harness: "claude", ...ag}});
   const pucks = [
-    mk("outer", "done", {outside: true}),  // idle at its prompt in another terminal: dash.py add_resume's `outside`
-    mk("mine", "working", {resume: {harness: "claude", session: "mc-mine"}}),  // ours, in the Basement's tmux
-    mk("second", "done", {resume: {}, agentSessions: ["mc-second"]}),  // an agent of ours there the record doesn't name
+    mk("outer", "done", {outside: true, agentSessions: {bad: "mc-other"}}),  // idle at its prompt in another terminal: dash.py add_resume's `outside`
+    mk("mine", "working", {resume: {harness: "claude", session: "mc-mine"}, agentSessions: ["mc-other"]}),  // ours, in the Basement's tmux
+    mk("second", "done", {resume: {}, agentSessions: ["bad", "mc-second"]}),  // an agent of ours there the record doesn't name
     mk("forged", "working", {resume: {session: "mc-x; rm -rf /"}}),  // not one of our sessions' names: nothing to attach
     mk("idle", "done"),
   ];

@@ -68,6 +68,7 @@ import ade_common  # noqa: E402
 import diag  # noqa: E402
 
 from _gl import paths as _paths
+from gl_core.lifecycle import BUILTIN
 
 
 def _state() -> Path:
@@ -97,7 +98,6 @@ PILES = ("yours", "working", "waiting", "done", "parked")
 PILE_NAMES = {"yours": "Yours", "working": "Working", "waiting": "Waiting for others", "done": "Done", "parked": "Parked"}
 HOLDER = {"you": "you", "agent": "your agent", "greenlight": "Greenlight", "automation": "an automation"}
 OTHERS = {"author": "the author", "reviewers": "reviewers", "ci": "CI", "dependency": "another MR"}
-BUILTIN = ("mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads", "approved", "merge")
 
 
 def at(stage, sub):

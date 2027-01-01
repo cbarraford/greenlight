@@ -1202,8 +1202,14 @@ def test_worktree_list_bounds_failed_ps_across_workers_and_live_and_retries_next
     real_sleep = shutil.which("sleep")
     if not real_sleep:
         pytest.skip("sleep not installed")
-    for agent_name in ("codex", "claude"):
-        os.symlink(real_sleep, fake_bin / agent_name)
+    if sys.platform == "darwin":
+        # tmux sees the symlink target on macOS, where a copy of /bin/sleep cannot run.
+        subprocess.run(["cc", "-x", "c", "-", "-o", fake_bin / "codex"], check=True,
+                       input=b"#include <unistd.h>\nint main(void) { sleep(60); }\n")
+        shutil.copy(fake_bin / "codex", fake_bin / "claude")
+    else:
+        for agent_name in ("codex", "claude"):
+            os.symlink(real_sleep, fake_bin / agent_name)
 
     sock = f"gl-psbound-{os.getpid()}-{secrets.token_hex(4)}"
     monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)

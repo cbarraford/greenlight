@@ -25,9 +25,7 @@ def test_frame_shares_display_data_and_refreshes_it(gl_home, monkeypatch):
         assert len(first["pucks"]) == len(first["basement"]["trees"]) == 30
         assert all(p["full_send"] and p["full_send_since"] == 1 for p in first["pucks"])
         assert loads.call_count == 1
-        checks = [c for c in docs.call_args_list if c.args[0] == "org/repo-0"]
-        # resolve_repo_host also reads the lifecycle once per project.
-        assert 1 <= len(checks) <= 2
+        assert sorted(c.args[0] for c in docs.call_args_list) == [f"org/repo-{i}" for i in range(10)]
         dash.fullsend.FILE.write_text(json.dumps({"members": {}}))
         with patch.object(dash.greenlight, "lifecycle_doc", return_value={
                 "file": "new.md", "options": {}, "stages": [{"key": "custom", "owner": "me"}, {"key": "merge"}]}):
@@ -86,6 +84,47 @@ def _paired_frame(monkeypatch, live):
     monkeypatch.setattr(dash, "pane_events", list)
     monkeypatch.setattr(dash, "add_sessions", lambda *args, **kwargs: None)
     return lambda: dash._frame(True)
+
+
+def test_placement_reuses_only_exact_project_docs_and_refreshes(gl_home, monkeypatch):
+    from dashboard_rows import WorkspaceHosts
+
+    gl = dash.greenlight
+    live = seed(dash, 2, False)
+    refresh = _paired_frame(monkeypatch, live)
+    scan = gl_home / "last.json"
+    rows = json.loads(scan.read_text())["rows"]
+    rows[1]["project"] = "repo-0"
+    scan.write_text(json.dumps({"ts": 1, "rows": rows}))
+    modes = {"org/repo-0": "auto", "repo-0": "server"}
+    monkeypatch.setattr(gl, "lifecycle_doc", lambda project: {
+        "stages": [{"key": "merge"}], "options": {"host": modes.get(project, "server")}})
+    monkeypatch.setattr(gl._repo_config, "override_for", lambda main, project: {"lifecycle": {"auto_merge": True}})
+    original = WorkspaceHosts.misplaced
+    with patch("time.time", return_value=1700000000):
+        with patch.object(WorkspaceHosts, "misplaced", lambda self, r, w, doc: original(self, r, w)):
+            expected = refresh()
+        with patch.object(gl, "resolve_repo_host", wraps=gl.resolve_repo_host) as resolve:
+            assert refresh() == expected
+        options = {c.args[0]: c.kwargs["opts"] for c in resolve.call_args_list if c.kwargs.get("opts")}
+        assert options["org/repo-0"]["host"] == "auto" and options["repo-0"]["host"] == "server"
+        assert gl.repo_auto_merge(options["org/repo-0"])
+        modes["repo-0"] = "mac"
+        assert gl.repo_host_mode("repo-0") == "mac"
+        with patch.object(gl, "resolve_repo_host", wraps=gl.resolve_repo_host) as resolve:
+            refresh()
+        assert any(c.args == ("repo-0",) and (c.kwargs.get("opts") or {}).get("host") == "mac" for c in resolve.call_args_list)
+
+
+def test_placement_checks_each_main_path_for_auto_hosts(gl_home, monkeypatch):
+    from dashboard_rows import WorkspaceHosts
+
+    hosts = WorkspaceHosts({})
+    hosts.main_paths = {"first": "/app", "second": "/lib"}
+    monkeypatch.setattr(dash.greenlight, "needs_mac_reason", lambda path: "Xcode project" if path == "/app" else None)
+    for repo in hosts.main_paths:
+        hosts.misplaced({"project": "org/app"}, {"repo": repo}, {"options": {"host": "auto"}})
+    assert hosts.targets == {("org/app", "/app"): "mac", ("org/app", "/lib"): "server"}
 
 
 def test_both_views_follow_card_replacements_and_removals(gl_home, monkeypatch):

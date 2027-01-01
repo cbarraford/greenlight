@@ -3127,6 +3127,11 @@ const outLine = (p, act, cls, ...kids) => h("button", {class:"aline" + (cls ? " 
   onclick: () => openOut(p)}, ...kids, h("span", {class:"aexp", "aria-hidden":"true"}, icon("expand", 12)));
 // web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
+function connectLiveSession(w){
+  const session = w.resume?.session;
+  if (SESSION_OK(session)) return session;
+  return Array.isArray(w.agentSessions) && w.agentSessions.find(SESSION_OK) || "";
+}
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = HARNESS_RESUME_ID;
 const LOGIN_VAR = HARNESS_LOGIN_VAR;  // scripts/subscriptions.py
@@ -3174,7 +3179,7 @@ const connKey = p => `${p._runHost || ""}\u0000${p.path}`;
 // `outside`) makes it wait, since resuming its session beside it puts two writers on one session; else it resumes in a new terminal
 function connPlan(p){  // {live: a session to attach} | {busy: why it waits} | {s: sessionInfo, its cmd to type} | null
   const s = sessionInfo(p); if (!s) return null;
-  const live = [p.resume && p.resume.session, ...Array.isArray(p.agentSessions) ? p.agentSessions : []].find(SESSION_OK);
+  const live = connectLiveSession(p);
   if (live) return {live};
   if (!s.cmd) return null;  // a harness we can't resume: nothing to wait for either
   const st = p.agent && p.agent.state, opened = ui.connOpened[connKey(p)];

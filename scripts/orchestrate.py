@@ -2257,7 +2257,7 @@ def parked(r, cards, records):
     answered = fork_answer(v, records)
     return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
             and not _released_by_dial(r, v, answered, fullsend.generation(r))
-            and not publish_unparks(r, card, records))
+            and not publish_unparks(r, card))
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
@@ -3163,14 +3163,7 @@ def phase_cards(rows):
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
     krows = keyed(rows)
-    pre_touches: list[Any] = [ws_state._UNSET] * len(krows)
-    if len(krows) > 1:
-        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(krows))) as pool:
-            futs = [pool.submit(ws_state._prefetch_touch, row) for row in krows]
-            for i, fut in enumerate(futs):
-                with contextlib.suppress(Exception):
-                    pre_touches[i] = fut.result()
+    pre_touches = ws_state.prefetch_touches(krows, best_effort=True)
     for r, pt in zip(krows, pre_touches):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
@@ -4009,9 +4002,7 @@ def _recover_local(r, card, ask=False):
     # added since: per commit, each round's fix would start the count again. Older workers were told to stop after a fix
     # (no `one_turn`), so theirs count for their own commit only. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
-    spent = [d for d in card["dispatches"]
-             if (str(d.get("sig") or "").startswith(situation + ":") or (d.get("one_turn") and d["sig"].split(":")[1] == mr["sha"]))
-             and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
+    spent = fullsend.publish_spent(r, card, head)
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
@@ -4057,12 +4048,12 @@ def waiting_publish(r, card, parked_row=False):
     return {**a, "hold": {**a["hold"], "human": True}} if parked_row else a
 
 
-def publish_unparks(r, card, records=None):
+def publish_unparks(r, card):
     """Your own "Push it" on the publish question for this rewritten head, answered after your every answer to the row's
     own question and with no re-ask of it (an undone automatic answer) newer than it: the row no longer waits on that
     question, so the push it approved launches and its gate takes it while it runs. The next attempt needs its own yes
     (_recover_local matches the attempt's key). A model's yes never overrides your stop; a re-review hold stays its own.
-    Reads the decisions afresh, after the Git checks, so a withdrawal meanwhile counts. records: unused (callers' snapshot)."""
+    Reads the decisions afresh, after the Git checks, so a withdrawal meanwhile counts."""
     v = (card.get("forks") or {}).get(sig(r)) if r.get("card") and fullsend.is_member(r) else None
     if not v or fullsend.relation(r) != "diverged":
         return False

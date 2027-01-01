@@ -284,12 +284,27 @@ def _last_turn(row, recs, raw):
     return act | {"say": f"{act['say']}\n\n{SAY}"}
 
 
+def _ci_wait_defer(row, slug, key):
+    """Defer only ci_green dispatch-stuck asks (including answer_open replays), never local publish/audit/rebase/dirty-ahead holds."""
+    k = str(key or "")
+    if slug != "agent-stuck" or (row.get("next") or {}).get("step") != "ci_green" or not k.startswith("@stuck:"):
+        return False
+    prefix = f"@stuck:{row['card']}:" if row.get("card") else None
+    suffix = k[len(prefix):] if prefix and k.startswith(prefix) else k.partition(":")[2].partition(":")[2]
+    if not suffix or suffix.startswith(("publish@", "rebase@", "asked@")) or suffix in ("dirty-ahead", "verifier"):
+        return False
+    import ci_intel  # noqa: PLC0415
+    return ci_intel.wait_for_ci(row)
+
+
 def _choose(row, text, raw, key, slug, compose, ask):
     """(the answer, the question compose wrote or None). No answer: try again next tick."""
     recs, waiting = decisions.load(), (row.get("agent") or {}).get("state") == "waiting"
     asking = ((row.get("agent") or {}).get("asking") or {}).get("kind")
     if (FOUND_SECRET_RE if AUDIT_RE.search(raw) else SECRET_RE).search(text) or asking == "trust" or str(key).startswith("@drift:"):
         return PARK, None
+    if _ci_wait_defer(row, slug, key):
+        return None, None
     if waiting and (act := _refusal(row, recs, text)):
         return act, None
     # A waiting agent asks something of its own: an answer to the verifier's last word isn't one to it.

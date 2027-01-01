@@ -154,6 +154,54 @@ def _heartbeat(tryout, tw, wid="macbook", **overrides):
     return tw.server_heartbeat(tryout.tryout_root(), wid, base)
 
 
+def test_configured_finds_fresh_worker(env, monkeypatch):
+    _, tryout, tw = env
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    assert tryout.main(["configured"]) == 3
+    _heartbeat(tryout, tw)
+    assert tryout.main(["configured"]) == 0
+
+
+def test_configured_strict_validation_and_env_override(env, monkeypatch):
+    home, tryout, _ = env
+    cfg = home / "config.json"
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+
+    # Whitespace-only env override must not erase a configured host or trigger a silent skip.
+    cfg.write_text('{"tryout": {"host": "mini"}}')
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HOST", "   ")
+    assert tryout.load_config(strict=True)["host"] == "mini"
+    assert tryout.main(["configured"]) == 0
+
+    # Absent config with whitespace-only env still skips cleanly.
+    cfg.unlink()
+    assert tryout.main(["configured"]) == 3
+
+    # Malformed configs fail closed under strict loading, including explicit null and env-masked bad host.
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    for broken in (
+        "{",
+        "[]",
+        '{"tryout": null}',
+        '{"tryout": false}',
+        '{"tryout": {"host": 123}}',
+        '{"tryout": {"hosts": "mini"}}',
+        '{"tryout": {"hosts": [123]}}',
+    ):
+        cfg.write_text(broken)
+        assert tryout.main(["configured"]) == 1
+
+    cfg.write_text('{"tryout": {"host": 123}}')
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HOST", "env-only")
+    assert tryout.main(["configured"]) == 1
+
+    # Unreadable config (non-FileNotFoundError OSError) fails closed under strict mode.
+    cfg.unlink()
+    cfg.mkdir()
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    assert tryout.main(["configured"]) == 1
+
+
 def test_select_remote_host_respects_day_night_lock_power_and_switch(env):
     _, tryout, tw = env
     cfg = {"host": "mini", "hosts": [], "allow_workers": True, "remote_root": "~/.gl", "max_slots": 1}
