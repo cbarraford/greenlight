@@ -10506,7 +10506,8 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   openAnswer(ui.puckByKey?.get(next.k) || p);
 }
 const isDown = k => ui.rawPuckByKey?.get(k)?.state === "crashed";
-const nextDown = (p, seen) => { const ks = copiesOf(p).map(wsKey); return [...seen.values()].some(s => s.tw === fsTwin(p) && s.id && [s.copy, ...ks].some(k => isDown(k) && !s.down.has(k))) };  // a copy of it crashed since it was asked: it stays, whatever the answer
+const nextCopyKeys = (s, p) => [s.copy, ...(p ? copiesOf(p).map(wsKey) : [])];
+const nextDown = (p, seen) => [...seen.values()].some(s => s.tw === fsTwin(p) && s.id && (s.crashed || nextCopyKeys(s, p).some(k => isDown(k) && !s.down.has(k))));  // a copy of it crashed since it was asked: it stays, whatever the answer
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
@@ -10540,7 +10541,13 @@ function nextTok(){  // before its sheet draws: which of its open questions that
 function nextWatch(){  // at every frame, drawn or not: a page or a pause can hide the one that shows a crash
   if (!NEXT.seen) return;
   for (const p of nextLive()) nextSaw(asksOf(p), NEXT.seen);
-  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, gone agent, replacement session, or host gone, before its answer is in loses the question, though it's back at work by the next scan
+  for (const s of NEXT.seen.values()) if (s.id) {  // a copy that crashes before the answer settles stays, though it's back at work by the next scan
+    const p = ui.puckByKey?.get(s.copy) || nextLive().find(q => fsTwin(q) === s.tw) || arr(ui.snap?.pucks).find(q => fsTwin(q) === s.tw);
+    for (const k of nextCopyKeys(s, p)) {
+      if (isDown(k)) { if (!s.down.has(k)) s.crashed = true }
+      else if (ui.rawPuckByKey?.has(k)) s.down.delete(k);
+    }
+  } else {  // each agent that asked. A crash, gone agent, replacement session, or host gone, before its answer is in loses the question, though it's back at work by the next scan
     const r = ui.rawPuckByKey?.get(s.copy);
     if (agentReplaced(r, s)) { s.replaced = true; continue }
     if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;

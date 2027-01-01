@@ -5138,6 +5138,61 @@ test("landing strip: a workspace on two hosts stays when either copy crashes aft
   const s = ask("q3"); await bells(page, s); await page.evaluate(() => { runwaySend([puckOf("ws-a")]) }); await redis(page, s); await bells(page); await pingSaid(page, s, "sending", "sent");
   await page.waitForTimeout(100); assert.ok((await fsOps(page)).includes("on ws-a"), "it had crashed before it was asked");
 });
+test("landing strip: a workspace that crashes and recovers while a Greenlight answer is sending stays on single and dual hosts", async page => {
+  const base = () => { const p = puck("cache", "Pick a store", "working"); p.agent.sid = "session-a"; return p };
+  const aux = {...puck("aux", "Other", "working"), step: "ci_green"};
+  const runCase = async ({dual = false, rev = false, crashOther = false, mode}) => {
+    await page.reload();
+    const a = base(), down = {...a, state: "crashed", agent: {state: "none"}, sig: "down"};
+    const mk = v => {
+      const ps = dual
+        ? (crashOther
+          ? [{...a, _runHost: "devbox", path: "/devbox/cache"}, {...v, _runHost: "local", path: "/local/cache"}, aux]
+          : [{...v, _runHost: "devbox", path: "/devbox/cache"}, {...a, _runHost: "local", path: "/local/cache"}, aux])
+        : [v, aux];
+      return dual && rev ? [ps[1], ps[0], ps[2]] : ps;
+    };
+    const startDown = mode === "alreadyDown" || mode === "alreadyDownReCrash";
+    await upTo(page, 2, mk(startDown ? down : a));
+    const q = ping("q-" + mode, ["cache"], dual ? {host: "devbox", primary: false} : {});
+    await bells(page, q);
+    await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .pchips button");
+    await page.evaluate(() => { ui.answerAt = 0 });
+    await page.click(".sheet .pchips button >> text=Redis");
+    assert.equal((await posts(page, "answerPing")).length, 1, `${mode}: answerPing posted`);
+    await bells(page);
+    await pingSaid(page, q, "sending");
+    if (mode !== "normal" && !startDown) await upTo(page, 3, mk(down));
+    if (mode === "recoverNew" || mode === "recoverSame" || mode === "failed") {
+      const sid = mode === "recoverSame" ? "session-a" : "session-b";
+      await upTo(page, 4, mk({...a, agent: {...a.agent, sid}, sig: "up"}));
+    }
+    if (mode === "alreadyDownReCrash") {
+      await upTo(page, 3, mk({...a, agent: {...a.agent, sid: "session-b"}, sig: "up"}));
+      await upTo(page, 4, mk(down));
+      await upTo(page, 5, mk({...a, agent: {...a.agent, sid: "session-c"}, sig: "up2"}));
+    }
+    await pingSaid(page, q, mode === "failed" ? "failed" : "sent");
+    await page.waitForTimeout(100);
+    const ops = await fsOps(page), toast = await page.locator(".toast").allTextContents();
+    if (mode === "normal" || mode === "alreadyDown") {
+      assert.deepEqual(ops, ["on cache"], `${mode}: expected send`);
+      assert.ok(toast.some(t => t.includes("Sent to the Runway")), `${mode}: expected Sent toast`);
+    } else {
+      assert.deepEqual(ops, [], `${mode}: expected no send after crash`);
+      assert.ok(!toast.some(t => t.includes("Sent to the Runway")), `${mode}: expected no Sent toast`);
+    }
+  };
+  for (const mode of ["normal", "crash", "recoverNew", "recoverSame", "failed", "alreadyDown", "alreadyDownReCrash"]) await runCase({mode});
+  for (const rev of [false, true]) for (const mode of ["normal", "crash", "recoverNew", "failed"]) await runCase({dual: true, rev, mode});
+  for (const rev of [false, true]) await runCase({dual: true, rev, crashOther: true, mode: "recoverNew"});
+  // After crash + recovery + settlement, a fresh Command-click sends normally
+  await runCase({mode: "recoverNew"});
+  await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+  await page.waitForTimeout(100);
+  assert.deepEqual(await fsOps(page), ["on cache"], "fresh user request after recovery sends");
+});
 test("landing strip: one you sent by itself and took back stays, when the question it was waiting behind is answered or closed", async page => {
   const a = puck("ws-a", "A", "waiting"), rest = threeWs.slice(1, 3), q = ping("q1", ["ws-a"]), undone = ["on ws-b", "off ws-b"];
   const undo = async () => { await page.click("#toast-act"); assert.deepEqual(await fsOps(page), undone) };
