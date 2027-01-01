@@ -177,14 +177,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var pendingFSHosts = Set<ObjectIdentifier>()
     var pendingMinimize = Set<ObjectIdentifier>()
     var pendingRestoreShare: (host: NSWindow, guest: NSWindow, frame: NSRect)?
-    let sessionSaveQ = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    var sessionDir = support
+    var sessionWriter = SessionWriter()
     var sessionSaveWork: DispatchWorkItem?
-    var lastSavedSessionData: Data?
     var sessionSubs = Set<AnyCancellable>()
     var dashStates = [String: [String: Any]]()
     var dashStatesLoaded = false
     var dashStateSaveWork: DispatchWorkItem?
-    var lastSavedDashStateData: Data?
+    var quitDashFlushPending = false
 
     /// Presents a window normally, or keeps it silently in the background (`orderBack`, click-through) under `--uitest`.
     func presentWindow(_ w: NSWindow, activate: Bool = true) {
@@ -3338,12 +3338,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// ⌘Q, Relaunch or a log out: an unfinished bug report is the one thing kept nowhere but its window.
     func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
-        guard !uitest, let lost = BugReportState.shared.quitLoses else { return .terminateNow }  // --uitest: an alert would hang the run
-        bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
-        let a = NSAlert()
-        a.messageText = lost.title; a.informativeText = lost.detail
-        a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
-        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        if !uitest, let lost = BugReportState.shared.quitLoses {  // --uitest: an alert would hang the run
+            bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = lost.title; a.informativeText = lost.detail
+            a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
+            if a.runModal() != .alertSecondButtonReturn {
+                greenlight.settings.cancelRelaunch()
+                return .terminateCancel
+            }
+        }
+        return beginQuitDashFlush(for: s)
     }
     func applicationWillTerminate(_ n: Notification) {
         Updater.shared.cameUp()
