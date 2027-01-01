@@ -253,7 +253,7 @@ final class RulesStore: ObservableObject {
             case .nameTooLong: return plural ? "folder names over 100 characters aren’t supported" : "the folder name is over 100 characters"
             case .dotDot: return "paths with “..” aren’t supported"
             case .pathTooLong: return plural ? "paths over 301 characters aren’t supported" : "the path is over 301 characters"
-            case .badParent: return "a folder above \(plural ? "them" : "it") has a character other than letters, digits, spaces and ._@+~(),#=%-"
+            case .badParent: return "a folder above \(plural ? "them" : "it") has a character other than letters, digits, spaces and ._@+~(),#=%-'&[]"
             }
         }
     }
@@ -262,7 +262,7 @@ final class RulesStore: ObservableObject {
         let name = repoFolderName(path)
         let validNameChars = path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]+\z"#, options: .regularExpression) != nil
         if !validNameChars { return (name, .badName) }
-        if path.contains("..") { return (path, .dotDot) }
+        if hasParentTraversalSegment(path) { return (path, .dotDot) }
         if name.hasPrefix(".") { return (name, .leadingDot) }
         if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
         if path.unicodeScalars.count > 301 { return (path, .pathTooLong) }
