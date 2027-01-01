@@ -1057,6 +1057,12 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   await page.click("#hcard .mg .go");
   assert.equal((await posts(page, "signoff")).pop().path, "/w/My Projects/a");
   assert.equal(await page.evaluate(() => badTreePath("/w/app.fix-#123-a=b-50%")), false);  // a branch name's own characters
+  for (const ok of ["/srv/gl/cafe\u0301/repo", "/srv/gl/Alice's Projects/repo", "/srv/gl/R&D/repo", "/srv/gl/[team]/repo", "/srv/gl/v1..v2/repo", "/x&\u0301/repo", "/x/\u0301abc", "/R&D\u00b2/app", "/R&D\u203flab/app"]) {
+    assert.equal(await page.evaluate(p => badTreePath(p), ok), false, ok);
+  }
+  for (const bad of ["/tmp/../etc", "/tmp/../\u0301etc", "../foo", "/tmp/..", "-foo", "", "/", "/tmp/a\0b", "/tmp/a\nb", "/w/a$b", "/w/a;b"]) {
+    assert.equal(await page.evaluate(p => badTreePath(p), bad), true, bad);
+  }
 });
 
 // The open card's Next step label. Missing: say whose card is open (or that none is) rather than wait out a bare 30 s timeout (#453).

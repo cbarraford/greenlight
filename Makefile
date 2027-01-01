@@ -11,8 +11,10 @@ SWIFT_MODULE_CACHE ?= $(or $(GREENLIGHT_SWIFT_MODULE_CACHE),$(HOME)/.cache/green
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
+BASE ?=
+BASE_FLAG = $(if $(value BASE),--base '$(subst ','\'',$(value BASE))',)
 
-.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf perf-gate fuzz-smoke profile test lint lint-fast check-diff check-fast coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-py-affected test-js-affected test-affected test-fast test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py typecheck-fast build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -47,14 +49,23 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 	$(PY) scripts/js_lint.py
 	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh app/sdk.sh app/update.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
 
+lint-fast: ## diff-scoped fast lint, safety, codegen and mypy checks
+	$(PY) scripts/fast_check.py --lint-only $(BASE_FLAG)
+
 # The Swift typecheck (below, or on tryout.host off a Mac) runs after the whole-tree mypy ratchet, here on any host
 typecheck: typecheck-py
 
 typecheck-py: ## strict zero-error mypy check on all of scripts/ and app/kokoro.py
 	$(PY) scripts/mypy_ratchet.py
 
+typecheck-fast: ## incremental mypy on changed Python files and their direct importers
+	$(PY) scripts/mypy_ratchet.py --changed $(BASE_FLAG)
+
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, shellcheck)
 	$(PY) scripts/check_diff_quality.py
+
+check-fast: ## fast inner-loop check: diff-scoped lint/mypy + affected Python and page tests
+	$(PY) scripts/fast_check.py $(BASE_FLAG)
 
 coverage: coverage-py ## Python tests with combined coverage.xml (>= 85% total / >= 80% per file)
 
@@ -77,6 +88,19 @@ setup-hooks: ## install versioned .githooks for local pre-commit/pre-push checks
 
 test-py: ## Python tests (what CI runs; auto-routes pytest vs script suites)
 	$(PY) scripts/run_py_tests.py
+
+test-py-affected: ## Python tests affected by changes since main
+	$(PY) scripts/run_py_tests.py --affected $(BASE_FLAG)
+
+test-js-affected: ## page tests affected by changes since main
+	$(PY) scripts/run_js_tests.py --affected $(BASE_FLAG)
+
+test-affected: test-py-affected test-js-affected ## incremental Python and page tests affected by changes since main
+
+test-fast: ## fast inner-loop checks: ruff, affected Python tests, and incremental mypy
+	ruff check scripts/ tests/ app/kokoro.py
+	$(PY) scripts/run_py_tests.py --affected $(BASE_FLAG)
+	$(PY) scripts/mypy_ratchet.py --changed $(BASE_FLAG)
 
 perf: ## Synthetic backend, interaction, and memory scorecard (requires Chromium and playwright-core)
 	$(PY) tests/bench_dashboard.py
