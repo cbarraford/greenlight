@@ -67,7 +67,7 @@ struct PickedStep: View {
     /// Where a transcript finds it: by its run and its number, since Codex uses its step ids again.
     static func place(_ owner: UUID, _ n: Int) -> String { "picked-\(owner)-\(n)" }
     var body: some View {
-        StepRow(s: s, now: now, current: false, n: n + 1).padding(.horizontal, -DS.Space.s12)
+        StepRow(s: s, now: now, current: false).padding(.horizontal, -DS.Space.s12)
             .background(UITestTag(id: "runStep"))
             .id(Self.place(owner, n))
     }
