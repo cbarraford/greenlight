@@ -633,8 +633,8 @@ def _display_stages(r: dict[str, Any], cache: dict[str, Any]) -> list[dict[str, 
         return []
     project = r["project"]
     if project not in cache:
-        cache[project] = greenlight.lifecycle_doc(project)["stages"]
-    return cache[project]
+        cache[project] = greenlight.lifecycle_doc(project)
+    return cache[project]["stages"]
 
 
 def _listed_worktrees(call: Any, frame: Any) -> list[dict[str, Any]]:
@@ -1111,7 +1111,7 @@ def _dashboard_puck(
         **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines),
-        "away": hosts.misplaced(r, w),
+        "away": hosts.misplaced(r, w, frame.checklists.get(r["project"]) if r["project"] else None),
         "steward": bool(card.get("steward")),
         **membership,
         **({"deciding": True} if deciding else {}),

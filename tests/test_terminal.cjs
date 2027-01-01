@@ -3317,9 +3317,14 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   assert.match((await posts(page, "in")).pop().d, /^codex resume abababab-abab-abab-abab-abababababab\r?$/);
   // a second Connect before trees list that pane's agent attaches to the pane it resumed in: never two copies of one session
   const resumedIn = await page.evaluate(() => cur.focus.session), nIn = (await posts(page, "in")).length;
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: {bad: "mc-other"}}));
   await open(); await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === resumedIn).length, 2, "the second tab attaches to the first's session");
   assert.equal((await posts(page, "in")).length, nIn, "nothing resumed again");
+  await page.evaluate(() => closeTab(cur));
+  assert.equal((await posts(page, "close")).pop().keep, true, "a malformed listing cannot confirm the agent quit");
+  assert.equal(await page.evaluate(ws => resolveOpen({ws}), resumedIn), true, "the original pane still opens by session");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: []}));
   // a minute on, trees list it if it still runs: the pane's own mark lapses, so a quit agent's shell is resumed past, not attached to
   await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
   await open(); await page.click("#card .acts .conn");
@@ -3421,7 +3426,7 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
     ["Open a new tab on its agent's running session", "Connect to fresh's agent session in a new tab", null], "no harness known: never Claude, no mark");
   await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === "mc-11223344").length, 1, "attached the agentSessions one");
-  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-5e6f7a8b"]}));
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-other", "mc-5e6f7a8b"]}));
   await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Codex session/, "the resume record's own session: its harness");
   assert.ok(await page.$("#card .acts .conn [data-icon=openai]")); await page.keyboard.press("Escape");
   for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
@@ -6574,6 +6579,33 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.hover("#card");
   await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
+
+  // Narrow viewport (#card overlaps #side): entering #card over the host row and pressing Escape must keep #card closed even on a 1px nudge, then moving away and back reopens it
+  const prevVp = p.viewportSize();
+  await p.setViewportSize({width: 480, height: 700});
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  const overlap = await p.evaluate(() => {
+    const rb = document.querySelector('#tree .hc > .ws[data-host="gpu"]').getBoundingClientRect();
+    const cb = document.querySelector("#card").getBoundingClientRect();
+    const x1 = Math.max(rb.left, cb.left), x2 = Math.min(rb.right, cb.right);
+    const y1 = Math.max(rb.top, cb.top), y2 = Math.min(rb.bottom, cb.bottom);
+    return x2 > x1 + 4 && y2 > y1 + 4 ? {x: (x1 + x2) / 2, y: (y1 + y2) / 2} : null;
+  });
+  assert.ok(overlap, "expected #card to overlap host row at 480px viewport");
+  await p.mouse.move(overlap.x, overlap.y);
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(overlap.x + 1, overlap.y);
+  await p.waitForTimeout(450);
+  assert.equal(await p.$eval("#card", el => el.hidden), true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  if (prevVp) await p.setViewportSize(prevVp);
 
   // Closing the window's final tab via real keyboard shortcut (⌥⌘W) while a host #card is open hides #card, clears cardHost, and posts hide
   await p.evaluate(() => { window.__posts.length = 0; });

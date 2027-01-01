@@ -728,6 +728,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip", default="")
     ap.add_argument("--show-secs", type=int, default=SHOW_SECS[0], help="seconds a test may wait for something to show; more only for a Mac known to be slow")
     ap.add_argument("--device", default="")
+    ap.add_argument("--xctestrun", default="", help="run prebuilt tests via test-without-building instead of compiling")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
@@ -763,7 +764,8 @@ def _run(a: argparse.Namespace) -> int:
                 workers.append(w)
                 urls.append(url)
             real_env[env] = ",".join(urls)
-        subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
+        if not a.xctestrun:
+            subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
         device = ["--device", a.device] if a.device else []
         if a.preboot:
             r = ios(real_env, "sim", "boot", "--cold", "--cwd", project, *device)
@@ -771,7 +773,8 @@ def _run(a: argparse.Namespace) -> int:
                 print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
         if not a.preboot or r.get("ok"):
             r = ios(real_env, "test", "--cold", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
-                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
+                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []),
+                    *(["--xctestrun", a.xctestrun] if a.xctestrun else []), *device)
         counts = r.get("tests") or {}
         if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
             r.update(ok=False, error="Selected iPhone tests did not all run")

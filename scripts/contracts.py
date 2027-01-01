@@ -62,6 +62,12 @@ def load_contract(root: Path | str = ROOT) -> dict[str, Any]:
         raise ValueError(f"{CONTRACT_REL}: duplicate harness ids")
     if set(data.get("fallback_order", ())) != set(ids):
         raise ValueError(f"{CONTRACT_REL}: fallback_order must name every harness")
+    for h in harnesses:
+        args = h.get("resume_args")
+        if (not isinstance(args, list) or args.count("{id}") != 1
+                or not all(isinstance(a, str) and (a == "{id}" or re.fullmatch(r"[a-zA-Z0-9_.-]+", a)) for a in args)
+                or h.get("resume_template") != " ".join([h["id"], *args])):
+            raise ValueError(f"{CONTRACT_REL}: {h['id']} resume_template must match literal resume_args with one {{id}}")
     return data
 
 

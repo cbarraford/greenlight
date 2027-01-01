@@ -253,6 +253,26 @@ def test_auto_tick_polls_every_minute_unless_turned_off(gl_home):
     assert tick() == ([], 1)
 
 
+@pytest.mark.parametrize("name,fields,enabled,due", [
+    ("tick", {"schedule": "1 * * * *"}, True, False),
+    ("tick", {}, False, False),
+    ("bad name", {"schedule": "* * * * *"}, False, False),
+    ("tick", {"schedule": "sometimes"}, False, False),
+    ("tick", {"schedule": "* * * * *", "timeout": "later"}, False, False),
+    ("tick", {"schedule": "* * * * *", "enabled": False}, False, False),
+    ("tick", {"schedule": "* * * * *"}, True, True),
+])
+def test_named_orchestrator_eligibility(gl_home, name, fields, enabled, due):
+    import auto
+
+    (gl_home / "automations.json").write_text(json.dumps({name: {"kind": "orchestrator", **fields}}))
+    with mock.patch.object(auto, "spawn") as spawn, mock.patch.object(auto, "poll_microticks", return_value=True), \
+            mock.patch.object(auto, "deploy_copy"):
+        auto.tick(now=time.mktime((2026, 1, 1, 12, 0, 0, 0, 0, -1)))
+    assert spawn.called is due
+    assert microtick.orchestrator_enabled() is enabled
+
+
 def test_diag_events_carry_no_paths(gl_home, tmp_path):
     ws = _ws(tmp_path)
     microtick.enqueue(ws, "ci", now=1.0)
@@ -1295,7 +1315,7 @@ def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypa
     subprocess.run([*git, "commit", "-qm", "docs"], check=True)
     sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
-    (gl_home / "automations.json").write_text(json.dumps({"tick": {"kind": "orchestrator", "enabled": True}}))
+    (gl_home / "automations.json").write_text(json.dumps({"tick": {"kind": "orchestrator", "enabled": True, "schedule": "*/30 * * * *"}}))
     with (gl_home / "orchestrate.lock").open("w") as tick_lock:
         fcntl.flock(tick_lock, fcntl.LOCK_EX)
         monkeypatch.setattr(orchestrate, "TICK_LOCK_FD", tick_lock.fileno())

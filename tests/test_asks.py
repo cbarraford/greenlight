@@ -2997,3 +2997,41 @@ def test_last_truncated_flag_tracks_truncation_explicitly():
     dashboard_rows.update_agent(row_u, {}, {"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}, 0, False)
     assert row_u["agent"]["state"] == "waiting" and row_u["agent"]["last"] == literal_ellipsis_msg
     assert not row_u["agent"].get("last_truncated")
+
+
+def test_fixture_budget_cold_then_warm(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+import pytest
+
+sys.path.insert(0, sys.argv[2])
+import conftest
+
+assert "asks" not in sys.modules
+for run, prior in (("cold", 0.0), ("warm", 12.0)):
+    root = Path(sys.argv[1]) / run
+    root.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        home = conftest.gl_home.__wrapped__(root, patch)
+        import asks
+        import harness
+        assert asks.STATE == home
+        model = Mock(side_effect=AssertionError("unexpected model call"))
+        patch.setattr(harness, "ask", model)
+        assert asks._ask_model({}, [], run, "") is None
+        model.assert_not_called()
+        patch.setattr(asks, "_spent", [0.0])
+        model.side_effect = None
+        model.return_value = ""
+        asks._ask_model({}, [], run, "")
+        model.assert_called_once()
+    assert asks._spent == [prior]
+    asks._spent[0] = 12.0
+""", str(tmp_path), str(Path(__file__).parent)], env=os.environ | {"PYTHONSAFEPATH": "1"}, check=True)

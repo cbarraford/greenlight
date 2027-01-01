@@ -469,17 +469,24 @@ def forge_for_host(host: Any, *, config: dict[str, Any], aliases: dict[str, str]
     return None
 
 
-def forge_project(project_id: Any, *, gl: Any) -> tuple[str, str] | None:
-    """Orca projectId -> `(forge, 'owner/repo')`, or None."""
+def decode_project(project_id: Any, *, gl: Any) -> tuple[str, str, str] | None:
+    """Recognize a project without changing the host used for forge requests."""
     kind, _, rest = (project_id or "").partition(":")
     if kind == "github" and rest:
-        gl.PROJECT_HOST[rest] = ""
-        return "github", rest
+        return "github", rest, ""
     host, _, path = rest.partition("/")
     if kind == "git" and path and (forge := gl.forge_for_host(host)):
         h = gl.ade_common.SSH_HOST_ALIASES.get(host.strip().lower(), host.strip().lower())
-        gl.PROJECT_HOST[path] = "" if h in ("github.com", "gitlab.com") else h
-        return str(forge), path
+        return str(forge), path, "" if h in ("github.com", "gitlab.com") else h
+    return None
+
+
+def forge_project(project_id: Any, *, gl: Any) -> tuple[str, str] | None:
+    """Register the host for a scan or preflight and return the forge and project."""
+    if decoded := decode_project(project_id, gl=gl):
+        forge, path, host = decoded
+        gl.PROJECT_HOST[path] = host
+        return forge, path
     return None
 
 
@@ -1002,6 +1009,16 @@ class MrCache:
             snap_written = dict(self.written)
             snap_deleted = set(self.deleted)
             scans = self.scans
+
+        def merge(disk: dict[str, Any]) -> dict[str, Any]:
+            if prune:
+                return self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
+            return self._merge_disk(snap_written, snap_deleted, scans, disk)
+
+        self._save_disk(merge)
+
+    def _save_disk(self, merge: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        """Merge a snapshot with the latest disk state under the file lock."""
         with contextlib.suppress(OSError):
             self.state.mkdir(parents=True, exist_ok=True)
             with (self.state / "mr_cache.lock").open("a+") as lf:
@@ -1009,10 +1026,7 @@ class MrCache:
                 disk = self._read_disk()
                 if disk is None:
                     return
-                if prune:
-                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
-                else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
+                out = merge(disk)
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

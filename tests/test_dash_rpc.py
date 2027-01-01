@@ -676,6 +676,26 @@ def test_trees_mark_worktrees_no_scan_can_track():
         assert not trees_mod._unscannable({**w, **kept}, bases), kept
 
 
+def test_sidebar_project_probes_leave_scan_routing_alone(monkeypatch, gl_home):
+    import greenlight
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"o/r": "first.test"})
+    monkeypatch.setattr(greenlight, "CONFIG", {"forges": {"second.test": "gitlab"}})
+    monkeypatch.setattr(greenlight.ade_common, "SSH_HOST_ALIASES", {"alias": "second.test"})
+    row = {"repoId": "r", "branch": "refs/heads/feat", "path": "/work/feat", "displayName": "feat", "repo": "r"}
+    source = DashDataSource(_load_last_json=lambda **kw: {"rows": []}, mark_external=lambda rows: None)
+    for project in ("github:o/r", "git:github.com/o/r", "git:second.test/o/r", "git:ALIAS/o/r", "git:unknown.test/o/r"):
+        item, = trees_mod.trees(listings={"native": [row | {"projectId": project}]}, source=source)
+        assert item.get("noforge") is (True if project == "git:unknown.test/o/r" else None)
+        assert greenlight.PROJECT_HOST == {"o/r": "first.test"}
+
+    assert greenlight.forge_project("git:ALIAS/o/r") == ("gitlab", "o/r")
+    assert greenlight.PROJECT_HOST == {"o/r": "second.test"}
+    assert greenlight.forge_project("github:o/r") == ("github", "o/r")
+    assert greenlight.PROJECT_HOST == {"o/r": ""}
+
+
 def test_stream_and_trees_propagate_explicit_source(capsys):
     """_stream/_stream_tick/_frame and trees() propagate explicit DashDataSource without live state fallback."""
     from dash_rpc import source as src_mod, stream as stream_mod, trees as trees_mod

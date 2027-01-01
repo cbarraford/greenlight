@@ -116,7 +116,7 @@ jobs:
 
   macos-swift-coverage:
     if: github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true'
-    runs-on: [self-hosted, macOS]
+    runs-on: [self-hosted, macOS, mac-gui]
     timeout-minutes: 100  # 30 min queue, 45 for UI (tryout.py's CI_UI_SECS), 25 for the build, core suites and coverage
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

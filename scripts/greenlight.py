@@ -768,7 +768,10 @@ def lifecycle_opts(project):
     """The lifecycle's Options with the config files' knobs slotted in (_gl/repo_config.py lifecycle_options): the repo's
     approved lifecycle section beneath your global config.json beneath the lifecycle document's Options beneath your
     per-repo override's lifecycle section."""
-    doc = lifecycle_doc(project)
+    return lifecycle_opts_from_doc(project, lifecycle_doc(project))
+
+
+def lifecycle_opts_from_doc(project, doc):
     repo_lc = {} if own_options(doc) else doc.get("config_lifecycle") or {}
     own = _repo_config.override_for(repo_main(project), project).get("lifecycle") or {}
     if not repo_lc and not own:
@@ -1207,46 +1210,34 @@ class MrCache(_forge.MrCache):
             snap_nf_entries, snap_nf_seen = dict(self.nf_entries), set(self.nf_seen)
             snap_nf_written, snap_nf_deleted = dict(self.nf_written), set(self.nf_deleted)
             scans = self.scans
-        with contextlib.suppress(OSError):
-            self.state.mkdir(parents=True, exist_ok=True)
-            with (self.state / "mr_cache.lock").open("a+") as lf:
-                fcntl.flock(lf, fcntl.LOCK_EX)
-                disk = self._read_disk()
-                if disk is None:
-                    return
-                if prune:
-                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
-                    kept_b = tuple(f"{f}:{p}:" for f, p in spare)
-                    now = time.time()
-                    keep_b = {
-                        k: e for k, e in snap_b_entries.items()
-                        if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
-                        and self._branch_live(e, now)
-                    }
-                    keep_nf = {
-                        k: v for k, v in snap_nf_entries.items()
-                        if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
-                        and 0 <= now - v <= NOT_FOUND_CACHE_TTL
-                    }
-                    out["branches"] = keep_b
-                    if keep_nf:
-                        out["not_found"] = keep_nf
-                else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
-                    out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
-                    merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
-                    if merged_nf:
-                        out["not_found"] = merged_nf
-                tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-                try:
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    with os.fdopen(fd, "w") as fh:
-                        fh.write(json.dumps(out))
-                    os.replace(tmp, self.file)
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp)
-                    raise
+
+        def merge(disk):
+            if prune:
+                out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
+                kept_b = tuple(f"{f}:{p}:" for f, p in spare)
+                now = time.time()
+                keep_b = {
+                    k: e for k, e in snap_b_entries.items()
+                    if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
+                    and self._branch_live(e, now)
+                }
+                keep_nf = {
+                    k: v for k, v in snap_nf_entries.items()
+                    if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
+                    and 0 <= now - v <= NOT_FOUND_CACHE_TTL
+                }
+                out["branches"] = keep_b
+                if keep_nf:
+                    out["not_found"] = keep_nf
+            else:
+                out = self._merge_disk(snap_written, snap_deleted, scans, disk)
+                out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
+                merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
+                if merged_nf:
+                    out["not_found"] = merged_nf
+            return out
+
+        self._save_disk(merge)
 
 
 def cached_mr_details(project, iid, forge, listed, cache, full=None):
@@ -5763,7 +5754,7 @@ def asking_holds(rows):
     for i in idx:
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
-            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
+            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card):
                 _, v = orchestrate.fork_entry(r, card)
                 if not v:
                     continue
