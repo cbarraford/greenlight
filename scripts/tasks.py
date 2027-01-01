@@ -52,6 +52,7 @@ import diag  # noqa: E402
 import window_scope  # noqa: E402
 
 from _gl import paths as _paths
+from gl_core.forge import LIVE_PIPELINE
 
 
 def _state() -> Path:
@@ -66,8 +67,9 @@ SOURCES = ("chat", "voice", "reply", "promise")
 STATUSES = ("open", "waiting", "blocked", "done", "dropped")
 ACTIVE_STATUSES = ("open", "waiting", "blocked")
 SIMPLE_DONE_WHEN = frozenset({
-    "mr_merged", "ci_green", "workspace_removed", "issue_closed", "answer_given", "manual",
+    "mr_merged", "ci_green", "ci_done", "agent_stopped", "workspace_removed", "issue_closed", "answer_given", "manual",
 })
+TELL_NOTE_MAX = 500
 DIAG_OPS = frozenset({"add", "close", "reopen", "drop", "stall", "gone"})
 INITIAL_CLOSED_SECS = 24 * 3600   # fresh chat session mentions tasks closed within the last day
 TASKS_CONTEXT_CHARS = 1600        # ~400-token cap on chat.context_note's TASKS block
@@ -92,6 +94,7 @@ _FIELD_ALIASES = {
     "source": "source",
     "status": "status",
     "due": "due",
+    "tell": "tell",
 }
 _EMPTY_LINK_TOKENS = frozenset({"", "none", "n/a", "-"})
 
@@ -159,7 +162,7 @@ def validate_done_when(value: str | None) -> str:
         return f"time:{iso}"
     raise ValueError(
         f"invalid done_when {value!r}; expected one of: "
-        "mr_merged, ci_green, step_reached:<step>, workspace_removed, issue_closed, answer_given, time:<iso>, manual"
+        "mr_merged, ci_green, ci_done, agent_stopped, step_reached:<step>, workspace_removed, issue_closed, answer_given, time:<iso>, manual"
     )
 
 
@@ -370,6 +373,8 @@ def _parse_marker_body(body: str, board_rows: list[dict[str, Any]] | None = None
             return None
     links = parse_links(fields.get("links"), done_when=done_when, board_rows=board_rows)
     spec = {"text": title, "done_when": done_when, "links": links, "source": source, "status": status, "due": due}
+    if "tell" in fields:
+        spec["tell"] = "" if fields["tell"].lower() in ("", "yes", "true") else fields["tell"]
     if held := _url_issue_forge(fields.get("links"), links.get("issue")):
         spec["issue_forge"] = held  # the URL's forge, for capture_reply's task
     return spec
@@ -812,6 +817,7 @@ def _build_task(
     now: int | float | None,
     issue_forge: dict[str, str] | None = None,
     projects: Iterable[str] | str | None = None,
+    tell: str | None = None,
 ) -> dict[str, Any]:
     clean_text = _clean(text)
     if not clean_text:
@@ -856,6 +862,8 @@ def _build_task(
         task["watch"] = {"issue_forge": held}  # forge_evidence asks the URL's forge, never a namesake project's
     if norm_projects := _norm_projects(projects):
         task["projects"] = norm_projects
+    if tell is not None:  # you asked to be told once, with this note to yourself ("" for none): never in a diag event or a push
+        task["tell"] = {"note": " ".join(tell.split())[:TELL_NOTE_MAX]}
     return task
 
 
@@ -875,13 +883,14 @@ def add(
     note: str | None = None,
     now: int | float | None = None,
     projects: Iterable[str] | str | None = None,
+    tell: str | None = None,
 ) -> dict[str, Any]:
     """Create and persist a task, emitting one token-only diag event."""
     with _book() as recs:
         task = _build_task(
             recs, text, source=source, status=status, done_when=done_when,
             links=links, workspaces=workspaces, mr=mr, issue=issue, chat=chat,
-            due=due, next_check=next_check, note=note, now=now, projects=projects,
+            due=due, next_check=next_check, note=note, now=now, projects=projects, tell=tell,
         )
         recs.append(task)
     _emit_diag("add", source, status)
@@ -917,9 +926,11 @@ def capture_reply(
                 recs, spec["text"], source=spec["source"] or src_fallback, status=spec["status"],
                 done_when=spec["done_when"], links=links, workspaces=(), mr=None, issue=None,
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
-                issue_forge=spec.get("issue_forge"), projects=use_projects,
+                issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
-            if any(_task_same_active(existing, task) for existing in active_recs):
+            if same := next((r for r in active_recs if _task_same_active(r, task)), None):
+                if task.get("tell"):  # asked again, now to be told, or with another note
+                    same["tell"] = task["tell"]
                 continue
             active_recs.append(task)
             recs.append(task)
@@ -927,6 +938,49 @@ def capture_reply(
     for task in created:
         _emit_diag("add", task["source"], task["status"])
     return created
+
+
+TELL_WHEN = {"agent": "agent_stopped", "ci": "ci_done", "merge": "mr_merged"}  # the page's three choices
+_TELL_TEXT = {"agent_stopped": "{} agent stops", "ci_done": "CI finishes on {}", "mr_merged": "{} merges"}
+
+
+def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | None = None) -> dict[str, Any]:
+    """"Tell me when" from a workspace's page: one task per workspace and condition; asking again only changes the note."""
+    dw = TELL_WHEN.get(when)
+    if dw is None:
+        raise ValueError("pick what to be told about: its agent, CI or the merge")
+    rows = _scan_rows()
+    row = next((r for r in rows if r.get("path") == path), None)
+    if row is None:
+        raise LookupError("that workspace isn't in the last scan yet")
+    name = str(row.get("name") or os.path.basename(path))
+    with _book() as recs:
+        task = next((t for t in recs if t.get("status") in ACTIVE_STATUSES and _tell_kind(t) and t.get("done_when") == dw
+                     and path in ((t.get("watch") or {}).get("paths") or {}).values()), None)
+        if task:
+            task["tell"] = {"note": " ".join(note.split())[:TELL_NOTE_MAX]}
+            return dict(task)
+        text = f"Tell me when {_TELL_TEXT[dw].format(name + ('’s' if dw == 'agent_stopped' else ''))}"
+        task = _build_task(recs, text, source="chat", status="open", done_when=dw, links=None, workspaces=[name], mr=None, issue=None,
+                           chat=None, due=None, next_check=None, note=None, now=now, tell=note)
+        task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" else {})}  # the page offers it while one works
+        task["watch"], _ = _progress(task, [row], rows, task["ts"])
+        recs.append(task)
+    _emit_diag("add", "chat", "open")
+    return dict(task)
+
+
+def asked_to_be_told(recs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """What you're still waiting to be told, newest first, for the snapshot (the workspace's page and the menu bar's glance)."""
+    out = []
+    for t in reversed(load() if recs is None else recs):
+        if t.get("status") not in ACTIVE_STATUSES or not _tell_kind(t):
+            continue
+        spaces = [str(w) for w in _links(t).get("workspaces") or ()]
+        paths = (t.get("watch") or {}).get("paths") or {}
+        out.append({"id": str(t.get("id")), "text": _clip(str(t.get("text")), 200), "note": str(t["tell"].get("note") or ""), "ts": t.get("ts"),
+                    "when": next((k for k, v in TELL_WHEN.items() if v == t.get("done_when")), ""), "path": str(paths.get(spaces[0]) or "") if spaces else ""})
+    return out[:50]
 
 
 def quiet(fn_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1500,6 +1554,10 @@ def _past_step(r: dict[str, Any], step: str) -> bool:
     return nxt.get("step") == step or (nxt.get("owner") == "done" and (r.get("mr") or {}).get("state") == "merged")
 
 
+def _working(row: dict[str, Any]) -> bool:
+    return (row.get("agent") or {}).get("state") == "working"
+
+
 def row_evidence(
     task: dict[str, Any],
     found: list[dict[str, Any]],
@@ -1521,6 +1579,12 @@ def row_evidence(
         # carries a pipeline over a forge outage
         mr = mr_rows[0]["mr"]
         return f"CI green on {_mr_label(mr_rows[0])} at {str(mr.get('sha') or '')[:8] or 'its head'}"
+    if dw == "ci_done" and (done := [r for r in mr_rows if r["mr"].get("pipeline")]) and not any(r["mr"]["pipeline"] in LIVE_PIPELINE for r in done):
+        ended = "passed" if all(r["mr"]["pipeline"] == "success" for r in done) else "failed" if any(r["mr"]["pipeline"] == "failed" for r in done) \
+            else "stopped"
+        return f"CI {ended} on {_mr_label(done[0])}"
+    if dw == "agent_stopped" and found and (task.get("watch") or {}).get("ran") and not any(_working(r) for r in found):
+        return f"its agent stopped working on {found[0].get('name')}"
     if dw.startswith("step_reached:"):
         step = dw.split(":", 1)[1]
         for r in _step_rows(task, found):
@@ -1613,6 +1677,8 @@ def forge_evidence(
         return f"issue {ref} closed"
     if kind == "mr" and state == "merged":
         return f"{ref} merged at {at}" if at else f"{ref} merged (its merge time unknown)"
+    if kind == "mr" and state == "closed":
+        watch["mr_closed"] = str(ref)
     return None
 
 
@@ -1780,6 +1846,53 @@ def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | N
     return f"task {task['id']}: closed ({evidence})"
 
 
+def _tell_kind(task: dict[str, Any]) -> bool:
+    return isinstance(task.get("tell"), dict)
+
+
+def told_notice(task: dict[str, Any], evidence: str, *, cant: bool = False) -> dict[str, Any]:
+    """The one notification of something you asked to be told: the news as its title, your note first in its body."""
+    dw, spaces = str(task.get("done_when") or ""), [str(w) for w in _links(task).get("workspaces") or ()]
+    who = os.path.basename(spaces[0].rstrip("/")) if spaces else str(_links(task).get("mr") or "")
+    if cant:
+        title = {"mr_merged": f"{who} won’t merge", "ci_green": f"CI won’t pass on {who}", "ci_done": f"CI won’t finish on {who}",
+                 "agent_stopped": f"{who} is gone"}.get(dw, "This can’t happen any more") if who else "This can’t happen any more"
+    elif who and dw in ("mr_merged", "agent_stopped", "ci_done", "ci_green"):
+        title = {"mr_merged": f"{who} merged", "agent_stopped": f"{who}’s agent stopped"}.get(dw) or f"{evidence.split(' on ')[0]} on {who}"
+    else:
+        title = f"Done: {task['text']}"
+    note = str((task.get("tell") or {}).get("note") or "")
+    said = (evidence[:1].upper() + evidence[1:] if evidence.split(" ")[0].isalpha() else evidence) + "."  # never a repo's name
+    return {"told": str(task["id"]), "title": _clip(title, 120), "body": f"Your note: {note}\n{said}" if note else said, **({"ws": spaces} if spaces else {})}
+
+
+def _finish(task: dict[str, Any], now: int, evidence: str, hooks: dict[str, Any], *, cant: bool = False) -> str | None:
+    """Close a task; when you asked to be told, tell you. Closed first: whatever else happens, you're never told twice."""
+    line = _end(task, now, evidence, hooks.get("resolve"))
+    if line and _tell_kind(task) and hooks.get("tell") is not None:
+        try:
+            hooks["tell"](told_notice(task, evidence, cant=cant))
+        except Exception as exc:  # noqa: BLE001 - an outbox that can't be written: the closed task still says it to Chief
+            diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
+    return line
+
+
+def _cant_happen(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], *, full: bool) -> str | None:
+    """Why what you asked to be told about can no longer happen, else None. A PR whose workspace is gone may still merge."""
+    dw, w = str(task.get("done_when") or ""), task.get("watch") or {}
+    on_mr = dw in ("mr_merged", "ci_green", "ci_done") or dw.startswith("step_reached:")
+    mrs = _mr_rows(task, found) if on_mr else []
+    if mrs and all(r["mr"].get("state") == "closed" for r in mrs):
+        return f"{_mr_label(mrs[0])} was closed without merging"
+    if dw == "mr_merged" and w.get("mr_closed"):
+        return f"{w['mr_closed']} was closed without merging"
+    if not (on_mr or dw == "agent_stopped") or not full or found or not _all_gone(task, missing):
+        return None
+    if dw == "mr_merged" and (_links(task).get("mr") or w.get("mr")) and _public_lookup(w):
+        return None
+    return "its workspace was removed first"
+
+
 def _remind(task: dict[str, Any], at: tuple[str, int], ping: Any, now: int) -> str | None:
     """A time:<iso> task at its time: one reminder ping, then the task is done (the reminder was the outcome)."""
     if now < at[1] or not _send(ping, task, f"Reminder from Chief: {task['text']} (you asked for {at[0]}).",
@@ -1860,6 +1973,8 @@ def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict
             w.pop("gone_at", None)  # a linked workspace came back (not just a row carrying its MR)
         note = "moved: " + ("; ".join(f"{r.get('name')} at {(r.get('next') or {}).get('step')}" for r in found) or "its workspaces left the scan")
     w["sig"] = sig
+    if any(_working(r) for r in found):
+        w["ran"] = True  # an agent that never worked while watched can't have stopped
     _remember_paths(task, rows, w)
     _remember_mrs(task, rows, w)
     _remember_project(task, found, w)
@@ -1985,8 +2100,13 @@ def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[
         if judged:
             w["judged_at"] = now
     if ev:
-        return _end(watched, now, ev, hooks.get("resolve"))
-    line = _stall_or_gone(watched, found, missing, w, full=full, ping=hooks.get("ping"), now=now)
+        return _finish(watched, now, ev, hooks)
+    if _tell_kind(task):  # it waits in silence: never a stall or a gone question about something you only asked to hear of
+        if why := _cant_happen(watched, found, missing, full=full):
+            return _finish(watched, now, why, hooks, cant=True)
+        line = None
+    else:
+        line = _stall_or_gone(watched, found, missing, w, full=full, ping=hooks.get("ping"), now=now)
     _save(task, w, note, now + RECHECK, now)
     return line
 
@@ -1996,11 +2116,14 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
     found, missing = linked_rows(task, rows)
     w, note = _progress(task, found, rows, now)
     if ev := row_evidence(task | {"watch": w}, found, missing, full=full, decisions_recs=decisions_recs, rows=rows):
-        return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
+        return _finish(task | {"watch": w}, now, ev, hooks)
     if ev := untimed_merge_evidence(task | {"watch": w}, found, hooks.get("forge")):
-        return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
+        return _finish(task | {"watch": w}, now, ev, hooks)
+    if _tell_kind(task) and (why := _cant_happen(task | {"watch": w}, found, missing, full=full)):
+        return _finish(task | {"watch": w}, now, why, hooks, cant=True)
     nc = task.get("next_check")
-    if isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
+    left = _tell_kind(task) and full and missing and not found  # merged and cleaned up between two scans: the forge says, now
+    if isinstance(nc, int | float) and nc > now and not left:  # movement is seen every tick, not only at the hourly check
         if w != (task.get("watch") or {}):
             _save(task, w, note, None, now)
         return f"task {task['id']}: {note}" if note else None
@@ -2009,8 +2132,8 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
 
 
 def _is_reminder(task: dict[str, Any]) -> bool:
-    """A time:<iso> task: its one ping is the user's own reminder, never a question about the PR it links."""
-    return str(task.get("done_when") or "").lower().startswith("time:")
+    """A time:<iso> task, or one you asked to be told about: news you asked this host for, never a question about the PR it links."""
+    return _tell_kind(task) or str(task.get("done_when") or "").lower().startswith("time:")
 
 
 def _about(task: dict[str, Any], rows: list[dict[str, Any]], only: list[dict[str, Any]]) -> bool:
@@ -2032,6 +2155,7 @@ def check(
     forge: Any = None,
     judge: Any = None,
     resolve: Any = None,
+    tell: Any = None,
     now: int | float | None = None,
 ) -> list[str]:
     """Watch every active task against the scan rows; one line per thing done. No active task: no reads past tasks.json.
@@ -2041,7 +2165,7 @@ def check(
     tasks about them are skipped so this host never asks about them (a time: reminder still fires: only this host has
     it). Every looked-at task's done_when and movement are tested on the rows each tick (free); a task whose next_check
     passed also gets forge lookups, System One (`manual`, daily) and the stall/gone check. ping(text, key, ws, kind),
-    forge(kind, project, number, forge) -> state, judge(state, question) -> {value, prob} and resolve(key, why) come
+    forge(kind, project, number, forge) -> state, judge(state, question) -> {value, prob} resolve(key, why) and tell(notice: told_notice) come
     from orchestrate.py (left out: that part is skipped)."""
     all_recs = load()
     _settle_closed_asks(all_recs, resolve)
@@ -2057,7 +2181,7 @@ def check(
     if any(t.get("done_when") == "answer_given" for t in active):
         import decisions  # noqa: PLC0415 - stdlib + diag only, and only read when a task waits on an answer
         recs = decisions.load()
-    hooks = {"ping": ping, "forge": forge, "judge": judge, "resolve": resolve}
+    hooks = {"ping": ping, "forge": forge, "judge": judge, "resolve": resolve, "tell": tell}
     out: list[str] = []
     for task in active:
         try:
@@ -2104,6 +2228,8 @@ def is_stalled(task: dict[str, Any], now: int | float | None = None) -> bool:
         return False
     if task.get("status") == "blocked":
         return True
+    if _tell_kind(task):
+        return False  # it waits for as long as it takes
     ts = int(time.time() if now is None else now)
     raw_w = task.get("watch")
     w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}

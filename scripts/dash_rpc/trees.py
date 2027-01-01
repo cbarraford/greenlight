@@ -2302,6 +2302,25 @@ def tree_hold(path: str, on: bool, *, source: DashDataSource | None = None) -> d
     return {**resolve("tree_goal", tree_goal, source=source)(path, goal), "goal": goal, "hold": bool(greenlight.HOLD_RE.search(goal))}
 
 
+def tree_tell(path: str, raw: str) -> dict[str, Any]:
+    """"Tell me when" on a workspace: {"when": agent|ci|merge, "note"} asks, {"cancel": task id} takes it back."""
+    import tasks  # noqa: PLC0415
+
+    try:
+        o = json.loads(raw)
+    except ValueError:
+        o = None
+    if not isinstance(o, dict):
+        raise ValueError("invalid tell payload")
+    if gone := o.get("cancel"):
+        if not any(a["id"] == gone for a in tasks.asked_to_be_told()):
+            raise LookupError("you were already told, or it was cancelled")
+        tasks.drop(str(gone), reason="cancelled by you")
+    else:
+        tasks.ask_to_be_told(path, str(o.get("when") or ""), str(o.get("note") or ""))
+    return {"ok": True, "asked": tasks.asked_to_be_told()}
+
+
 def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:
     out: dict[int, tuple[str, set[int]]] = {}
     pid, cmd = None, ""

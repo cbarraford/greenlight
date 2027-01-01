@@ -255,6 +255,19 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     sshOverride = priorSSH
     c.pucks = []; Core.outboxNow = realNow; Core.outboxGrace = 0; c.ping("#start 0")
 
+    // Something you asked to be told about: one notification with your note, never a question
+    c.questions = []; let open0 = c.waiting.count
+    c.ping(#"{"told": "t1", "title": "billing-export merged", "body": "Your note: Send Priya the new export link.", "ws": ["billing-export"]}"#)
+    check("told: the news and your note, once, with nothing left waiting",
+          c.lastBanner?["title"] as? String == "billing-export merged" && (c.lastBanner?["body"] as? String)?.contains("Send Priya") == true
+          && c.lastBanner?["questionID"] == nil && c.waiting.count == open0)
+    c.lastBanner = nil; c.ping(#"{"told": "t2"}"#)
+    check("told: a line without a title says nothing", c.lastBanner == nil)
+    let tells = [["id": "t1", "text": "Tell me when a merges", "note": "n", "path": "/w/a"], ["id": "", "text": "x"], ["id": "t2"]].compactMap { AskedTell($0, host: "h") }
+    check("asked about: reads a snapshot's rows and drops broken ones", tells.map(\.text) == ["a merges"] && tells.first?.host == "h")
+    let two = mergeSnapshots(["pucks": [], "asked": [["id": "t1", "text": "x"]]], ["pucks": [], "asked": [["id": "t2", "text": "y"]]], primaryHost: "h", secondaryHost: "local")
+    check("asked about: both machines' asks, each with its own", (two?["asked"] as? [[String: Any]])?.compactMap { $0["_runHost"] as? String } == ["h", "local"])
+
     // Answered before the interrupt arrives
     interrupt("r2", "blocking", 2); c.lastBanner = nil
     c.ping(#"{"resolve_record": "r2", "answered": true}"#); interrupt("r2", "reminder", 3)

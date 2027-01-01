@@ -18,6 +18,7 @@ import decisions  # noqa: E402
 import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
 import tasks  # noqa: E402
+from dash_rpc import trees  # noqa: E402
 
 T0 = 1_800_000_000
 HOUR = 3600
@@ -2092,3 +2093,127 @@ def test_a_bare_date_is_late_after_that_day_and_reminds_in_the_morning(gl_home):
     assert ping.calls == []
     tasks.check([], ping=ping, forge=never, judge=never, now=at("09:01"))
     assert len(ping.calls) == 1 and "Reminder from Chief: call the bank" in ping.calls[0]["text"]
+
+
+# "Tell me when": what you asked to be told is said once, with your note, and never becomes a question.
+
+
+def told(rows, now, *, forge=lambda *a: ("merged", T0 + 100) if any(r["mr"]["state"] == "merged" for r in told.rows) else None, full=True, ping=never):
+    """One look at the tasks; the notices it sent."""
+    sent, told.rows = [], rows
+    tasks.check(rows, full=full, ping=ping, forge=forge, judge=never, tell=sent.append, now=now)
+    return sent
+
+
+def scan(home, *rows):
+    (home / "last.json").write_text(json.dumps({"rows": list(rows)}))
+
+
+def working(name, **kw):
+    return row(name, **kw) | {"agent": {"state": "working"}}
+
+
+def test_told_once_with_the_note_when_it_merges(gl_home):
+    scan(gl_home, row("export"))
+    t = tasks.ask_to_be_told("/wt/export", "merge", "  Send Priya the\nnew link ", now=T0)
+    assert [a["note"] for a in tasks.asked_to_be_told()] == ["Send Priya the new link"]
+    assert told([row("export")], T0 + 60) == []
+    [n] = told([row("export", state="merged")], T0 + 120)
+    assert n["told"] == t["id"] and n["title"] == "export merged" and n["ws"] == ["export"]
+    assert n["body"].startswith("Your note: Send Priya the new link\n") and "octo/app#7" in n["body"]
+    assert told([row("export", state="merged")], T0 + 180) == [] and tasks.asked_to_be_told() == []
+
+
+def test_a_pr_closed_without_merging_says_so_with_the_note(gl_home):
+    scan(gl_home, row("export"))
+    tasks.ask_to_be_told("/wt/export", "merge", "tell Priya", now=T0)
+    [n] = told([row("export", state="closed")], T0 + 60)
+    assert n["title"] == "export won’t merge" and n["body"] == "Your note: tell Priya\nocto/app#7 was closed without merging."
+    assert told([row("export", state="closed")], T0 + 120) == []
+
+
+@pytest.mark.parametrize(("state", "title"), [("merged", "export merged"), ("closed", "export won’t merge")])
+def test_a_workspace_deleted_before_its_pr_ended_is_still_followed(gl_home, state, title):
+    scan(gl_home, row("export"))
+    tasks.ask_to_be_told("/wt/export", "merge", now=T0)
+    assert told([row("export")], T0 + 60) == []
+    assert told([row("other")], T0 + 120, forge=lambda *a: "opened") == []  # gone, its PR still open: silence, not a question
+    assert told([row("other")], T0 + 180, forge=lambda *a: None) == []  # the forge couldn't say
+    assert [n["title"] for n in told([row("other")], T0 + 240, forge=lambda *a: state)] == [title]
+
+
+def test_ci_says_passed_or_failed_and_only_once_it_ended(gl_home):
+    for name, end, title in (("a", "success", "CI passed on a"), ("b", "failed", "CI failed on b"), ("c", "canceled", "CI stopped on c")):
+        scan(gl_home, row(name, pipeline="running"))
+        tasks.ask_to_be_told(f"/wt/{name}", "ci", now=T0)
+        assert told([row(name, pipeline="running")], T0 + 60) == [] and told([row(name, pipeline=None)], T0 + 90) == []
+        assert [n["title"] for n in told([row(name, pipeline=end)], T0 + 120)] == [title]
+
+
+def test_an_agent_that_stops_is_told_once(gl_home):
+    scan(gl_home, working("a"))
+    tasks.ask_to_be_told("/wt/a", "agent", "look at the chart", now=T0)
+    assert told([working("a")], T0 + 60) == []
+    [n] = told([row("a")], T0 + 120)
+    assert n["title"] == "a’s agent stopped" and "look at the chart" in n["body"]
+
+
+def test_an_agent_never_seen_working_did_not_stop(gl_home):
+    tasks.add("tell me", done_when="agent_stopped", workspaces=["a"], tell="", now=T0)
+    assert told([row("a")], T0 + 60) == [] and told([working("a")], T0 + 120) == []
+    assert len(told([row("a")], T0 + 180)) == 1
+
+
+def test_a_removed_workspace_ends_what_only_it_could_show(gl_home):
+    scan(gl_home, working("a"))
+    tasks.ask_to_be_told("/wt/a", "agent", now=T0)
+    assert told([working("a")], T0 + 60) == []
+    assert told([row("other")], T0 + 90, full=False) == []  # a micro-tick's one-row scan never says a workspace is gone
+    assert [(n["title"], n["body"]) for n in told([row("other")], T0 + 120)] == [("a is gone", "Its workspace was removed first.")]
+
+
+def test_waiting_to_be_told_never_asks_or_stalls(gl_home):
+    scan(gl_home, row("a"))
+    t = tasks.ask_to_be_told("/wt/a", "merge", now=T0)
+    for h in (1, 30, 24 * 30):
+        assert told([row("a")], T0 + h * HOUR) == []
+    assert not tasks.is_stalled(tasks.show(t["id"]), T0 + 24 * 60 * HOUR)
+
+
+def test_asking_again_changes_the_note_and_cancel_ends_it(gl_home):
+    scan(gl_home, row("a"), row("b"))
+    one = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
+    assert tasks.ask_to_be_told("/wt/a", "merge", "second", now=T0)["id"] == one["id"]
+    assert tasks.ask_to_be_told("/wt/a", "ci", now=T0)["id"] != one["id"] and tasks.ask_to_be_told("/wt/b", "merge", now=T0)["id"] != one["id"]
+    assert [(a["path"], a["when"], a["note"]) for a in tasks.asked_to_be_told()] == [
+        ("/wt/b", "merge", ""), ("/wt/a", "ci", ""), ("/wt/a", "merge", "second")]
+    out = trees.tree_tell("/wt/a", json.dumps({"cancel": one["id"]}))
+    assert out["ok"] and one["id"] not in [a["id"] for a in out["asked"]]
+    assert [n["title"] for n in told([row("a", state="merged"), row("b", state="merged")], T0 + 60)].count("a merged") == 0
+    with pytest.raises(LookupError):
+        trees.tree_tell("/wt/a", json.dumps({"cancel": one["id"]}))
+
+
+@pytest.mark.parametrize("raw", ["", "[]", "{}", '{"when": "lunch"}', "{" * 9])
+def test_tell_refuses_what_it_cannot_watch(gl_home, raw):
+    scan(gl_home, row("a"))
+    with pytest.raises(ValueError):
+        trees.tree_tell("/wt/a", raw)
+    assert tasks.load() == []
+
+
+def test_cancel_only_drops_what_you_asked_to_be_told(gl_home):
+    plain = tasks.add("ship it", done_when="mr_merged", workspaces=["a"], now=T0)
+    with pytest.raises(LookupError):
+        trees.tree_tell("/wt/a", json.dumps({"cancel": plain["id"]}))
+    assert tasks.show(plain["id"])["status"] == "open"
+
+
+def test_a_plain_task_tells_nobody_and_a_chat_marker_carries_the_note(gl_home):
+    tasks.add("ship it", done_when="mr_merged", workspaces=["a"], now=T0)
+    assert told([row("a", state="merged")], T0 + 60) == []
+    tasks.capture_reply("Will do.\n[task: tell me when b merges | done_when: mr_merged | links: b | tell: buy cake]", chat="chat1", now=T0)
+    tasks.capture_reply("Will do.\n[task: tell me when c merges | done_when: mr_merged | links: c | tell: yes]", chat="chat1", now=T0)
+    sent = told([row("b", state="merged", ref="#8"), row("c", state="merged", ref="#9")], T0 + 120)
+    assert sorted((n["title"], "Your note: buy cake" in n["body"], "Your note" in n["body"]) for n in sent) == [
+        ("b merged", True, True), ("c merged", False, False)]

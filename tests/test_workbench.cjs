@@ -240,6 +240,41 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.deepEqual(await lastPost(page, "signoff"), {cmd: "signoff", path: "/w/deploy-z"});
 });
 
+test("Tell me when: offers what can still happen, sends the note, lists the ask and cancels it", async page => {
+  await page.evaluate(() => openPage("feat-x"));
+  await page.click("#wp-tell");
+  const radios = () => page.$$eval(".wtell input[type=radio]", l => l.map(r => [r.value, r.checked, r.disabled]));
+  assert.deepEqual(await radios(), [["agent", false, true], ["ci", false, true], ["merge", true, false]], "no agent works and no CI runs");
+  await page.fill("#wp-tellnote", "Send Priya the new export link");
+  await page.evaluate(s => window.mc.update(s), {...SNAP, ts: 3});
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "a snapshot keeps the draft");
+  await page.focus("#wp-tellnote"); await page.keyboard.press("Enter");
+  const sent = await lastPost(page, "tree");
+  assert.deepEqual([sent.op, sent.path, JSON.parse(sent.text)], ["tell", "/w/feat-x", {when: "merge", note: "Send Priya the new export link"}]);
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "sent once");
+  await page.evaluate(() => window.mc.tree({op: "tell", path: "/w/feat-x", error: "that workspace isn't in the last scan yet"}));
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "kept after an error");
+  await page.click(".toast .btn.x");
+  await page.click("#wp-tellgo");
+  const ask = {id: "t1", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "Send Priya <b>the</b> link"};
+  await page.evaluate(a => window.mc.tree({op: "tell", path: "/w/feat-x", ok: true, asked: [a]}), ask);
+  assert.equal(await page.$(".wtell"), null);
+  assert.match(await page.textContent(".toast"), /I’ll tell you once/);
+  await page.click("#wp-tell");
+  assert.equal(await page.textContent(".wtell .asked small"), "Send Priya <b>the</b> link");
+  await page.click(".wtell .asked button");
+  assert.deepEqual(JSON.parse((await lastPost(page, "tree")).text), {cancel: "t1"});
+  await page.evaluate(() => window.mc.tree({op: "tell", path: "/w/feat-x", ok: true, asked: []}));
+  await page.click("#wp-tell");
+  assert.equal(await page.$(".wtell .asked"), null);
+  await page.focus("#wp-tellnote"); await page.keyboard.press("Escape");
+  assert.equal(await page.$(".wtell"), null, "Esc closes it");
+  assert.ok(await page.$("#wp-tell"), "and the page stays");
+  await page.evaluate(() => openPage("deploy-z"));
+  await page.click("#wp-tell");
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "nothing here can happen yet");
+});
+
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {
   await page.evaluate(() => openPage("feat-x"));
   await page.click("#wp-goal");

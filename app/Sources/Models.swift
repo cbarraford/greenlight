@@ -1255,6 +1255,18 @@ struct LostHost: Equatable { let key: String; let name: String; let since: Date;
 /// A machine we haven't confirmed answering yet (connecting at launch, after wake, or during a brief drop).
 struct HostRef: Equatable { let key: String; let name: String }
 
+/// Something you asked to be told about, and your note (a snapshot's `asked`).
+struct AskedTell: Equatable, Identifiable {
+    let id: String, text: String, note: String, path: String, host: String
+    init?(_ o: [String: Any], host h: String) {
+        guard let id = o["id"] as? String, !id.isEmpty, let text = o["text"] as? String else { return nil }
+        self.id = id; note = o["note"] as? String ?? ""; path = o["path"] as? String ?? ""
+        let what = text.hasPrefix("Tell me when ") ? String(text.dropFirst(13)) : text
+        self.text = what
+        host = (o["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? h
+    }
+}
+
 /// What the notification of a question says: the question as its title when it fits there, its workspace/MR scope, and what greenlight would pick.
 func bannerWords(_ q: Question, name: String) -> (title: String, body: String) {
     let (mr, text) = q.label, pick = q.suggest.map { "I’d say “\($0.choice)”." }

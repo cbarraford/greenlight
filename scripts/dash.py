@@ -84,7 +84,7 @@ from dash_rpc.source import (  # noqa: E402
 
 _TREE_OPS = frozenset({
     "info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new",
-    "diff", "attempt", "reset-attempts", "preview", "feedback", "hold",
+    "diff", "attempt", "reset-attempts", "preview", "feedback", "hold", "tell",
 })
 
 _EXPORTS: dict[str, str] = {
@@ -714,6 +714,7 @@ def _cli_tree(a: list[str]) -> None:
             else _resolve("feedback", tmod.feedback)(arg, sys.stdin.read(tmod.FEEDBACK_MAX * 2))
         ),
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
+        "tell": lambda: tmod.tree_tell(arg, sys.stdin.read(4097)),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
     _cli_json(a, dispatch[op], base, cap=300)

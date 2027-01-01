@@ -510,7 +510,7 @@ extension App {
             })
 
         case .tree(let op, let path, let text, let force, let req, let rawHost, let comparisonRaw):
-            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|info|rm|feedback <path>, answered with mc.tree
+            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|tell|info|rm|feedback <path>, answered with mc.tree
             let who = greenlight.wsName(path: path), h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             let comparison = op == "feedback" ? " " + shellQuote(comparisonRaw) : ""
             let isReadOnly = op == "info" || op == "diff"

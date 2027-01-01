@@ -1221,6 +1221,9 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .btn.danger{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid);font-weight:600} .btn.danger:hover:not(:disabled){background:var(--ds-red-10)}
 .wgoal textarea{box-sizing:border-box;width:100%;resize:vertical;padding:var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body-copy)}
 .wgoal textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
+.wtell{display:flex;flex-direction:column;gap:var(--sp-2)} .wtell .wrow{gap:var(--sp-3)} .wtell label{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--ds-type-body)} .wtell label:has(:disabled){color:var(--text3)}
+.wtell #wp-tellnote{box-sizing:border-box;width:100%;height:28px;padding:0 var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body)}
+.wtell #wp-tellnote:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wtell .asked small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
 .wdel .lost{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-2)} .wdel .lost li{display:flex;gap:var(--sp-2);align-items:flex-start;color:var(--ds-status-crashed-fg)}
@@ -7052,7 +7055,7 @@ function renderPage(main){
     p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
     fixCI(p) ? ciActions(p, true) : null,
-    pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.del ? delBox(p) : null,
+    pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.tell ? tellBox(p) : null, ui.page.del ? delBox(p) : null,
     pageTabs(p),
     ...(ui.page.tab === "diff" ? [diffPanel(p)] : [
       p.steps && p.steps.length ? lifecycle(face, ml) : null,
@@ -7122,6 +7125,10 @@ function pageBar(p){
     h("div", {class:"wgrp"},
       h("button", {type:"button", id:"wp-goal", class:"btn sm" + (pg.goal ? " on" : ""), "aria-expanded": String(!!pg.goal), title: "Edit the workspace's goal: what greenlight steers it by",
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
+      h("button", {type:"button", id:"wp-tell", class:"btn sm tog" + (askedOf(p).length ? " on" : ""), "aria-expanded": String(!!pg.tell),
+        title: askedOf(p).length ? "You\u2019ll be told: change or cancel it" : "One notification when it happens, then quiet",
+        onclick: () => { pg.tell = pg.tell ? null : {when: "", note: "", saving: false}; render(); if (pg.tell) document.querySelector(".wtell input:not(:disabled), .wtell button")?.focus() }},
+        icon("bell", 13), "Tell me when\u2026"),
       tog("wp-steward", p.steward, "flag", "Steward", forgeSay(p, open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge"),
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name, ...onTarget(p)}), !open && !p.steward),
       tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
@@ -7166,6 +7173,30 @@ function goalBox(p){
     h("div", {class:"wrow"}, h("small", {id:"wp-goalhint"}, "Greenlight steers by it from its next scan. \u201c(parked)\u201d, \u201chold\u201d and dates are instructions. \u2318\u21a9 saves."),
       h("button", {type:"button", id:"wp-goalno", class:"btn sm", onclick: cancel}, "Cancel"),
       h("button", {type:"submit", id:"wp-goalsave", class:"btn sm primary", disabled: g.saving}, g.saving ? "Saving\u2026" : "Save goal")));
+}
+const TELL_SAY = {agent: "Its agent stops", ci: "CI finishes", merge: "It merges"};
+/* what you're still waiting to be told about this workspace (the snapshot's `asked`, from dash.py) */
+const askedOf = p => arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p)));
+function tellBox(p){  // "Tell me when": one notification, with your note, then quiet
+  const g = ui.page.tell, asked = askedOf(p), mr = p.mr || {};
+  const can = {agent: p.agent?.state === "working" || !!p.agent?.settling, ci: CI_LIVE.includes(pipelineOf(p)), merge: !!(mr.iid || mr.ref) && mr.state !== "merged" && mr.state !== "closed"};
+  const why = {agent: "No agent is working", ci: "No CI is running", merge: mr.iid || mr.ref ? `${mrRef(mr)} is already ${mr.state}` : forgeSay(p, "No MR yet")};
+  const send = o => { if (g.saving) return;
+    if (badTreePath(p.path)) return note("Couldn\u2019t set that up", "Greenlight can't act on a workspace at this path (unusual characters).", true);
+    g.saving = true; post({cmd: "tree", op: "tell", path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
+  const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
+  const pick = can[g.when] ? g.when : Object.keys(can).find(k => can[k]) || "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
+  return h("form", {class:"panel wgoal wtell", "aria-labelledby":"wp-tellh", onsubmit: e => { e.preventDefault(); save() },
+      onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
+    h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),
+    asked.map(a => h("div", {class:"wrow asked"}, icon("bell", 13), h("span", {}, TELL_SAY[a.when] || a.text), h("small", {}, a.note),
+      h("button", {type:"button", class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${TELL_SAY[a.when] || a.text}`, onclick: () => send({cancel: a.id})}, "Cancel"))),
+    h("div", {class:"wrow", role:"radiogroup", "aria-labelledby":"wp-tellh"}, Object.entries(TELL_SAY).map(([k, t]) =>
+      h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
+    h("input", {type:"text", id:"wp-tellnote", maxlength:"500", placeholder:"Note to yourself (optional)", "aria-label":"Note to yourself (optional)", value: g.note, disabled: g.saving, oninput: e => { g.note = e.target.value }}),
+    h("div", {class:"wrow"}, h("small", {}, pick ? "I\u2019ll tell you once, then go quiet." : "Nothing here can happen yet."),
+      h("button", {type:"button", id:"wp-tellno", class:"btn sm", onclick: close}, "Close"),
+      h("button", {type:"submit", id:"wp-tellgo", class:"btn sm primary", disabled: g.saving || !pick}, g.saving ? "Saving\u2026" : "Tell me")));
 }
 function delBox(p){  // dash.py tree info first: what goes with it; Delete then forces past those (rm refuses a dirty, unpushed or pinned tree without it)
   const d = ui.page.del, o = d.info || {}, pl = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`, tracked = (o.dirty | 0) - (o.untracked | 0);
@@ -7308,6 +7339,14 @@ function pageTree(o){
     const at = g && puckOf(g.name); if (at && at.path === o.path) setLiveGoal(at, g.draft.trim());
     if (mine) pg.goal = null;
     note("Goal saved", "Greenlight steers by it from its next scan"); render(); return;
+  }
+  if (o.op === "tell") {
+    if (mine && pg.tell) pg.tell.saving = false;
+    if (o.error) { note("Couldn\u2019t set that up", o.error, true); render(); return }
+    const was = arr(ui.snap?.asked), of = l => arr(l).filter(a => a.path === o.path), more = of(o.asked).length >= of(was).length;
+    if (ui.snap) ui.snap.asked = [...of(o.asked), ...was.filter(a => a.path !== o.path)];  // the next snapshot says the same
+    if (mine) pg.tell = null;
+    note(more ? `I\u2019ll tell you once about ${who}` : `Cancelled: I won\u2019t tell you about that`, more ? "Then I go quiet again" : who); render(); return;
   }
   if (o.op === "hold") {
     if (mine) pg.holding = false;

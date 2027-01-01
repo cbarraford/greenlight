@@ -3657,6 +3657,109 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
 
 
+def verify_tell_me_when(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Tell me when: asked on a workspace's page with a note, listed in the glance, told once with the note when it merges;
+    Cancel in the glance forgets it; a lost machine asked about says when it's back. Real clicks, dash.py and task watch."""
+    book, scan = ui1.home / "tasks.json", ui1.home / "last.json"
+    name, note = "fix-auth", "Send Priya the new export link"
+    rescan(ui1)  # the launch's own scan is over: a later one would drop the MR put on the row below
+    base = json.loads(scan.read_text())
+    next(r for r in base["rows"] if r["name"] == name)["mr"] = {
+        "iid": 42, "ref": "!42", "title": "Fix OAuth token refresh", "state": "opened", "web_url": "https://example.invalid/mr/42"}
+    orig = json.dumps(base)
+
+    def asks() -> list:
+        return [t for t in (json.loads(book.read_text())["tasks"] if book.exists() else []) if t.get("tell") and t["status"] in ("open", "waiting")]
+
+    def tick(merged: bool) -> None:
+        """The tick's task watch, over a scan where the workspace's change merged or is still open."""
+        o = json.loads(orig)
+        if merged:
+            row = next(r for r in o["rows"] if r["name"] == name)
+            row["mr"] |= {"state": "merged", "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1))}
+        scan.write_text(json.dumps(o))
+        time.sleep(1.5)
+        code = ("import json, greenlight, tasks; "
+                "tasks.check(json.loads((greenlight.STATE / 'last.json').read_text())['rows'], tell=greenlight.outbox)")
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT / "scripts", env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)},
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def ask() -> None:
+        ready = "document.querySelector('#wp-tell') && pagePuck()?.mr?.state === 'opened'"
+        for _ in range(5):  # that scan may still land over this one
+            scan.write_text(orig)
+            poke_stream(ui1)
+            ui1.eval("dashboard", f"openPage({name!r})")
+            with contextlib.suppress(TimeoutError):
+                ui1.wait_for("dashboard", ready, timeout=5)
+                break
+        ui1.wait_for("dashboard", ready, timeout=5)
+        assert ui1.native_click("dashboard", "#wp-tell")["ok"]
+        ui1.wait_for("dashboard", "document.querySelector('.wtell input:checked')?.value === 'merge'", timeout=10)
+        ui1.eval("dashboard", f"(() => {{ const t = document.getElementById('wp-tellnote'); t.value = {note!r}; t.dispatchEvent(new Event('input')) }})()")
+
+    def cancel_control() -> str:
+        """Cancel sits alone at the right of its row in the glance."""
+        r = ui1.action("glanceControls")
+        ctl, rows = r["controls"], glance_rows(r["controls"])
+        i = next(rw[0] for rw in rows if len(rw) == 1 and ctl[rw[0]][0] > 0.5 * r["width"])
+        return f"click:GlanceView#{i}@glance"
+
+    try:
+        ui1.action("lastBanner", clear=True)
+        ask()
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            shot = shot_dir / f"tell-ask-{theme}.png"
+            assert ui1.screenshot(shot, window="dashboard")["ok"]
+            assert_png(shot)
+        assert ui1.native_click("dashboard", "#wp-tellgo")["ok"]
+        ui1.wait_for("dashboard", "!document.querySelector('.wtell') && document.querySelector('#wp-tell').classList.contains('on')", timeout=20)
+        assert [t["tell"]["note"] for t in asks()] == [note], asks()
+        tick(merged=False)
+        assert ui1.action("lastBanner")["info"] is None and len(asks()) == 1, "nothing happened yet: nothing said"
+        poke_stream(ui1)
+        wait_state(ui1, lambda _s: ui1.action("glanceControls")["asked"] == [note], "the glance lists the ask with its note", timeout=20)
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            ui1.action("glanceControls")
+            shot = shot_dir / f"glance-asked-{theme}.png"
+            assert ui1.screenshot(shot, window="glance")["ok"]
+            assert_png(shot)
+
+        tick(merged=True)
+        wait_state(ui1, lambda _s: note in ((ui1.action("lastBanner")["info"] or {}).get("body") or ""), "told, with the note", timeout=20)
+        assert "merged" in ui1.action("lastBanner")["info"]["title"] and not asks()
+        ui1.action("lastBanner", clear=True)
+        tick(merged=True)
+        time.sleep(1)
+        assert ui1.action("lastBanner")["info"] is None, "told once"
+
+        scan.write_text(orig)
+        poke_stream(ui1)
+        ui1.wait_for("dashboard", "!askedOf(pagePuck()).length && pagePuck().mr.state === 'opened'", timeout=20)
+        ui1.eval("dashboard", "closePage()")
+        ask()
+        assert ui1.native_click("dashboard", "#wp-tellgo")["ok"]
+        wait_state(ui1, lambda _s: len(asks()) == 1, "asked again", timeout=20)
+        poke_stream(ui1)
+        wait_state(ui1, lambda _s: ui1.action("glanceControls")["asked"] == [note], "listed again", timeout=20)
+        press(ui1, cancel_control())
+        wait_state(ui1, lambda _s: not asks(), "Cancel in the glance forgets it", timeout=20)
+        wait_state(ui1, lambda _s: ui1.action("glanceControls")["asked"] == [], "and no longer lists it", timeout=20)
+        tick(merged=True)
+        time.sleep(1)
+        assert ui1.action("lastBanner")["info"] is None, "cancelled: nothing arrives"
+        print("ok  tell me when: asked with a note, told once with it, and cancelled from the glance")
+    finally:
+        scan.write_text(orig)
+        ui1.action("setAppearance", to="system")
+        ui1.action("lastBanner", clear=True)
+        ui1.eval("dashboard", "closePage()")
+        poke_stream(ui1)
+
+
 def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
     and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
@@ -4624,6 +4727,7 @@ def floors(binary: Path, shot_dir: Path) -> None:
         verify_morning_brief(ui1)
         verify_all_clear_until(ui1, shot_dir)
         verify_silence_promise(ui1, shot_dir)
+        verify_tell_me_when(ui1, shot_dir)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

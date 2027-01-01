@@ -8,6 +8,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
     weak var app: App?
     var item: NSStatusItem?
     let glance = Glance()
+    private var untold = Set<String>()  // asks cancelled here, until a snapshot without them comes
     var glancePop: NSPopover?
     var glanceClosedOnIconAt = Date.distantPast
     var starKey = ""
@@ -66,6 +67,8 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         let links = app.greenlight.hostLinkState()
         if links.lost != glance.lost { glance.lost = links.lost }
         if links.connecting != glance.connecting { glance.connecting = links.connecting }
+        let tells = (app.dashStream.dashSnapObj?["asked"] as? [[String: Any]] ?? []).compactMap { AskedTell($0, host: host) }.filter { !untold.contains($0.id) }
+        if tells != glance.asked { glance.asked = tells }
         glance.heard = glanceHeard(hosts: Core.outboxHosts, primaryHost: host, serverFrameAt: app.dashStream.serverFrameAt, localFrameAt: app.dashStream.localFrameAt)
     }
 
@@ -133,6 +136,18 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         return true
     }
 
+    /// Cancel on something you asked about: its machine forgets it, and it stays listed until that machine says so.
+    private func untell(_ a: AskedTell) {
+        glance.uncancelled[a.id] = nil
+        guard let d = try? JSONSerialization.data(withJSONObject: ["cancel": a.id]) else { return }
+        defaultExecutor.run("\(pyCmd(on: a.host))/dash.py tree tell \(shellQuote(a.path.isEmpty ? "/" : a.path))", on: a.host, stdin: String(decoding: d, as: UTF8.self), onFinish: { [weak self] r in
+            guard let self else { return }
+            let o = r.jsonObject()
+            if o?["ok"] as? Bool == true { untold.insert(a.id); syncGlance(refreshPucks: false) }
+            else { glance.uncancelled[a.id] = o?["error"] as? String ?? "\(isLocalHost(a.host) ? app?.greenlight.localShown ?? a.host : a.host) didn’t answer" }
+        })
+    }
+
     private func showGlance() {
         guard let app, let b = item?.button else { return }
         syncGlance()
@@ -197,6 +212,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         case .answer(let qid, let option):
             if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
             answer(qid, option)
+        case .untell(let a): untell(a)
         case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false)
         case .filter(let k):
             app.greenlight.inboxOpen = false; app.greenlight.settingsOpen = false

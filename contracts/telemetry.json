@@ -299,7 +299,8 @@
       "reset-attempts",
       "preview",
       "feedback",
-      "hold"
+      "hold",
+      "tell"
     ],
     "pageTreeOps": [
       "info",
@@ -307,7 +308,8 @@
       "goal",
       "diff",
       "feedback",
-      "hold"
+      "hold",
+      "tell"
     ],
     "actedVerb": {
       "merge": "merge",
@@ -320,7 +322,8 @@
       "attempt": "record a stage attempt",
       "reset-attempts": "reset stage attempts",
       "feedback": "send review notes to its agent",
-      "hold": "set the merge hold"
+      "hold": "set the merge hold",
+      "tell": "tell me when"
     }
   }
 }

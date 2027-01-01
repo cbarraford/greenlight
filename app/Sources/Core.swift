@@ -2656,6 +2656,12 @@ final class Core: ObservableObject {
             if let l = try? JSONDecoder().decode(Line.self, from: d) { meetAway(l.away, from: h) }
             return
         }
+        if let id = j["told"] as? String {  // something you asked to be told about happened, or no longer can: said once, never a question
+            guard let title = j["title"] as? String, !title.isEmpty else { return }
+            notify(title: title, body: j["body"] as? String ?? "", subtitle: nil, reply: false, id: "told:\(id)", pingKind: "task-due",
+                   workspaces: j["ws"] as? [String], pingHost: h)
+            return
+        }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
