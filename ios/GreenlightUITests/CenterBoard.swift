@@ -236,14 +236,19 @@ import XCTest
     /// The page that sent it is gone, and the one now on screen still shows the old question.
     func testARefusalThatLandsOnAReopenedPageDoesntAnswerTheNextQuestion() throws {
         try center()
+        relaunch(["-timeout", "60"])  // slow CI runners can take > 10 s across loftAndBack() while /tell is held
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
         type("Keep it in memory")
-        try host("delay", ["secs": "9", "path": "/tell"])
+        try host("hold", ["path": "/tell", "once": "yes"])
         app.buttons["Send"].tap()
+        try until("the message is on its way") { try host.holding > 0 }
         loftAndBack()
         see(text("Where should sessions be kept?"))
         try host("agent", ["asks": "changed"])
+        try host("hold", ["on": "no"])
         wait(note: Self.moved)
         XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertEqual(try host.typed, [])
