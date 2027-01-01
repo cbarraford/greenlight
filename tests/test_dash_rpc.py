@@ -920,6 +920,10 @@ def test_tree_path_accepts_nfd_accents_and_posix_specials_and_rejects_traversal(
         "/srv/gl/[team]/repo",               # brackets
         "/srv/gl/v1..v2/repo",               # double-dot inside segment
         "/srv/gl/..hidden/repo",             # leading double-dot inside segment
+        "/x&\u0301/repo",                    # combining mark after punctuation
+        "/x/\u0301abc",                      # combining mark after slash
+        "/R&D\u00b2/app",                    # Unicode No (superscript 2)
+        "/R&D\u203flab/app",                 # Unicode Pc (undertie connector)
     )
     for p in good_paths:
         dash.main(["tree", "info", p])

@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 NAME_RE = re.compile(r"^[\w .@+~(),/#=%-]{1,200}\Z")  # a workspace, spaces and all; the app's isValidWorkspaceName
-TREE_PATH_RE = re.compile(r"^/[\w\u0300-\u036f ./@+~(),#=%'&\[\]-]{1,300}\Z")  # its folder; the app's isValidPosixPath
-_TREE_PATH_CHAR_RE = re.compile(r"^[\w ./@+~(),#=%'&\[\]\u200c\u200d-]\Z")
+_TREE_PATH_PUNCT = " ./@+~(),#=%'&[]-"
+_TREE_PATH_EXTRA = frozenset(_TREE_PATH_PUNCT + "\u200c\u200d")
+TREE_PATH_RE = re.compile(rf"^/[\w\u0300-\u036f{re.escape(_TREE_PATH_PUNCT)}]{{1,300}}\Z")  # its folder; the app's isValidPosixPath
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")  # a Basement pane's tmux session (the page names them mc-…)
 TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
@@ -29,10 +30,13 @@ def valid_tree_path(path: str) -> bool:
         return False
     if TREE_PATH_RE.match(path):
         return True
-    return all(
-        _TREE_PATH_CHAR_RE.match(ch) is not None or unicodedata.category(ch) in ("Mn", "Mc", "Me")
-        for ch in path[1:]
-    )
+    for ch in path[1:]:
+        if ch in _TREE_PATH_EXTRA:
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] not in ("L", "M", "N") and cat != "Pc":
+            return False
+    return True
 
 _CACHE_LOCK = threading.Lock()
 _LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any]]] = {}
