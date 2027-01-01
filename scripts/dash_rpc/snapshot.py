@@ -1169,7 +1169,8 @@ def _board_snapshot(
     ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or scanned_ts)
     cap = _max_concurrent_agents()
     merged = greenlight.merged_rows()
-    asked = tasks.quiet("asked_to_be_told")
+    asked_pair = tasks.quiet("asked_state")
+    asked, asked_rev = asked_pair if isinstance(asked_pair, tuple) else ([], 0)
     return {
         "ts": int(time.time()),
         "scanned": scanned_ts,
@@ -1178,6 +1179,7 @@ def _board_snapshot(
         "trees": trees_list,
         **({"merged": merged} if merged else {}),
         **({"asked": asked} if asked else {}),
+        "asked_rev": asked_rev,
         "usage": ug,
         **({"hostMetrics": hm} if hm else {}),
         "full_send": _full_send_conf(),

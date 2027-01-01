@@ -237,6 +237,7 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
         var m: [String: Any] = ["host": h, "label": hostBadgeName(h, defaultHost: primaryHost), "ts": s["ts"] as? Int ?? 0, "scanned": s["scanned"] as? Int ?? 0]
         m["scan_started"] = s["scan_started"] as? Int  // greenlight.py writes an int; null (an older dash.py) leaves it out
         m["rev"] = s["rev"] as? String  // the host's board signature ("<stream>:<n>"); an older dash.py's integer rev can't be one
+        if let askedRev = s["asked_rev"] as? Int { m["asked_rev"] = askedRev }
         return m
     }
     return out
@@ -896,7 +897,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents", "merged", "asked"] {
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents", "merged", "asked", "asked_rev"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

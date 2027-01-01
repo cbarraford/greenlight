@@ -128,10 +128,12 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let landedSet = (landed.lastSnap?["merged"] as? [[String: Any]])?.first?["name"] as? String == "a"
         _ = landed.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "m3", "ts": 110.0, "merged": NSNull()])
         check("perf: Runway's merged changes arrive, and go, in a delta frame", landedSet && landed.lastSnap?["merged"] == nil)
-        _ = landed.apply(["kind": "delta", "seq": 4, "base_seq": 3, "rev": "m4", "ts": 115.0, "asked": [["id": "t1"]]])
+        _ = landed.apply(["kind": "delta", "seq": 4, "base_seq": 3, "rev": "m4", "ts": 115.0, "asked": [["id": "t1"]], "asked_rev": 1])
         let askedSet = (landed.lastSnap?["asked"] as? [[String: Any]])?.first?["id"] as? String == "t1"
-        _ = landed.apply(["kind": "delta", "seq": 5, "base_seq": 4, "rev": "m5", "ts": 120.0, "asked": NSNull()])
-        check("perf: what you asked to be told arrives, and goes, in a delta frame", askedSet && landed.lastSnap?["asked"] == nil)
+            && (landed.lastSnap?["asked_rev"] as? Int) == 1
+        _ = landed.apply(["kind": "delta", "seq": 5, "base_seq": 4, "rev": "m5", "ts": 120.0, "asked": NSNull(), "asked_rev": 2])
+        check("perf: what you asked to be told arrives, and goes, in a delta frame with asked_rev",
+              askedSet && landed.lastSnap?["asked"] == nil && (landed.lastSnap?["asked_rev"] as? Int) == 2)
 
         // Sequence gap on heartbeat or delta must trigger resyncNeeded
         let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]

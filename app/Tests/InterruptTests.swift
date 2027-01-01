@@ -279,8 +279,11 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
           && quietDelivered.first?.body.contains("note 1") == true && quietDelivered.last?.body.contains("note 4") == true)
     let tells = [["id": "t1", "text": "Tell me when a merges", "note": "n", "path": "/w/a"], ["id": "", "text": "x"], ["id": "t2"]].compactMap { AskedTell($0, host: "h") }
     check("asked about: reads a snapshot's rows and drops broken ones", tells.map(\.text) == ["a merges"] && tells.first?.host == "h")
-    let two = mergeSnapshots(["pucks": [], "asked": [["id": "t1", "text": "x"]]], ["pucks": [], "asked": [["id": "t2", "text": "y"]]], primaryHost: "h", secondaryHost: "local")
-    check("asked about: both machines' asks, each with its own", (two?["asked"] as? [[String: Any]])?.compactMap { $0["_runHost"] as? String } == ["h", "local"])
+    let two = mergeSnapshots(["pucks": [], "asked": [["id": "t1", "text": "x"]], "asked_rev": 3],
+                             ["pucks": [], "asked": [["id": "t2", "text": "y"]], "asked_rev": 7], primaryHost: "h", secondaryHost: "local")
+    let twoHalfRevs = (two?["halves"] as? [[String: Any]])?.compactMap { $0["asked_rev"] as? Int }
+    check("asked about: both machines' asks and asked_rev, each with its own",
+          (two?["asked"] as? [[String: Any]])?.compactMap { $0["_runHost"] as? String } == ["h", "local"] && twoHalfRevs == [3, 7])
 
     // Answered before the interrupt arrives
     interrupt("r2", "blocking", 2); c.lastBanner = nil

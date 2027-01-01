@@ -344,5 +344,20 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let untoldPruned = mbc.glance.asked == [askA]
     check("glance untell: /cancel dedupes in-flight, isolates hosts, auto-collapses at <=4, and prunes untold/uncancelled",
           dedupedCall && hostScopedErr && keptHostBAndCollapsed && errPruned && untoldPruned)
+
+    let reuseAsks = [
+        AskedTell(["id": "r7", "text": "Tell me when CI finishes on reuse", "path": "/w/reuse", "mr": "acme/widgets#7", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "r8", "text": "Tell me when CI finishes on reuse", "path": "/w/reuse", "mr": "acme/widgets#8", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "u1", "text": "Tell me when other merges", "path": "/w/other", "mr": "acme/widgets#9", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "h1", "text": "Tell me when mirror merges", "path": "/w/m1", "mr": "acme/widgets#7", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "h2", "text": "Tell me when mirror merges", "path": "/w/m2", "mr": "acme/widgets#7", "mr_host": "git.corp.test"], host: "h")!,
+    ]
+    let reuseLabels = AskedTell.displayLabels(for: reuseAsks)
+    check("glance asked: disambiguates duplicate same-workspace PR asks and forge hosts while keeping unique rows clean",
+          reuseLabels[reuseAsks[0].key] == "CI finishes on reuse (#7)"
+          && reuseLabels[reuseAsks[1].key] == "CI finishes on reuse (#8)"
+          && reuseLabels[reuseAsks[2].key] == "other merges"
+          && reuseLabels[reuseAsks[3].key] == "mirror merges (acme/widgets#7 · github.com)"
+          && reuseLabels[reuseAsks[4].key] == "mirror merges (acme/widgets#7 · git.corp.test)")
 }
 

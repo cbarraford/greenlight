@@ -7175,8 +7175,20 @@ function goalBox(p){
       h("button", {type:"submit", id:"wp-goalsave", class:"btn sm primary", disabled: g.saving}, g.saving ? "Saving\u2026" : "Save goal")));
 }
 const TELL_SAY = {agent: "Its agent stops", ci: "CI finishes", merge: "It merges"};
-const tells = new Map(), tellLatest = new Map();
+const tells = new Map(), tellLatest = new Map(), tellSnapRev = new Map(), tellReplyRev = new Map(), tellHostClock = new Map(), tellHeld = new Map();
+let tellSnapClock = 0;
 const tellScope = (host, path) => `${host || ""}\0${path}`;
+const tellClockFor = hk => tellHostClock.get(hk) ?? tellHostClock.get("") ?? 0;
+const shortMrRef = mr => { const m = String(mr || "").match(/([#!]\d+)$/); return m ? m[1] : "" };
+function tellAskLabel(a, all){
+  const base = TELL_SAY[a.when] || a.text;
+  const peers = all.filter(x => (TELL_SAY[x.when] || x.text) === base);
+  if (!a.mr || peers.length < 2) return base;
+  const s = shortMrRef(a.mr);
+  const tag = s && peers.filter(x => shortMrRef(x.mr) === s).length < 2 ? s
+    : a.mr_host && peers.filter(x => x.mr === a.mr).length > 1 ? `${a.mr} \u00b7 ${a.mr_host}` : a.mr;
+  return `${base} (${tag})`;
+}
 /* what you're still waiting to be told about this workspace (the snapshot's `asked`, from dash.py) */
 const askedOf = p => p ? arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p))) : [];
 function tellBox(p){  // "Tell me when": one notification, with your note, then quiet
@@ -7186,7 +7198,7 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
   const send = o => { if (g.saving) return;
     if (badTreePath(p.path)) return note("Couldn\u2019t set that up", "Greenlight can't act on a workspace at this path (unusual characters).", true);
     const req = ++reviewReq, host = reviewHost(p), scope = tellScope(host, p.path);
-    tells.set(req, {key: reviewKey(p), path: p.path, host, name: p.name, cancel: !!o.cancel, state: g, scope});
+    tells.set(req, {key: reviewKey(p), path: p.path, host, name: p.name, cancel: !!o.cancel, state: g, scope, sentClock: tellClockFor(host || "")});
     tellLatest.set(scope, req);
     g.saving = true; post({cmd: "tree", op: "tell", req, path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
@@ -7195,8 +7207,8 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
   return h("form", {class:"panel wgoal wtell", "aria-labelledby":"wp-tellh", onsubmit: e => { e.preventDefault(); save() },
       onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
     h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),
-    asked.map(a => h("div", {class:"wrow asked"}, icon("bell", 13), h("span", {}, TELL_SAY[a.when] || a.text), h("small", {}, a.note),
-      h("button", {type:"button", id:`wp-tell-x-${cssId(a.id)}`, class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${TELL_SAY[a.when] || a.text}`, onclick: () => send({cancel: a.id})}, "Cancel"))),
+    asked.map(a => { const lbl = tellAskLabel(a, asked); return h("div", {class:"wrow asked"}, icon("bell", 13), h("span", {}, lbl), h("small", {}, a.note),
+      h("button", {type:"button", id:`wp-tell-x-${cssId(a.id)}`, class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${lbl}`, onclick: () => send({cancel: a.id})}, "Cancel")); }),
     h("div", {class:"wrow", role:"radiogroup", "aria-labelledby":"wp-tellh"}, Object.entries(TELL_SAY).map(([k, t]) =>
       h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", id:`wp-tell-${k}`, name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
     h("input", {type:"text", id:"wp-tellnote", maxlength:"500", placeholder:"Note to yourself (optional)", "aria-label":"Note to yourself (optional)", value: g.note, disabled: g.saving, oninput: e => { g.note = e.target.value }}),
@@ -7365,11 +7377,43 @@ function pageTree(o){
     if (t?.state) t.state.saving = false;
     else if (isMine && pg.tell) pg.tell.saving = false;
     if (o.error) { note(t?.cancel ? "Couldn\u2019t cancel that" : "Couldn\u2019t set that up", o.error, true); render(); return }
-    const was = arr(ui.snap?.asked), got = arr(o.asked).filter(a => a.path === o.path).map(a => host && !a._runHost ? {...a, _runHost: host} : a);
-    const nextAsked = l => [...got, ...arr(l).filter(a => !same(a))];
-    if (ui.snap) ui.snap.asked = nextAsked(ui.snap.asked);  // the next snapshot says the same
-    if (ui.raw) ui.raw.asked = nextAsked(ui.raw.asked);
-    const cancelled = typeof o.cancelled === "boolean" ? o.cancelled : t ? t.cancel : got.length < was.filter(same).length;
+    const hk = host || "";
+    const hasHalves = Array.isArray(ui.raw?.halves) && ui.raw.halves.length > 0;
+    const revKey = hasHalves ? hk : "";
+    const curSnapRev = tellSnapRev.get(revKey);
+    const curReplyRev = tellReplyRev.get(revKey);
+    const minRev = Math.max(curSnapRev ?? -1, curReplyRev ?? -1);
+    const hasAskRev = Number.isInteger(o.asked_rev);
+    const superseded = hasAskRev && minRev >= 0 ? o.asked_rev < minRev : !!(t && tellClockFor(hk) > t.sentClock);
+    if (superseded) {
+      if (isMine) pg.tell = null;
+      render(); return;
+    }
+    const was = arr(ui.snap?.asked);
+    let nextAsked;
+    if (hasAskRev) {
+      const gotHost = arr(o.asked).map(a => host && !a._runHost ? {...a, _runHost: host} : a);
+      const sameHost = a => !host || !a._runHost || a._runHost === host;
+      nextAsked = l => [...gotHost, ...arr(l).filter(a => !sameHost(a))];
+      const nextRev = Math.max(minRev, o.asked_rev);
+      const entry = {rev: o.asked_rev, asked: gotHost, host: hk};
+      tellReplyRev.set(revKey, nextRev);
+      tellHeld.set(revKey, entry);
+      if (!hasHalves && hk) { tellReplyRev.set(hk, nextRev); tellHeld.set(hk, entry) }
+    } else {
+      const got = arr(o.asked).filter(a => a.path === o.path).map(a => host && !a._runHost ? {...a, _runHost: host} : a);
+      nextAsked = l => [...got, ...arr(l).filter(a => !same(a))];
+    }
+    const patchMeta = s => {
+      s.asked = nextAsked(s.asked);
+      if (hasAskRev) {
+        if (hasHalves && Array.isArray(s.halves)) s.halves = s.halves.map(x => (x?.host || "") === hk ? {...x, asked_rev: o.asked_rev} : x);
+        else if (!hasHalves) s.asked_rev = o.asked_rev;
+      }
+    };
+    if (ui.snap) patchMeta(ui.snap);  // the next snapshot says the same
+    if (ui.raw) patchMeta(ui.raw);
+    const cancelled = typeof o.cancelled === "boolean" ? o.cancelled : t ? t.cancel : arr(ui.snap?.asked).filter(same).length < was.filter(same).length;
     if (isMine) pg.tell = null;
     note(cancelled ? "Cancelled: I won\u2019t tell you about that" : `I\u2019ll tell you once about ${targetWho}`, cancelled ? targetWho : "Then I go quiet again"); render(); return;
   }
@@ -11154,6 +11198,43 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   const prevPageParked = !!(prevPageP && isParked(prevPageP));
   const prevPageFs = !!(prevPageP && fsOn(prevPageP));
   const prevPageAsked = ui.page ? JSON.stringify(askedOf(prevPageP)) : null;
+  if (!fromHeartbeat) {
+    tellSnapClock++;
+    if (Array.isArray(snap.halves) && snap.halves.length) {
+      const staleHalves = new Map();
+      for (const half of snap.halves) {
+        const hk = half?.host || "", held = tellHeld.get(hk);
+        if (Number.isInteger(half?.asked_rev)) {
+          if (held && half.asked_rev < held.rev) { staleHalves.set(hk, held); continue }
+          tellHeld.delete(hk); tellReplyRev.delete(hk); tellSnapRev.set(hk, half.asked_rev);
+          if (tellHeld.get("")?.host === hk) { tellHeld.delete(""); tellReplyRev.delete("") }
+        } else {
+          tellHeld.delete(hk); tellReplyRev.delete(hk); tellSnapRev.delete(hk);
+          if (tellHeld.get("")?.host === hk) { tellHeld.delete(""); tellReplyRev.delete("") }
+        }
+        tellHostClock.set(hk, tellSnapClock);
+      }
+      if (staleHalves.size) {
+        const kept = arr(snap.asked).filter(a => !staleHalves.has(a._runHost || ""));
+        for (const h of staleHalves.values()) kept.push(...h.asked);
+        snap = {...snap, asked: kept, halves: snap.halves.map(h => staleHalves.has(h?.host || "") ? {...h, asked_rev: staleHalves.get(h?.host || "").rev} : h)};
+      }
+    } else if (Number.isInteger(snap.asked_rev)) {
+      const held = tellHeld.get("");
+      if (held && snap.asked_rev < held.rev) {
+        snap = {...snap, asked: held.asked, asked_rev: held.rev};
+      } else {
+        if (held?.host) { tellHeld.delete(held.host); tellReplyRev.delete(held.host) }
+        tellHeld.delete(""); tellReplyRev.delete(""); tellSnapRev.set("", snap.asked_rev);
+        tellHostClock.set("", tellSnapClock);
+        for (const k of tellHostClock.keys()) tellHostClock.set(k, tellSnapClock);
+      }
+    } else {
+      tellHeld.clear(); tellReplyRev.clear(); tellSnapRev.clear();
+      tellHostClock.set("", tellSnapClock);
+      for (const k of tellHostClock.keys()) tellHostClock.set(k, tellSnapClock);
+    }
+  }
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores

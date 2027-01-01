@@ -1257,14 +1257,50 @@ struct HostRef: Equatable { let key: String; let name: String }
 
 /// Something you asked to be told about, and your note (a snapshot's `asked`).
 struct AskedTell: Equatable, Identifiable {
-    let id: String, text: String, note: String, path: String, host: String
+    let id: String, text: String, note: String, path: String, host: String, mr: String, mrHost: String
     var key: String { "\(hostNorm(host))|\(id)" }
     init?(_ o: [String: Any], host h: String) {
         guard let id = o["id"] as? String, !id.isEmpty, let text = o["text"] as? String else { return nil }
         self.id = id; note = o["note"] as? String ?? ""; path = o["path"] as? String ?? ""
+        mr = o["mr"] as? String ?? ""; mrHost = o["mr_host"] as? String ?? ""
         let what = text.hasPrefix("Tell me when ") ? String(text.dropFirst(13)) : text
         self.text = what
         host = (o["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? h
+    }
+
+    static func shortMR(_ mr: String) -> String {
+        guard let idx = mr.lastIndex(where: { $0 == "#" || $0 == "!" }),
+              idx < mr.endIndex,
+              mr[mr.index(after: idx)...].allSatisfy(\.isNumber),
+              mr.distance(from: idx, to: mr.endIndex) > 1 else { return "" }
+        return String(mr[idx...])
+    }
+
+    /// Disambiguates same-text asks (e.g. a reused workspace with active watches on two PRs) by appending their PR ref (and forge host when the ref collides).
+    static func displayLabels(for rows: [AskedTell]) -> [String: String] {
+        var textCounts: [String: Int] = [:]
+        var shortCounts: [String: Int] = [:]
+        var mrCounts: [String: Int] = [:]
+        for r in rows {
+            textCounts[r.text, default: 0] += 1
+            let s = shortMR(r.mr)
+            if !s.isEmpty { shortCounts["\(r.text)\0\(s)", default: 0] += 1 }
+            if !r.mr.isEmpty { mrCounts["\(r.text)\0\(r.mr)", default: 0] += 1 }
+        }
+        var out: [String: String] = [:]
+        for r in rows {
+            if (textCounts[r.text] ?? 0) > 1, !r.mr.isEmpty {
+                let s = shortMR(r.mr)
+                let tag: String
+                if !s.isEmpty && (shortCounts["\(r.text)\0\(s)"] ?? 0) == 1 { tag = s }
+                else if !r.mrHost.isEmpty && (mrCounts["\(r.text)\0\(r.mr)"] ?? 0) > 1 { tag = "\(r.mr) · \(r.mrHost)" }
+                else { tag = r.mr }
+                out[r.key] = "\(r.text) (\(tag))"
+            } else {
+                out[r.key] = r.text
+            }
+        }
+        return out
     }
 }
 

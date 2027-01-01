@@ -31,6 +31,7 @@ GITHUB_CACHE_TTL = 120
 MERGED_CACHE_TTL = 86400  # a merged PR can't be reopened: once a day is enough
 RENEW_TTL = 6 * 3600  # an open PR gh_renew() keeps current is still read in full this often
 LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
+TERMINAL_PIPELINE: frozenset[str] = frozenset({"success", "failed", "canceled", "cancelled", "skipped", "manual"})
 LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing", "in_merge_queue"})
 
 GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { id isResolved

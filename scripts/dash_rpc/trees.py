@@ -2314,9 +2314,11 @@ def tree_tell(path: str, raw: str) -> dict[str, Any]:
         raise ValueError("invalid tell payload")
     if gone := o.get("cancel"):
         tasks.cancel_tell(str(gone))
-        return {"ok": True, "cancelled": True, "asked": tasks.asked_to_be_told()}
+        asked, rev = tasks.asked_state()
+        return {"ok": True, "cancelled": True, "asked": asked, "asked_rev": rev}
     tasks.ask_to_be_told(path, str(o.get("when") or ""), str(o.get("note") or ""))
-    return {"ok": True, "cancelled": False, "asked": tasks.asked_to_be_told()}
+    asked, rev = tasks.asked_state()
+    return {"ok": True, "cancelled": False, "asked": asked, "asked_rev": rev}
 
 
 def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:

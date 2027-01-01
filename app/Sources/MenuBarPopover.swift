@@ -374,17 +374,19 @@ struct GlanceView: View {
     }
 
     private func askedRows(_ rows: [AskedTell]) -> some View {
-        VStack(alignment: .leading, spacing: DS.Space.s4) {
+        let labels = AskedTell.displayLabels(for: g.asked)
+        return VStack(alignment: .leading, spacing: DS.Space.s4) {
             ForEach(rows, id: \.key) { a in
+                let label = labels[a.key] ?? a.text
                 HStack(spacing: DS.Space.s8) {
                     Image(ds: "bell", size: 12).foregroundColor(dim).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(a.text).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
+                        Text(label).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
                         if let why = g.uncancelled[a.key] { Text(verbatim: "Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
                         else if !a.note.isEmpty { Text(a.note).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).help(a.note) }
                     }
                     Spacer(minLength: DS.Space.s8)
-                    GlanceButton(title: "Cancel", glyph: "close") { act(.untell(a)) }.accessibilityLabel("Cancel: \(a.text)")
+                    GlanceButton(title: "Cancel", glyph: "close") { act(.untell(a)) }.accessibilityLabel("Cancel: \(label)")
                 }.frame(minHeight: DS.Layout.controlHeightMd)
             }
         }

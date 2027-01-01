@@ -2254,15 +2254,24 @@ def test_editing_note_during_check_delivers_updated_note(gl_home):
     assert n["told"] == t["id"] and "Your note: updated note\n" in n["body"] and "old note" not in n["body"]
 
 
-def test_cancel_tell_is_atomic_and_ignores_snapshot_cap(gl_home):
+def test_cancel_tell_is_atomic_and_untruncated_past_50_asks(gl_home):
     scan(gl_home, row("a"))
     first = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
-    # Create 51 more active tells so `first` falls past the 50-item snapshot cap
+    # Create 51 more active tells so there are 52 active asks in total (past the former 50-item cap)
     for i in range(51):
         tasks.add(f"tell {i}", done_when="mr_merged", workspaces=[f"w{i}"], tell="", now=T0 + i + 1)
-    assert first["id"] not in [a["id"] for a in tasks.asked_to_be_told()]
+    all_asked = tasks.asked_to_be_told()
+    assert len(all_asked) == 52 and first["id"] in [a["id"] for a in all_asked]
+    # Updating the oldest ask's note persists it and includes it in both tree_tell response and snapshot state
+    upd = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "updated oldest"}))
+    assert upd["ok"] and upd["cancelled"] is False and len(upd["asked"]) == 52
+    assert any(a["id"] == first["id"] and a["note"] == "updated oldest" for a in upd["asked"])
+    snap_asked, snap_rev = tasks.asked_state()
+    assert snap_rev == upd["asked_rev"] and any(a["id"] == first["id"] and a["note"] == "updated oldest" for a in snap_asked)
     out = trees.tree_tell("/wt/a", json.dumps({"cancel": first["id"]}))
-    assert out["ok"] and tasks.show(first["id"])["status"] == "dropped"
+    assert out["ok"] and out["cancelled"] is True and out["asked_rev"] > upd["asked_rev"]
+    assert tasks.show(first["id"])["status"] == "dropped" and first["id"] not in [a["id"] for a in out["asked"]]
+    assert len(tasks.asked_to_be_told()) == 51
     # Once completed, cancel_tell refuses without overwriting status="done"
     done_t = tasks.ask_to_be_told("/wt/a", "merge", "done one", now=T0 + 60)
     assert len(told([row("a", state="merged")], T0 + 120)) == 1
@@ -2700,4 +2709,164 @@ def test_pending_tell_clear_failure_does_not_abort_active_watches(gl_home, monke
     tasks.check([merged_a, merged_b], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 120)
     assert tasks.show(t2["id"])["status"] == "done"
     assert {e["told"] for e in outbox(gl_home)} == {t1["id"], t2["id"]}
+
+
+def test_tell_chat_pr_pinning_cross_project_dedupe_and_refless_guard(gl_home):
+    pr7 = row("reuse", project="acme/widgets", ref="#7", state="opened", pipeline="running", sha="aaa11111")
+    pr8_open = row("reuse", project="acme/widgets", ref="#8", state="opened", pipeline="running", sha="bbb22222")
+    pr8_done = row("reuse", project="acme/widgets", ref="#8", state="merged", pipeline="success", sha="bbb22222")
+    pr8_done["mr"]["merged_at"] = "2027-01-15T09:00:00Z"
+    scan(gl_home, pr7)
+    [chat_t7] = tasks.capture_reply(
+        "Ok.\n[task: tell me when reuse merges | done_when: mr_merged | links: reuse | tell: chat 7]",
+        chat="c1", now=T0,
+    )
+    assert (chat_t7.get("watch") or {}).get("mr") == "acme/widgets#7"
+    scan(gl_home, pr8_open)
+    [chat_t8] = tasks.capture_reply(
+        "Ok.\n[task: tell me when reuse merges | done_when: mr_merged | links: reuse | tell: chat 8]",
+        chat="c1", now=T0 + 10,
+    )
+    assert chat_t8["id"] != chat_t7["id"] and (chat_t8.get("watch") or {}).get("mr") == "acme/widgets#8"
+    assert tasks.show(chat_t7["id"])["tell"]["note"] == "chat 7"
+    asked_by_id = {a["id"]: a for a in tasks.asked_to_be_told()}
+    assert asked_by_id[chat_t7["id"]]["mr"] == "acme/widgets#7" and asked_by_id[chat_t7["id"]]["mr_host"] == "github.com"
+    assert asked_by_id[chat_t8["id"]]["mr"] == "acme/widgets#8"
+    # Merging #8 closes only #8's watch, leaving #7 open
+    sent = told([pr8_done], T0 + 30, forge=lambda *a: "opened")
+    assert [n["told"] for n in sent] == [chat_t8["id"]] and tasks.show(chat_t7["id"])["status"] == "open"
+    # Multi-workspace chat asks with reversed link order across different projects still deduplicate to one active ask
+    scan(gl_home, row("mw-a", project="acme/widgets", ref="#70"), row("mw-b", project="acme/tools", ref="#71"))
+    [mw1] = tasks.capture_reply(
+        "Ok.\n[task: tell me when mw-a and mw-b merge | done_when: mr_merged | links: mw-a, mw-b | tell: first]",
+        chat="c1", now=T0 + 60,
+    )
+    mw2 = tasks.capture_reply(
+        "Ok.\n[task: notify when both merge | done_when: mr_merged | links: mw-b, mw-a | tell: second]",
+        chat="c1", now=T0 + 65,
+    )
+    assert mw2 == [] and tasks.show(mw1["id"])["tell"]["note"] == "second"
+    # A ref-less scan row on a reused workspace must not overwrite an existing PR-pinned ask
+    no_mr = row("reuse", project="acme/widgets", ref="#7") | {"mr": {}}
+    scan(gl_home, no_mr)
+    with pytest.raises(ValueError, match="No open MR"):
+        tasks.ask_to_be_told("/wt/reuse", "merge", "should not clobber 7", now=T0 + 70)
+    assert tasks.show(chat_t7["id"])["tell"]["note"] == "chat 7"
+
+
+def test_ci_done_waits_for_known_terminal_pipeline_status(gl_home):
+    scan(gl_home, row("ciw", project="acme/widgets", ref="#7", pipeline="running", sha="aaa11111"))
+    res = trees.tree_tell("/wt/ciw", json.dumps({"when": "ci", "note": "real terminal only"}))
+    tid = res["asked"][0]["id"]
+    for non_terminal in ("nonsense", "canceling", "unknown_state", "", None):
+        cur = [row("ciw", project="acme/widgets", ref="#7", pipeline=non_terminal, sha="aaa11111")]
+        orchestrate.phase_tasks(cur, cur)
+        assert tasks.show(tid)["status"] == "open" and outbox(gl_home) == []
+    done_row = [row("ciw", project="acme/widgets", ref="#7", pipeline="success", sha="aaa11111")]
+    orchestrate.phase_tasks(done_row, done_row)
+    assert tasks.show(tid)["status"] == "done"
+    lines = outbox(gl_home)
+    assert len(lines) == 1 and lines[0]["title"] == "CI passed on ciw" and "real terminal only" in lines[0]["body"]
+    for idx, (st, want) in enumerate([("failed", "CI failed"), ("canceled", "CI stopped"), ("skipped", "CI stopped"), ("manual", "CI stopped")]):
+        name = f"term-{idx}"
+        scan(gl_home, row(name, project="acme/widgets", ref=f"#{20 + idx}", pipeline="running", sha=f"sha{idx}"))
+        tasks.ask_to_be_told(f"/wt/{name}", "ci", now=T0 + idx)
+        [n] = told([row(name, project="acme/widgets", ref=f"#{20 + idx}", pipeline=st, sha=f"sha{idx}")], T0 + 60 + idx)
+        assert n["title"] == f"{want} on {name}"
+    # Unknown initial status (e.g. canceling on SHA A) still catches fast completion on SHA B and terminal transition on SHA A
+    scan(gl_home, row("unk-b", project="acme/widgets", ref="#31", pipeline="canceling", sha="shaA"))
+    [t_unk_b] = tasks.capture_reply("Ok.\n[task: tell me when unk-b CI finishes | done_when: ci_done | links: unk-b | tell: sha B]", chat="c1", now=T0)
+    assert (t_unk_b.get("watch") or {}).get("ci_before") == ["shaA", "canceling"]
+    [n_b] = told([row("unk-b", project="acme/widgets", ref="#31", pipeline="success", sha="shaB")], T0 + 30)
+    assert n_b["title"] == "CI passed on unk-b" and "sha B" in n_b["body"]
+    scan(gl_home, row("unk-a", project="acme/widgets", ref="#32", pipeline="canceling", sha="shaA"))
+    tasks.capture_reply("Ok.\n[task: tell me when unk-a CI finishes | done_when: ci_done | links: unk-a | tell: sha A]", chat="c1", now=T0)
+    assert told([row("unk-a", project="acme/widgets", ref="#32", pipeline="canceling", sha="shaA")], T0 + 30) == []
+    [n_a] = told([row("unk-a", project="acme/widgets", ref="#32", pipeline="canceled", sha="shaA")], T0 + 60)
+    assert n_a["title"] == "CI stopped on unk-a" and "sha A" in n_a["body"]
+
+
+def test_pending_tell_hardening_whitelist_malformed_and_read_error(gl_home, monkeypatch):
+    # Reopening an agent_stopped tell clears prior ran/pending so it doesn't immediately re-fire on an idle row
+    scan(gl_home, working("r1"))
+    res = trees.tree_tell("/wt/r1", json.dumps({"when": "agent", "note": "stale note"}))
+    tid = res["asked"][0]["id"]
+    ob = gl_home / "outbox.jsonl"
+    ob.mkdir()
+    orchestrate.phase_tasks([row("r1")], [row("r1")])
+    assert "pending" in tasks.show(tid)["tell"]
+    tasks.reopen(tid, now=T0 + 100)
+    assert "pending" not in tasks.show(tid)["tell"]
+    ob.rmdir()
+    orchestrate.phase_tasks([row("r1")], [row("r1")])
+    assert outbox(gl_home) == []
+    tasks.drop(tid, reason="done", now=T0 + 110)
+
+    # Wrong-task pending spoof is stripped without blocking valid delivery, and valid payload strips unauthorized keys
+    with tasks._book() as recs:
+        recs.append({"id": "t-spoof", "ts": T0, "source": "chat", "text": "spoof", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-other", "title": "spoof"}}})
+        recs.append({"id": "t-extra", "ts": T0, "source": "chat", "text": "extra", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-extra", "title": "done", "body": "ok",
+                                                      "resolve": "k1", "away": True, "ts": 123}}})
+    delivered: list[dict] = []
+    tasks.check([], tell=delivered.append, now=T0 + 200)
+    assert "pending" not in tasks.show("t-spoof")["tell"]
+    assert len(delivered) == 1 and set(delivered[0]) == {"told", "title", "body"}
+
+    # A non-ENOENT read error inside the real _outbox_has_told reader fails closed without invoking tell()
+    greenlight.outbox({"told": "t-rerr", "title": "already sent", "body": "ok"})
+    with tasks._book() as recs:
+        recs.append({"id": "t-rerr", "ts": T0, "source": "chat", "text": "rerr", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-rerr", "title": "already sent", "body": "ok"}}})
+    import builtins  # noqa: PLC0415
+    real_open = builtins.open
+
+    def fail_outbox_open(path, *args, **kwargs):
+        if Path(path) == gl_home / "outbox.jsonl":
+            raise OSError("transient EIO")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fail_outbox_open)
+    dup_calls: list[dict] = []
+    tasks.check([], tell=dup_calls.append, now=T0 + 210)
+    assert dup_calls == [] and "pending" in tasks.show("t-rerr")["tell"]
+    monkeypatch.setattr(builtins, "open", real_open)
+    tasks.check([], tell=dup_calls.append, now=T0 + 220)
+    assert dup_calls == [] and "pending" not in tasks.show("t-rerr")["tell"]
+
+    # Hand-edited active asks with non-dict watch / watch.paths never crash asked_to_be_told or block ledger writes
+    raw = json.loads((gl_home / "tasks.json").read_text())
+    raw["tasks"].append({"id": "t-badw1", "ts": T0, "source": "chat", "text": "bad watch", "status": "open",
+                         "links": {"workspaces": ["x"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+                         "next_check": None, "due": None, "evidence": None, "history": [], "watch": "corrupt", "tell": {"note": ""}})
+    raw["tasks"].append({"id": "t-badw2", "ts": T0, "source": "chat", "text": "bad paths", "status": "open",
+                         "links": {"workspaces": ["y"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+                         "next_check": None, "due": None, "evidence": None, "history": [], "watch": {"paths": ["not-a-dict"]}, "tell": {"note": ""}})
+    (gl_home / "tasks.json").write_text(json.dumps(raw))
+    tasks._TASKS_CACHE = None
+    assert len(tasks.asked_to_be_told()) == 2
+    assert tasks.cancel_tell("t-badw1")["status"] == "dropped"
+    assert tasks.cancel_tell("t-badw2")["status"] == "dropped"
+
+
+def test_asked_rev_monotonically_orders_save_and_cancel(gl_home):
+    scan(gl_home, row("a"))
+    assert tasks.asked_state() == ([], 0)
+    r_save = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "v1"}))
+    assert r_save["asked_rev"] == 1
+    asked1, rev1 = tasks.asked_state()
+    assert rev1 == 1 and len(asked1) == 1
+    # Unrelated non-tell task writes do NOT bump asked_rev (avoids busting dashboard stream heartbeats)
+    tasks.add("plain task", done_when="manual", workspaces=["a"], now=T0)
+    assert tasks.asked_state()[1] == rev1
+    r_cancel = trees.tree_tell("/wt/a", json.dumps({"cancel": asked1[0]["id"]}))
+    assert r_cancel["asked_rev"] == rev1 + 1
+    assert tasks.asked_state() == ([], r_cancel["asked_rev"])
 
