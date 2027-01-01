@@ -692,6 +692,41 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     ud.removeObject(forKey: c.pendingTurnsKey)
     ud.removeObject(forKey: c.lostTurnsKey)
 
+    // 5b. Switching tabs while a "send …" is in flight cancels sendAsking/sendOpen so a late reply never lands in the new tab,
+    //     and sentBack removes offer replies / routes typed-send Undo notes to their originating tab.
+    c.switchTab(to: "main", persist: false)
+    c.input = "send alpha"
+    c.sendAsking = "req-tab-switch"
+    c.sendOpen = UUID()
+    c.sendRaw = "send alpha"
+    let tab2MsgsBefore = c.tabStates[c.tabStateKey("tab-2", on: "local")]?.msgs.count ?? 0
+    c.switchTab(to: "tab-2", persist: false)
+    let clearedOnSwitch = c.sendAsking == nil && c.sendOpen == nil
+    c.sendRead("send alpha", "req-tab-switch", "Sent alpha to the Runway.")
+    let noLeakToTab2 = c.msgs.count == tab2MsgsBefore
+    c.switchTab(to: "main", persist: false)
+    let draftKeptInMain = c.input == "send alpha"
+    c.input = ""
+    check("switching tabs cancels in-flight sendAsking/sendOpen without leaking into the new tab",
+          clearedOnSwitch && noLeakToTab2 && draftKeptInMain)
+
+    let offerMsg = Msg(.greenlight, "Sent beta to the Runway.")
+    c.msgs.append(offerMsg)
+    c.offerSaid["offer-bg"] = offerMsg.id
+    c.runwaySendTab["offer-bg"] = ("main", "local")
+    c.sendAsking = "typed-bg"
+    c.sendRead("send gamma", "typed-bg", "Sent gamma to the Runway.")
+    c.switchTab(to: "tab-2", persist: false)
+    let tab2CountBeforeUndo = c.msgs.count
+    c.sentBack("offer-bg")
+    c.sentBack("typed-bg")
+    let tab2UntouchedByUndo = c.msgs.count == tab2CountBeforeUndo
+    c.switchTab(to: "main", persist: false)
+    let offerRemovedFromMain = !c.msgs.contains { $0.id == offerMsg.id }
+    let undoNoteInMain = c.msgs.last?.role == .note && c.msgs.last?.text == "Undone: back on the board."
+    check("sentBack updates originating background tab for both offer and typed Runway sends",
+          tab2UntouchedByUndo && offerRemovedFromMain && undoNoteInMain)
+
     // 6. ChatTabStrip renders cleanly in Default (light & dark) and Phosphor
     let origLook = chatLookId
     let origApp = ud.string(forKey: "appearance")
