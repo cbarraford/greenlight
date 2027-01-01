@@ -43,6 +43,8 @@ def test_unit_only_and_scoped_diffs_select_minimal_shards():
     assert iphone_ci.select_shards(["scripts/phone_runway.py", "ios/Greenlight/Runway.swift"]) == ["remaining", "widgets"]
     assert iphone_ci.select_shards(["scripts/away.py"]) == ["remaining", "widgets"]
     assert iphone_ci.select_shards(["ios/Widget/Widget.swift"]) == ["remaining", "widgets"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Hex.swift"]) == ["unit", "board", "widgets"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Push.swift"]) == ["unit", "pair-and-answer", "widgets"]
     assert iphone_ci.select_shards(["ios/GreenlightUITests/PairAndAnswer.swift"]) == ["pair-and-answer"]
     assert iphone_ci.select_shards(["tests/chief_standin.py"]) == ["chief", "live"]
     assert iphone_ci.select_shards(["tests/voice_standin.py"]) == ["live"]
