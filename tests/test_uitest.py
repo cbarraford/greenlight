@@ -854,8 +854,14 @@ def verify_resume_lets_go(ui1: uitest.UITestSession) -> None:
 
 def verify_dashboard_min_width(ui1: uitest.UITestSession) -> None:
     """Dashboard keeps 801pt min-width with chat open, shrinks to 682pt with chat hidden, and widens again when chat reopens."""
+    def check_split():
+        chat = ui1.action("l1State")["l1"]["main"]["chat"]
+        assert chat["paneWidth"] == chat["chatWidth"] == 320, chat
+        ui1.wait_for("dashboard", "window.innerWidth === 480", timeout=5)
+
     r = ui1.action("resize", window="dashboard", width=682, height=520)
-    assert r["ok"] and r["width"] >= 801, f"dashboard shrank below 801pt with chat open: {r}"
+    assert r["ok"] and r["width"] == 801, r
+    check_split()
     r = ui1.action("toggleChat")
     assert r["ok"] and not r["chatShown"], r
     r = ui1.action("resize", window="dashboard", width=682, height=520)
@@ -864,6 +870,7 @@ def verify_dashboard_min_width(ui1: uitest.UITestSession) -> None:
     assert r["ok"] and r["chatShown"], r
     st = ui1.state()
     assert st["ok"] and st["windows"]["dashboard"]["width"] >= 801, f"dashboard did not expand when chat reopened: {st['windows']['dashboard']}"
+    check_split()
     ui1.action("resize", window="dashboard", width=1280, height=800)
     print("ok  dashboard min-width protects 320pt chat pane when open and allows 682pt when hidden")
 
@@ -4459,6 +4466,7 @@ def settings(binary: Path, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
+        verify_dashboard_min_width(ui1)  # fresh launch, before any chat toggle
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_bug_report(ui1, shot_dir)
         verify_setup(ui1, shot_dir)
