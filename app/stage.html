@@ -525,9 +525,16 @@ const TEMPLATES = {
     const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d >= 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;
+    const partialFlag = o.partial === true || o.truncated === true || !!(o.partial_note && str(o.partial_note).trim());
     let bar = null;
     if (knownDurs.length >= 2 && totDur > 0) {
-      bar = $("div", "phases"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", `Phase durations, total ${fmtDur(totDur)}`);
+      const incomplete = knownDurs.length < rawItems.length || partialFlag;
+      const barLabel = !incomplete
+        ? `Phase durations, total ${fmtDur(totDur)}`
+        : knownDurs.length < rawItems.length
+          ? `Phase durations, measured subtotal ${fmtDur(totDur)} (${knownDurs.length} of ${rawItems.length} phases${partialFlag ? ", partial data" : ""})`
+          : `Phase durations, measured subtotal ${fmtDur(totDur)} (partial data)`;
+      bar = $("div", "phases"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", barLabel);
       items.forEach((it, idx) => { const d = durs[idx]; if (d == null || d <= 0) return;
         const cls = Object.hasOwn(TONE, it.tone) ? it.tone : (d === peakDur ? "peak" : null);
         const seg = $("i", cls); seg.style.flex = `${d} 0 0`; seg.title = `${str(it.label)} (${fmtDur(d)})`; bar.append(seg); });

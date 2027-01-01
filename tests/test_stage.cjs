@@ -1975,6 +1975,135 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
       return { maxH, plotH, ratio: maxH / plotH };
     });
     assert.ok(barLim.ratio > 0.2 && barLim.ratio < 0.35, `positive bar limit scales upper bound to 100 (25/100 ratio): ${JSON.stringify(barLim)}`);
+
+    // Incomplete or truncated timelines qualify measured subtotal and coverage (and keep it across Back navigation)
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases)");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Later reply", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases)",
+      "Back navigation preserves qualified subtotal on missing-duration timeline");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge zero",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 0 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
+      "measured 0m counts as complete total, distinct from null");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge complete",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "34 steps",
+        items: Array.from({ length: 34 }, (_, i) => ({ label: `Step ${i + 1}`, duration_min: 2 })),
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 4m (32 of 34 phases)",
+      "truncated 34-phase timeline announces 32-phase measured subtotal, not full total");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Another reply", items: ["done"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 4m (32 of 34 phases)",
+      "Back navigation preserves qualified subtotal on truncated timeline");
+    assert.match(await bp.textContent(".foot"), /Showing 32 of 34 items/);
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial timeline",
+        partial: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial missing timeline",
+        partial: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases, partial data)");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Explicit truncated timeline",
+        truncated: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)",
+      "explicit truncated=true below 32 items qualifies subtotal");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial note only timeline",
+        partial_note: "Latest two phases only",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)",
+      "nonblank partial_note without partial=true qualifies subtotal");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Whitespace partial note timeline",
+        partial_note: "   \n ",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
+      "whitespace-only partial_note preserves complete total");
     await bp.close();
   }
   console.log("stage ok"); await b.close();

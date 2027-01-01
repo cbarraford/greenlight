@@ -602,11 +602,45 @@ struct TimelineBlock: Codable, Equatable, Sendable {
     var meta: ReplyVisualMeta = ReplyVisualMeta()
 
     var totalDurationMinutes: Double {
-        items.compactMap(\.durationMinutes).filter { $0 > 0 }.reduce(0, +)
+        items.compactMap(\.durationMinutes).filter { $0.isFinite && $0 > 0 }.reduce(0, +)
+    }
+
+    /// Count of items with a finite non-negative measured duration (0 counts as measured; nil is unknown).
+    var measuredDurationCount: Int {
+        items.compactMap(\.durationMinutes).filter { $0.isFinite && $0 >= 0 }.count
+    }
+
+    private var isPartialData: Bool {
+        meta.partial || !(meta.partialNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// True when every item has a measured duration and the timeline is not marked partial/truncated.
+    var hasCompleteDurations: Bool {
+        !items.isEmpty && measuredDurationCount == items.count && !isPartialData
+    }
+
+    /// Fallback heading when no explicit title is set: reserves an unqualified duration for complete data,
+    /// and qualifies measured subtotals and coverage when any phase duration is unknown or the timeline is partial.
+    var fallbackTitle: String {
+        if let explicit = totalDurationLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return "Timeline · \(explicit)"
+        }
+        let tot = totalDurationMinutes
+        guard tot > 0 else { return "Timeline" }
+        let dur = formatDurationMinutes(tot)
+        if hasCompleteDurations {
+            return "Timeline · \(dur)"
+        }
+        let measured = measuredDurationCount
+        if measured < items.count {
+            let scope = isPartialData ? "shown" : "phases"
+            return "Timeline · \(dur) measured (\(measured) of \(items.count) \(scope))"
+        }
+        return "Timeline · \(dur) measured (partial)"
     }
 
     var hasProportionalPhases: Bool {
-        items.compactMap(\.durationMinutes).filter { $0 > 0 }.count >= 2 && totalDurationMinutes > 0
+        items.compactMap(\.durationMinutes).filter { $0.isFinite && $0 > 0 }.count >= 2 && totalDurationMinutes > 0
     }
 
     var longestPhaseIndex: Int? {

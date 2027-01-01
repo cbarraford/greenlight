@@ -1171,9 +1171,8 @@ struct InlineTimelineView: View, Looked {
 
     var body: some View {
         let longest = block.longestPhaseIndex
-        let totalDur = block.totalDurationLabel ?? (block.totalDurationMinutes > 0 ? formatDurationMinutes(block.totalDurationMinutes) : nil)
         return visualCard {
-            visualHeader(block.meta, fallbackTitle: totalDur.map { "Timeline · \($0)" } ?? "Timeline") {
+            visualHeader(block.meta, fallbackTitle: block.fallbackTitle) {
                 visualIconButton(uiState.copied ? "check" : "copy", help: uiState.copied ? "Copied" : "Copy timeline as Markdown", label: "Copy timeline") {
                     copyToPasteboard(block.markdownExport())
                     uiState.copied = true

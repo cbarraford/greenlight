@@ -1427,5 +1427,78 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             check("reply-blocks: live resize matrix (332→489→900→1280→332 × light/dark/high-contrast) keeps all visuals in bounds in both loading and loaded states",
                   loadingMatrixOK && loadedMatrixOK)
         }
+
+        // Timeline fallbackTitle qualifies measured subtotals and coverage for missing/partial/truncated durations
+        do {
+            let completeTl = TimelineBlock(items: [
+                TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                TimelineEntry(at: "", label: "Review", durationMinutes: 47),
+                TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+            ])
+            let zeroTl = TimelineBlock(items: [
+                TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                TimelineEntry(at: "", label: "Review", durationMinutes: 0),
+                TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+            ])
+            let missingTl = TimelineBlock(items: [
+                TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                TimelineEntry(at: "", label: "Review", durationMinutes: nil),
+                TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+            ])
+            let partialTl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+                ],
+                meta: ReplyVisualMeta(partial: true)
+            )
+            let partialMissingTl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "", label: "Review", durationMinutes: nil),
+                    TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+                ],
+                meta: ReplyVisualMeta(partial: true)
+            )
+            let partialNoteOnlyTl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+                ],
+                meta: ReplyVisualMeta(partialNote: "Only recent phases")
+            )
+            let whitespaceNoteTl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "", label: "Merge", durationMinutes: 11),
+                ],
+                meta: ReplyVisualMeta(partialNote: "   \n ")
+            )
+            let explicitTl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "", label: "Build", durationMinutes: 18),
+                    TimelineEntry(at: "", label: "Review", durationMinutes: nil),
+                ],
+                totalDurationLabel: "1h 8m"
+            )
+            // Also verify parser truncation (>64 items) marks timeline partial and qualifies fallbackTitle
+            let manyItems = (1...70).map { "{\"label\":\"Step \($0)\",\"duration_min\":2}" }.joined(separator: ",")
+            let truncReply = "```stage\n{\"kind\":\"timeline\",\"items\":[\(manyItems)]}\n```"
+            let truncBlocks = parseReplyBlocks(truncReply, streaming: false)
+            var truncFallback = ""
+            if case .timeline(_, let tl) = truncBlocks.first {
+                truncFallback = tl.fallbackTitle
+            }
+            check("reply-blocks: TimelineBlock.fallbackTitle reserves unqualified total for complete durations and qualifies missing/partial/truncated subtotals",
+                  completeTl.hasCompleteDurations && completeTl.fallbackTitle == "Timeline · 1h 16m"
+                  && zeroTl.hasCompleteDurations && zeroTl.fallbackTitle == "Timeline · 29m"
+                  && !missingTl.hasCompleteDurations && missingTl.fallbackTitle == "Timeline · 29m measured (2 of 3 phases)"
+                  && !partialTl.hasCompleteDurations && partialTl.fallbackTitle == "Timeline · 29m measured (partial)"
+                  && !partialMissingTl.hasCompleteDurations && partialMissingTl.fallbackTitle == "Timeline · 29m measured (2 of 3 shown)"
+                  && !partialNoteOnlyTl.hasCompleteDurations && partialNoteOnlyTl.fallbackTitle == "Timeline · 29m measured (partial)"
+                  && whitespaceNoteTl.hasCompleteDurations && whitespaceNoteTl.fallbackTitle == "Timeline · 29m"
+                  && explicitTl.fallbackTitle == "Timeline · 1h 8m"
+                  && truncFallback == "Timeline · 2h 8m measured (partial)")
+        }
     }
 }
