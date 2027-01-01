@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
 WORKFLOW_PATH = ".github/workflows/tests.yml"
-WORKFLOW_IPHONE_JOBS = frozenset({"changes", "iphone-build", "iphone", "ci-gate"})
+WORKFLOW_IPHONE_JOBS = frozenset({"changes", "iphone-build-route", "iphone-build", "iphone-test-route", "iphone", "ci-gate"})
 
 SHARDS: dict[str, dict[str, Any]] = {
     "unit": {

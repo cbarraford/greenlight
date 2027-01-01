@@ -2,7 +2,7 @@
 """Dynamic capacity-aware routing for macOS GitHub Actions jobs across self-hosted Macs and hosted xcode-27.
 
 Subcommands:
-  route                  Query idle self-hosted macOS runners (via RUNNERS_READ_TOKEN) and print `mac_routes=<json>`
+  route                  Query online self-hosted macOS runners (via RUNNERS_READ_TOKEN) and print `mac_routes=<json>`
                          for GITHUB_OUTPUT. Falls back cleanly to `xcode-27` for forks, missing tokens, or API errors.
   with-lock <gui|ios> -- <cmd...>
                          Hold tryout.py's desktop/simulator slot lock (CI priority) while running a self-hosted job.
@@ -40,9 +40,10 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def default_routes() -> dict[str, Any]:
-    """All-hosted fallback routes (used for forks, missing token, API failures, or zero idle local Macs)."""
+    """All-hosted fallback routes (used for forks, missing token, API failures, or no eligible local Macs)."""
     return {
         "swift": HOSTED,
+        "build": HOSTED,
         "native": dict.fromkeys(NATIVE_SHARDS, HOSTED),
         "iphone": dict.fromkeys(IPHONE_SHARDS, HOSTED),
     }
@@ -61,8 +62,8 @@ def _labels_of(runner: dict[str, Any]) -> set[str]:
     return out
 
 
-def _count_idle_macs(runners: list[Any]) -> tuple[int, int, int]:
-    """Return `(gui_only, headless_only, both)` counts of online, explicitly idle self-hosted macOS runners."""
+def _count_macs(runners: list[Any], *, include_busy: bool = False) -> tuple[int, int, int]:
+    """Return `(gui_only, headless_only, both)` counts of eligible online self-hosted macOS runners."""
     gui_only = headless_only = both = 0
     for r in runners:
         if not isinstance(r, dict):
@@ -70,7 +71,7 @@ def _count_idle_macs(runners: list[Any]) -> tuple[int, int, int]:
         os_name = r.get("os")
         if not isinstance(os_name, str) or os_name.lower() != "macos":
             continue
-        if r.get("status") != "online" or r.get("busy") is not False:
+        if r.get("status") != "online" or not isinstance(r.get("busy"), bool) or (r["busy"] and not include_busy):
             continue
         labs = _labels_of(r)
         has_gui, has_headless = labs >= _SELF_GUI_LABELS, labs >= _SELF_HEADLESS_LABELS
@@ -89,37 +90,39 @@ def plan_routes(
     want_app: bool = True,
     want_native: bool = True,
     want_iphone: bool = False,
+    selected: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """Assign idle self-hosted macOS runners without double-booking a runner carrying both gui and headless labels."""
+    """Prefer idle Macs. A pool with multiple online runners can also absorb queued work."""
     routes = default_routes()
-    gui_only, headless_only, both = _count_idle_macs(runners)
+    gui_only, headless_only, both = _count_macs(runners)
     idle_gui, idle_headless = gui_only + both, headless_only + both
-
-    # Assign native-ui shards first: consume gui_only before both so dual-capability Macs stay free for headless if unneeded.
-    assigned_native = 0
-    for shard in NATIVE_SHARDS if want_native else ():
-        if gui_only > 0:
-            gui_only -= 1
-        elif both > 0:
-            both -= 1
-        else:
-            break
+    gui, headless, dual = _count_macs(runners, include_busy=True)
+    # Let one more desktop job wait locally instead of behind hours of hosted
+    # simulator jobs. Never queue behind a lone busy machine.
+    assigned_native = min(len(NATIVE_SHARDS), idle_gui + int(gui + dual >= 2)) if want_native else 0
+    for shard in NATIVE_SHARDS[:assigned_native]:
         routes["native"][shard] = list(SELF_GUI)
-        assigned_native += 1
 
-    # Assign headless jobs (swift first, then longest iPhone shards) to headless_only, then any still-free dual runner.
-    headless_slots = headless_only + both
-    if want_app and headless_slots > 0:
+    free = idle_headless - min(both, max(0, assigned_native - gui_only))
+    can_queue = headless + dual >= 2
+    if want_app and (free or can_queue):
         routes["swift"] = list(SELF_HEADLESS)
-        headless_slots -= 1
+        free = max(0, free - 1)
 
+    # Build and test routing run separately, after their own prerequisites.
+    # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
-    for shard in IPHONE_SHARDS if want_iphone else ():
-        if headless_slots <= 0:
-            break
-        routes["iphone"][shard] = list(SELF_HEADLESS)
-        headless_slots -= 1
-        assigned_iphone += 1
+    if want_iphone:
+        slots = max(free, int(can_queue))
+        if slots and selected is None:
+            routes["build"] = list(SELF_HEADLESS)
+        for shard in IPHONE_SHARDS:
+            if not selected or shard not in selected:
+                continue
+            if assigned_iphone >= slots:
+                break
+            routes["iphone"][shard] = list(SELF_HEADLESS)
+            assigned_iphone += 1
 
     summary = {
         "idle_gui": idle_gui,
@@ -231,15 +234,18 @@ def cmd_route() -> int:
         try:
             with diag.span("ci_mac_route"):
                 runners = fetch_runners(api_url, repo, token)
-            routes, summary = plan_routes(runners, want_app=want_app, want_native=want_native, want_iphone=want_iphone)
+            matrix = os.environ.get("IPHONE_MATRIX")
+            selected = {entry["shard"] for entry in json.loads(matrix)} if matrix else None
+            routes, summary = plan_routes(runners, want_app=want_app, want_native=want_native,
+                                          want_iphone=want_iphone, selected=selected)
             reason = "ok"
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, KeyError, TypeError) as e:
             reason = f"fallback ({type(e).__name__})"
 
     sys.stderr.write(
         f"::notice::Mac runner routing ({reason}): idle_gui={summary['idle_gui']} idle_headless={summary['idle_headless']} "
         f"-> self-hosted swift={summary['swift_self']} native={summary['native_self']}/{len(NATIVE_SHARDS)} "
-        f"iphone={summary['iphone_self']}/{len(IPHONE_SHARDS)}\n"
+        f"build={int(routes['build'] != HOSTED)} iphone={summary['iphone_self']}\n"
     )
     print(f"mac_routes={json.dumps(routes, separators=(',', ':'))}")
     return 0

@@ -54,7 +54,7 @@ def test_default_routes_are_all_hosted():
     assert all(v == "xcode-27" for v in r["iphone"].values())
 
 
-def test_plan_routes_three_macs_no_double_booking():
+def test_plan_routes_desktop_queues_one_extra_native_job():
     runners = [
         _runner("desktop-1", labels=("mac-gui",)),
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
@@ -63,14 +63,14 @@ def test_plan_routes_three_macs_no_double_booking():
         _runner("busy-mac", busy=True, labels=("mac-gui", "mac-headless")),
         _runner("offline-mac", status="offline", labels=("mac-gui", "mac-headless")),
     ]
-    routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=True)
-    # 2 idle gui (desktop-1 + dual-1) take settings + floors; laptop-1 takes swift; multi + all 5 iphone overflow to xcode-27
+    routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
+    # The first two GUI runners can pick up multi when either finishes.
     assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
     assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["multi"] == "xcode-27"
+    assert routes["native"]["multi"] == ci_mac_route.SELF_GUI
     assert routes["swift"] == ci_mac_route.SELF_HEADLESS
     assert all(v == "xcode-27" for v in routes["iphone"].values())
-    assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 2, "swift_self": 1, "iphone_self": 0}
+    assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 3, "swift_self": 1, "iphone_self": 0}
 
 
 def test_plan_routes_requires_full_label_set_case_insensitively_and_ignores_malformed():
@@ -102,7 +102,8 @@ def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
         _runner("laptop-1", labels=("mac-headless",)),
     ]
-    routes, summary = ci_mac_route.plan_routes(runners, want_app=False, want_native=False, want_iphone=True)
+    routes, summary = ci_mac_route.plan_routes(runners, want_app=False, want_native=False, want_iphone=True,
+                                               selected=set(ci_mac_route.IPHONE_SHARDS))
     assert routes["swift"] == "xcode-27"
     assert all(v == "xcode-27" for v in routes["native"].values())
     assert routes["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
@@ -119,13 +120,46 @@ def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
         _runner("laptop-1", status="offline", labels=("mac-headless",)),
     ]
-    # Only dual-1 is idle: assigned to native.settings, so swift + rest stay on xcode-27 (zero double-booking)
+    # Two online GUI runners can accept one queued job. The only headless Mac is already assigned.
     routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
     assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["floors"] == "xcode-27"
+    assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
     assert routes["native"]["multi"] == "xcode-27"
     assert routes["swift"] == "xcode-27"
-    assert summary["native_self"] == 1 and summary["swift_self"] == 0
+    assert summary["native_self"] == 2 and summary["swift_self"] == 0
+
+
+def test_busy_desktop_pools_can_take_one_waiting_job_each():
+    runners = [_runner(name, busy=True, labels=("mac-gui", "mac-headless")) for name in ("mini", "mgmt")]
+    routes, summary = ci_mac_route.plan_routes(runners)
+    assert routes["swift"] == ci_mac_route.SELF_HEADLESS and summary["native_self"] == 1
+    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
+    assert ci_mac_route.plan_routes(runners[:1])[0] == ci_mac_route.default_routes()
+
+
+def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
+    runners = [_runner("mini", labels=("mac-gui", "mac-headless")), _runner("mgmt", labels=("mac-headless",))]
+    monkeypatch.setattr(ci_mac_route, "fetch_runners", lambda *_: runners)
+    for key, value in {"SAME_REPO": "true", "RUNNERS_READ_TOKEN": "tok", "GITHUB_REPOSITORY": "octo/repo",
+                       "WANT_APP": "false", "WANT_NATIVE": "false", "WANT_IPHONE": "true"}.items():
+        monkeypatch.setenv(key, value)
+
+    def route(matrix):
+        monkeypatch.setenv("IPHONE_MATRIX", matrix)
+        assert ci_mac_route.cmd_route() == 0
+        return json.loads(capsys.readouterr().out.removeprefix("mac_routes="))
+
+    assert route("")["build"] == ci_mac_route.SELF_HEADLESS
+    runners[0]["busy"] = True
+    chosen = route('[{"shard":"unit"},{"shard":"chief"}]')["iphone"]
+    assert [name for name, labels in chosen.items() if labels != "xcode-27"] == ["chief"]
+    assert route('[{"shard":"unit"}]')["iphone"]["unit"] == ci_mac_route.SELF_HEADLESS
+    assert route("invalid") == ci_mac_route.default_routes()
+    runners[1]["busy"] = True
+    assert route('[{"shard":"board"}]')["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
+    runners[1]["status"] = "offline"
+    assert route("") == ci_mac_route.default_routes()
+    assert route('[{"shard":"chief"}]') == ci_mac_route.default_routes()
 
 
 def test_cmd_route_live_http_and_fallbacks(monkeypatch, capsys):
@@ -447,16 +481,27 @@ def test_workflow_fork_isolation_and_shard_parity():
     route_step = WORKFLOW.split("      - id: route\n", 1)[1].split("\n  python-and-lint:", 1)[0]
     assert f"if: {SAME_REPO_GUARD}" in route_step
 
-    # 2. All three dynamic macOS jobs must enforce the same-repo guard directly in YAML runs-on with xcode-27 fallback
+    # 2. All four dynamic macOS jobs must enforce the same-repo guard directly in YAML runs-on with xcode-27 fallback
     for job_name, expr in (
-        ("iphone", "fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard]"),
+        ("iphone-build", "fromJSON(needs.iphone-build-route.outputs.mac_routes).build"),
+        ("iphone", "fromJSON(needs.iphone-test-route.outputs.mac_routes).iphone[matrix.shard]"),
         ("macos-swift", "fromJSON(needs.changes.outputs.mac_routes).swift"),
         ("macos-native-ui", "fromJSON(needs.changes.outputs.mac_routes).native[matrix.name]"),
     ):
         section = WORKFLOW.split(f"\n  {job_name}:\n", 1)[1].split("    steps:\n", 1)[0]
         runs_on = next(line for line in section.splitlines() if line.strip().startswith("runs-on:"))
-        expected = f"runs-on: ${{{{ {SAME_REPO_GUARD} && needs.changes.outputs.mac_routes != '' && {expr} || 'xcode-27' }}}}"
+        source = {"iphone": "iphone-test-route", "iphone-build": "iphone-build-route"}.get(job_name, "changes")
+        expected = f"runs-on: ${{{{ {SAME_REPO_GUARD} && needs.{source}.outputs.mac_routes != '' && {expr} || 'xcode-27' }}}}"
         assert runs_on.strip() == expected, (job_name, runs_on)
+
+    route_steps = WORKFLOW.split("steps: &iphone-routing", 1)[1].split("\n  iphone-build:", 1)[0]
+    assert f"if: {SAME_REPO_GUARD}" in route_steps
+    assert "github.job == 'iphone-test-route' && needs.changes.outputs.iphone_matrix" in route_steps
+    assert "iphone-build-route:\n    needs: [changes, python-and-lint]" in WORKFLOW
+    assert "iphone-test-route:\n    needs: [changes, iphone-build]" in WORKFLOW
+    assert "steps: *iphone-routing" in WORKFLOW
+    assert "needs: [changes, iphone-build, iphone-test-route]" in WORKFLOW
+    assert "needs: [changes, python-and-lint, iphone-build-route]" in WORKFLOW
 
     # 3. Shard names in ci_mac_route.py must stay in lockstep with iphone_ci.py and tests.yml matrices
     import iphone_ci  # noqa: PLC0415

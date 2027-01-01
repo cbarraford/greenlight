@@ -16,7 +16,7 @@ concurrency:
   group: tests-${{ github.event.pull_request.number || github.event.schedule || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Linux checks use self-hosted runners for main and same-repo PRs; Mac jobs route dynamically to idle self-hosted Macs
+# Linux checks use self-hosted runners for main and same-repo PRs; Mac jobs route dynamically to online self-hosted Macs
 # with GitHub-hosted fallback, and fork PRs use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
 # copy of this file and could ask for self-hosted. The gate is the repo setting "Require approval for all outside collaborators":
 # read a fork PR's .github/ diff before approving its run.
@@ -148,7 +148,6 @@ jobs:
           SAME_REPO: "true"
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
-          WANT_IPHONE: ${{ steps.iphone.outputs.iphone }}
         run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
 
   python-and-lint:
@@ -250,23 +249,49 @@ jobs:
       - name: Key make perf benchmarks against their baseline
         run: python3 scripts/perf_gate.py
 
+  # Decide on Linux immediately before each Mac stage. Keep runner inventory
+  # credentials off the build Mac and out of fork workflows.
+  iphone-build-route:
+    needs: [changes, python-and-lint]
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      mac_routes: ${{ steps.route.outputs.mac_routes }}
+    steps: &iphone-routing
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: route
+        if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          SAME_REPO: "true"
+          WANT_APP: "false"
+          WANT_NATIVE: "false"
+          WANT_IPHONE: "true"
+          IPHONE_MATRIX: ${{ github.job == 'iphone-test-route' && needs.changes.outputs.iphone_matrix || '' }}
+        run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
+
   # Build the iOS app + test bundles once (or restore from cache on Python/fixture-only PRs) before fanning out to test shards.
   # Waiting on python-and-lint avoids spending hosted Mac slots on PRs that fail fast Linux checks.
   iphone-build:
     name: iphone (build)
-    needs: [changes, python-and-lint]
+    needs: [changes, python-and-lint, iphone-build-route]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
     outputs:
       artifact: ${{ steps.xcode.outputs.artifact }}
-    runs-on: xcode-27
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.iphone-build-route.outputs.mac_routes != '' && fromJSON(needs.iphone-build-route.outputs.mac_routes).build || 'xcode-27' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Select Xcode 27.2
+      - name: Select Xcode
         id: xcode
         run: |
           set -euo pipefail
-          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+            developer="/Applications/Xcode.app/Contents/Developer"
+          else
+            developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
           test -d "$developer"
           export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
@@ -311,6 +336,15 @@ jobs:
             ~/.greenlight/ios/logs
             ~/Library/Logs/DiagnosticReports
 
+  iphone-test-route:
+    needs: [changes, iphone-build]
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.iphone-build.result == 'success'
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      mac_routes: ${{ steps.route.outputs.mac_routes }}
+    steps: *iphone-routing
+
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
   # scripts/iphone_ci.py picks the affected shards (or the full 5-shard matrix on shared/unrecognized diffs).
@@ -321,9 +355,9 @@ jobs:
       max-parallel: 2
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.iphone_matrix) }}
-    needs: [changes, iphone-build]
+    needs: [changes, iphone-build, iphone-test-route]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success'
-    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.mac_routes != '' && fromJSON(needs.changes.outputs.mac_routes).iphone[matrix.shard] || 'xcode-27' }}
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.iphone-test-route.outputs.mac_routes != '' && fromJSON(needs.iphone-test-route.outputs.mac_routes).iphone[matrix.shard] || 'xcode-27' }}
     # The catch-all also runs unit tests and has taken 51 minutes on hosted Macs.
     timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}
     steps:
