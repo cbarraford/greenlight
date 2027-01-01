@@ -53,6 +53,7 @@ def test_shared_mac_sources_and_unknown_ios_files_are_covered():
     assert iphone_ci.select_shards(["ios/Greenlight/BrandNewView.swift"]) == list(iphone_ci.ALL_UI_SHARDS)
     assert iphone_ci.select_shards(["scripts/phone_future.py"]) == list(iphone_ci.ALL_UI_SHARDS)
     assert iphone_ci.select_shards(["ios/Greenlight/API.swift"]) == list(iphone_ci.ALL_UI_SHARDS)
+    assert iphone_ci.select_shards(["scripts/ci_mac_route.py"]) == list(iphone_ci.ALL_UI_SHARDS)
     # When `remaining` is selected, standalone `unit` is subsumed because `remaining` runs GreenlightTests too.
     assert iphone_ci.select_shards(["ios/GreenlightTests/Parsing.swift", "ios/Greenlight/Runway.swift"]) == ["remaining"]
 

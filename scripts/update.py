@@ -39,7 +39,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeGuard
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import diag  # noqa: E402
@@ -475,11 +475,16 @@ def _git(src: Path, *args: str, out: bool = True) -> str:
     return raw.decode("utf-8", "surrogateescape").strip() if out else ""
 
 
+def has_self_update_source(conf: object) -> TypeGuard[dict[str, Any]]:
+    source = conf.get("source") if isinstance(conf, dict) else None
+    return isinstance(source, str) and bool(source.strip())
+
+
 def _self_update_config() -> tuple[Path, str] | None:
     """config.json's self_update as (source, ref), source with its ~ as written; None when it's off."""
     conf = read_json(diag.home() / "config.json", {})
     conf = conf.get("self_update") if isinstance(conf, dict) else None
-    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+    if not has_self_update_source(conf):
         return None
     return Path(conf["source"]), str(conf.get("ref") or "origin/main")
 

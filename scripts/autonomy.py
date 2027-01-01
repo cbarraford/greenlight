@@ -67,6 +67,7 @@ try:
 except ImportError:
     decide = None
 
+from _gl import config_store
 from _gl import paths as _paths
 
 
@@ -431,13 +432,8 @@ def set_delivery(updates, *, state=None):
     base = state or _state()
     cfg_path = base / "config.json"
     normalized = _validate_delivery(updates)
-    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        if cfg_path.exists():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("config.json must contain a JSON object")
-        else:
-            data = {}
+
+    def edit(data):
         cur = data.get("delivery")
         delivery = dict(cur) if isinstance(cur, dict) else {}
         for slug, mode in normalized:
@@ -445,8 +441,8 @@ def set_delivery(updates, *, state=None):
                 del delivery[existing]
             delivery[slug] = mode
         data["delivery"] = delivery
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-    return delivery
+
+    return config_store.update(edit, path=cfg_path, propagate_read_errors=True)["delivery"]
 
 
 @contextlib.contextmanager

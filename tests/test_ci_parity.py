@@ -319,7 +319,7 @@ def test_superseded_mac_job_names_match_workflow_definitions():
 
 
 def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_the_same_mac_jobs(tmp_path):
-    flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
+    flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n      - id: route", 1)[0])
 
     def run_filter(jobs_by_run, *, attempt="1", runs_status=200, error_runs=()):
         # Newest first, like GitHub's API. Run N has id 2000+N; this push is run 101.
@@ -496,6 +496,10 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"
     assert not (tmp_path / "temp/venv.uv").exists()
+
+
+def test_iphone_catch_all_keeps_the_full_hour():
+    assert "timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}" in job("iphone")
 
 
 def test_only_the_chat_shards_wait_longer_for_a_screen():

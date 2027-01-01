@@ -35,6 +35,7 @@ and slot. macOS refuses it on a locked screen: the reply's "active" and "key" (n
 """
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -1437,6 +1438,41 @@ SUITE_PREFIX = "dev.greenlight.uitest.s"  # a session's kept UserDefaults suite:
 _LIVE_LOCK = threading.RLock()  # reentrant: _on_kill runs on the main thread, maybe while start() or stop() holds it
 _LIVE: set["UITestSession"] = set()  # started and not yet stopped: what a killed driver cuts first
 _KILLED = False
+_PTMX_PREWARM_SLOTS = 48  # grows XNU's 16-slot /dev/ptmx vector past concurrent --uitest PTY load (avoids ENXIO race on respawn-pane -k)
+_PTMX_LOCK = threading.Lock()
+_PTMX_PREWARMED = False
+
+
+def _prewarm_macos_ptmx(slots: int = _PTMX_PREWARM_SLOTS) -> int:
+    """Pre-grow macOS XNU's monotonic `/dev/ptmx` slot vector once per process so concurrent PTY closes
+    (notably `tmux respawn-pane -k`) do not hit the 16-slot boundary `ptmx_clone`/`ptmx_get_ioctl` ENXIO race."""
+    global _PTMX_PREWARMED
+    if sys.platform != "darwin" or slots <= 0:
+        return 0
+    with _PTMX_LOCK:
+        if _PTMX_PREWARMED:
+            return 0
+        flags = os.O_RDWR | os.O_NOCTTY | getattr(os, "O_CLOEXEC", 0)
+        fds: list[int] = []
+        enxio_streak = 0
+        try:
+            while len(fds) < slots:
+                try:
+                    fds.append(os.open("/dev/ptmx", flags))
+                    enxio_streak = 0
+                except OSError as e:
+                    if e.errno == errno.ENXIO and enxio_streak < 2:
+                        enxio_streak += 1
+                        continue
+                    break
+            opened = len(fds)
+            if opened >= slots:
+                _PTMX_PREWARMED = True
+            return opened
+        finally:
+            for fd in fds:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _kill_servers(names) -> None:
@@ -1845,6 +1881,7 @@ class UITestSession:
                 raise RuntimeError("uitest run was killed")
             _LIVE.add(self)
         _catch_kills()
+        _prewarm_macos_ptmx()
         with contextlib.suppress(OSError):
             prune_stale_uitest_roots(tmp_root=self.root.parent, exclude=self.root)
         try:

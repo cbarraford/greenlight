@@ -1,33 +1,25 @@
 """YOLO mode never asks: every question about a Full send PR is answered, parked or left alone (scripts/yolo.py)."""
-import importlib
 import json
-import sys
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import asks
+import autonomy
+import dash
+import decisions
+import fullsend
+import greenlight
+import orchestrate
+import yolo
 
 SHA = "abc1234"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    home = tmp_path / "gl-home"
-    home.mkdir()
-    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
-    import asks
-    import autonomy
-    import decisions
-    import fullsend
-    import greenlight
-    import orchestrate
-    import ws_state
-    import yolo
-    for mod in (greenlight, decisions, autonomy, fullsend, ws_state, asks, yolo, orchestrate):
-        importlib.reload(mod)
+def env(gl_home, tmp_path):
+    assert not fullsend.members()
     wt = tmp_path / "ws"
     wt.mkdir()
     row = {"id": "wt-ws", "name": "ws", "card": "ws", "path": str(wt), "project": "acme/repo", "forge": "github", "branch": "feat/x",
@@ -35,18 +27,19 @@ def env(tmp_path, monkeypatch):
            "mr": {"iid": 42, "ref": "#42", "title": "A change", "state": "opened", "role": "author", "sha": SHA, "web_url": "https://github.com/acme/repo/pull/42"}}
     fullsend.set_member(str(wt), "ws", "ws", True, wid="wt-ws", branch="feat/x")
     fullsend.set_min_confidence("yolo")
-    monkeypatch.setattr(autonomy, "resolve_row", lambda keys: row)
     recs = []
-    monkeypatch.setattr(decisions, "load", lambda: recs)
     written = {"q": None, "calls": 0}
 
     def compose(*a, **k):
         written["calls"] += 1
         return written["q"]
-    monkeypatch.setattr(asks, "compose", compose)
-    monkeypatch.setattr(asks, "diagnostic_ask", lambda *a, **k: {"acts": [{"id": "fresh", "label": "Try another agent", "does": "d", "say": "s"}]})
-    return SimpleNamespace(home=home, row=row, recs=recs, written=written, yolo=yolo, asks=asks, decisions=decisions,
-                           fullsend=fullsend, greenlight=greenlight, orchestrate=orchestrate)
+    with pytest.MonkeyPatch.context() as stubs:
+        stubs.setattr(autonomy, "resolve_row", lambda keys: row)
+        stubs.setattr(decisions, "load", lambda: recs)
+        stubs.setattr(asks, "compose", compose)
+        stubs.setattr(asks, "diagnostic_ask", lambda *a, **k: {"acts": [{"id": "fresh", "label": "Try another agent", "does": "d", "say": "s"}]})
+        yield SimpleNamespace(home=gl_home, row=row, recs=recs, written=written, yolo=yolo, asks=asks, decisions=decisions,
+                              fullsend=fullsend, greenlight=greenlight, orchestrate=orchestrate, undo_stubs=stubs.undo)
 
 
 def ask(env, text="CI failed twice on ws. What now?\nOptions: Retry | Stop", key="@stuck:ws:ci_green@abc1234", kind="agent-stuck", asked=True):
@@ -325,7 +318,6 @@ def test_every_pr_adds_to_the_one_open_list(env, forge):
 
 
 def test_what_is_too_small_is_dropped_and_said_so(env, forge, monkeypatch):
-    import autonomy
     monkeypatch.setattr(autonomy, "audit_log", list)
     env.row["mr"]["verify"] = {"verdict": "pass"}
     env.yolo.later(env.row, ["Reword the wording of a comment"])
@@ -337,7 +329,6 @@ def test_what_is_too_small_is_dropped_and_said_so(env, forge, monkeypatch):
 
 
 def test_a_private_follow_up_stays_in_the_digest_until_done(env, monkeypatch):
-    import autonomy
     monkeypatch.setattr(autonomy, "audit_log", lambda: [{"act": "auto", "provider": "fullsend", "ts": time.time() + 90, "ws": ["ws"], "choice": "Go on"}])
     env.yolo.later(env.row, ["Token is logged"])
     text = env.yolo.digest([env.row], time.time() + 60)  # an older day's
@@ -381,11 +372,13 @@ def test_ping_routes_to_yolo_and_the_dial_turns_it_off(env, monkeypatch):
 
 
 def test_ping_records_the_answer_without_asking(env, monkeypatch):
-    monkeypatch.undo()
-    monkeypatch.setenv("GREENLIGHT_HOME", str(env.home))
+    env.undo_stubs()
+    assert env.home == env.greenlight.STATE
+    assert not (env.home / "outbox.jsonl").exists()
     (env.home / "last.json").write_text(json.dumps({"rows": [env.row]}))
     monkeypatch.setattr(env.asks, "compose", lambda *a, **k: None)
     env.greenlight.ping("CI is stuck\nOptions: a | b", key="@stuck:ws:ci_green@abc1234", ws=["ws"], kind="agent-stuck", ask=True)
+    assert (env.home / "outbox.jsonl").exists()
     rec = env.decisions.load()[-1]
     assert rec["answer_via"] == "auto" and env.decisions.chosen(rec)["id"] == "tell"
     sent = [e for e in env.greenlight.outbox_events() if e.get("record") == rec["id"]]
@@ -402,7 +395,6 @@ def test_a_hung_agent_is_reported_once(env):
 
 
 def test_digest_lists_the_day(env, monkeypatch):
-    import autonomy
     monkeypatch.setattr(autonomy, "audit_log", lambda: [{"act": "auto", "provider": "fullsend", "ts": time.time(), "ws": ["ws"], "choice": "Fix the test"}])
     env.yolo.later(env.row, ["Token is logged"])
     env.row["next"] |= {"owner": "me", "action": "unpark it"}
@@ -607,7 +599,6 @@ def test_the_board_never_waits_on_a_model_or_a_forge(env, monkeypatch):
 
 
 def test_the_board_says_chief_is_deciding(env, monkeypatch):
-    import dash
     now = int(time.time())
     agent = {"state": "waiting", "type": "claude", "last": "Blue or green?", "since": now * 1000}
     (env.greenlight.STATE / "last.json").write_text(json.dumps({"ts": now, "rows": [env.row | {"agent": agent}]}))

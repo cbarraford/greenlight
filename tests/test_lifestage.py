@@ -192,6 +192,15 @@ def test_define_build_verify_review_land_and_done(lifestage_env, monkeypatch):
     assert "GitLab won't take your approval" in said and "your account can't approve there" in said
 
 
+def test_new_parser_builtin_is_not_a_custom_signoff(monkeypatch):
+    from gl_core.lifecycle import BUILTIN
+
+    monkeypatch.setitem(BUILTIN, "new_builtin", "A new lifecycle check.")
+    for step in ("mr_open", "new_builtin"):
+        placed = lifestage._place({}, {"step": step, "owner": "me"}, {})
+        assert placed["stage"] is None and placed["pile"] == "waiting"
+
+
 def test_builtin_verify_step_places_in_verify_author_check(lifestage_env):
     (greenlight.STATE / "lifecycles/checked.md").write_text("# checked\n\n1. `mr_open` — x\n2. `verified` — x\n3. `merge` — x\n")
     life = lambda m: _life(m, project="acme/checked")
