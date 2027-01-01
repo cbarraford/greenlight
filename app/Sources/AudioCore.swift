@@ -132,7 +132,7 @@ func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
 
 /// Injectable CoreAudio unit/HAL seam for `pinAudio` so unit tests can exercise every routing branch
 /// deterministically without opening a real `AVAudioEngine` I/O unit (which can stall in `coreaudiod` on headless VMs).
-struct AudioRouteOps: @unchecked Sendable {
+struct AudioRouteOps: Sendable {
     let getCurrent: @Sendable (AudioUnit, AudioUnitElement) -> AudioDeviceID?
     let setCurrent: @Sendable (AudioUnit, AudioUnitElement, AudioDeviceID) -> Bool
     let defaultDevice: @Sendable (AudioPick) -> AudioObjectID?
@@ -169,7 +169,7 @@ struct AudioRouteOps: @unchecked Sendable {
 
 /// Injectable CoreAudio HAL seam for `duplexDevice` so unit tests can verify aggregate device construction
 /// deterministically without creating a real CoreAudio aggregate in `coreaudiod`.
-struct AudioDuplexOps: @unchecked Sendable {
+struct AudioDuplexOps: Sendable {
     let deviceUID: @Sendable (AudioObjectID) -> String?
     let createAggregate: @Sendable ([String: Any]) -> AudioObjectID?
 

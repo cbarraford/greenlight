@@ -531,7 +531,7 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
     var testEndpoint: (host: String, port: UInt16, tls: Bool)?
     /// Render audio into an offline manual-rendering engine instead of opening a CoreAudio I/O device.
     let manualRender: Bool
-    var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
+    private(set) var testVolume: Float?  // latched when the engine starts (offline renders can tear down before a test polls)
     private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
     private(set) var scheduled = 0, played = 0
     private var track = PreviewTrack(), closed = false, api = LiveAPI.openAI
@@ -555,6 +555,7 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
     /// key is read only once a quick run through the menu settles (each pick would otherwise open a session).
     func play(_ voice: String, voiceOn: Bool, muted: Bool = outputMuted(), settle: Double = 0.35, api: LiveAPI = .openAI, key: (() -> String?)? = nil) {
         stop()
+        testVolume = nil
         Speech.shared.tester?.stop()  // an earlier Test line in another voice
         if voiceOn { return phase = .skipped("\(LivePreview.voiceOnNote), so no preview (it would talk over it). \(voice.capitalized) takes over next time voice mode starts.") }
         if muted { return phase = .skipped("This Mac’s sound is muted: unmute it, then press ▶ to hear \(voice.capitalized).") }
@@ -593,11 +594,14 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
         guard g == gen else { return }
         guard let k = key, !k.isEmpty else { return fail(voice, "it needs the \(api.keyName) key (Set key… above, or export \(api.env.name) and relaunch), or the Keychain didn’t let Greenlight read it") }
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
-        if manualRender { try? e.enableManualRenderingMode(.offline, format: out, maximumFrameCount: 4096) }
-        else if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
-        e.attach(n)
-        if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
-        do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
+        do {
+            if manualRender { try e.enableManualRenderingMode(.offline, format: out, maximumFrameCount: 4096) }
+            else if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
+            e.attach(n)
+            if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
+            try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start()
+        } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
+        testVolume = e.mainMixerNode.outputVolume
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
         let l = LiveVoice()
         l.api = api
@@ -648,7 +652,10 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
                     var rem = o.frameLength
                     while rem > 0 {
                         let chunk = min(rem, scratch.frameCapacity)
-                        guard (try? e.renderOffline(chunk, to: scratch)) == .success else { break }
+                        do {
+                            let status = try e.renderOffline(chunk, to: scratch)
+                            guard status == .success else { return fail(voice, "offline audio render failed (\(status.rawValue))") }
+                        } catch { return fail(voice, "offline audio render failed (\(error.localizedDescription))") }
                         rem -= chunk
                     }
                 }

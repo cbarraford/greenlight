@@ -1053,11 +1053,127 @@ def test_ios_fixture_hold_gate_and_ade_isolation(tmp_path):
         assert control("state")["holding"] == 1
         assert call(at(c["url"]), "GET", "/v1/host", token=tok).code == 200
         assert not first_res
+        # Releasing and immediately re-arming a new hold must not re-trap t1 under the new generation.
         control("hold", {"on": "no"})
+        control("hold", {"path": "/v1/questions", "once": "no"})
         t1.join(5)
         assert first_res == [200] and control("state")["holding"] == 0
+
+        # Non-once hold parks multiple matching requests and releases them together.
+        multi_res = []
+        t2 = threading.Thread(target=lambda: multi_res.append(call(at(c["url"]), "GET", "/v1/questions", token=tok).code))
+        t3 = threading.Thread(target=lambda: multi_res.append(call(at(c["url"]), "GET", "/v1/questions", token=tok).code))
+        t2.start()
+        t3.start()
+        end = time.monotonic() + 5
+        while control("state")["holding"] < 2 and time.monotonic() < end:
+            time.sleep(0.02)
+        assert control("state")["holding"] == 2
+        assert not multi_res
+        control("hold", {"on": "no"})
+        t2.join(5)
+        t3.join(5)
+        assert multi_res == [200, 200] and control("state")["holding"] == 0
+
+        # cut(times="fail_center") drops a POST /tell reply and arms fail_path for the next GET /v1/center/.
+        control("cut", {"times": "fail_center"})
+        try:
+            call(at(c["url"]), "POST", "/v1/center/demo/tell", {"id": "m1", "text": "hi"}, token=tok)
+            raise AssertionError("expected connection reset on cut")
+        except Exception:  # noqa: BLE001 - ConnectionResetError / RemoteDisconnected expected
+            pass
+        assert call(at(c["url"]), "GET", "/v1/center/demo", token=tok).code == 503
+
+        # Stopping the host aborts a parked request rather than executing it against a closed/resetting server.
+        control("hold", {"path": "/v1/host", "once": "yes"})
+        aborted = []
+
+        def _aborted_call():
+            try:
+                aborted.append(("ok", call(at(c["url"]), "GET", "/v1/host", token=tok).code))
+            except Exception as exc:  # noqa: BLE001 - connection reset/closed expected on stop()
+                aborted.append(("err", type(exc).__name__))
+
+        t4 = threading.Thread(target=_aborted_call)
+        t4.start()
+        end = time.monotonic() + 5
+        while control("state")["holding"] < 1 and time.monotonic() < end:
+            time.sleep(0.02)
+        control("stop")
+        t4.join(5)
+        assert len(aborted) == 1 and aborted[0][0] == "err", aborted
     finally:
         mod._stop_workers([worker])
+
+
+def test_voice_standin_disconnected_and_stalled_reader_reset():
+    """Voice._send fails fast when disconnected, and reset()/hang_up() interrupts a blocked sendall without deadlocking."""
+    import voice_standin  # noqa: PLC0415
+
+    v = voice_standin.Voice()
+    try:
+        # Sending while disconnected raises instead of silently dropping frames.
+        try:
+            v.say("hello")
+            raise AssertionError("expected RuntimeError when no voice connection is active")
+        except RuntimeError:
+            pass
+
+        # Connect a client, complete the WebSocket upgrade, then stop reading so sendall fills the buffer and blocks.
+        client = socket.create_connection(v.sock.getsockname(), 5)
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.sendall(
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                b"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            # Read just the 101 response so the server enters frames() and leaves the client idle.
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = client.recv(1024)
+                assert chunk
+                buf += chunk
+            assert b"101 Switching Protocols" in buf
+
+            sender_err = []
+            stop_flood = threading.Event()
+            with v._conn_lock:
+                if v.line is not None:
+                    v.line.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+            def _flood():
+                big = "x" * 262144
+                try:
+                    while not stop_flood.is_set():
+                        v._send(type="test.pad", data=big)
+                except (OSError, RuntimeError) as exc:
+                    sender_err.append(exc)
+
+            t = threading.Thread(target=_flood, daemon=True)
+            t.start()
+            # Wait until _flood is actually blocked inside sendall() holding _write_lock.
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                if v._write_lock.locked():
+                    time.sleep(0.05)
+                    if v._write_lock.locked():
+                        break
+                time.sleep(0.01)
+            assert v._write_lock.locked(), "expected _flood to block inside sendall() with _write_lock held"
+            t0 = time.monotonic()
+            v.reset()
+            stop_flood.set()
+            elapsed = time.monotonic() - t0
+            t.join(3)
+            assert elapsed < 2.0, f"voice reset stalled for {elapsed:.2f}s"
+            assert not t.is_alive(), "blocked _send did not unblock after hang_up"
+            assert sender_err, "expected _flood to observe socket error after hang_up"
+            assert v.line is None and v._idle.is_set()
+        finally:
+            client.close()
+    finally:
+        v.sock.close()
 
 
 FAKE_IOS = """

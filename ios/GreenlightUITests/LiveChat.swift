@@ -92,6 +92,7 @@ import XCTest
         try state("Chief is working on it")
         try until("send arrived") { try host.holding > 0 }
         try host("say", ["words": "Stop"])
+        try state("Listening")
         try host("hold", ["on": "no"])
         let both = ["Look at search, please wait", "Look at receipts, please wait"]
         try until("the host got the second") { try sent == both }

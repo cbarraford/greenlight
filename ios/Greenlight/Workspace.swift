@@ -17,6 +17,7 @@ struct Workspace: View {
     private var note: String? { get { store.drafts[place]?.note } nonmutating set { store.drafts[place, default: Draft()].note = newValue } }
     private var going: Message? { get { store.drafts[place]?.going } nonmutating set { store.drafts[place, default: Draft()].going = newValue } }
     private var unsure: Message? { get { store.drafts[place]?.unsure } nonmutating set { store.drafts[place, default: Draft()].unsure = newValue } }
+    private var mayHaveArrived: Bool { get { store.drafts[place]?.mayHaveArrived ?? false } nonmutating set { store.drafts[place, default: Draft()].mayHaveArrived = newValue } }
     private var host: Store.HostState? { store.hosts.first { $0.id == place.host } }
 
     var body: some View {
@@ -37,7 +38,7 @@ struct Workspace: View {
         .safeAreaInset(edge: .bottom) { if let p = page, p.terminal, host != nil { line(p) } }
         .onChange(of: words) { old, new in
             if old.isEmpty { about = page?.ask?.seen }
-            if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
+            if new.isEmpty, unsure?.text != nil { (unsure, mayHaveArrived) = (nil, false) }  // typed afresh, it's another message
         }
         .onDisappear {
             if words.isEmpty, unsure == nil, note != nil { note = nil }  // nothing left here that it explains
@@ -69,14 +70,12 @@ struct Workspace: View {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
             let wasEtag = etag
-            if wasEtag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
+            if wasEtag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note, mayHaveArrived) = (nil, nil, false) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
             store.keep(new?.0.kept, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
-            // A concurrent background poll can supersede send()'s post-error refresh; promote a lost-reply choice once the prompt clears.
-            if wasEtag != nil, let u = unsure, u.key != nil, note?.contains("this may not have arrived") == true, page?.ask?.seen != u.seen {
-                (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.")
-            }
+            // A concurrent background poll can supersede send()'s post-error refresh; promote an uncertain choice once the prompt clears.
+            if wasEtag != nil { store.drafts[place]?.resolveIfPromptMoved(askSeen: page?.ask?.seen) }
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
         }
@@ -203,22 +202,27 @@ struct Workspace: View {
         do throws(Trouble) {
             let no = try await API.tell(h, place.id, m)
             guard going?.id == m.id else { return }  // its host was unpaired meanwhile, and what's here now was begun after
-            unsure = nil
+            (unsure, mayHaveArrived) = (nil, false)
             note = no ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
         } catch {
             guard going?.id == m.id else { return }
             unsure = m
-            note = switch error {
-            case .unreachable, .notRunning: "Couldn't reach \(h.name), so this may not have arrived. Send it again: it's typed once."
-            case .unpaired: "\(h.name) no longer knows this iPhone. Pair it again."
-            case .refused(let why): why
+            switch error {
+            case .unreachable, .notRunning:
+                mayHaveArrived = true
+                note = "Couldn't reach \(h.name), so this may not have arrived. Send it again: it's typed once."
+            case .unpaired:
+                mayHaveArrived = false
+                note = "\(h.name) no longer knows this iPhone. Pair it again."
+            case .refused(let why):
+                mayHaveArrived = false
+                note = why
             }
             await refresh()
             guard going?.id == m.id else { return }
-            if case .refused = error { return }  // it said why: nothing arrived
-            if m.key != nil, trouble == nil, page?.ask?.seen != m.seen { (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.") }
+            if trouble == nil { store.drafts[place]?.resolveIfPromptMoved(askSeen: page?.ask?.seen) }
         }
     }
 }

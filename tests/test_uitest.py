@@ -4172,9 +4172,9 @@ PROBE_JS = """(() => {
   // The DOM can receive wheel events before WebKit commits its new scroll layer; force layout and fall back to a timer
   // because headless/occluded Macs can throttle requestAnimationFrame in background windows.
   void box.offsetHeight;
-  const markPainted = () => { box.dataset.painted = 'yes' };
-  requestAnimationFrame(() => requestAnimationFrame(markPainted));
-  setTimeout(() => { void box.offsetHeight; markPainted(); }, 250);
+  const markPainted = (how) => { if (!box.dataset.painted) box.dataset.painted = how; };
+  requestAnimationFrame(() => requestAnimationFrame(() => markPainted('raf')));
+  setTimeout(() => { void box.offsetHeight; markPainted('timer'); }, 250);
   return true;
 })()"""
 
@@ -4196,7 +4196,7 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     hover = "(id) => document.getElementById(id).matches(':hover')"
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
-        ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
+        ui.wait_for("dashboard", "Boolean(document.getElementById('uitest-probe').dataset.painted)", timeout=5)
         ui.wait_for("dashboard", """(() => {
           const s = document.getElementById('up-s');
           return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;

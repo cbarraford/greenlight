@@ -32,7 +32,8 @@ def frames(f):
 class Voice:
     def __init__(self):
         self.sock, self.line = socket.create_server(("127.0.0.1", 0)), None
-        self._send_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._idle = threading.Event()
         self._idle.set()
         self.reset()
@@ -51,7 +52,7 @@ class Voice:
         return socket.create_connection(self.sock.getsockname(), 5)
 
     def hang_up(self):
-        with self._send_lock:
+        with self._conn_lock:
             c = self.line
         if c:
             with contextlib.suppress(OSError):
@@ -77,22 +78,25 @@ class Voice:
 
     def _send(self, **event):
         payload = frame(json.dumps(event))
-        with self._send_lock:
-            if self.line is not None:
-                self.line.sendall(payload)
+        with self._conn_lock:
+            c = self.line
+        if c is None:
+            raise RuntimeError("no active voice connection")
+        with self._write_lock:
+            c.sendall(payload)
 
     def _run(self):
         with contextlib.suppress(OSError):
             while True:
                 c = self.sock.accept()[0]
-                self._idle.clear()
-                with self._send_lock:
+                with self._conn_lock:
+                    self._idle.clear()
                     self.line = c
                 try:
                     with contextlib.suppress(OSError, ValueError):
                         self._serve(c)
                 finally:
-                    with self._send_lock:
+                    with self._conn_lock:
                         if self.line is c:
                             self.line = None
                     with contextlib.suppress(OSError):

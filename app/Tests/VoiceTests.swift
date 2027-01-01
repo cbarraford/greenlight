@@ -967,13 +967,12 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         lp.testEndpoint = ("127.0.0.1", pf.l.port?.rawValue ?? 1, false)
         lp.play("cedar", voiceOn: false, muted: false, settle: 0, key: { "sk-test" })
         let end = Date() + 5
-        var volume: Float?
-        while lp.busy && Date() < end { RunLoop.main.run(until: Date() + 0.02); volume = lp.testVolume ?? volume }
+        while lp.busy && Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+        let volume = lp.testVolume, finalPhase = lp.phase, playedCount = lp.played, scheduledCount = lp.scheduled, previewHint = lp.hint ?? ""
         check("voice: LivePreview's engine is silent under --unittest (\(String(describing: volume)))", volume == 0)
-        let previewHint = lp.hint ?? ""
+        check("voice: LivePreview streams audio, tracks speech-to-silence, and finishes cleanly (\(finalPhase), \(playedCount)/\(scheduledCount) / \(previewHint))",
+              lp.said.contains("Hello.") && finalPhase == .played("cedar") && scheduledCount > 0 && playedCount == scheduledCount)
         lp.stop(); pf.l.cancel()
-        check("voice: LivePreview streams audio, tracks speech-to-silence, and finishes cleanly (\(lp.phase) / \(previewHint))",
-              lp.said.contains("Hello.") && (lp.phase == .played("cedar") || lp.phase == .idle))
 
         // Refusal 401 path on LivePreview
         let pf2 = PreviewFake()
@@ -1703,11 +1702,11 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
         let none = pinAudio(unit, .output, ops: ops), noneUntouched = state.sets.isEmpty && state.current == defaultOut
         ud.set("unplugged-uid", forKey: "audioOut")
         let gone = pinAudio(unit, .output, ops: ops)
-        state.refuse = [9000]
+        state.current = 9001; state.sets = []; state.refuse = [9000]
         AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-        let refused = pinAudio(unit, .output, ops: ops), refusedOn = state.current
+        let refused = pinAudio(unit, .output, ops: ops), refusedOn = state.current, refusedSets = state.sets
         check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
-              none == .system && noneUntouched && gone == .missing && refused == .missing && refusedOn == defaultOut && pinAudio(nil, .output, ops: ops) == .missing)
+              none == .system && noneUntouched && gone == .missing && refused == .missing && refusedOn == defaultOut && refusedSets == [defaultOut] && pinAudio(nil, .output, ops: ops) == .missing)
 
         state.refuse = []
         let secondOut = AudioDevice(uid: "test-usb", name: "USB Headset")
@@ -1739,8 +1738,49 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
             && (subs[1][kAudioSubDeviceDriftCompensationKey] as? Int) == 1
         let missingUID = duplexDevice(99, 22, ops: dOps) == nil
         let failedCreate = duplexDevice(11, 22, ops: AudioDuplexOps(deviceUID: dOps.deviceUID, createAggregate: { _ in nil })) == nil
-        check("audio devices: a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
+        check("audio devices: duplexDevice builds a private output-clocked aggregate descriptor with output before mic and handles missing UIDs / creation failures",
               validDesc && missingUID && failedCreate)
+    }
+}
+
+/// Real CoreAudio hardware integration checks for `pinAudio` / `duplexDevice` / `coreAudioDevices` (run via `--selftest` on a hardware Mac, never headless `--unittest`).
+func runAudioDeviceHardwareTests(check: (String, Bool) -> Void) {
+    let def = systemAudioDevice(.output)
+    autoreleasepool {
+        let e = AVAudioEngine()
+        AudioPick.output.set(nil)
+        let none = e.outputNode.pin(.output)
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let gone = e.outputNode.pin(.output)
+        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+        let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+        check("audio devices (hardware): an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+              none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    }
+    let fake = AudioDevices.fake
+    AudioDevices.fake = nil
+    defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
+    autoreleasepool {
+        if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+            let e2 = AVAudioEngine()
+            AudioPick.output.set(other.1)
+            let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+            AudioPick.output.set(nil)
+            let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+            AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+            ud.set("unplugged-uid", forKey: "audioOut")
+            let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
+            check("audio devices (hardware): a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+        }
+    }
+    if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
+        let agg = duplexDevice(mic, out)
+        let ins = { (d: AudioObjectID) in audioChannels(d, kAudioDevicePropertyScopeInput) }
+        let both = agg.map { ins($0) == ins(out) + ins(mic) && ins($0) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
+        let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
+        agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
+        check("audio devices (hardware): a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
+              both == true && listed == false)
     }
 }
 
@@ -2219,16 +2259,20 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
 /// Attach `v.player` in `.offline` manual-rendering mode so unit tests never open a CoreAudio hardware I/O unit
 /// (which can stall inside `ATGetDefaultDeviceAggregateID` / `coreaudiod` on headless CI VMs).
 private func attachOfflinePlayer(_ v: Voice, start: Bool = false) {
-    try? v.engine.enableManualRenderingMode(.offline, format: v.speechFormat, maximumFrameCount: 4096)
-    v.engine.attach(v.player)
-    try? v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
-    if start {
-        v.engine.mainMixerNode.outputVolume = 0
-        try? v.engine.start()
+    do {
+        try v.engine.enableManualRenderingMode(.offline, format: v.speechFormat, maximumFrameCount: 4096)
+        v.engine.attach(v.player)
+        try v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
+        if start {
+            v.engine.mainMixerNode.outputVolume = 0
+            try v.engine.start()
+        }
+    } catch {
+        preconditionFailure("offline audio engine setup failed: \(error)")
     }
 }
 
-/// Pull scheduled frames through an offline `AVAudioEngine` so `.dataPlayedBack` callbacks fire without hardware audio.
+/// Pull scheduled frames through an offline `AVAudioEngine` so `.dataRendered` callbacks fire without hardware audio.
 private func drainOfflineEngine(_ engine: AVAudioEngine, format: AVAudioFormat, frames: AVAudioFrameCount = 8192) {
     guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { return }
     var remaining = frames

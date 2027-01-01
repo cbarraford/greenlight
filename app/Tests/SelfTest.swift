@@ -213,6 +213,7 @@ func selfTest() {
         }
     }
     runOfflineUnitTests(check: check)
+    runAudioDeviceHardwareTests(check: check)
     let pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         // a real preview session (a fraction of a cent): it must speak the line, and its audio must play back through the output

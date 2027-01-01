@@ -14,6 +14,15 @@ struct Draft {
     var note: String?     // why the last message didn't go, or that it did
     var going: Message?   // on its way
     var unsure: Message?  // sent, with no word back: the same again keeps its id
+    var mayHaveArrived = false  // true only when `unsure` failed with uncertain delivery (never for .refused or .unpaired)
+
+    /// Promotes an uncertain choice reply once a live refresh observes that the agent moved past that prompt.
+    mutating func resolveIfPromptMoved(askSeen: String?) {
+        guard mayHaveArrived, let u = unsure, u.key != nil, askSeen != u.seen else { return }
+        unsure = nil
+        mayHaveArrived = false
+        note = "It isn't asking that any more, so your answer probably arrived."
+    }
 }
 
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
