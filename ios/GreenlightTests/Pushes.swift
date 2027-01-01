@@ -361,4 +361,11 @@ import Testing
         await testStore(StubVault(.success([host(b, "b")]))).syncAway()
         #expect(unset.now.at == 0, "nobody has set hours there, and this isn't setting them")
     }
+
+    @Test func notificationsOffSkipsRegistrationWithoutAffectingDefault() {
+        #expect(Push.wantsRegistration(enabled: true, argument: nil))
+        #expect(Push.wantsRegistration(enabled: true, argument: "on"))
+        #expect(!Push.wantsRegistration(enabled: true, argument: "off"))
+        #expect(!Push.wantsRegistration(enabled: false, argument: nil))
+    }
 }

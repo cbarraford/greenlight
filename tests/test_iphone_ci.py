@@ -15,6 +15,7 @@ def test_widget_failures_can_retry_without_the_catch_all():
     path = "ios/GreenlightUITests/AnswersOnHome.swift"
     assert iphone_ci.select_shards([path]) == ["widgets"]
     assert iphone_ci.select_shards([path, "ios/GreenlightTests/Widget.swift"]) == ["unit", "widgets"]
+    assert iphone_ci.select_shards(["ios/Greenlight/Push.swift"]) == ["unit", "pair-and-answer", "widgets"]
     shard = iphone_ci.SHARDS["widgets"]
     assert shard["flag"] == "--only" and shard["tests"] == "GreenlightUITests/AnswersOnHome"
     assert shard["tests"] in iphone_ci.SHARDS["remaining"]["tests"].split(",")

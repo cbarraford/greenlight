@@ -20,9 +20,14 @@ import WidgetKit
         return true
     }
 
+    /// Off in UI tests that need the real vault for widgets without prompting for notification permission.
+    static func wantsRegistration(enabled: Bool = on, argument: String? = GreenlightApp.argument("notifications")) -> Bool {
+        enabled && argument != "off"
+    }
+
     /// Asks once there's a host to hear from, and tells the hosts whenever the app opens: tokens change, and so do the hosts.
     func register() async {
-        guard Push.on, !store.hosts.isEmpty else { return }
+        guard Push.wantsRegistration(), !store.hosts.isEmpty else { return }
         let ok = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         store.muted = !ok
         if ok { UIApplication.shared.registerForRemoteNotifications() } else { await tell("") }

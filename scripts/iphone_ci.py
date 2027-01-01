@@ -113,7 +113,7 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/Greenlight/ProjectFilter.swift": ("remaining",),
     "ios/Greenlight/Lock.swift": ("remaining",),
     "ios/Greenlight/Alerts.swift": ("unit", "pair-and-answer"),
-    "ios/Greenlight/Push.swift": ("unit", "pair-and-answer"),
+    "ios/Greenlight/Push.swift": ("unit", "pair-and-answer", "widgets"),
     "ios/Greenlight/Face.swift": ("remaining",),
     "ios/GreenlightUITests/PairAndAnswer.swift": ("pair-and-answer",),
     "ios/GreenlightUITests/CenterBoard.swift": ("board",),

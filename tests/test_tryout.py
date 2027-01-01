@@ -2200,8 +2200,9 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     with mock.patch.object(tryout.time, "sleep") as sleep:
         cached, pending = tryout._resolve_cached_gates(tmp_path, "a", ["test-ios"], None, "", False, True, {})
         assert sleep.call_count == 1 and not cached and pending == ["test-ios-push"]
-    answers = iter([checks - {"iphone (board)"}])
-    assert tryout._resolve_cached_gates(tmp_path, "a", ["test-ios"], None, "", False, True, {"ci_wait_secs": 0}) == ({}, ["test-ios"])
+    for missing in ("iphone (board)", "iphone (widgets)"):
+        answers = iter([checks - {missing}])
+        assert tryout._resolve_cached_gates(tmp_path, "a", ["test-ios"], None, "", False, True, {"ci_wait_secs": 0}) == ({}, ["test-ios"])
     monkeypatch.setattr(tryout, "make_plan", lambda *a, **kw: {"host": kw["host"], "tier": "ios", "sha": "a", "files": [], "scenarios": [], "required_gates": ["test-ios"]})
     monkeypatch.setattr(tryout, "_tree_and_base", lambda *a: ("tree", "base"))
     monkeypatch.setattr(tryout, "_git_head", lambda *a: "a")
