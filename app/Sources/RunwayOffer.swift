@@ -59,7 +59,7 @@ extension Core {
             } else {
                 msgs.removeAll { $0.id == m }
             }
-        } else if let loc, tabExists(loc.tab, on: loc.origin) {
+        } else if let loc {
             appendTabMsg(Msg(.note, "Undone: back on the board."), tab: loc.tab, origin: loc.origin)
         } else {
             msgs.append(Msg(.note, "Undone: back on the board."))

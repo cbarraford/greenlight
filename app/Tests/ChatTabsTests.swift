@@ -727,6 +727,22 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     check("sentBack updates originating background tab for both offer and typed Runway sends",
           tab2UntouchedByUndo && offerRemovedFromMain && undoNoteInMain)
 
+    // Closing the originating tab before Undo must not leak the Undo note into the active tab.
+    c.addTab()
+    let closedTabID = c.activeTabID
+    let closedOfferMsg = Msg(.greenlight, "Sent delta-offer to the Runway.")
+    c.msgs.append(closedOfferMsg)
+    c.offerSaid["offer-closed"] = closedOfferMsg.id
+    c.runwaySendTab["offer-closed"] = (closedTabID, "local")
+    c.sendAsking = "typed-closed"
+    c.sendRead("send delta", "typed-closed", "Sent delta to the Runway.")
+    c.closeTab(closedTabID)
+    let activeCountAfterClose = c.msgs.count
+    c.sentBack("offer-closed")
+    c.sentBack("typed-closed")
+    check("sentBack after closing originating tab does not leak Undo note into active tab",
+          c.activeTabID != closedTabID && !c.tabExists(closedTabID, on: "local") && c.msgs.count == activeCountAfterClose)
+
     // 6. ChatTabStrip renders cleanly in Default (light & dark) and Phosphor
     let origLook = chatLookId
     let origApp = ud.string(forKey: "appearance")
