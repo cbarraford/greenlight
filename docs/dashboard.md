@@ -79,9 +79,8 @@ The list keeps a keyboard target for every matching workspace. Above 80 rows it
 builds detailed contents near the viewport, on focus and immediately for rows
 that require attention. Filtering can reuse rows from the current snapshot.
 The search index is invalidated when the rows or their question overlays change.
-The toolbar and drop target share one Full send selection per render. When
-nothing is running, the target appears only during a drag and the list skips
-the layout check for space below the last row.
+The landing strip is drawn only during a drag or a landing. The board slides
+down with a transform, so opening it never lays the hexes out again.
 
 The sidebar footer and the empty workspace list use the same scan status. An
 empty list with a failed scan offers Retry. An older snapshot cannot clear a

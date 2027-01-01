@@ -39,6 +39,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
+    /// One full send on, and the host it went to. Each page's last one is kept for its Undo, by the host it named: none, when it was sent before the second host loaded, and its Undo goes where it went.
+    final class SentTo { let name: String, host: String, path: String?; var ran = false, over = false; init(_ name: String, _ host: String, path: String? = nil) { self.name = name; self.host = host; self.path = path } }  // ran: its turn came; over: it failed, or its workspace came back since
+    var fsSentTo = [String: SentTo]()
+    var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send
     var fsConfWebs = [String: WKWebView]()
 
     override init() {
@@ -325,12 +329,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
-            let ws = q.targetWorkspaces
             self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                          "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
+            let payload = self.greenlight.answerPayload(q, text, state, why)
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
+        greenlight.board = { [weak self] in self?.primaryCenter.loadedWeb?.dashboardJS }  // never makes one
         greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
             self?.forwardResolveRecord(rid, from: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
@@ -1536,7 +1539,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: the chat: right pane or popped-out window (unified management in CenterWindowController.swift)
 
     /// ponytail: NSSplitView leaves its old divider drawn over the web view after a move; draw none, the pane draws its own edge.
-    class Split: NSSplitView { override var dividerColor: NSColor { .clear } }
+    class Split: NSSplitView {
+        override var dividerColor: NSColor { .clear }
+
+        override func resizeSubviews(withOldSize oldSize: NSSize) {
+            super.resizeSubviews(withOldSize: oldSize)
+            // AppKit can resize proportionally without applying the divider drag limits.
+            guard bounds.width >= App.paneMinWidth, arrangedSubviews.count == 2, !arrangedSubviews[1].isHidden else { return }
+            let left = arrangedSubviews[0].frame.width
+            let position = clampedSplitPos(left, width: bounds.width)
+            if left != position { setPosition(position, ofDividerAt: 0) }
+        }
+    }
     /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
     static func chatPane() -> NSView {
         let v = NSView(), edge = NSBox()
@@ -1572,7 +1586,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     // the dashboard keeps 480pt, the chat pane 320pt
     func splitView(_ v: NSSplitView, constrainMinCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { max(p, 480) }
-    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - 320) }
+    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - v.dividerThickness - 320) }
 
     // MARK: L1's projects: the Open projects dialog B1/B2 have (in the dashboard page), built at launch from projects.json + dash.py trees
 

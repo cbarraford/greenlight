@@ -260,6 +260,15 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             retried = landed?.answer == "ok" && landed?.awayHeldAt == nil && states == ["done"]
         }
     }
+    c.ping(#"{"text": "ws-out: still on its way?\nOptions: ok | no", "key": "ws-out", "ping_kind": "agent-stuck"}"#)
+    if let oq = c.waiting.first(where: { $0.key == "ws-out" }) {
+        let id = oq.id.uuidString, words = { c.sendingWord(id) }
+        c.answer(oq, "ok", send: false); let out = words()
+        c.answerRecorded(oq, "ok"); let recorded = words()
+        c.answerLanded(oq, "ok", "done")
+        check("answers: a page that opens while one is on its way hears of it, and not once its host has it",
+              out?["state"] as? String == "sending" && out?["text"] as? String == "ok" && out?["id"] as? String == id && recorded == nil && words() == nil)
+    } else { check("answers: a page that opens while one is on its way hears of it", false) }
     if let gq = c.waiting.first(where: { $0.key == "ws-gone" }) {
         c.answer(gq, "ok", send: false)
         c.ping(#"{"resolve": "ws-gone", "why": "merged"}"#)  // the resolve lands while the answer is still sending
