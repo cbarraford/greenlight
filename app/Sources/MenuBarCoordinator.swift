@@ -66,8 +66,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         let links = app.greenlight.hostLinkState()
         if links.lost != glance.lost { glance.lost = links.lost }
         if links.connecting != glance.connecting { glance.connecting = links.connecting }
-        let frames = Core.outboxHosts.map { sameHost($0, host) ? app.dashStream.serverFrameAt : app.dashStream.localFrameAt }
-        glance.heard = frames.min().flatMap { $0 == .distantPast ? nil : $0 }  // the quietest machine's last word
+        glance.heard = glanceHeard(hosts: Core.outboxHosts, primaryHost: host, serverFrameAt: app.dashStream.serverFrameAt, localFrameAt: app.dashStream.localFrameAt)
     }
 
     /// Re-syncs Glance if the set of open-window project scopes or desk status changed since the last sync.

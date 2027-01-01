@@ -537,6 +537,44 @@ func sshTest() -> Never {
         appProtocol = mine; onMisfit = told
     }
 
+    // 10. Real loopback outbox outage through grace, wake, and retryLostHosts recovery
+    do {
+        let savedNow = Core.outboxNow, savedGrace = Core.outboxGrace, savedPucks = c.pucks
+        defer {
+            c.stopOutbox()
+            Core.outboxNow = savedNow
+            Core.outboxGrace = savedGrace
+            c.pucks = savedPucks
+        }
+        var clock = Date()
+        Core.outboxNow = { clock }
+        Core.outboxGrace = 30
+        c.pucks = [["name": "ws-live", "state": "working", "_runHost": host]]
+        c.lastBanner = nil
+        c.tailOutbox(on: host, home: "\(there)/.greenlight")
+        let started = spin(15, until: { c.lostHosts().isEmpty && c.connectingHosts().isEmpty })
+        machine("stop")
+        let droppedToConnecting = spin(15, until: { c.connectingHosts().count == 1 })
+        let silentDuringGrace = c.lostHosts().isEmpty && c.lastBanner == nil
+        clock = clock.addingTimeInterval(35)
+        let lostState = c.hostLinkState()
+        let markLost = menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: !lostState.lost.isEmpty)
+        let lostAfterGrace = lostState.lost.count == 1 && lostState.connecting.isEmpty
+            && lostState.lost[0].name == host && lostState.lost[0].working == 1
+            && markLost == .lost && c.lastBanner == nil
+        c.outboxWoke()
+        let wakeGrace = c.lostHosts().isEmpty && c.connectingHosts().count == 1
+        clock = clock.addingTimeInterval(35)
+        let lostAfterWake = c.lostHosts().count == 1 && c.connectingHosts().isEmpty
+        machine("start")
+        c.retryLostHosts()
+        let recovered = spin(15, until: { c.lostHosts().isEmpty && c.connectingHosts().isEmpty })
+        let markBack = menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: !c.lostHosts().isEmpty)
+        check("outbox loopback: real sshd stop moves through connecting grace to lost without a banner, honors wake grace, and recovers on retryLostHosts",
+              started && droppedToConnecting && silentDuringGrace && lostAfterGrace && wakeGrace && lostAfterWake && recovered && markBack == .lit,
+              "started=\(started) dropped=\(droppedToConnecting) grace=\(silentDuringGrace) lost=\(lostAfterGrace) wake=\(wakeGrace) afterWake=\(lostAfterWake) recovered=\(recovered) mark=\(markBack)")
+    }
+
     c.modelFallbacks = keep
     pool.stopAll(); sshRpcMux = nil
     try? FileManager.default.removeItem(at: support)  // this process's own temp folder

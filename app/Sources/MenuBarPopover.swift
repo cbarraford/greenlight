@@ -200,6 +200,12 @@ func glanceGone(_ since: Date, now: Date = Date()) -> String {
     return s < 60 ? "under a minute" : s < 3600 ? "\(s / 60)m" : s < 86400 ? "\(s / 3600)h" : "\(s / 86400)d"
 }
 
+/// The quietest machine's last frame timestamp across `hosts`, or nil when any machine has never reported a frame.
+func glanceHeard(hosts: [String], primaryHost: String = host, serverFrameAt: Date, localFrameAt: Date) -> Date? {
+    let frames = hosts.map { sameHost($0, primaryHost) ? serverFrameAt : localFrameAt }
+    return frames.min().flatMap { $0 == .distantPast ? nil : $0 }
+}
+
 /// The glance's live data, refreshed from each snapshot (App.publishDashSnap) and whenever a question changes (App.tick).
 final class Glance: ObservableObject {
     @Published var counts = GlanceCounts()
@@ -337,6 +343,7 @@ struct GlanceView: View {
                 }
             }
             GlanceButton(title: "Try again", glyph: "refresh") { act(.retry) }
+                .background(UITestTag(id: "text:Try again"))
         }.accessibilityElement(children: .contain).accessibilityLabel("I can’t promise quiet")
     }
 
@@ -346,7 +353,7 @@ struct GlanceView: View {
         VStack(alignment: .leading, spacing: DS.Space.s4) {
             Text(title).font(ds(DS.TypeRole.title)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
             Text(text).font(ds(DS.TypeRole.bodyCopy)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
-        }
+        }.background(UITestTag(id: "text:\(title)\n\(text)"))
     }
 
     private func proof(_ glyph: String, _ label: String, _ value: String, crashed: Bool = false) -> some View {
@@ -356,6 +363,7 @@ struct GlanceView: View {
             Spacer(minLength: DS.Space.s8)
             Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(crashed ? StatusInk.crashedInk : sub).lineLimit(1).layoutPriority(1)
         }.frame(minHeight: DS.Layout.controlHeightMd).accessibilityElement(children: .combine)
+            .background(UITestTag(id: "text:\(label): \(value)"))
     }
 
     // MARK: "All clear until …" Desk status line (#650)
@@ -428,6 +436,7 @@ struct GlanceView: View {
                 Image(ds: isBanner ? "needs-fill" : "waiting", size: 12)
                     .foregroundColor(isBanner ? StatusInk.needs : sub).accessibilityHidden(true)
                 Text(q.title(c.name)).font(ds(DS.TypeRole.label)).fontWeight(.semibold).foregroundColor(fg).lineLimit(1)
+                    .background(UITestTag(id: "text:\(q.title(c.name))"))
                 if let mr { Text(mr).font(ds(DS.TypeRole.label)).foregroundColor(sub).lineLimit(1) }
                 Spacer(minLength: 0)
                 Text(ago(q.ts)).font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim)
@@ -482,8 +491,10 @@ struct GlanceView: View {
     @ViewBuilder private func questionBody(_ q: Question, _ said: String, lineLimit: Int?) -> some View {
         Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(lineLimit).fixedSize(horizontal: false, vertical: true)
         if let s = q.suggest {
-            Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
+            let line = "I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s")."
+            Text(line)
                 .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+                .background(UITestTag(id: "text:\(line)"))
         }
     }
 
@@ -491,6 +502,7 @@ struct GlanceView: View {
         ForEach(Array(opts.enumerated()), id: \.offset) { idx, o in
             AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
                 .background(UITestTag(id: "glance:ans:\(idx)"))
+                .background(UITestTag(id: "text:\(o)"))
         }
     }
 
