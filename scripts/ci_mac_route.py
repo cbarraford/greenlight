@@ -92,34 +92,43 @@ def plan_routes(
     want_iphone: bool = False,
     selected: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """Prefer idle Macs. A pool with multiple online runners can also absorb queued work."""
+    """Assign idle self-hosted macOS runners without double-booking a runner carrying both gui and headless labels."""
     routes = default_routes()
     gui_only, headless_only, both = _count_macs(runners)
     idle_gui, idle_headless = gui_only + both, headless_only + both
-    gui, headless, dual = _count_macs(runners, include_busy=True)
-    # Let one more desktop job wait locally instead of behind hours of hosted
-    # simulator jobs. Never queue behind a lone busy machine.
-    assigned_native = min(len(NATIVE_SHARDS), idle_gui + int(gui + dual >= 2)) if want_native else 0
-    for shard in NATIVE_SHARDS[:assigned_native]:
-        routes["native"][shard] = list(SELF_GUI)
 
-    free = idle_headless - min(both, max(0, assigned_native - gui_only))
-    can_queue = headless + dual >= 2
-    if want_app and (free or can_queue):
+    # Assign native-ui shards first: consume gui_only before both so dual-capability Macs stay free for headless if unneeded.
+    assigned_native = 0
+    for shard in NATIVE_SHARDS if want_native else ():
+        if gui_only > 0:
+            gui_only -= 1
+        elif both > 0:
+            both -= 1
+        else:
+            break
+        routes["native"][shard] = list(SELF_GUI)
+        assigned_native += 1
+
+    # Assign headless jobs (swift first, then longest iPhone shards) to headless_only, then any still-free dual runner.
+    headless_slots = headless_only + both
+    if want_app and headless_slots > 0:
         routes["swift"] = list(SELF_HEADLESS)
-        free = max(0, free - 1)
+        headless_slots -= 1
 
     # Build and test routing run separately, after their own prerequisites.
     # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
     if want_iphone:
-        slots = max(free, int(can_queue))
-        if slots and selected is None:
+        # Only a dedicated iPhone dispatch can queue behind multiple busy Macs.
+        if not headless_slots and not (want_app or want_native):
+            _, headless, dual = _count_macs(runners, include_busy=True)
+            headless_slots = int(headless + dual >= 2)
+        if headless_slots and selected is None:
             routes["build"] = list(SELF_HEADLESS)
         for shard in IPHONE_SHARDS:
             if not selected or shard not in selected:
                 continue
-            if assigned_iphone >= slots:
+            if assigned_iphone >= headless_slots:
                 break
             routes["iphone"][shard] = list(SELF_HEADLESS)
             assigned_iphone += 1

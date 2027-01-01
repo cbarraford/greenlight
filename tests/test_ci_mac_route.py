@@ -54,7 +54,7 @@ def test_default_routes_are_all_hosted():
     assert all(v == "xcode-27" for v in r["iphone"].values())
 
 
-def test_plan_routes_desktop_queues_one_extra_native_job():
+def test_plan_routes_three_macs_no_double_booking():
     runners = [
         _runner("desktop-1", labels=("mac-gui",)),
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
@@ -63,14 +63,15 @@ def test_plan_routes_desktop_queues_one_extra_native_job():
         _runner("busy-mac", busy=True, labels=("mac-gui", "mac-headless")),
         _runner("offline-mac", status="offline", labels=("mac-gui", "mac-headless")),
     ]
-    routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
-    # The first two GUI runners can pick up multi when either finishes.
+    routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=True)
+    assert routes["build"] == "xcode-27"
+    # 2 idle gui (desktop-1 + dual-1) take settings + floors; laptop-1 takes swift; multi + all 5 iphone overflow to xcode-27
     assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
     assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["multi"] == ci_mac_route.SELF_GUI
+    assert routes["native"]["multi"] == "xcode-27"
     assert routes["swift"] == ci_mac_route.SELF_HEADLESS
     assert all(v == "xcode-27" for v in routes["iphone"].values())
-    assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 3, "swift_self": 1, "iphone_self": 0}
+    assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 2, "swift_self": 1, "iphone_self": 0}
 
 
 def test_plan_routes_requires_full_label_set_case_insensitively_and_ignores_malformed():
@@ -120,20 +121,18 @@ def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
         _runner("laptop-1", status="offline", labels=("mac-headless",)),
     ]
-    # Two online GUI runners can accept one queued job. The only headless Mac is already assigned.
+    # Only dual-1 is idle: assigned to native.settings, so swift + rest stay on xcode-27 (zero double-booking)
     routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
     assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
+    assert routes["native"]["floors"] == "xcode-27"
     assert routes["native"]["multi"] == "xcode-27"
     assert routes["swift"] == "xcode-27"
-    assert summary["native_self"] == 2 and summary["swift_self"] == 0
+    assert summary["native_self"] == 1 and summary["swift_self"] == 0
 
 
-def test_busy_desktop_pools_can_take_one_waiting_job_each():
+def test_busy_desktop_pools_still_use_hosted_runners():
     runners = [_runner(name, busy=True, labels=("mac-gui", "mac-headless")) for name in ("mini", "mgmt")]
-    routes, summary = ci_mac_route.plan_routes(runners)
-    assert routes["swift"] == ci_mac_route.SELF_HEADLESS and summary["native_self"] == 1
-    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
+    assert ci_mac_route.plan_routes(runners)[0] == ci_mac_route.default_routes()
     assert ci_mac_route.plan_routes(runners[:1])[0] == ci_mac_route.default_routes()
 
 
