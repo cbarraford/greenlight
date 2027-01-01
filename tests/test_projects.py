@@ -267,3 +267,104 @@ def test_main_cli_in_process_branches(home, capsys):
     ], at=700.0, now=800.0)
     groups = projects.phone_groups()
     assert [g["name"] for g in groups] == [family20, flags41]
+
+
+def test_korean_nfd_cli_save_preserves_and_propagates_all_groups(home):
+    import unicodedata
+
+    ko_nfc = "결제 및 주문 관리 서비스와 고객 지원 시스템 통합 프로젝트 개발 환경 설정 및 운영 자동화"
+    ko_nfd = unicodedata.normalize("NFD", ko_nfc)
+    assert len(ko_nfc) == 51 and len(ko_nfd) > 80
+    assert projects._grapheme_len(ko_nfd) == 51
+
+    # Reproduces the verifier defect: saving an NFD Korean name via CLI --at 200 after NFC --at 100
+    # must succeed and update unrelated groups too.
+    env = {**os.environ, "GREENLIGHT_HOME": str(home)}
+    old_payload = [
+        {"id": "p1", "name": ko_nfc, "repos": ["shop", "billing"], "dirs": []},
+        {"id": "p2", "name": "Old", "repos": ["docs"], "dirs": []},
+    ]
+    new_payload = [
+        {"id": "p1", "name": ko_nfd, "repos": ["shop", "billing"], "dirs": []},
+        {"id": "p2", "name": "New", "repos": ["docs"], "dirs": []},
+    ]
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "projects.py"), "set", "--at", "100"],
+        input=json.dumps(old_payload), capture_output=True, text=True, env=env, check=True,
+    )
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "projects.py"), "set", "--at", "200"],
+        input=json.dumps(new_payload), capture_output=True, text=True, env=env, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    loaded = projects.load()
+    assert loaded[0]["name"] == ko_nfd and loaded[1]["name"] == "New"
+    assert [g["name"] for g in projects.phone_groups()] == [ko_nfd, "New"]
+
+
+def test_grapheme_limits_and_uax29_rules():
+    import unicodedata
+
+    # Boundary: 80 NFD Hangul syllables (240 code points) pass; 81 fail
+    syl_nfd = unicodedata.normalize("NFD", "결")  # L + V + T (3 code points)
+    assert len(syl_nfd) == 3
+    assert projects.clean([{"id": "p1", "name": syl_nfd * 80, "repos": [], "dirs": []}])[0]["name"] == syl_nfd * 80
+    with pytest.raises(ValueError):
+        projects.clean([{"id": "p1", "name": syl_nfd * 81, "repos": [], "dirs": []}])
+
+    # Hangul LV+T, LVT+T, extended Jamo, subdivision flag tags, emoji ZWJ, CR+LF, and Control breaks
+    england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    assert projects._grapheme_len("가\u11af") == 1  # LV + T
+    assert projects._grapheme_len("각\u11af") == 1  # LVT + T
+    assert projects._grapheme_len("\ua960\ud7b0\ud7cb") == 1  # Extended L + V + T
+    assert projects._grapheme_len(england) == 1
+    assert projects._grapheme_len(england * 80) == 80
+    assert projects._grapheme_len("\U0001f3f3\ufe0f\u200d\U0001f308") == 1  # rainbow flag
+    assert projects._grapheme_len("\u2764\ufe0f\u200d\U0001f525") == 1  # heart on fire
+    assert projects._grapheme_len("\U0001f642\u200d\u2194\ufe0f") == 1  # head shaking horizontally
+    assert projects._grapheme_len("\r\n") == 1
+    assert projects._grapheme_len("\n\r") == 2
+    assert projects._grapheme_len("\n\u0301") == 2
+
+    # GB11: ZWJ only joins Extended_Pictographic sequences (and SpacingMark breaks GB11), never Latin/Hangul/non-pictographic
+    assert projects._grapheme_len("a" * 79 + "\u00a9\u200d\u00a9") == 80  # © is Extended_Pictographic
+    assert projects._grapheme_len("a" * 79 + "\u2318\u200d\u2318") == 81  # ⌘ is not Extended_Pictographic
+    assert projects._grapheme_len("a" * 79 + "\U0001f600\u093e\u200d\U0001f600") == 81  # SpacingMark breaks GB11
+    assert projects._grapheme_len("a\u200d" * 80 + "b") == 81
+    assert projects._grapheme_len("가\u200d" * 80 + "가") == 81
+    assert projects._grapheme_len((syl_nfd + "\u200d") * 80 + syl_nfd) == 81
+    for bad_zwj in (
+        "a" * 79 + "\u2318\u200d\u2318",
+        "a" * 79 + "\U0001f600\u093e\u200d\U0001f600",
+        "a\u200d" * 80 + "b",
+        "가\u200d" * 80 + "가",
+        (syl_nfd + "\u200d") * 80 + syl_nfd,
+    ):
+        with pytest.raises(ValueError):
+            projects.clean([{"id": "p1", "name": bad_zwj, "repos": [], "dirs": []}])
+
+    # GB9c: Indic conjuncts (Consonant + Virama (+ ZWJ) + Consonant) stay one grapheme cluster; ZWNJ breaks GB9c
+    assert projects._grapheme_len("a" * 79 + "\u0915\u094d\u0937") == 80  # क्ष
+    assert projects._grapheme_len("a" * 79 + "\u0915\u094d\u200d\u0937") == 80  # क्‍ष
+    assert projects._grapheme_len("a" * 79 + "\u0915\u094d\u200c\u0937") == 81  # ZWNJ breaks GB9c
+    assert projects._grapheme_len("a" * 79 + "\U0001f600\u09be\u200d\U0001f600") == 80  # Mc Extend preserves GB11
+    assert projects._grapheme_len("a" * 79 + "\u0e01\u0e33") == 80  # Thai SpacingMark กำ
+    assert projects.clean([{"id": "p1", "name": "a" * 79 + "\u0915\u094d\u200d\u0937", "repos": [], "dirs": []}])
+    assert projects.clean([{"id": "p1", "name": "a" * 79 + "\u0e01\u0e33", "repos": [], "dirs": []}])
+    with pytest.raises(ValueError):
+        projects.clean([{"id": "p1", "name": "a" * 79 + "\u0915\u094d\u200c\u0937", "repos": [], "dirs": []}])
+
+
+def test_truncate_graphemes_and_repo_config_preserve_clusters(home, tmp_path):
+    import unicodedata
+
+    syl_nfd = unicodedata.normalize("NFD", "결")
+    assert projects._truncate_graphemes(syl_nfd * 85) == syl_nfd * 80
+    assert projects._truncate_graphemes("가\u200d" * 85) == "가\u200d" * 80
+    assert projects._truncate_graphemes("a" + "\u0301" * (projects.MAX_NAME_CODEPOINTS + 10)) == ""
+
+    repo_dir = tmp_path / "ko-repo"
+    repo_dir.mkdir()
+    (repo_dir / ".greenlight.json").write_text(json.dumps({"name": syl_nfd * 85}), encoding="utf-8")
+    groups = projects.phone_groups({"trees": [{"project": "ko", "path": str(repo_dir), "main": True}]}, saved=[])
+    assert groups == [{"id": "pproject", "name": syl_nfd * 80, "repos": ["ko"]}]

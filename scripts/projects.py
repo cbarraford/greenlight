@@ -7,6 +7,7 @@ group repositories by their desktop Project without leaking host paths.
 """
 from __future__ import annotations
 
+import bisect
 import contextlib
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -47,33 +49,173 @@ def is_valid_posix_path(val: Any) -> bool:
     return all(POSIX_PATH_CHAR_RE.fullmatch(ch) or unicodedata.category(ch) in ("Mn", "Mc") for ch in rest)
 
 
+# Unicode Extended_Pictographic ranges (UAX #29 GB11) for exact ZWJ emoji parity with Swift String.count.
+_EXT_PICT_STARTS: tuple[int, ...] = (
+    0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2194, 0x21A9, 0x231A, 0x2328, 0x23CF, 0x23E9, 0x23F8, 0x24C2,
+    0x25AA, 0x25B6, 0x25C0, 0x25FB, 0x2600, 0x260E, 0x2611, 0x2614, 0x2618, 0x261D, 0x2620, 0x2622, 0x2626, 0x262A,
+    0x262E, 0x2638, 0x2640, 0x2642, 0x2648, 0x265F, 0x2663, 0x2665, 0x2668, 0x267B, 0x267E, 0x2692, 0x2699, 0x269B,
+    0x26A0, 0x26A7, 0x26AA, 0x26B0, 0x26BD, 0x26C4, 0x26C8, 0x26CE, 0x26D1, 0x26D3, 0x26E9, 0x26F0, 0x26F7, 0x26FD,
+    0x2702, 0x2705, 0x2708, 0x270F, 0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2733, 0x2744, 0x2747, 0x274C,
+    0x274E, 0x2753, 0x2757, 0x2763, 0x2795, 0x27A1, 0x27B0, 0x27BF, 0x2934, 0x2B05, 0x2B1B, 0x2B50, 0x2B55, 0x3030,
+    0x303D, 0x3297, 0x3299, 0x1F004, 0x1F02C, 0x1F094, 0x1F0AF, 0x1F0C0, 0x1F0CF, 0x1F0F6, 0x1F170, 0x1F17E, 0x1F18E,
+    0x1F191, 0x1F1AE, 0x1F201, 0x1F21A, 0x1F22F, 0x1F232, 0x1F23C, 0x1F249, 0x1F266, 0x1F324, 0x1F396, 0x1F399,
+    0x1F39E, 0x1F3F3, 0x1F3F7, 0x1F400, 0x1F4FF, 0x1F549, 0x1F550, 0x1F56F, 0x1F573, 0x1F587, 0x1F58A, 0x1F590,
+    0x1F595, 0x1F5A4, 0x1F5A8, 0x1F5B1, 0x1F5BC, 0x1F5C2, 0x1F5D1, 0x1F5DC, 0x1F5E1, 0x1F5E3, 0x1F5E8, 0x1F5EF,
+    0x1F5F3, 0x1F5FA, 0x1F680, 0x1F6CB, 0x1F6D5, 0x1F6E9, 0x1F6EB, 0x1F6F3, 0x1F7DA, 0x1F80C, 0x1F848, 0x1F85A,
+    0x1F888, 0x1F8AE, 0x1F8BC, 0x1F8C2, 0x1F8D9, 0x1F90C, 0x1F93C, 0x1F947, 0x1FA58, 0x1FA6E, 0x1FC00,
+)
+_EXT_PICT_ENDS: tuple[int, ...] = (
+    0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2199, 0x21AA, 0x231B, 0x2328, 0x23CF, 0x23F3, 0x23FA, 0x24C2,
+    0x25AB, 0x25B6, 0x25C0, 0x25FE, 0x2604, 0x260E, 0x2611, 0x2615, 0x2618, 0x261D, 0x2620, 0x2623, 0x2626, 0x262A,
+    0x262F, 0x263A, 0x2640, 0x2642, 0x2653, 0x2660, 0x2663, 0x2666, 0x2668, 0x267B, 0x267F, 0x2697, 0x2699, 0x269C,
+    0x26A1, 0x26A7, 0x26AB, 0x26B1, 0x26BE, 0x26C5, 0x26C8, 0x26CF, 0x26D1, 0x26D4, 0x26EA, 0x26F5, 0x26FA, 0x26FD,
+    0x2702, 0x2705, 0x270D, 0x270F, 0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2734, 0x2744, 0x2747, 0x274C,
+    0x274E, 0x2755, 0x2757, 0x2764, 0x2797, 0x27A1, 0x27B0, 0x27BF, 0x2935, 0x2B07, 0x2B1C, 0x2B50, 0x2B55, 0x3030,
+    0x303D, 0x3297, 0x3299, 0x1F004, 0x1F02F, 0x1F09F, 0x1F0B0, 0x1F0C0, 0x1F0D0, 0x1F0FF, 0x1F171, 0x1F17F, 0x1F18E,
+    0x1F19A, 0x1F1E5, 0x1F20F, 0x1F21A, 0x1F22F, 0x1F23A, 0x1F23F, 0x1F25F, 0x1F321, 0x1F393, 0x1F397, 0x1F39B,
+    0x1F3F0, 0x1F3F5, 0x1F3FA, 0x1F4FD, 0x1F53D, 0x1F54E, 0x1F567, 0x1F570, 0x1F57A, 0x1F587, 0x1F58D, 0x1F590,
+    0x1F596, 0x1F5A5, 0x1F5A8, 0x1F5B2, 0x1F5BC, 0x1F5C4, 0x1F5D3, 0x1F5DE, 0x1F5E1, 0x1F5E3, 0x1F5E8, 0x1F5EF,
+    0x1F5F3, 0x1F64F, 0x1F6C5, 0x1F6D2, 0x1F6E5, 0x1F6E9, 0x1F6F0, 0x1F6FF, 0x1F7FF, 0x1F80F, 0x1F84F, 0x1F85F,
+    0x1F88F, 0x1F8AF, 0x1F8BF, 0x1F8CF, 0x1F8FF, 0x1F93A, 0x1F945, 0x1F9FF, 0x1FA5F, 0x1FAFF, 0x1FFFD,
+)
+
+
+_INCB_LINKERS: frozenset[int] = frozenset((0x094D, 0x09CD, 0x0ACD, 0x0B4D, 0x0C4D, 0x0D4D))
+_MC_EXTEND: frozenset[int] = frozenset((
+    0x09BE, 0x09D7, 0x0B3E, 0x0B57, 0x0BBE, 0x0BD7, 0x0CC0, 0x0CC2, 0x0CC7, 0x0CC8, 0x0CCA, 0x0CCB, 0x0CD5, 0x0CD6,
+    0x0D3E, 0x0D57, 0x0DCF, 0x0DDF, 0x1715, 0x1734, 0x1B35, 0x1B3B, 0x1B3D, 0x1B43, 0x1B44, 0x1BAA, 0x1BF2, 0x1BF3,
+    0x302E, 0x302F, 0xA953, 0xA9C0, 0xFF9E, 0xFF9F,
+))
+_EXTRA_SPACING_MARKS: frozenset[int] = frozenset((0x0E33, 0x0EB3))
+_INCB_CONS_STARTS: tuple[int, ...] = (
+    0x0915, 0x0958, 0x0978, 0x0995, 0x09AA, 0x09B2, 0x09B6, 0x09DC, 0x09DF, 0x09F0, 0x0A95, 0x0AAA, 0x0AB2,
+    0x0AB5, 0x0AF9, 0x0B15, 0x0B2A, 0x0B32, 0x0B35, 0x0B5C, 0x0B5F, 0x0B71, 0x0C15, 0x0C2A, 0x0C58, 0x0D15,
+)
+_INCB_CONS_ENDS: tuple[int, ...] = (
+    0x0939, 0x095F, 0x097F, 0x09A8, 0x09B0, 0x09B2, 0x09B9, 0x09DD, 0x09DF, 0x09F1, 0x0AA8, 0x0AB0, 0x0AB3,
+    0x0AB9, 0x0AF9, 0x0B28, 0x0B30, 0x0B33, 0x0B39, 0x0B5D, 0x0B5F, 0x0B71, 0x0C28, 0x0C39, 0x0C5A, 0x0D3A,
+)
+
+
+def _in_ranges(cp: int, starts: tuple[int, ...], ends: tuple[int, ...]) -> bool:
+    idx = bisect.bisect_right(starts, cp) - 1
+    return idx >= 0 and cp <= ends[idx]
+
+
+def _hangul_class(cp: int) -> str | None:
+    if 0xAC00 <= cp <= 0xD7A3:
+        return "LV" if (cp - 0xAC00) % 28 == 0 else "LVT"
+    if 0x1100 <= cp <= 0x115F or 0xA960 <= cp <= 0xA97C:
+        return "L"
+    if 0x1160 <= cp <= 0x11A7 or 0xD7B0 <= cp <= 0xD7C6:
+        return "V"
+    if 0x11A8 <= cp <= 0x11FF or 0xD7CB <= cp <= 0xD7FB:
+        return "T"
+    return None
+
+
+def _is_extend(cp: int, cat: str) -> bool:
+    return (
+        cat in ("Mn", "Me")
+        or cp in _MC_EXTEND
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0x1F3FB <= cp <= 0x1F3FF
+        or 0xE0020 <= cp <= 0xE007F
+    )
+
+
+def _grapheme_class(ch: str) -> str:
+    if ch in ("\r", "\n", "\u200c", "\u200d"):
+        return {"\r": "CR", "\n": "LF", "\u200c": "ZWNJ", "\u200d": "ZWJ"}[ch]
+    cp = ord(ch)
+    if 0x1F1E6 <= cp <= 0x1F1FF:
+        return "RI"
+    hangul = _hangul_class(cp)
+    if hangul is not None:
+        return hangul
+    if cp in _INCB_LINKERS:
+        return "InCB_Linker"
+    cat = unicodedata.category(ch)
+    if _is_extend(cp, cat):
+        return "Extend"
+    if cat == "Mc" or cp in _EXTRA_SPACING_MARKS:
+        return "SpacingMark"
+    if _in_ranges(cp, _INCB_CONS_STARTS, _INCB_CONS_ENDS):
+        return "InCB_Consonant"
+    if _in_ranges(cp, _EXT_PICT_STARTS, _EXT_PICT_ENDS):
+        return "ExtPict"
+    return "Control" if cat in ("Cc", "Zl", "Zp") else "Other"
+
+
+def _grapheme_breaks(prev: str, curr: str, ri_odd: bool, ep_zwj: bool, incb_ready: bool) -> bool:
+    if prev == "CR" and curr == "LF":
+        return False
+    if prev in ("CR", "LF", "Control") or curr in ("CR", "LF", "Control"):
+        return True
+    if prev == "L" and curr in ("L", "V", "LV", "LVT"):
+        return False
+    if prev in ("LV", "V") and curr in ("V", "T"):
+        return False
+    if prev in ("LVT", "T") and curr == "T":
+        return False
+    if curr in ("Extend", "SpacingMark", "InCB_Linker", "ZWJ", "ZWNJ"):
+        return False
+    if incb_ready and curr == "InCB_Consonant":
+        return False
+    if ep_zwj and curr == "ExtPict":
+        return False
+    return not (curr == "RI" and ri_odd)
+
+
+def _next_ep_state(ep_state: int, curr: str) -> int:
+    if curr == "ExtPict":
+        return 1
+    if curr in ("Extend", "InCB_Linker", "ZWNJ") and ep_state == 1:
+        return 1
+    if curr == "ZWJ" and ep_state == 1:
+        return 2
+    return 0
+
+
+def _next_incb_state(incb_state: int, curr: str) -> int:
+    if curr == "InCB_Consonant":
+        return 1
+    if curr == "InCB_Linker" and incb_state in (1, 2):
+        return 2
+    if curr in ("Extend", "ZWJ") and incb_state in (1, 2):
+        return incb_state
+    return 0
+
+
+def _iter_graphemes(s: str) -> Iterator[str]:
+    """Yield approximate UAX #29 extended grapheme clusters (matching Swift String.count)."""
+    if not s:
+        return
+    start = 0
+    prev = _grapheme_class(s[0])
+    ri_odd = prev == "RI"
+    ep_state = _next_ep_state(0, prev)
+    incb_state = _next_incb_state(0, prev)
+    for i in range(1, len(s)):
+        curr = _grapheme_class(s[i])
+        if _grapheme_breaks(prev, curr, ri_odd, ep_state == 2, incb_state == 2):
+            yield s[start:i]
+            start = i
+            ri_odd = curr == "RI"
+            ep_state = _next_ep_state(0, curr)
+            incb_state = _next_incb_state(0, curr)
+        else:
+            ri_odd = False
+            ep_state = _next_ep_state(ep_state, curr)
+            incb_state = _next_incb_state(incb_state, curr)
+        prev = curr
+    yield s[start:]
+
+
 def _grapheme_len(s: str) -> int:
-    """Approximate extended grapheme cluster count (matching Swift String.count for emoji/combining marks)."""
-    count = 0
-    after_zwj = False
-    in_ri = False
-    for ch in s:
-        if ch == "\u200d":
-            after_zwj = True
-            in_ri = False
-            continue
-        code = ord(ch)
-        if unicodedata.category(ch) in ("Mn", "Mc", "Me") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
-            continue
-        if after_zwj:
-            after_zwj = False
-            in_ri = False
-            continue
-        if 0x1F1E6 <= code <= 0x1F1FF:
-            if in_ri:
-                in_ri = False
-                continue
-            in_ri = True
-            count += 1
-            continue
-        in_ri = False
-        count += 1
-    return count
+    """Approximate extended grapheme cluster count (matching Swift String.count for Hangul Jamo/emoji/combining marks)."""
+    return sum(1 for _ in _iter_graphemes(s))
 
 
 def _truncate_graphemes(s: str, limit: int = MAX_NAME) -> str:
@@ -81,35 +223,12 @@ def _truncate_graphemes(s: str, limit: int = MAX_NAME) -> str:
     if len(s) <= limit:
         return s
     out: list[str] = []
-    count = 0
-    after_zwj = False
-    in_ri = False
-    for ch in s:
-        if len(out) >= MAX_NAME_CODEPOINTS:
+    total_cp = 0
+    for cluster in _iter_graphemes(s):
+        if len(out) >= limit or total_cp + len(cluster) > MAX_NAME_CODEPOINTS:
             break
-        if ch == "\u200d":
-            after_zwj = True
-            in_ri = False
-            out.append(ch)
-            continue
-        code = ord(ch)
-        if unicodedata.category(ch) in ("Mn", "Mc", "Me") or ch in ("\ufe0e", "\ufe0f") or 0x1F3FB <= code <= 0x1F3FF:
-            out.append(ch)
-            continue
-        if after_zwj:
-            after_zwj = False
-            in_ri = False
-            out.append(ch)
-            continue
-        if 0x1F1E6 <= code <= 0x1F1FF and in_ri:
-            in_ri = False
-            out.append(ch)
-            continue
-        if count >= limit:
-            break
-        in_ri = 0x1F1E6 <= code <= 0x1F1FF
-        count += 1
-        out.append(ch)
+        out.append(cluster)
+        total_cp += len(cluster)
     return "".join(out)
 
 
@@ -310,7 +429,7 @@ def _repo_cfg_name(path: str) -> str:
     except (OSError, ValueError):
         return ""
     raw = cfg.get("name") if isinstance(cfg, dict) else None
-    return raw.strip()[:MAX_NAME] if isinstance(raw, str) else ""
+    return _truncate_graphemes(raw.strip()) if isinstance(raw, str) else ""
 
 
 def _main_trees(snap: dict[str, Any]) -> list[dict[str, Any]]:
