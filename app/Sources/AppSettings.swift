@@ -350,10 +350,10 @@ final class AppSettings: ObservableObject {
         ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt \(max(0, maxPolls)) ]; do sleep 0.2; i=$((i+1)); done; kill -0 \"$1\" 2>/dev/null || open -n \"$0\"", app, "\(pid)"]
     }
     private(set) var reopens = false
-    func relaunch() {
+    func cancelRelaunch() { reopens = false }
+    func relaunch(terminate: () -> Void = { NSApp.terminate(nil) }) {
         reopens = true
-        NSApp.terminate(nil)
-        reopens = false  // still here: you chose not to quit
+        terminate()
     }
     /// From applicationWillTerminate, once nothing can stop the quit.
     func reopenIfAsked() {

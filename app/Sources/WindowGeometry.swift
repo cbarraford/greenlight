@@ -376,6 +376,10 @@ extension App {
         return nil
     }
 
+    func loadedDashboardWebs() -> [WKWebView] {
+        allCenters.compactMap(\.loadedWeb) + viewWindows.values.compactMap { $0.contentView as? WKWebView }
+    }
+
     /// Tracks non-zoomed, non-full-screen frames so zoomed windows restore their exact unzoomed frame + zoom state.
     func noteNormalFrame(_ w: NSWindow) {
         guard sessionWinId(for: w) != nil else { return }
@@ -575,10 +579,69 @@ extension App {
 
     func saveDashState(for web: WKWebView, state: [String: Any]) {
         guard !selftest, !unittest else { return }
+        recordDashState(for: web, state: state)
+    }
+
+    func recordDashState(for web: WKWebView, state: [String: Any]) {
         guard let key = dashStateKey(for: web), isValidDashStatePayload(state) else { return }
         loadDashStatesFromDisk()
         dashStates[key] = state
         scheduleDashStateWrite()
+    }
+
+    /// Flushes pending JS dashboard state from loaded dashboard WebViews before Quit tears them down.
+    func beginQuitDashFlush(for app: NSApplication) -> NSApplication.TerminateReply {
+        guard !selftest, !unittest else { return .terminateNow }
+        return beginQuitDashFlush(webs: loadedDashboardWebs(), timeout: 0.5) { web, done in
+            web.callJS("window.mc?.flushState") { val, _ in done(val as? [String: Any]) }
+        } reply: { ok in
+            app.reply(toApplicationShouldTerminate: ok)
+        }
+    }
+
+    func beginQuitDashFlush(
+        webs: [WKWebView],
+        timeout: TimeInterval,
+        query: (WKWebView, @escaping ([String: Any]?) -> Void) -> Void,
+        reply: @escaping (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        guard !restoringSession else { return .terminateNow }
+        if quitDashFlushPending { return .terminateLater }
+        guard !webs.isEmpty else { return .terminateNow }
+        quitDashFlushPending = true
+        final class Gate: @unchecked Sendable {
+            var remaining: Int
+            var replied = false
+            var timeoutTimer: Timer?
+            init(remaining: Int) { self.remaining = remaining }
+        }
+        let gate = Gate(remaining: webs.count)
+        let finish = { [weak self] in
+            guard !gate.replied else { return }
+            gate.replied = true
+            gate.timeoutTimer?.invalidate(); gate.timeoutTimer = nil
+            self?.quitDashFlushPending = false
+            reply(true)
+        }
+        // Schedule timeout and completions on RunLoop.main (.common) rather than DispatchQueue.main:
+        // AppKit runs a nested modal run loop during .terminateLater, so DispatchQueue.main blocks
+        // would deadlock when NSApp.terminate(nil) is invoked from an executing main-queue block.
+        let timer = Timer(timeInterval: timeout, repeats: false) { _ in finish() }
+        gate.timeoutTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        for web in webs {
+            query(web) { [weak self] state in
+                let mainLoop = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+                    guard !gate.replied else { return }
+                    if let self, let state { self.recordDashState(for: web, state: state) }
+                    gate.remaining -= 1
+                    if gate.remaining == 0 { finish() }
+                }
+                CFRunLoopWakeUp(mainLoop)
+            }
+        }
+        return .terminateLater
     }
 
     func removeDashState(key: String) {
