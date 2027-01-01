@@ -685,8 +685,18 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         )
         let foot = notedChart.footerText()
         check("reply-blocks: chart note preserves computed coverage, mean and peak alongside note",
-              foot.contains("Total 10 min") && foot.contains("Mean 5 min across 2 of 3 observations")
+              foot.contains("Measured subtotal 10 min") && !foot.contains("Total 10 min")
+              && foot.contains("Mean 5 min across 2 of 3 observations")
               && foot.contains("Peak Mon") && foot.contains("Runner outage Tuesday"))
+
+        let completeBar = ChartBlock(
+            kind: "bar",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [ChartSeries(name: "CI", values: [10, 5, 0])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min")
+        )
+        check("reply-blocks: complete bar chart keeps unqualified Total",
+              completeBar.footerText().contains("Total 15 min") && !completeBar.footerText().contains("Measured subtotal"))
 
         let multiNoted = ChartBlock(
             kind: "bar",
@@ -700,8 +710,8 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         )
         let mFoot = multiNoted.footerText()
         check("reply-blocks: multi-series chart note preserves per-series summaries",
-              mFoot.contains("Build: Total 10 seconds · Mean 5 seconds across 2 of 3 observations")
-              && mFoot.contains("Review: Total 4 seconds · Mean 2 seconds across 2 of 3 observations")
+              mFoot.contains("Build: Measured subtotal 10 seconds · Mean 5 seconds across 2 of 3 observations")
+              && mFoot.contains("Review: Measured subtotal 4 seconds · Mean 2 seconds across 2 of 3 observations")
               && mFoot.contains("Runner maintenance"))
 
         // Literal control markers inside fenced code and ```stage data survive parsing & JSON persistence, while outside markers are stripped.
@@ -1499,6 +1509,63 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                   && whitespaceNoteTl.hasCompleteDurations && whitespaceNoteTl.fallbackTitle == "Timeline · 29m"
                   && explicitTl.fallbackTitle == "Timeline · 1h 8m"
                   && truncFallback == "Timeline · 2h 8m measured (partial)")
+
+            // Timeline segmentLayout fits 32 equal phases and skewed 12x1m + 64m inside narrow 332 pt cards without clipping
+            let equal32 = TimelineBlock(items: (1...32).map { TimelineEntry(at: "", label: "P\($0)", durationMinutes: 2) })
+            let eq32Layout = equal32.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
+            let eq32Span = eq32Layout.widths.reduce(0, +) + Double(31) * eq32Layout.gap
+            check("reply-blocks: 32 equal 2m phases fit inside 306 pt strip without clipping",
+                  eq32Layout.widths.count == 32
+                  && eq32Layout.widths.allSatisfy { abs($0 - 7.625) < 1e-6 }
+                  && abs(eq32Span - 306) < 1e-6)
+
+            var skewedItems = (1...12).map { TimelineEntry(at: "", label: "S\($0)", durationMinutes: 1) }
+            skewedItems.append(TimelineEntry(at: "", label: "Wait", durationMinutes: 64))
+            let skewed = TimelineBlock(items: skewedItems)
+            let skewLayout = skewed.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
+            let skewSpan = skewLayout.widths.reduce(0, +) + Double(12) * skewLayout.gap
+            check("reply-blocks: 12x1m + 64m timeline keeps floor widths and fits final segment inside 306 pt strip",
+                  skewLayout.widths.count == 13
+                  && skewLayout.widths.prefix(12).allSatisfy { abs($0 - 8) < 1e-6 }
+                  && abs((skewLayout.widths.last ?? 0) - 186) < 1e-6
+                  && abs(skewSpan - 306) < 1e-6)
+
+            let tightLayout = equal32.segmentLayout(totalWidth: 40, preferredGap: 2, preferredMinWidth: 8)
+            let tightSpan = tightLayout.widths.reduce(0, +) + Double(31) * tightLayout.gap
+            check("reply-blocks: ultra-narrow timeline clamps gap and fits inside 40 pt",
+                  tightLayout.widths.allSatisfy { $0 > 0 } && abs(tightSpan - 40) < 1e-6)
+
+            var crowdedSkewItems = (1...31).map { TimelineEntry(at: "", label: "S\($0)", durationMinutes: 1) }
+            crowdedSkewItems.append(TimelineEntry(at: "", label: "Wait", durationMinutes: 64))
+            let crowdedSkew = TimelineBlock(items: crowdedSkewItems)
+            let csLayout = crowdedSkew.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
+            let csSpan = csLayout.widths.reduce(0, +) + Double(31) * csLayout.gap
+            check("reply-blocks: crowded skewed 31x1m + 64m timeline preserves proportionality and fits inside 306 pt",
+                  csLayout.widths.count == 32
+                  && csLayout.widths.prefix(31).allSatisfy { abs($0 - 3.8125) < 1e-6 }
+                  && abs((csLayout.widths.last ?? 0) - 125.8125) < 1e-6
+                  && abs(csSpan - 306) < 1e-6)
+
+            let zeroWidthLayout = equal32.segmentLayout(totalWidth: 0, preferredGap: 2, preferredMinWidth: 8)
+            check("reply-blocks: zero-width timeline returns safe zero widths",
+                  zeroWidthLayout.gap == 0 && zeroWidthLayout.widths.allSatisfy { $0 == 0 })
+
+            // Inline chart expansion preserves upstream truncated flag and distinct truncated_note alongside partial_note
+            let truncChartReply = """
+            ```stage
+            {"chart":"line","title":"CI","unit":"min","partial_note":"Estimated values","truncated":true,"truncated_note":"Earlier days omitted","labels":["Mon","Tue","Wed"],"series":[{"name":"Build","values":[10,12,15]}]}
+            ```
+            """
+            let truncChartBlocks = parseReplyBlocks(truncChartReply, streaming: false)
+            var expandedDict = [String: Any]()
+            if case .chart(_, let ch) = truncChartBlocks.first {
+                expandedDict = ch.stageChartDict()
+            }
+            check("reply-blocks: inline chart stageChartDict preserves truncated and truncated_note alongside partial_note",
+                  (expandedDict["partial"] as? Bool) == true
+                  && (expandedDict["partial_note"] as? String) == "Estimated values"
+                  && (expandedDict["truncated"] as? Bool) == true
+                  && (expandedDict["truncated_note"] as? String) == "Earlier days omitted")
         }
     }
 }

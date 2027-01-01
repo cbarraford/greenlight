@@ -157,7 +157,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   await p.evaluate(() => stage.chart({ chart: "bar", title: "CI latency", unit: "min", labels: ["Mon", "Tue", "Wed"], series: [{ name: "ci", values: [10, null, 0] }] }));
   assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["10 min", "Unknown", "0 min"]);
   assert.equal(await p.locator(".bars .track.unknown").count(), 1);
-  assert.match(await p.textContent(".foot"), /total 10 min · avg 5 min \(2 of 3\) · peak Mon/);
+  assert.match(await p.textContent(".foot"), /measured subtotal 10 min · avg 5 min \(2 of 3\) · peak Mon/);
   await p.evaluate(() => stage.chart({ chart: "bar", title: "Partial", partial: true, labels: ["a", "b"], series: [{ name: "x", values: [4, null] }] }));
   assert.match(await p.textContent(".foot"), /partial data/);
   // #1308 verification regressions: stacked bar missing vs zero, small nonzero precision, limitLabel collision, partial flag on small table/timeline, host-disambiguated links
@@ -249,7 +249,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   await p.setViewportSize({ width: 1280, height: 720 });
   await p.evaluate(() => stage.chart({ chart: "bar", title: "Tiny latency", unit: "min", labels: ["A", "B", "C", "D"], series: [{ name: "lat", values: [0.04, null, 0, 1.2e-10] }] }));
   assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["0.04 min", "Unknown", "0 min", "1.2e-10 min"]);
-  assert.match(await p.textContent(".foot"), /total 0\.04 min · avg 0\.013 min \(3 of 4\) · peak A/);
+  assert.match(await p.textContent(".foot"), /measured subtotal 0\.04 min · avg 0\.013 min \(3 of 4\) · peak A/);
   await p.setViewportSize({ width: 480, height: 560 });
   for (const [seriesVals, limit, pins] of [
     [[[10, null, 0]], 5, []],
@@ -412,7 +412,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     note: "Runner outage Tuesday",
   }));
   const notedFoot = await p.textContent(".foot") || "";
-  assert.ok(notedFoot.includes("total 10 min") && notedFoot.includes("avg 5 min (2 of 3)") && notedFoot.includes("Runner outage Tuesday"),
+  assert.ok(notedFoot.includes("measured subtotal 10 min") && notedFoot.includes("avg 5 min (2 of 3)") && notedFoot.includes("Runner outage Tuesday"),
     `noted bar chart must preserve summary alongside note: ${notedFoot}`);
   await p.evaluate(() => stage.chart({
     chart: "bar", title: "series", stacked: true, unit: "seconds",
@@ -441,7 +441,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.ok(unitStack.aria.includes("seconds"), `stacked bar aria-label preserves unit: ${unitStack.aria}`);
   assert.deepEqual(unitStack.collisions, [], `no text/bar collisions on 480px stacked unit bar: ${JSON.stringify(unitStack.collisions)}`);
   const stackedFoot = await p.textContent(".foot") || "";
-  assert.ok(stackedFoot.includes("Build: total 10 seconds · avg 5 seconds (2 of 3)") && stackedFoot.includes("Review: total 4 seconds · avg 2 seconds (2 of 3)"),
+  assert.ok(stackedFoot.includes("Build: measured subtotal 10 seconds · avg 5 seconds (2 of 3)") && stackedFoot.includes("Review: measured subtotal 4 seconds · avg 2 seconds (2 of 3)"),
     `stacked bar footer preserves per-series coverage and mean: ${stackedFoot}`);
   await p.evaluate(() => stage.chart({
     chart: "bar", title: "series", stacked: true, unit: "seconds",
@@ -453,7 +453,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     note: "Runner maintenance",
   }));
   const multiNotedFoot = await p.textContent(".foot") || "";
-  assert.ok(multiNotedFoot.includes("Build: total 10 seconds · avg 5 seconds (2 of 3)") && multiNotedFoot.includes("Runner maintenance"),
+  assert.ok(multiNotedFoot.includes("Build: measured subtotal 10 seconds · avg 5 seconds (2 of 3)") && multiNotedFoot.includes("Runner maintenance"),
     `multi-series noted chart preserves per-series summary alongside note: ${multiNotedFoot}`);
   // 4. Line chart aria-label must identify a missing final bucket as Unknown (never silently announcing a prior value as latest)
   //    and qualify any last measured value by date and series across single-series, unnamed, multi-series, all-null, and history Back.
@@ -2104,6 +2104,153 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     });
     assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
       "whitespace-only partial_note preserves complete total");
+
+    // Direct stage.chart separates upstream truncation from local display caps (including across Back)
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated CI",
+        unit: "min",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const upTruncDirect = await bp.textContent(".foot") || "";
+    assert.ok(upTruncDirect.includes("truncated data") && !upTruncDirect.includes("showing 3 of 3"),
+      `upstream truncated chart must warn instead of showing 3 of 3: ${upTruncDirect}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Next card", items: [{ label: "step" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const upTruncBack = await bp.textContent(".foot") || "";
+    assert.ok(upTruncBack.includes("truncated data") && !upTruncBack.includes("showing 3 of 3"),
+      `Back navigation preserves upstream truncation warning without showing 3 of 3: ${upTruncBack}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `P${i + 1}`);
+      const values = Array.from({ length: 289 }, (_, i) => (i % 10) + 1);
+      stage.chart({
+        chart: "line",
+        title: "Locally capped series",
+        unit: "min",
+        labels,
+        series: [{ name: "Build", values }],
+      });
+    });
+    const capOnlyFoot = await bp.textContent(".foot") || "";
+    assert.ok(capOnlyFoot.includes("showing 288 of 289") && !capOnlyFoot.includes("truncated data"),
+      `local cap reports showing 288 of 289: ${capOnlyFoot}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `P${i + 1}`);
+      const values = Array.from({ length: 289 }, (_, i) => (i % 10) + 1);
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated and locally capped",
+        unit: "min",
+        truncated: true,
+        labels,
+        series: [{ name: "Build", values }],
+      });
+    });
+    const bothTruncFoot = await bp.textContent(".foot") || "";
+    assert.ok(bothTruncFoot.includes("truncated data") && bothTruncFoot.includes("showing 288 of 289"),
+      `upstream truncated + local cap reports both: ${bothTruncFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Partial note plus upstream truncation",
+        unit: "min",
+        partial_note: "Estimated values",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const partialPlusTrunc = await bp.textContent(".foot") || "";
+    assert.ok(partialPlusTrunc.includes("Estimated values") && partialPlusTrunc.includes("truncated data") && !partialPlusTrunc.includes("showing 3 of 3"),
+      `partial_note must not suppress upstream truncation warning: ${partialPlusTrunc}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Both notes",
+        unit: "min",
+        partial_note: "Runner outage",
+        truncated_note: "Earlier days omitted",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const bothNotesBack = await bp.textContent(".foot") || "";
+    assert.ok(bothNotesBack.includes("Runner outage") && bothNotesBack.includes("Earlier days omitted") && !bothNotesBack.includes("showing 3 of 3"),
+      `both partial_note and truncated_note survive Back navigation: ${bothNotesBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Identical notes",
+        unit: "min",
+        partial_note: "Runner outage",
+        truncated_note: " Runner outage ",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const dupNotesFoot = await bp.textContent(".foot") || "";
+    assert.ok(dupNotesFoot.includes("Runner outage") && dupNotesFoot.includes("truncated data") && !dupNotesFoot.includes("showing 3 of 3"),
+      `identical partial_note and truncated_note still keep truncated data warning: ${dupNotesFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Duplicate truncated data note",
+        unit: "min",
+        partial_note: "truncated data",
+        truncated_note: "truncated data",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const dupTruncDataFoot = await bp.textContent(".foot") || "";
+    assert.equal(dupTruncDataFoot.split("truncated data").length - 1, 1,
+      `identical 'truncated data' notes must not duplicate warning: ${dupTruncDataFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Complete CI",
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const completeLineFoot = await bp.textContent(".foot") || "";
+    assert.ok(!completeLineFoot.includes("truncated") && !completeLineFoot.includes("partial") && !completeLineFoot.includes("showing "),
+      `complete chart emits no truncation warning: ${completeLineFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Complete stacked",
+        stacked: true,
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [
+          { name: "Build", values: [10, 5, 0] },
+          { name: "Review", values: [2, 4, 0] },
+        ],
+      });
+    });
+    const completeStackFoot = await bp.textContent(".foot") || "";
+    assert.ok(completeStackFoot.includes("Build: total 15 min · avg 5 min") && completeStackFoot.includes("Review: total 6 min · avg 2 min")
+      && !completeStackFoot.includes("measured subtotal"),
+      `complete stacked bar keeps unqualified total: ${completeStackFoot}`);
     await bp.close();
   }
   console.log("stage ok"); await b.close();

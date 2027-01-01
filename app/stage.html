@@ -1414,12 +1414,17 @@ window.stage = {
       fmtU = v => unit ? (unit === "%" ? `${fmt(v)}%` : `${fmt(v)} ${unit}`) : fmt(v),
       S = (tag, a, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; return e; };
     const kind = ["bar", "line", "pie"].includes(o.chart) ? o.chart : "bar", cap = kind === "line" ? 288 : 40, rawLabels = arr(o.labels),
-      labels = rawLabels.slice(0, cap).map(str), truncated = rawLabels.length > cap || o.truncated === true, partial = o.partial === true,
+      labels = rawLabels.slice(0, cap).map(str), capped = rawLabels.length > cap, upstreamTruncated = o.truncated === true, partial = o.partial === true,
       rawSeries = arr(o.series).filter(s => s && typeof s === "object"),
       ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
-    const partialNote = str(o.partial_note).trim();
+    const partialNote = str(o.partial_note).trim(), truncNote = str(o.truncated_note).trim();
+    const partialLabel = partialNote || (partial ? "partial data" : "");
+    const rawTruncLabel = truncNote || (upstreamTruncated ? "truncated data" : "");
+    const truncLabel = rawTruncLabel && rawTruncLabel.toLowerCase() !== partialLabel.toLowerCase()
+      ? rawTruncLabel
+      : (upstreamTruncated && partialLabel.toLowerCase() !== "truncated data" ? "truncated data" : "");
     const suffix = [o.source && str(o.source).trim(), o.observed_at && `Observed ${fmtObs(o.observed_at)}`,
-      partialNote || (partial && "partial data"), truncated && `showing ${labels.length} of ${rawLabels.length}`,
+      partialLabel, truncLabel, capped && `showing ${labels.length} of ${rawLabels.length}`,
       rawSeries.length > ser.length && `showing ${ser.length} of ${rawSeries.length} series`].filter(Boolean).join(" · ");
     const withNote = base => [base, suffix].filter(Boolean).join(" · ");
     // drawn at the size it shows, so its type is the caption role, not scaled down
@@ -1441,7 +1446,7 @@ window.stage = {
         rows.append(r); });
       const tot = known.reduce((a, b) => a + b, 0);
       const summary = !known.length ? `No measured observations (0 of ${v.length})`
-        : known.length < v.length ? `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} (${known.length} of ${v.length}) · peak ${labels[peak] ?? ""}`
+        : known.length < v.length ? `measured subtotal ${fmtU(tot)} · avg ${fmtU(tot / known.length)} (${known.length} of ${v.length}) · peak ${labels[peak] ?? ""}`
         : `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} · peak ${labels[peak] ?? ""}`;
       const note = str(o.note).trim();
       return show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), rows,
@@ -1690,7 +1695,8 @@ window.stage = {
       if (!ks.length) return `${name}No measured observations (0 of ${s.v.length})`;
       const tot = ks.reduce((a, b) => a + b, 0), avg = tot / ks.length;
       const cov = ks.length < s.v.length ? ` (${ks.length} of ${s.v.length})` : "";
-      return `${name}${kind === "bar" ? `total ${fmtU(tot)} · ` : ""}avg ${fmtU(avg)}${cov}`;
+      const totLabel = ks.length < s.v.length ? "measured subtotal" : "total";
+      return `${name}${kind === "bar" ? `${totLabel} ${fmtU(tot)} · ` : ""}avg ${fmtU(avg)}${cov}`;
     }).join(" · ");
     const footNote = withNote([svgSummary, str(o.note).trim()].filter(Boolean).join(" · "));
     show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), g], pk.children.length ? [pk] : [], lg.children.length ? [lg] : [], footNote ? [$("div", "foot", footNote)] : []));

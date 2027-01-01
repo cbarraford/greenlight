@@ -1190,13 +1190,18 @@ struct InlineTimelineView: View, Looked {
 
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 if block.hasProportionalPhases {
-                    let tot = max(1e-9, block.totalDurationMinutes)
                     GeometryReader { geo in
-                        HStack(spacing: DS.Space.s2) {
+                        let layout = block.segmentLayout(
+                            totalWidth: Double(geo.size.width),
+                            preferredGap: Double(DS.Space.s2),
+                            preferredMinWidth: 8
+                        )
+                        HStack(spacing: CGFloat(layout.gap)) {
                             ForEach(Array(block.items.enumerated()), id: \.offset) { idx, it in
-                                if let d = it.durationMinutes, d > 0 {
+                                if let d = it.durationMinutes, d.isFinite, d > 0 {
                                     let sel = uiState.selectedIndex == idx
                                     let col: Color = !it.tone.isEmpty ? toneColor(it.tone) : (idx == longest ? accent : dim)
+                                    let segW = CGFloat(layout.widths[idx])
                                     Button {
                                         uiState.selectedIndex = sel ? nil : idx
                                     } label: {
@@ -1206,7 +1211,7 @@ struct InlineTimelineView: View, Looked {
                                                 RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
                                                     .strokeBorder(sel ? fg : .clear, lineWidth: 1.5)
                                             )
-                                            .frame(width: max(8, geo.size.width * CGFloat(d / tot) - DS.Space.s2), height: DS.Space.s12)
+                                            .frame(width: segW, height: DS.Space.s12)
                                             .frame(height: DS.Layout.hitTargetMin)
                                             .contentShape(Rectangle())
                                     }
@@ -1216,6 +1221,7 @@ struct InlineTimelineView: View, Looked {
                                 }
                             }
                         }
+                        .frame(width: geo.size.width, alignment: .leading)
                     }
                     .frame(height: DS.Layout.hitTargetMin)
                 }

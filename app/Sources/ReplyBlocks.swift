@@ -14,9 +14,11 @@ struct ReplyVisualMeta: Codable, Equatable, Sendable {
     var partial: Bool = false
     var partialNote: String?
     var note: String?
+    var truncated: Bool? = nil
+    var truncatedNote: String? = nil
 
     var hasHeaderMeta: Bool {
-        !(title ?? "").isEmpty || !(subtitle ?? "").isEmpty || !(source ?? "").isEmpty || observedAt != nil || partial || !(partialNote ?? "").isEmpty
+        !(title ?? "").isEmpty || !(subtitle ?? "").isEmpty || !(source ?? "").isEmpty || observedAt != nil || partial || truncated == true || !(partialNote ?? "").isEmpty || !(truncatedNote ?? "").isEmpty
     }
 
     func formattedObservedAt(relativeTo now: Date = Date()) -> String? {
@@ -289,9 +291,12 @@ struct ChartStats: Equatable, Sendable {
         guard knownCount > 0 else { return "No measured observations (0 of \(totalCount))" }
         let tot = formatChartNumber(sum, unit: unit)
         let avg = mean.map { formatChartNumber($0, unit: unit) } ?? "—"
+        let totPart: String? = includeTotal
+            ? (unknownCount > 0 ? "Measured subtotal \(tot)" : "Total \(tot)")
+            : nil
         let avgPart = unknownCount > 0 ? "Mean \(avg) across \(knownCount) of \(totalCount) observations" : "Mean \(avg)"
         let peakLabel = peakIndex.flatMap { labels.indices.contains($0) ? labels[$0] : nil }
-        return [includeTotal ? "Total \(tot)" : nil, avgPart, peakLabel.map { "Peak \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        return [totPart, avgPart, peakLabel.map { "Peak \($0)" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -553,6 +558,8 @@ struct ChartBlock: Codable, Equatable, Sendable {
         if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
         if meta.partial { o["partial"] = true }
         if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
+        if meta.truncated == true { o["truncated"] = true }
+        if let tnote = meta.truncatedNote, !tnote.isEmpty { o["truncated_note"] = tnote }
         if let note = meta.note, !note.isEmpty { o["note"] = note }
         return o
     }
@@ -593,6 +600,12 @@ struct TimelineEntry: Codable, Equatable, Sendable {
     var durationMinutes: Double? = nil
     var durationLabel: String? = nil
     var events: [String] = [] // bounding events revealed on selection
+}
+
+/// Proportional segment widths and spacing for a timeline strip that fits inside `totalWidth` without clipping.
+struct TimelineSegmentLayout: Equatable, Sendable {
+    let gap: Double
+    let widths: [Double]
 }
 
 /// An inline interactive timeline with optional proportional phase bar.
@@ -649,6 +662,60 @@ struct TimelineBlock: Codable, Equatable, Sendable {
             if let d = it.durationMinutes, d > bestDur { bestDur = d; best = i }
         }
         return best
+    }
+
+    /// Allocates proportional segment widths and gap that fit strictly inside `totalWidth`.
+    /// Short segments receive a clickable floor up to `preferredMinWidth` (capped at half the available
+    /// budget per segment so crowded, skewed timelines preserve proportionality), and remaining width
+    /// is redistributed proportionally across longer segments so nothing clips.
+    func segmentLayout(totalWidth: Double, preferredGap: Double = 2, preferredMinWidth: Double = 8) -> TimelineSegmentLayout {
+        let posIndices = items.indices.filter {
+            guard let d = items[$0].durationMinutes else { return false }
+            return d.isFinite && d > 0
+        }
+        let n = posIndices.count
+        var widths = Array(repeating: 0.0, count: items.count)
+        guard n > 0, totalWidth.isFinite, totalWidth > 0 else {
+            return TimelineSegmentLayout(gap: 0, widths: widths)
+        }
+        let safePrefGap = max(0, preferredGap)
+        let gap: Double = n > 1 ? min(safePrefGap, max(0, (totalWidth - Double(n)) / Double(n - 1))) : 0
+        let avail = max(0, totalWidth - Double(max(0, n - 1)) * gap)
+        let minW = min(max(0, preferredMinWidth), (avail * 0.5) / Double(n))
+
+        var remaining = posIndices
+        var remainingWidth = avail
+        while !remaining.isEmpty {
+            let remDur = remaining.reduce(0.0) { $0 + (items[$1].durationMinutes ?? 0) }
+            guard remDur > 0 else {
+                let share = remainingWidth / Double(remaining.count)
+                for idx in remaining { widths[idx] = share }
+                break
+            }
+            var pinnedCount = 0
+            var nextRemaining = [Int]()
+            nextRemaining.reserveCapacity(remaining.count)
+            for idx in remaining {
+                let d = items[idx].durationMinutes ?? 0
+                if remainingWidth * (d / remDur) < minW {
+                    widths[idx] = minW
+                    pinnedCount += 1
+                } else {
+                    nextRemaining.append(idx)
+                }
+            }
+            if pinnedCount == 0 {
+                for idx in remaining {
+                    let d = items[idx].durationMinutes ?? 0
+                    widths[idx] = remainingWidth * (d / remDur)
+                }
+                break
+            }
+            remainingWidth = max(0, remainingWidth - Double(pinnedCount) * minW)
+            remaining = nextRemaining
+        }
+
+        return TimelineSegmentLayout(gap: gap, widths: widths)
     }
 
     func markdownExport() -> String {
@@ -765,6 +832,8 @@ struct CardBlock: Codable, Equatable, Sendable {
         if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
         if meta.partial { o["partial"] = true }
         if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
+        if meta.truncated == true { o["truncated"] = true }
+        if let tnote = meta.truncatedNote, !tnote.isEmpty { o["truncated_note"] = tnote }
         if let note = meta.note, !note.isEmpty { o["note"] = note }
         return o
     }
@@ -1353,7 +1422,8 @@ private func parseMeta(from o: [String: Any], host: String?, observedAt: Date?) 
         let s = cardText(v)
         return s.isEmpty ? nil : s
     }
-    let partial = (o["partial"] as? Bool == true) || (o["truncated"] as? Bool == true)
+    let isTruncated = o["truncated"] as? Bool == true
+    let partial = (o["partial"] as? Bool == true) || isTruncated
     return ReplyVisualMeta(
         title: str("title") ?? str("heading"),
         subtitle: str("sub") ?? str("eyebrow"),
@@ -1363,7 +1433,9 @@ private func parseMeta(from o: [String: Any], host: String?, observedAt: Date?) 
         host: str("host") ?? host,
         partial: partial,
         partialNote: str("partial_note") ?? str("truncated_note"),
-        note: str("note")
+        note: str("note"),
+        truncated: isTruncated ? true : nil,
+        truncatedNote: str("truncated_note")
     )
 }
 
