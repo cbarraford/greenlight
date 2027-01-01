@@ -169,6 +169,13 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           && glanceNames(["a", "b", "c"]) == "a, b and c")
     check("glance lost: how long it's been gone",
           [30.0, 360, 7300, 200_000].map { glanceGone(t1, now: t1.addingTimeInterval($0)) } == ["under a minute", "6m", "2h", "2d"])
+    let t2 = t1.addingTimeInterval(45)
+    check("glance heard: multi-host picks the quietest machine's frame and returns nil if any host hasn't reported",
+          glanceHeard(hosts: ["mini"], primaryHost: "mini", serverFrameAt: t2, localFrameAt: .distantPast) == t2
+          && glanceHeard(hosts: ["mini", "local"], primaryHost: "mini", serverFrameAt: t2, localFrameAt: t1) == t1
+          && glanceHeard(hosts: ["mini", "local"], primaryHost: "mini", serverFrameAt: t1, localFrameAt: t2) == t1
+          && glanceHeard(hosts: ["mini", "local"], primaryHost: "mini", serverFrameAt: t2, localFrameAt: .distantPast) == nil
+          && glanceHeard(hosts: ["mini"], primaryHost: "mini", serverFrameAt: .distantPast, localFrameAt: t2) == nil)
 
     let waitPucks: [[String: Any]] = [
         ["name": "hidden-w", "state": "needs", "hidden": true, "agent": ["state": "waiting", "last": "Hidden?", "idle_h": 9.0]],

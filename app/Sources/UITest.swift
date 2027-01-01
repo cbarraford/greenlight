@@ -912,6 +912,9 @@ final class UITestServer {
             case "clearInbox":
                 app.greenlight.clearInbox()
                 done(["ok": true, "waiting": app.greenlight.waiting.count])
+            case "dropQuestion":  // --key K: remove a synthetic test question from memory so later tests start clean
+                app.greenlight.questions.removeAll { $0.key == req["key"] as? String }
+                done(["ok": true])
             case "undoAuto":  // --key K [--host H]: what the Answered row's Ask again runs, on the auto answer from that host
                 let h = req["host"] as? String
                 guard let q = app.greenlight.questions.last(where: { $0.auto != nil && $0.key == req["key"] as? String
@@ -1257,20 +1260,25 @@ final class UITestServer {
                 guard let win = UITestServer.glanceWin, let keys = UITestServer.firstView(in: win, named: "GlanceView").map(UITestServer.keyViews) else {
                     return done(["ok": false, "error": "no glance"])
                 }
-                var tags = [String](), clippedTags = [String]()
+                var tags = [String](), clippedTags = [String](), texts = [String]()
                 _ = UITestServer.firstView(in: win) { v in
                     if v is UITestTag.TagView, let id = v.identifier?.rawValue {
-                        tags.append(id)
-                        if let scroll = v.enclosingScrollView {
-                            let seen = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
-                            let at = v.convert(v.bounds, to: nil)
-                            if !seen.contains(at) { clippedTags.append(id) }
+                        if id.hasPrefix("text:") {
+                            texts.append(String(id.dropFirst(5)))
+                        } else {
+                            tags.append(id)
+                            if let scroll = v.enclosingScrollView {
+                                let seen = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+                                let at = v.convert(v.bounds, to: nil)
+                                if !seen.contains(at) { clippedTags.append(id) }
+                            }
                         }
                     }
                     return false
                 }
                 let fs = keys.map { $0.convert($0.bounds, to: nil) }.map { [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)] }
-                done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs, "tags": tags, "clippedTags": clippedTags])
+                done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs, "tags": tags, "clippedTags": clippedTags,
+                      "texts": texts, "heard": app.glance.heard?.timeIntervalSince1970 ?? NSNull(), "handledToday": app.greenlight.handledToday])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
