@@ -707,7 +707,7 @@ def deploy_copy(now=None):
         return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
-        if not (isinstance(conf, dict) and conf.get("source")):
+        if not update.has_self_update_source(conf):
             return False
         mark, t = _state() / "deploy.mark", time.time() if now is None else now
         if mark.exists() and t - mark.stat().st_mtime < DEPLOY_EVERY:
