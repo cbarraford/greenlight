@@ -67,8 +67,15 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         let links = app.greenlight.hostLinkState()
         if links.lost != glance.lost { glance.lost = links.lost }
         if links.connecting != glance.connecting { glance.connecting = links.connecting }
-        let tells = (app.dashStream.dashSnapObj?["asked"] as? [[String: Any]] ?? []).compactMap { AskedTell($0, host: host) }.filter { !untold.contains($0.id) }
-        if tells != glance.asked { glance.asked = tells }
+        if let rawAsked = app.dashStream.dashSnapObj?["asked"] as? [[String: Any]] {
+            let rawTells = rawAsked.compactMap { AskedTell($0, host: host) }
+            untold.formIntersection(Set(rawTells.map(\.id)))
+            let tells = rawTells.filter { !untold.contains($0.id) }
+            if tells != glance.asked { glance.asked = tells }
+        } else if app.dashStream.dashSnapObj != nil {
+            untold.removeAll()
+            if !glance.asked.isEmpty { glance.asked = [] }
+        }
         glance.heard = glanceHeard(hosts: Core.outboxHosts, primaryHost: host, serverFrameAt: app.dashStream.serverFrameAt, localFrameAt: app.dashStream.localFrameAt)
     }
 

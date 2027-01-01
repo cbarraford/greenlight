@@ -7185,16 +7185,17 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
     if (badTreePath(p.path)) return note("Couldn\u2019t set that up", "Greenlight can't act on a workspace at this path (unusual characters).", true);
     g.saving = true; post({cmd: "tree", op: "tell", path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
-  const pick = can[g.when] ? g.when : Object.keys(can).find(k => can[k]) || "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
+  if (!g.when) g.when = Object.keys(can).find(k => can[k]) || "";
+  const pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
   return h("form", {class:"panel wgoal wtell", "aria-labelledby":"wp-tellh", onsubmit: e => { e.preventDefault(); save() },
       onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
     h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),
     asked.map(a => h("div", {class:"wrow asked"}, icon("bell", 13), h("span", {}, TELL_SAY[a.when] || a.text), h("small", {}, a.note),
       h("button", {type:"button", class:"btn sm", disabled: g.saving, "aria-label": `Cancel: ${TELL_SAY[a.when] || a.text}`, onclick: () => send({cancel: a.id})}, "Cancel"))),
     h("div", {class:"wrow", role:"radiogroup", "aria-labelledby":"wp-tellh"}, Object.entries(TELL_SAY).map(([k, t]) =>
-      h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
+      h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", id:`wp-tell-${k}`, name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
     h("input", {type:"text", id:"wp-tellnote", maxlength:"500", placeholder:"Note to yourself (optional)", "aria-label":"Note to yourself (optional)", value: g.note, disabled: g.saving, oninput: e => { g.note = e.target.value }}),
-    h("div", {class:"wrow"}, h("small", {}, pick ? "I\u2019ll tell you once, then go quiet." : "Nothing here can happen yet."),
+    h("div", {class:"wrow"}, h("small", {}, pick ? "I\u2019ll tell you once, then go quiet." : g.when && why[g.when] ? `${why[g.when]}. Pick another event.` : "Nothing here can happen yet."),
       h("button", {type:"button", id:"wp-tellno", class:"btn sm", onclick: close}, "Close"),
       h("button", {type:"submit", id:"wp-tellgo", class:"btn sm primary", disabled: g.saving || !pick}, g.saving ? "Saving\u2026" : "Tell me")));
 }
@@ -7343,8 +7344,10 @@ function pageTree(o){
   if (o.op === "tell") {
     if (mine && pg.tell) pg.tell.saving = false;
     if (o.error) { note("Couldn\u2019t set that up", o.error, true); render(); return }
-    const was = arr(ui.snap?.asked), of = l => arr(l).filter(a => a.path === o.path), more = of(o.asked).length >= of(was).length;
-    if (ui.snap) ui.snap.asked = [...of(o.asked), ...was.filter(a => a.path !== o.path)];  // the next snapshot says the same
+    const same = a => a.path === o.path && (!o.host || !a._runHost || a._runHost === o.host);
+    const was = arr(ui.snap?.asked), got = arr(o.asked).map(a => o.host && !a._runHost ? {...a, _runHost: o.host} : a);
+    const of = l => l.filter(same), more = of(got).length >= of(was).length;
+    if (ui.snap) ui.snap.asked = [...of(got), ...was.filter(a => !same(a))];  // the next snapshot says the same
     if (mine) pg.tell = null;
     note(more ? `I\u2019ll tell you once about ${who}` : `Cancelled: I won\u2019t tell you about that`, more ? "Then I go quiet again" : who); render(); return;
   }

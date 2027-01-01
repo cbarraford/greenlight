@@ -2217,3 +2217,64 @@ def test_a_plain_task_tells_nobody_and_a_chat_marker_carries_the_note(gl_home):
     sent = told([row("b", state="merged", ref="#8"), row("c", state="merged", ref="#9")], T0 + 120)
     assert sorted((n["title"], "Your note: buy cake" in n["body"], "Your note" in n["body"]) for n in sent) == [
         ("b merged", True, True), ("c merged", False, False)]
+
+
+def test_settling_agent_is_still_working_and_chat_seeds_ran(gl_home):
+    settling = row("a") | {"agent": {"state": "idle", "settling": True}}
+    scan(gl_home, settling)
+    tasks.ask_to_be_told("/wt/a", "agent", "check output", now=T0)
+    assert told([settling], T0 + 60) == []
+    [n] = told([row("a")], T0 + 120)
+    assert n["title"] == "a’s agent stopped" and "check output" in n["body"]
+    # Chat ask while agent is working still fires if the agent stops before the first watcher tick
+    scan(gl_home, working("b"))
+    tasks.capture_reply("Will do.\n[task: tell me when b stops | done_when: agent_stopped | links: b | tell: ping me]", chat="c1", now=T0)
+    [n2] = told([row("b")], T0 + 60)
+    assert n2["title"] == "b’s agent stopped" and "ping me" in n2["body"]
+
+
+def test_editing_note_during_check_delivers_updated_note(gl_home):
+    scan(gl_home, row("export"))
+    t = tasks.ask_to_be_told("/wt/export", "merge", "old note", now=T0)
+
+    def slow_forge(*_args):
+        tasks.ask_to_be_told("/wt/export", "merge", "updated note", now=T0 + 30)
+        return ("merged", "2027-01-15T07:59:00Z")
+
+    [n] = told([row("export", state="merged")], T0 + 60, forge=slow_forge)
+    assert n["told"] == t["id"] and "Your note: updated note\n" in n["body"] and "old note" not in n["body"]
+
+
+def test_cancel_tell_is_atomic_and_ignores_snapshot_cap(gl_home):
+    scan(gl_home, row("a"))
+    first = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
+    # Create 51 more active tells so `first` falls past the 50-item snapshot cap
+    for i in range(51):
+        tasks.add(f"tell {i}", done_when="mr_merged", workspaces=[f"w{i}"], tell="", now=T0 + i + 1)
+    assert first["id"] not in [a["id"] for a in tasks.asked_to_be_told()]
+    out = trees.tree_tell("/wt/a", json.dumps({"cancel": first["id"]}))
+    assert out["ok"] and tasks.show(first["id"])["status"] == "dropped"
+    # Once completed, cancel_tell refuses without overwriting status="done"
+    done_t = tasks.ask_to_be_told("/wt/a", "merge", "done one", now=T0 + 60)
+    assert len(told([row("a", state="merged")], T0 + 120)) == 1
+    with pytest.raises(LookupError):
+        tasks.cancel_tell(done_t["id"])
+    assert tasks.show(done_t["id"])["status"] == "done"
+
+
+def test_repeated_chat_and_dashboard_tells_dedupe_to_one_notice(gl_home):
+    scan(gl_home, row("export"))
+    tasks.capture_reply("Ok.\n[task: tell me when export merges | done_when: mr_merged | links: export | tell: first]", chat="c1", now=T0)
+    tasks.capture_reply("Ok.\n[task: notify on export merge | done_when: mr_merged | links: export | tell: second]", chat="c1", now=T0 + 10)
+    tasks.ask_to_be_told("/wt/export", "merge", "third", now=T0 + 20)
+    assert len(tasks.asked_to_be_told()) == 1
+    [n] = told([row("export", state="merged")], T0 + 60)
+    assert "Your note: third\n" in n["body"]
+
+
+def test_closed_mr_with_running_ci_waits_for_ci_to_finish(gl_home):
+    scan(gl_home, row("a", pipeline="running"))
+    tasks.ask_to_be_told("/wt/a", "ci", "check logs", now=T0)
+    assert told([row("a", state="closed", pipeline="running")], T0 + 60) == []
+    [n] = told([row("a", state="closed", pipeline="failed")], T0 + 120)
+    assert n["title"] == "CI failed on a" and "check logs" in n["body"]

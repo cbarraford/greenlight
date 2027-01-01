@@ -525,6 +525,7 @@ extension App {
                 }
                 if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout); self?.wantTrees(.action, only: treesSide(of: h)) }
                 var obj = result.jsonObject() ?? ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h
                 if let req { obj["req"] = req }
                 from?.dashboardJS.tree(obj)
             })

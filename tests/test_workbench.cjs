@@ -275,6 +275,38 @@ test("Tell me when: offers what can still happen, sends the note, lists the ask 
   assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "nothing here can happen yet");
 });
 
+test("Tell me when: preserves radio focus, never silently switches event on refresh, and keeps hosts separate", async page => {
+  const live = {
+    ...SNAP, ts: 10,
+    pucks: [
+      {...SNAP.pucks[0], _runHost: "host-a", agent: {state: "working"}, mr: {...SNAP.pucks[0].mr, pipeline: "running"}},
+      {...SNAP.pucks[0], name: "feat-b", _runHost: "host-b", agent: {state: "idle"}},
+    ],
+    asked: [{id: "tb", path: "/w/feat-x", _runHost: "host-b", when: "merge", text: "Tell me when feat-b merges", note: "host-b secret"}],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, live);
+  await page.click("#wp-tell");
+  assert.equal(await page.$(".wtell .asked"), null, "host-b ask does not show on host-a");
+  await page.focus("#wp-tell-agent");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "wp-tell-ci", "arrow key keeps focus on radio");
+  assert.equal(await page.$eval("#wp-tell-ci", r => r.checked), true);
+  // Snapshot arrives where CI finished while user is typing a note: must NOT silently switch to merge
+  await page.fill("#wp-tellnote", "check CI logs");
+  const ciDone = {...live, ts: 11, pucks: [{...live.pucks[0], mr: {...live.pucks[0].mr, pipeline: "success"}}, live.pucks[1]]};
+  await page.evaluate(s => window.mc.update(s), ciDone);
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "does not silently flip to another event");
+  assert.match(await page.textContent(".wtell small"), /No CI is running/);
+  // Explicitly pick merge and save on host-a: host-b's ask on the same path must stay intact
+  await page.click("#wp-tell-merge");
+  await page.click("#wp-tellgo");
+  await page.evaluate(() => window.mc.tree({op: "tell", host: "host-a", path: "/w/feat-x", ok: true,
+    asked: [{id: "ta", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "host-a note"}]}));
+  const asked = await page.evaluate(() => ui.snap.asked);
+  assert.equal(asked.length, 2, "both hosts' asks kept");
+  assert.deepEqual(asked.map(a => [a.id, a._runHost]).sort(), [["ta", "host-a"], ["tb", "host-b"]]);
+});
+
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {
   await page.evaluate(() => openPage("feat-x"));
   await page.click("#wp-goal");

@@ -90,6 +90,7 @@ final class Core: ObservableObject {
             self?.briefCaughtUp = true
         }.store(in: &subs)
         settings.awayHoursDidChange.sink { [weak self] in self?.flushAwayHeld() }.store(in: &subs)
+        settings.$quiet.dropFirst().filter { !$0 }.sink { [weak self] _ in self?.flushAwayHeld() }.store(in: &subs)
         settings.awayHoursDidChange.debounce(for: .seconds(1), scheduler: DispatchQueue.main).sink { [weak self] in self?.shareAway() }.store(in: &subs)
     }
     /// Set when the app quits: its ssh processes end, but their turns go on (chat.py runs each in its own session).
@@ -2659,7 +2660,7 @@ final class Core: ObservableObject {
         if let id = j["told"] as? String {  // something you asked to be told about happened, or no longer can: said once, never a question
             guard let title = j["title"] as? String, !title.isEmpty else { return }
             notify(title: title, body: j["body"] as? String ?? "", subtitle: nil, reply: false, id: "told:\(id)", pingKind: "task-due",
-                   workspaces: j["ws"] as? [String], pingHost: h)
+                   pingHost: h)
             return
         }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
@@ -3700,7 +3701,7 @@ final class Core: ObservableObject {
         let isAlways = interrupt != nil || alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway && !passive, workspaces: ws, pingHost: pingHost) {  // passive: nothing to hold, and held it would sound in the morning
-            let reholding = asked == nil && why == "away"
+            let reholding = asked == nil && (why == "away" || (why == "quiet" && questionID == nil && bid.hasPrefix("told:")))
             if let id {
                 let isHeld = heldBanners.contains(where: { $0.id == id })
                 if activeBannerIDs.contains(id) || (!reholding && isHeld) {

@@ -596,7 +596,11 @@ def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
 def _task_same_active(existing: dict[str, Any], candidate: dict[str, Any]) -> bool:
     """True when candidate duplicates an active task: identical base fields, plus compatible project scope
     (disjoint explicit projects on bare refs or shared workspace names stay distinct; legacy/unscoped links dedupe)."""
-    if _task_dedupe_key(existing) != _task_dedupe_key(candidate):
+    ek, ck = _task_dedupe_key(existing), _task_dedupe_key(candidate)
+    if (_tell_kind(existing) and _tell_kind(candidate)):
+        if ek[1:] != ck[1:]:
+            return False
+    elif ek != ck:
         return False
     links = candidate.get("links") or {}
     has_links = bool((links.get("workspaces") or ()) or links.get("mr") or links.get("issue"))
@@ -919,7 +923,7 @@ def capture_reply(
             links = dict(spec["links"])
             if chat and not links.get("chat"):
                 links["chat"] = chat
-            if scope_projects and links.get("workspaces") and scan_cache is None:
+            if (scope_projects or spec["done_when"] == "agent_stopped") and links.get("workspaces") and scan_cache is None:
                 scan_cache = _scan_rows()
             use_projects = _scope_projects_for_links(links, scope_projects, scan_cache)
             task = _build_task(
@@ -928,9 +932,15 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
+            if spec["done_when"] == "agent_stopped" and links.get("workspaces") and scan_cache:
+                ws_set = set(links["workspaces"])
+                if any((r.get("name") in ws_set or r.get("path") in ws_set) and _working(r) for r in scan_cache):
+                    task["watch"] = {"ran": True}
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
                     same["tell"] = task["tell"]
+                if (task.get("watch") or {}).get("ran"):
+                    same.setdefault("watch", {})["ran"] = True
                 continue
             active_recs.append(task)
             recs.append(task)
@@ -955,15 +965,23 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
         raise LookupError("that workspace isn't in the last scan yet")
     name = str(row.get("name") or os.path.basename(path))
     with _book() as recs:
-        task = next((t for t in recs if t.get("status") in ACTIVE_STATUSES and _tell_kind(t) and t.get("done_when") == dw
-                     and path in ((t.get("watch") or {}).get("paths") or {}).values()), None)
+        task = next(
+            (t for t in recs if t.get("status") in ACTIVE_STATUSES and _tell_kind(t) and t.get("done_when") == dw and (
+                path in ((t.get("watch") or {}).get("paths") or {}).values()
+                or (not (t.get("watch") or {}).get("paths") and name in (_links(t).get("workspaces") or ()))
+            )),
+            None,
+        )
         if task:
             task["tell"] = {"note": " ".join(note.split())[:TELL_NOTE_MAX]}
+            task.setdefault("watch", {}).setdefault("paths", {})[name] = path
+            if dw == "agent_stopped" and _working(row):
+                task["watch"]["ran"] = True
             return dict(task)
         text = f"Tell me when {_TELL_TEXT[dw].format(name + ('’s' if dw == 'agent_stopped' else ''))}"
         task = _build_task(recs, text, source="chat", status="open", done_when=dw, links=None, workspaces=[name], mr=None, issue=None,
                            chat=None, due=None, next_check=None, note=None, now=now, tell=note)
-        task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" else {})}  # the page offers it while one works
+        task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" and _working(row) else {})}
         task["watch"], _ = _progress(task, [row], rows, task["ts"])
         recs.append(task)
     _emit_diag("add", "chat", "open")
@@ -973,14 +991,16 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
 def asked_to_be_told(recs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """What you're still waiting to be told, newest first, for the snapshot (the workspace's page and the menu bar's glance)."""
     out = []
-    for t in reversed(load() if recs is None else recs):
+    for t in reversed(load(copy_data=False) if recs is None else recs):
         if t.get("status") not in ACTIVE_STATUSES or not _tell_kind(t):
             continue
         spaces = [str(w) for w in _links(t).get("workspaces") or ()]
         paths = (t.get("watch") or {}).get("paths") or {}
         out.append({"id": str(t.get("id")), "text": _clip(str(t.get("text")), 200), "note": str(t["tell"].get("note") or ""), "ts": t.get("ts"),
                     "when": next((k for k, v in TELL_WHEN.items() if v == t.get("done_when")), ""), "path": str(paths.get(spaces[0]) or "") if spaces else ""})
-    return out[:50]
+        if len(out) >= 50:
+            break
+    return out
 
 
 def quiet(fn_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1114,6 +1134,27 @@ def drop(
         out = dict(task)
     if prev != "dropped":
         _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
+    return out
+
+
+def cancel_tell(
+    task_id: str,
+    *,
+    reason: str = "cancelled by you",
+    now: int | float | None = None,
+) -> dict[str, Any]:
+    """Cancel an active 'tell me when' task atomically, refusing one already done or cancelled."""
+    ts = int(time.time() if now is None else now)
+    rs = _clean(reason)
+    with _book() as recs:
+        task = next((r for r in recs if r.get("id") == task_id and r.get("status") in ACTIVE_STATUSES and _tell_kind(r)), None)
+        if task is None:
+            raise LookupError("you were already told, or it was cancelled")
+        task["status"] = "dropped"
+        task["next_check"] = None
+        task.setdefault("history", []).append({"ts": ts, "note": f"dropped: {rs}" if rs else "dropped"})
+        out = dict(task)
+    _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
     return out
 
 
@@ -1555,7 +1596,8 @@ def _past_step(r: dict[str, Any], step: str) -> bool:
 
 
 def _working(row: dict[str, Any]) -> bool:
-    return (row.get("agent") or {}).get("state") == "working"
+    ag = row.get("agent") or {}
+    return ag.get("state") == "working" or bool(ag.get("settling"))
 
 
 def row_evidence(
@@ -1832,18 +1874,19 @@ def _settle_closed_asks(all_recs: list[dict[str, Any]], resolve: Any) -> None:
             diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
 
 
-def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | None:
+def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> tuple[str, dict[str, Any]] | None:
     """Close a task the watch looked at, only if it is still active, and settle any question it had asked about it."""
     def fn(t: dict[str, Any]) -> None:
         t.update(status="done", next_check=None, evidence=evidence)
         if isinstance(task.get("watch"), dict):
             t["watch"] = task["watch"]
         t.setdefault("history", []).append({"ts": now, "note": f"closed: {evidence}"})
-    if _apply(task, fn) is None:
+    closed = _apply(task, fn)
+    if closed is None:
         return None
-    _emit_diag("close", str(task.get("source") or "chat"), "done")
-    _resolve_asked(task, f"task done: {evidence}", resolve)
-    return f"task {task['id']}: closed ({evidence})"
+    _emit_diag("close", str(closed.get("source") or "chat"), "done")
+    _resolve_asked(closed, f"task done: {evidence}", resolve)
+    return f"task {closed['id']}: closed ({evidence})", closed
 
 
 def _tell_kind(task: dict[str, Any]) -> bool:
@@ -1868,10 +1911,13 @@ def told_notice(task: dict[str, Any], evidence: str, *, cant: bool = False) -> d
 
 def _finish(task: dict[str, Any], now: int, evidence: str, hooks: dict[str, Any], *, cant: bool = False) -> str | None:
     """Close a task; when you asked to be told, tell you. Closed first: whatever else happens, you're never told twice."""
-    line = _end(task, now, evidence, hooks.get("resolve"))
-    if line and _tell_kind(task) and hooks.get("tell") is not None:
+    res = _end(task, now, evidence, hooks.get("resolve"))
+    if not res:
+        return None
+    line, closed = res
+    if _tell_kind(closed) and hooks.get("tell") is not None:
         try:
-            hooks["tell"](told_notice(task, evidence, cant=cant))
+            hooks["tell"](told_notice(closed, evidence, cant=cant))
         except Exception as exc:  # noqa: BLE001 - an outbox that can't be written: the closed task still says it to Chief
             diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
     return line
@@ -1882,7 +1928,9 @@ def _cant_happen(task: dict[str, Any], found: list[dict[str, Any]], missing: lis
     dw, w = str(task.get("done_when") or ""), task.get("watch") or {}
     on_mr = dw in ("mr_merged", "ci_green", "ci_done") or dw.startswith("step_reached:")
     mrs = _mr_rows(task, found) if on_mr else []
-    if mrs and all(r["mr"].get("state") == "closed" for r in mrs):
+    if mrs and all(r["mr"].get("state") == "closed" for r in mrs) and not (
+        dw in ("ci_green", "ci_done") and any(r["mr"].get("pipeline") in LIVE_PIPELINE for r in mrs)
+    ):
         return f"{_mr_label(mrs[0])} was closed without merging"
     if dw == "mr_merged" and w.get("mr_closed"):
         return f"{w['mr_closed']} was closed without merging"

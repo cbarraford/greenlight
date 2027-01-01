@@ -2313,9 +2313,7 @@ def tree_tell(path: str, raw: str) -> dict[str, Any]:
     if not isinstance(o, dict):
         raise ValueError("invalid tell payload")
     if gone := o.get("cancel"):
-        if not any(a["id"] == gone for a in tasks.asked_to_be_told()):
-            raise LookupError("you were already told, or it was cancelled")
-        tasks.drop(str(gone), reason="cancelled by you")
+        tasks.cancel_tell(str(gone))
     else:
         tasks.ask_to_be_told(path, str(o.get("when") or ""), str(o.get("note") or ""))
     return {"ok": True, "asked": tasks.asked_to_be_told()}
