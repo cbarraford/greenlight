@@ -1009,6 +1009,16 @@ class MrCache:
             snap_written = dict(self.written)
             snap_deleted = set(self.deleted)
             scans = self.scans
+
+        def merge(disk: dict[str, Any]) -> dict[str, Any]:
+            if prune:
+                return self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
+            return self._merge_disk(snap_written, snap_deleted, scans, disk)
+
+        self._save_disk(merge)
+
+    def _save_disk(self, merge: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        """Merge a snapshot with the latest disk state under the file lock."""
         with contextlib.suppress(OSError):
             self.state.mkdir(parents=True, exist_ok=True)
             with (self.state / "mr_cache.lock").open("a+") as lf:
@@ -1016,10 +1026,7 @@ class MrCache:
                 disk = self._read_disk()
                 if disk is None:
                     return
-                if prune:
-                    out = self._prune_disk(snap_entries, snap_seen, snap_written, snap_deleted, scans, spare, disk)
-                else:
-                    out = self._merge_disk(snap_written, snap_deleted, scans, disk)
+                out = merge(disk)
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
