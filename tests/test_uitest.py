@@ -3676,8 +3676,8 @@ def verify_coming_back(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             scan.write_text(json.dumps(o))
             visit.write_text(json.dumps({"seen": int(time.time()) - 7200}))
             assert ui1.eval("dashboard", arrive)["ok"]
-            with contextlib.suppress(TimeoutError):
-                ui1.wait_for("dashboard", shown, timeout=5)
+            ui1.wait_for("dashboard", "!ui.back.reqs.size", timeout=10)
+            if ui1.eval("dashboard", shown)["result"]:
                 break
         ui1.wait_for("dashboard", shown, timeout=5)
         assert ui1.eval("dashboard", "!document.getElementById('bar-dq')")["result"] is True, "the bell is back"
