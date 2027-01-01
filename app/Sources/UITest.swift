@@ -1083,10 +1083,11 @@ final class UITestServer {
                 done(["ok": true])
             case "bannerClick":  // --info <a lastBanner's info> [--action answer.0] [--glance true]: the notification delegate's click on that banner, or on one of its answers
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
-                UITestServer.clickOpensGlance = req["glance"] as? Bool == true
+                let savedPresenter = app.menuBar.presentGlance
+                if req["glance"] as? Bool == true { app.menuBar.presentGlance = { UITestServer.openGlance(app); return true } }
                 let answered = app.bannerAnswered(info, action: req["action"] as? String ?? "")
                 if !answered { app.bannerClicked(info) }
-                UITestServer.clickOpensGlance = false
+                app.menuBar.presentGlance = savedPresenter
                 done(["ok": true, "answered": answered, "glance": app.glance.picked?.uuidString ?? ""])
             case "loseHost":  // [--secs N]: greenlight's host stopped answering N seconds ago; --secs 0 brings it back
                 if let n = (req["secs"] as? NSNumber)?.doubleValue, n > 0 { app.greenlight.loseHost(secs: n) } else { app.greenlight.ping("#start 0") }
@@ -1912,8 +1913,6 @@ extension UITestServer {
 
     /// The glance as its popover shows it (GlanceView, the app's glanceDid), in a panel ordered back: --uitest has no status item.
     static var glanceWin: NSPanel?
-    /// Set by `bannerClick --glance true`: a question's click opens the glance, as it does with a menu bar icon.
-    static var clickOpensGlance = false
     static func openGlance(_ app: App) {
         UITestServer.glanceWin?.orderOut(nil)
         app.syncGlance()

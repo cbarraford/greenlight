@@ -817,7 +817,7 @@ final class Core: ObservableObject {
     }
     /// Questions answered for you since midnight.
     var handledToday: Int { questions.filter { $0.auto != nil && Calendar.current.isDateInToday($0.ts) }.count }
-    /// For the tests: greenlight's host stopped answering `secs` ago.
+    /// Marks the current host's outbox stream as down since `secs` ago.
     func loseHost(secs: TimeInterval) { outboxStarted[hostNorm(host)] = nil; outboxDown[hostNorm(host)] = Self.outboxNow() - secs }
     // MARK: Window, host, vim & appearance settings (forwarded to shared AppSettings)
 
@@ -1418,8 +1418,8 @@ final class Core: ObservableObject {
         return changed
     }
 
-    /// Optional test seam: lets `--unittest` exercise `Core.deliver` (`decisions.py answer`) without breaking legacy `selftest` tests.
-    var deliverInTests = false
+    /// When false, ping answers fall back to chat send instead of `decisions.py answer`.
+    var deliverPings = !selftest
 
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
@@ -1469,7 +1469,7 @@ final class Core: ObservableObject {
             let prefix = q.ping ? "(Replying to your question\(pingTag): " : "(Replying to your chat question #\(number)\(chatTag): "
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
-            if q.ping && (!selftest || deliverInTests) { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
+            if q.ping && deliverPings { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
             (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
@@ -3693,8 +3693,8 @@ final class Core: ObservableObject {
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
-    var bannerCoordinator: BannerCategoryCoordinator?  // tests inject a deterministic coordinator; nil uses BannerCategory.shared
-    var bannerSink: ((UNNotificationRequest) -> Void)?  // tests inject a sink to drive notify()'s real delivery path without macOS banners
+    var bannerCoordinator: BannerCategoryCoordinator?  // nil uses BannerCategory.shared
+    var bannerSink: ((UNNotificationRequest) -> Void)?  // custom request sink; nil posts to UNUserNotificationCenter
     private var pendingBanners = [String: UUID]()  // bid -> token of the sole in-flight delayed post; removed on delivery, supersede, or retract
     var pendingBannerCount: Int { pendingBanners.count }
     func beginPendingBanner(bid: String) -> UUID {
@@ -3805,17 +3805,21 @@ final class Core: ObservableObject {
         pendingBanners.removeValue(forKey: bid)  // any earlier delayed post for this bid is now superseded
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
-        if bannerSink == nil && (selftest || uitest || unittest) { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        let deliverRequest: (UNNotificationRequest) -> Void
+        if let sink = bannerSink {
+            deliverRequest = sink
+        } else if selftest || uitest || unittest {
+            return  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        } else {
+            deliverRequest = { UNUserNotificationCenter.current().add($0) }
+        }
         let c = UNMutableNotificationContent()
         c.title = words.title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }
         c.body = words.body
         if passive { c.interruptionLevel = .passive } else { c.sound = .default }
         c.userInfo = info
-        let post = { [weak self] in
-            let req = UNNotificationRequest(identifier: bid, content: c, trigger: nil)
-            if let sink = self?.bannerSink { sink(req) } else { UNUserNotificationCenter.current().add(req) }
-        }
+        let post = { deliverRequest(UNNotificationRequest(identifier: bid, content: c, trigger: nil)) }
         guard let plan else { return post() }  // a banner reply goes to the main chat; >=3 options show no buttons (click opens glance)
         c.categoryIdentifier = plan.id
         let token = beginPendingBanner(bid: bid)

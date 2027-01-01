@@ -1706,6 +1706,7 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     shot("almost")
     assert found("os Linux\n")["command"] == ""
     shot("other-linux")
+    # appProtocol is 2 (tagged notification/decision replies), so a fitting git checkout reports serves [1, 2].
     speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
     r = found(ready + speaks.format("git", 2, "1, 2"))
     assert r["code"] == "git" and not r["canInstall"], r
@@ -1756,6 +1757,7 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert found(ready + speaks.format("versions", 2, "1, 2"), protocol=1)["visible"]
     until("one that serves both fits", lambda r: "setup:close" in r["drawn"])
 
+    # Restore appProtocol=2 (tagged notification/decision replies) after the protocol=1 check above.
     ui1.action("setup", stage="move", protocol=2)
     until("move it", lambda r: "setup:quit" in r["drawn"])
     shot("move")

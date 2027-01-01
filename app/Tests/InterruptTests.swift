@@ -423,8 +423,8 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     // Identical blocking pings carry their exact @record ID through decisions.py answer and chat follow-up; stale and malformed IDs stop before chat
     do {
         reset()
-        c.deliverInTests = true
-        defer { c.deliverInTests = false }
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
         ask("ws1", "18f5fc830445ab31-14694c", text: "Deploy now?")
         ask("ws2", "18f5fc8350ee1a30-146b9a", text: "Deploy now?")
         ask("ws3", "bad id", text: "Deploy now?")
@@ -464,8 +464,8 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     // Same key, text, and options moving to a new record/workspace must supersede the old Question UUID so an old banner cannot answer the replacement
     do {
         reset()
-        c.deliverInTests = true
-        defer { c.deliverInTests = false }
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
         var deliveredStdins: [String] = []
         sshOverride = { remote, _, stdin, onLine, onExit in
             if remote.contains("decisions.py answer") {
@@ -540,8 +540,8 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
             && onlyWS.0.isEmpty && onlyWS.1.isEmpty
 
         reset()
-        c.deliverInTests = true
-        defer { c.deliverInTests = false }
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
         var deliveredStdins: [String] = []
         sshOverride = { remote, _, stdin, onLine, onExit in
             if remote.contains("decisions.py answer") {

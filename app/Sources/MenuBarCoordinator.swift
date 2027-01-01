@@ -123,11 +123,14 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         showGlance()
     }
 
+    /// Optional alternate presenter used when no status-bar icon is mounted.
+    var presentGlance: (() -> Bool)?
+
     /// Opens the glance on one question (its notification was clicked). False without a menu bar icon to hang it from.
     func openGlance(on qid: UUID) -> Bool {
         glance.picked = qid
         if let p = glancePop, p.isShown { NSApp.activate(ignoringOtherApps: true); return true }
-        if let app, UITestServer.clickOpensGlance { UITestServer.openGlance(app); return true }  // --uitest has no icon
+        if let present = presentGlance, present() { return true }
         guard item?.button?.window?.screen != nil else { glance.picked = nil; return false }
         showGlance()
         return true
