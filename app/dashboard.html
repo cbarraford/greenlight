@@ -10510,7 +10510,7 @@ const nextCopyKeys = (s, p) => [s.copy, ...(p ? copiesOf(p).map(wsKey) : [])];
 const nextDown = (p, seen) => [...seen.values()].some(s => s.tw === fsTwin(p) && s.id && (s.crashed || nextCopyKeys(s, p).some(k => isDown(k) && !s.down.has(k))));  // a copy of it crashed since it was asked: it stays, whatever the answer
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
-   its last answer delivered (bad: it wasn't) */
+   its last answer delivered (bad: it wasn't; lost: its agent or host was lost before it settled) */
 const agentReplaced = (r, s) => { const a = agentAsker(r); return !!s.asker && !!a && a !== s.asker };
 const nextReplaced = (tw, seen) => [...seen.values()].some(s => s.tw === tw && !s.id && (s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)));
 function nextSaw(xs, seen){
@@ -10519,7 +10519,7 @@ function nextSaw(xs, seen){
 const agentLost = r => (r?.state ?? "crashed") === "crashed" || (r?.agent?.state ?? "none") === "none";
 const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id)
   : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.replaced || agentReplaced(ui.rawPuckByKey?.get(s.copy), s)
-    || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
+    || s.lost || ((!s.told && agentLost(ui.rawPuckByKey?.get(s.copy)) || s.bad) && !open.some(x => !x.id && wsKey(x.p) === s.copy))));
 const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => nextOk(p, n.o));  // what's still to go: Chief may have it by now, or it may have been parked since
 const asksIn = (ps, tw) => [...new Map(ps.filter(p => fsTwin(p) === tw).flatMap(asksOf).map(x => [`${wsKey(x.p)}\n${x.tok || ""}`, x])).values()];  // all one workspace asks, judged from each copy sent: a parked one sees only itself
 const nextOpen = n => asksIn(nextLive(n), n.tw);
@@ -10551,7 +10551,7 @@ function nextWatch(){  // at every frame, drawn or not: a page or a pause can hi
     const r = ui.rawPuckByKey?.get(s.copy);
     if (agentReplaced(r, s)) { s.replaced = true; continue }
     if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
-    else if (((r?.state ?? "crashed") === "crashed" || !ui.ask[s.copy]?.sending && (r?.agent?.state ?? "none") === "none") && !s.told) s.bad = true;
+    else if (((r?.state ?? "crashed") === "crashed" || !ui.ask[s.copy]?.sending && (r?.agent?.state ?? "none") === "none") && !s.told) s.lost = true;
   }
 }
 function sendNextDrop(){  // after each draw

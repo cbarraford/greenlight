@@ -5199,6 +5199,61 @@ test("landing strip: a workspace that crashes and recovers while a Greenlight an
   await page.waitForTimeout(100);
   assert.deepEqual(await fsOps(page), ["on cache"], "fresh user request after recovery sends");
 });
+test("landing strip: a workspace whose agent crashes and recovers while its reply is sending stays even on late ok ack", async page => {
+  const aux = {...puck("aux", "Other", "working"), step: "ci_green"};
+  const runCase = async mode => {
+    await page.reload();
+    const a = puck("cache", "Pick a store", "waiting");
+    if (mode !== "recoverNoSid") a.agent.sid = "session-a";
+    const down = {...a, state: "crashed", agent: {state: "none"}, sig: "down"};
+    const work = puck("cache", "Pick a store", "working");
+    if (mode === "recoverNew") work.agent.sid = "session-b";
+    else if (mode !== "recoverNoSid") work.agent.sid = "session-a";
+    await upTo(page, 2, [a, aux]);
+    await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+    await page.waitForSelector(".sheet .abox textarea");
+    await page.evaluate(() => mc.asked({name: "cache", kind: "prompt", question: "Which store?", options: []}));
+    await page.fill(".sheet .abox textarea", "Redis");
+    await page.keyboard.press("Meta+Enter");
+    assert.equal((await posts(page, "answer")).length, 1, `${mode}: answer posted`);
+    if (mode === "hostGone") {
+      await upTo(page, 3, [aux]);
+      await upTo(page, 4, [work, aux]);
+    } else if (!["normal", "failed", "retryOk"].includes(mode)) {
+      await upTo(page, 3, [down, aux]);
+      if (mode !== "stillDown") await upTo(page, 4, [work, aux]);
+    }
+    if (mode === "retryOk") {
+      await page.evaluate(() => mc.answered({name: "cache", error: "offline"}));
+      await page.waitForTimeout(50);
+      assert.deepEqual(await fsOps(page), [], "retryOk: failed delivery holds workspace");
+      await page.focus(".sheet .abox textarea");
+      await page.keyboard.press("Meta+Enter");
+      assert.equal((await posts(page, "answer")).length, 2, "retryOk: retry answer posted");
+      await page.evaluate(() => mc.answered({name: "cache", ok: true}));
+    } else {
+      await page.evaluate(r => mc.answered(r), mode === "failed" ? {name: "cache", error: "offline"} : {name: "cache", ok: true});
+    }
+    await page.waitForTimeout(150);
+    const ops = await fsOps(page), toast = await page.locator(".toast").allTextContents(), lanes = await laneNames(page);
+    if (mode === "normal" || mode === "retryOk") {
+      assert.deepEqual(ops, ["on cache"], `${mode}: expected send`);
+      assert.ok(toast.some(t => t.includes("Sent to the Runway")), `${mode}: expected Sent toast`);
+    } else {
+      assert.deepEqual(ops, [], `${mode}: expected no send`);
+      assert.deepEqual(lanes, [], `${mode}: expected no strip lane`);
+      assert.ok(!toast.some(t => t.includes("Sent to the Runway")), `${mode}: expected no Sent toast`);
+    }
+  };
+  for (const mode of ["normal", "failed", "retryOk", "stillDown", "recoverNew", "recoverSame", "recoverNoSid", "hostGone"]) await runCase(mode);
+  // After crash + recovery + late ack + next scan settle, a fresh Command-click sends normally
+  await runCase("recoverSame");
+  const up2 = puck("cache", "Pick a store", "working"); up2.agent.sid = "session-a"; up2.sig = "up2";
+  await upTo(page, 5, [up2, aux]);
+  await page.locator(".cell[data-name=cache]").first().click({modifiers: ["Meta"]});
+  await page.waitForTimeout(150);
+  assert.deepEqual(await fsOps(page), ["on cache"], "fresh Command-click after recovery sends");
+});
 test("landing strip: one you sent by itself and took back stays, when the question it was waiting behind is answered or closed", async page => {
   const a = puck("ws-a", "A", "waiting"), rest = threeWs.slice(1, 3), q = ping("q1", ["ws-a"]), undone = ["on ws-b", "off ws-b"];
   const undo = async () => { await page.click("#toast-act"); assert.deepEqual(await fsOps(page), undone) };
