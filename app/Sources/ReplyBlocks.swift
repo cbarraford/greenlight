@@ -485,6 +485,30 @@ struct ChartBlock: Codable, Equatable, Sendable {
 
     func csvExport() -> String { asTableBlock(rawNumbers: true).csvExport() }
 
+    /// Validated Y-axis bounds for line charts: honors explicit min/max when they enclose all measured values and any limit,
+    /// and widens automatically so out-of-range measurements are never clipped.
+    func lineAxisBounds() -> (lo: Double, hi: Double) {
+        var measured = series.flatMap(\.values).compactMap { $0 }.filter(\.isFinite)
+        if let lim = limit, lim.isFinite { measured.append(lim) }
+        let dataMin = measured.min()
+        let dataMax = measured.max()
+        let lo: Double = {
+            if let explicitLo = minValue, explicitLo.isFinite {
+                return dataMin.map { min(explicitLo, $0) } ?? explicitLo
+            }
+            return min(0, dataMin ?? 0)
+        }()
+        let baseHi = max(dataMax ?? (lo < 0 ? 0 : lo + 1), lo < 0 ? 0 : lo)
+        let rawHi: Double = {
+            if let explicitHi = maxValue, explicitHi.isFinite, explicitHi > lo {
+                return dataMax.map { max(explicitHi, $0) } ?? explicitHi
+            }
+            return baseHi
+        }()
+        let hi = rawHi > lo ? rawHi : lo + 1
+        return (lo, hi)
+    }
+
     func stageChartDict() -> [String: Any] {
         var o: [String: Any] = [
             "chart": kind,
@@ -515,7 +539,10 @@ struct ChartBlock: Codable, Equatable, Sendable {
                 return d
             }
         }
+        if let src = meta.source, !src.isEmpty { o["source"] = src }
+        if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
         if meta.partial { o["partial"] = true }
+        if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
         if let note = meta.note, !note.isEmpty { o["note"] = note }
         return o
     }
@@ -700,6 +727,11 @@ struct CardBlock: Codable, Equatable, Sendable {
         } else {
             o["items"] = items.map { ["label": $0.label, "detail": $0.detail, "tone": $0.tone] }
         }
+        if let src = meta.source, !src.isEmpty { o["source"] = src }
+        if let obs = meta.observedAt { o["observed_at"] = ISO8601DateFormatter().string(from: obs) }
+        if meta.partial { o["partial"] = true }
+        if let pnote = meta.partialNote, !pnote.isEmpty { o["partial_note"] = pnote }
+        if let note = meta.note, !note.isEmpty { o["note"] = note }
         return o
     }
 
@@ -1122,6 +1154,11 @@ func parseReplyBlocks(_ raw: String, streaming: Bool = false, host: String? = ni
     return parseReplyBlocksInto(raw, streaming: streaming, host: host, observedAt: observedAt, seq: &seq)
 }
 
+/// True when a reply should render its parsed `ReplyBlock`s inline in chat (rather than falling back to plain prose or auto-opening Canvas).
+func shouldRenderReplyBlocksInline(_ blocks: [ReplyBlock], prose: String) -> Bool {
+    blocks.contains(where: \.isVisual) || blocks.count > 1 || (!blocks.isEmpty && (prose.isEmpty || prose == "(no reply)"))
+}
+
 private func parseReplyBlocksInto(_ raw: String, streaming: Bool, host: String?, observedAt: Date?, seq: inout Int) -> [ReplyBlock] {
     let cleaned = stripMarkersPreservingStage(raw)
     guard !cleaned.isEmpty else { return [] }
@@ -1355,13 +1392,26 @@ private func parseStageVisualBlock(_ body: String, closed: Bool, host: String?, 
         ))]
     }
 
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
     if stageJSON(body) != nil {
         let fb = fallbackSpec(body)
-        let title = fb["title"] as? String ?? "Visual data"
-        let lines = (fb["items"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+        let title = fb["title"] as? String ?? ""
+        var lines = (fb["items"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }.filter { !$0.isEmpty }
+        if lines.isEmpty && title.isEmpty, !trimmed.isEmpty {
+            lines = [String(trimmed.prefix(240))]
+        }
         return [.fallback(id: nextId("fallback"), block: FallbackBlock(
             title: title.isEmpty ? "Visual data" : title,
             lines: lines,
+            reason: "Malformed visual block — showing readable text",
+            rawSource: body,
+            meta: ReplyVisualMeta(observedAt: observedAt, host: host)
+        ))]
+    }
+    if trimmed.hasPrefix("{") || trimmed.range(of: #"^(?i)(?:[._:-]?json)\s+[\{\[]"#, options: .regularExpression) != nil {
+        return [.fallback(id: nextId("fallback"), block: FallbackBlock(
+            title: "Visual data",
+            lines: [String(trimmed.prefix(240))],
             reason: "Malformed visual block — showing readable text",
             rawSource: body,
             meta: ReplyVisualMeta(observedAt: observedAt, host: host)

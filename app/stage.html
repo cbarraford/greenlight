@@ -476,7 +476,7 @@ const wrapTable = t => { const w = $("div", "table-wrap"); w.append(t); return w
 const metaFoot = (o, extra = []) => {
   const partialNote = o.partial_note && str(o.partial_note).trim();
   const partialLabel = partialNote || ((o.partial === true || o.truncated === true) ? "Partial data" : "");
-  const notes = [...extra, o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, partialLabel].filter(Boolean);
+  const notes = [...extra, o.note && str(o.note).trim(), o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, partialLabel].filter(Boolean);
   return notes.length ? $("div", "foot", notes.join(" · ")) : null;
 };
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
@@ -1343,7 +1343,8 @@ function specNodes(o){
   const ul = $(kind === "steps" ? "ol" : "ul", "items " + kind);
   for (const it of arr(o.items).filter(x => x && typeof x === "object").slice(0, 8)) { const li = $("li"), b = $("b", null, str(it.label)); li.append(b);
     if (Object.hasOwn(TONE, it.tone)) { li.classList.add(it.tone); b.prepend(toneGlyph(it.tone)); } if (it.detail) li.append($("span", null, str(it.detail))); ul.append(li); }
-  return (o.eyebrow ? [$("div", "eyebrow", str(o.eyebrow))] : []).concat([$("h1", null, str(o.title))], o.stat ? [$("div", "stat", str(o.stat))] : [], ul.children.length ? [ul] : []);
+  const foot = metaFoot(o);
+  return (o.eyebrow ? [$("div", "eyebrow", str(o.eyebrow))] : []).concat([$("h1", null, str(o.title))], o.stat ? [$("div", "stat", str(o.stat))] : [], ul.children.length ? [ul] : [], foot ? [foot] : []);
 }
 window.stage = {
   // The always-on placeholder: "One minute" while Chief works, with what it's doing.
@@ -1409,7 +1410,9 @@ window.stage = {
       labels = rawLabels.slice(0, cap).map(str), truncated = rawLabels.length > cap || o.truncated === true, partial = o.partial === true,
       rawSeries = arr(o.series).filter(s => s && typeof s === "object"),
       ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
-    const suffix = [partial && "partial data", truncated && `showing ${labels.length} of ${rawLabels.length}`,
+    const partialNote = str(o.partial_note).trim();
+    const suffix = [o.source && str(o.source).trim(), o.observed_at && `Observed ${fmtObs(o.observed_at)}`,
+      partialNote || (partial && "partial data"), truncated && `showing ${labels.length} of ${rawLabels.length}`,
       rawSeries.length > ser.length && `showing ${ser.length} of ${rawSeries.length} series`].filter(Boolean).join(" · ");
     const withNote = base => [base, suffix].filter(Boolean).join(" · ");
     // drawn at the size it shows, so its type is the caption role, not scaled down
@@ -1447,17 +1450,21 @@ window.stage = {
       g.setAttribute("aria-label", `${str(o.title) || "Pie chart"}, ${pos.filter(x => x !== null).length} of ${pos.length} known`);
     } else {
       const n = labels.length || 1, x = j => L + bw * (j + .5), every = ser.flatMap(s => s.v).filter(v => v !== null),
-        loData = Math.min(0, ...every), lo = typeof o.min === "number" && isFinite(o.min) ? o.min : loData,
+        lim = typeof o.limit === "number" && isFinite(o.limit) ? o.limit : (typeof o.threshold === "number" && isFinite(o.threshold) ? o.threshold : null),
+        minVals = every.concat(kind === "line" && lim != null ? [lim] : []),
+        minData = minVals.length ? Math.min(...minVals) : 0,
+        loData = Math.min(0, minData),
+        lo = typeof o.min === "number" && isFinite(o.min) ? (minVals.length ? Math.min(o.min, minData) : o.min) : loData,
         stack = kind === "bar" && o.stacked && ser.length > 1 && !lo;  // below zero there's nothing to stack on: side by side
       const sums = labels.map((_, j) => { const ks = ser.map(s => s.v[j]).filter(v => v !== null); return ks.length ? ks.reduce((a, b) => a + Math.max(0, b), 0) : null; });
       const stackMissing = labels.map((_, j) => ser.some(s => s.v[j] === null));
       const stackLabel = j => sums[j] == null ? "Unknown" : (stackMissing[j] ? `${fmtU(sums[j])} + ?` : fmtU(sums[j]));
-      const lim = typeof o.limit === "number" && isFinite(o.limit) ? o.limit : (typeof o.threshold === "number" && isFinite(o.threshold) ? o.threshold : null);
       const scaleVals = (stack ? sums.filter(v => v !== null) : every).concat(lim != null ? [lim] : []);
       const hasExplicitMax = typeof o.max === "number" && isFinite(o.max) && o.max > lo;
       const floorOnly = !hasExplicitMax && !lo && (!scaleVals.length || Math.max(...scaleVals) <= 0);
       const maxData = Math.max(lo ? 0 : 1e-9, ...scaleVals);
-      const max = hasExplicitMax ? o.max : maxData;
+      const rawMax = hasExplicitMax ? Math.max(o.max, ...scaleVals) : maxData;
+      const max = rawMax > lo ? rawMax : (lo === 0 ? 1e-9 : lo + 1);
       const y = v => y0 - (v - lo) / (max - lo || 1) * h;
       // Type that would run into its neighbour: a long label is cut (whole on hover) and a crowded axis names every 2nd, 3rd… column, counted
       // back from the last; bars too narrow for their values get the line chart's guides instead. ponytail: 6.4 px a character, not measured

@@ -885,10 +885,8 @@ struct InlineChartView: View, Looked {
     }
 
     private var lineChartBody: some View {
-        let allKnown = block.series.flatMap(\.values).compactMap { $0 }
-        let lo = block.minValue ?? min(0, allKnown.min() ?? 0)
-        let hiRaw = max(allKnown.max() ?? 1, block.limit ?? 0)
-        let hi = block.maxValue ?? (hiRaw > lo ? hiRaw : lo + 1)
+        let bounds = block.lineAxisBounds()
+        let lo = bounds.lo, hi = bounds.hi
         let limTone = block.limitTone == "bad" ? crashed : needs
         let lineStroke = seriesColor(block.series.first?.color, index: 0)
         let gapStroke = line
@@ -1363,6 +1361,13 @@ struct InlineCardView: View, Looked {
                 }
                 .padding(DS.Space.s12)
                 .background(visualWell)
+            }
+
+            if let note = block.meta.note, !note.isEmpty {
+                Rectangle().fill(line).frame(height: 1)
+                Text(note).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
             }
         }
     }

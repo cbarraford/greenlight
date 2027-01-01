@@ -660,8 +660,11 @@ func stageCard(_ s: String) -> [String: Any]? {
     let o = (any as? [String: Any]) ?? (any as? [Any]).map { ["items": $0] } ?? [:]
     guard !isStageChart(o) else { return nil }
     if templateDraws(o) { return cardClean(o) as? [String: Any] }
-    let head = ["title", "heading", "kind", "eyebrow", "stat", "tone"]
     let listKey = ["items", "steps", "notes", "list", "lines"].first { o[$0] != nil && !(o[$0] is NSNull) }
+    var head: Set<String> = ["title", "heading", "kind", "eyebrow", "stat", "tone",
+                             "source", "observed_at", "observedAt",
+                             "partial", "truncated", "partial_note", "truncated_note", "note"]
+    if listKey != nil { head.formUnion(["unit", "units", "host"]) }
     let noChart = { (k: String) in k == "chart" && ((o[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
         || (o[k] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true) }
     let rest = o.keys.filter { !head.contains($0) && $0 != listKey && !(o[$0] is NSNull) && !noChart($0) }.sorted()
@@ -670,7 +673,7 @@ func stageCard(_ s: String) -> [String: Any]? {
     let numbered = !raw.isEmpty && raw.allSatisfy { ($0 as? String)?.range(of: #"^\s*\d+[.)]\s"#, options: .regularExpression) != nil }
     let given = o["kind"] as? String ?? ""
     let kind = ["list", "steps", "stat", "flow", "compare", "quote"].contains(given) ? given : (numbered || (listKey == "steps" && !raw.isEmpty)) ? "steps" : "list"
-    let prose = ["sub", "subtitle", "note", "summary", "body", "text", "detail"]  // said, not named: the value is the line
+    let prose = ["sub", "subtitle", "summary", "body", "text", "detail"]  // said, not named: the value is the line
     let extra = rest.compactMap { k -> [String: String]? in
         let v = cardText(o[k])
         return v.isEmpty ? nil : prose.contains(k) ? ["label": v, "detail": "", "tone": ""] : ["label": k, "detail": v, "tone": ""]
@@ -678,7 +681,17 @@ func stageCard(_ s: String) -> [String: Any]? {
     let items = Array((raw.compactMap { cardItem($0, unnumber: kind == "steps") } + extra).prefix(8))
     let title = [o["title"], o["heading"]].map { cardText($0) }.first { !$0.isEmpty } ?? ""
     guard !(title.isEmpty && items.isEmpty) else { return nil }
-    return ["title": title, "kind": kind, "eyebrow": cardText(o["eyebrow"]), "stat": cardText(o["stat"]), "items": items]
+    var out: [String: Any] = ["title": title, "kind": kind, "eyebrow": cardText(o["eyebrow"]), "stat": cardText(o["stat"]), "items": items]
+    let src = cardText(o["source"]); if !src.isEmpty { out["source"] = src }
+    let obs = cardText(o["observed_at"] ?? o["observedAt"]); if !obs.isEmpty { out["observed_at"] = obs }
+    if (o["partial"] as? Bool == true) || (o["truncated"] as? Bool == true) { out["partial"] = true }
+    let pnote = cardText(o["partial_note"] ?? o["truncated_note"]); if !pnote.isEmpty { out["partial_note"] = pnote }
+    let note = cardText(o["note"]); if !note.isEmpty { out["note"] = note }
+    if listKey != nil {
+        let unit = cardText(o["unit"] ?? o["units"]); if !unit.isEmpty { out["unit"] = unit }
+        let host = cardText(o["host"]); if !host.isEmpty { out["host"] = host }
+    }
+    return out
 }
 
 /// Stage-schema enum values (kind/tone/chart) that aren't user facts when falling back to plain lines.

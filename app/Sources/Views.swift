@@ -365,7 +365,7 @@ struct MsgView: View, Looked {
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
             let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
             let replyHost = m.host ?? m.originHost
-            if blocks.contains(where: \.isVisual) || (!blocks.isEmpty && answer.prose.isEmpty) {
+            if shouldRenderReplyBlocksInline(blocks, prose: answer.prose) {
                 ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString)
             } else if !answer.prose.isEmpty {
                 MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg)

@@ -1833,5 +1833,149 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.equal(linkFocus.boxShadow, linkFocus.ring, "web link applies --ds-ring on :focus-visible");
     await qp.close();
   }
+  { // Out-of-range chart bounds, chart provenance in Canvas, and flow metadata footer at 480x620
+    const bp = await b.newPage({ viewport: { width: 480, height: 620 } });
+    bp.on("pageerror", e => { throw e; });
+    await bp.goto("file://" + require("path").join(__dirname, "../app/stage.html"), { waitUntil: "load" });
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "CI minutes",
+        unit: "min",
+        min: 20,
+        max: 60,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "CI", values: [10, 50, 120] }],
+        source: "CI-Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Spike Wednesday",
+      });
+    });
+    const measureLineBounds = () => bp.evaluate(() => {
+      const h1 = document.querySelector("#s h1").getBoundingClientRect();
+      const svg = document.querySelector("svg.chart");
+      const svgR = svg.getBoundingClientRect();
+      const circles = [...svg.querySelectorAll("circle")].map(c => {
+        const r = c.getBoundingClientRect();
+        return { cy: Number(c.getAttribute("cy")), top: r.top, bottom: r.bottom };
+      });
+      const texts = [...svg.querySelectorAll("text")].map(t => {
+        const r = t.getBoundingClientRect();
+        return { text: t.textContent, top: r.top, bottom: r.bottom };
+      });
+      const foot = document.querySelector("#s .foot")?.textContent || "";
+      return { h1Bottom: h1.bottom, svgTop: svgR.top, svgBottom: svgR.bottom, circles, texts, foot };
+    });
+    const b1 = await measureLineBounds();
+    assert.equal(b1.circles.length, 3, "line chart plots all three points");
+    for (const c of b1.circles) {
+      assert.ok(c.cy >= 0, `line circle cy stays inside viewBox: ${JSON.stringify(b1)}`);
+      assert.ok(c.top >= b1.h1Bottom - 1 && c.top >= b1.svgTop - 1 && c.bottom <= b1.svgBottom + 1,
+        `line circle stays below title and inside SVG: ${JSON.stringify(b1)}`);
+    }
+    for (const t of b1.texts) {
+      assert.ok(t.top >= b1.h1Bottom - 1, `chart label stays below title: ${JSON.stringify(t)} vs h1=${b1.h1Bottom}`);
+    }
+    assert.ok(b1.foot.includes("CI-Runner") && b1.foot.includes("Observed ") && b1.foot.includes("Spike Wednesday"),
+      `line chart footer preserves source, observed_at, and note: ${b1.foot}`);
+
+    // Bar chart with provenance + note, then go Back to verify line chart bounds survive history navigation
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "CI duration",
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "CI", values: [12, 18, 9] }],
+        source: "Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Median run time",
+      });
+    });
+    const barFoot = await bp.evaluate(() => document.querySelector("#s .foot")?.textContent || "");
+    assert.ok(barFoot.includes("Runner") && barFoot.includes("Observed ") && barFoot.includes("Median run time") && barFoot.includes("avg "),
+      `bar chart footer preserves mean, note, source, and observed_at: ${barFoot}`);
+
+    await bp.click("#hist [data-go=back]");
+    const bBack = await measureLineBounds();
+    assert.equal(bBack.circles.length, 3, "line chart keeps all three points after Back");
+    for (const c of bBack.circles) {
+      assert.ok(c.cy >= 0 && c.top >= bBack.h1Bottom - 1, `line circle stays inside plot after Back: ${JSON.stringify(bBack)}`);
+    }
+
+    // Two-node flow with provenance and note keeps 2 items and shows metadata in footer
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "flow",
+        title: "Merge chain",
+        source: "Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Deployment pending",
+        items: [{ label: "Check", detail: "" }, { label: "Merge", detail: "" }],
+      });
+    });
+    const flowInfo = await bp.evaluate(() => ({
+      items: [...document.querySelectorAll("#s .items.flow li b")].map(e => e.textContent),
+      foot: document.querySelector("#s .foot")?.textContent || "",
+    }));
+    assert.deepEqual(flowInfo.items, ["Check", "Merge"], "flow renders only the two real steps");
+    assert.ok(flowInfo.foot.includes("Runner") && flowInfo.foot.includes("Observed ") && flowInfo.foot.includes("Deployment pending"),
+      `flow footer shows provenance and note: ${flowInfo.foot}`);
+
+    // Out-of-range upper and lower limits also widen bounds so limit lines stay inside the SVG plot
+    for (const [label, spec] of [
+      ["upper limit", { chart: "line", title: "Upper limit", min: 0, max: 60, limit: 150, labels: ["A", "B"], series: [{ name: "S", values: [20, 40] }] }],
+      ["lower limit", { chart: "line", title: "Lower limit", min: 20, max: 60, limit: -10, labels: ["A", "B"], series: [{ name: "S", values: [30, 50] }] }],
+    ]) {
+      await bp.evaluate(s => stage.chart(s), spec);
+      const limBox = await bp.evaluate(() => {
+        const svg = document.querySelector("svg.chart").getBoundingClientRect();
+        const lim = document.querySelector("svg.chart line.limit").getBoundingClientRect();
+        return { svgTop: svg.top, svgBottom: svg.bottom, limTop: lim.top, limBottom: lim.bottom };
+      });
+      assert.ok(limBox.limTop >= limBox.svgTop - 1 && limBox.limBottom <= limBox.svgBottom + 1,
+        `${label} stays inside SVG plot: ${JSON.stringify(limBox)}`);
+    }
+
+    // Negative limit on a positive stacked bar chart must not disable stacking
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Stacked with negative limit",
+        stacked: true,
+        limit: -10,
+        labels: ["Mon", "Tue"],
+        series: [{ name: "A", values: [10, 20] }, { name: "B", values: [5, 15] }],
+      });
+    });
+    const stackedRects = await bp.evaluate(() => [...document.querySelectorAll("svg.chart rect")].map(r => ({
+      x: Number(r.getAttribute("x")),
+      y: Number(r.getAttribute("y")),
+      h: Number(r.getAttribute("height")),
+    })));
+    assert.equal(stackedRects.length, 4, "stacked bar draws all four segments");
+    assert.ok(Math.abs(stackedRects[0].x - stackedRects[1].x) < 0.5 && Math.abs(stackedRects[2].x - stackedRects[3].x) < 0.5,
+      `negative limit keeps bar series stacked on shared x columns: ${JSON.stringify(stackedRects)}`);
+
+    // Positive limit on a multi-series bar chart still scales the upper bound to include the limit
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Bar with positive limit",
+        limit: 100,
+        labels: ["Mon", "Tue"],
+        series: [{ name: "A", values: [10, 20] }, { name: "B", values: [15, 25] }],
+      });
+    });
+    const barLim = await bp.evaluate(() => {
+      const svg = document.querySelector("svg.chart");
+      const maxH = Math.max(...[...svg.querySelectorAll("rect")].map(r => Number(r.getAttribute("height"))));
+      const vbH = Number(svg.getAttribute("viewBox").split(" ")[3]);
+      const plotH = vbH - 26 - 28;
+      return { maxH, plotH, ratio: maxH / plotH };
+    });
+    assert.ok(barLim.ratio > 0.2 && barLim.ratio < 0.35, `positive bar limit scales upper bound to 100 (25/100 ratio): ${JSON.stringify(barLim)}`);
+    await bp.close();
+  }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

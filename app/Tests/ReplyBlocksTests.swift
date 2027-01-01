@@ -856,5 +856,112 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             fputs("narrow debug: host=\(hostFrame) md=\(mdButtons.map(\.1)) csv=\(csvButtons.map(\.1)) tbl=\(tableToggle.map(\.1)) exp=\(expandButtons.map(\.1)) pop=\(popoutButtons.map(\.1)) meta=\(metaLabels.map(\.1)) obs=\(obsOnlyLabels.map(\.1)) partial=\(partialLabels.map(\.1))\n", stderr)
         }
         check("reply-blocks: narrow 300pt card keeps MD/CSV/Table controls, trailing icons, long partial notes and observation times inside bounds", narrowOK)
+
+        // 13. Line chart axis bounds widen to enclose out-of-range measurements & limits (never clip)
+        let clippedLine = ChartBlock(
+            kind: "line",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [ChartSeries(name: "CI", values: [10, 50, 120])],
+            minValue: 20,
+            maxValue: 60
+        )
+        let clippedBounds = clippedLine.lineAxisBounds()
+        let widenedHiOnly = ChartBlock(
+            kind: "line",
+            labels: ["Mon", "Tue", "Wed"],
+            series: [ChartSeries(name: "CI", values: [10, 50, 120])],
+            maxValue: 60
+        ).lineAxisBounds()
+        let honoredWide = ChartBlock(
+            kind: "line",
+            labels: ["Mon", "Tue"],
+            series: [ChartSeries(name: "CI", values: [10, 50])],
+            minValue: 0,
+            maxValue: 100
+        ).lineAxisBounds()
+        let limitWidened = ChartBlock(
+            kind: "line",
+            labels: ["Mon", "Tue"],
+            series: [ChartSeries(name: "CI", values: [10, 50])],
+            limit: 80,
+            maxValue: 60
+        ).lineAxisBounds()
+        check("reply-blocks: lineAxisBounds widens explicit min/max when measurements or limits exceed them",
+              clippedBounds.lo == 10 && clippedBounds.hi == 120
+              && widenedHiOnly.lo == 0 && widenedHiOnly.hi == 120
+              && honoredWide.lo == 0 && honoredWide.hi == 100
+              && limitWidened.lo == 0 && limitWidened.hi == 80)
+
+        // 14. Flow diagram metadata (source, observed_at, unit, note, partial) stays in header/meta, never turns into extra steps
+        let flowRaw = """
+        ```stage
+        {"kind":"flow","title":"Merge flow","source":"Runner","observed_at":"2027-01-01T00:00:00Z","unit":"min","note":"Deployment pending","items":["Check","Merge"]}
+        ```
+        """
+        let flowBlocks = parseReplyBlocks(flowRaw)
+        if case .card(_, let flowCard) = flowBlocks.first {
+            let flowRoundTrip = (try? JSONEncoder().encode(flowBlocks)).flatMap { try? JSONDecoder().decode([ReplyBlock].self, from: $0) }
+            let persistedItems: [String] = {
+                if case .card(_, let c) = flowRoundTrip?.first { return c.items.map(\.label) }
+                return []
+            }()
+            let spec = flowCard.stageSpecDict()
+            let specItems = (spec["items"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+            let outline = flowCard.outlineText()
+            check("reply-blocks: flow diagram keeps source/observed_at/unit/note in metadata and preserves exactly 2 steps in visual, outline, spec, and persistence",
+                  flowCard.kind == "flow"
+                  && flowCard.items.map(\.label) == ["Check", "Merge"]
+                  && persistedItems == ["Check", "Merge"]
+                  && specItems == ["Check", "Merge"]
+                  && !outline.contains("observed_at") && !outline.contains("source") && !outline.contains("unit") && !outline.contains("Deployment pending")
+                  && flowCard.meta.source == "Runner" && flowCard.meta.observedAt != nil && flowCard.meta.unit == "min" && flowCard.meta.note == "Deployment pending"
+                  && spec["source"] as? String == "Runner" && spec["note"] as? String == "Deployment pending" && (spec["observed_at"] as? String)?.isEmpty == false)
+        } else {
+            check("reply-blocks: flow diagram with metadata parses as card", false)
+        }
+        let kvCard = stageCard("{\"title\":\"Build\",\"host\":\"runner-1\",\"unit\":\"minutes\"}")
+        let kvItems = (kvCard?["items"] as? [[String: String]] ?? []).map { "\($0["label"] ?? "")=\($0["detail"] ?? "")" }
+        check("reply-blocks: key-value card without explicit items list preserves host and unit facts",
+              kvItems == ["host=runner-1", "unit=minutes"])
+
+        // 15. ChartBlock.stageChartDict preserves provenance (source, observed_at, partial_note) for Canvas parity
+        let chartDict = longMetaChart.stageChartDict()
+        check("reply-blocks: stageChartDict preserves source, observed_at, partial, partial_note, and note",
+              chartDict["source"] as? String == longMetaChart.meta.source
+              && (chartDict["observed_at"] as? String)?.isEmpty == false
+              && chartDict["partial"] as? Bool == true
+              && chartDict["partial_note"] as? String == longMetaChart.meta.partialNote
+              && chartDict["note"] as? String == longMetaChart.meta.note)
+
+        // 16. Standalone closed stage fence with malformed {bad json or non-visual markdown renders inline (never (no reply))
+        let badFenceRaw = "```stage\n{bad json\n```"
+        let badFenceBlocks = parseReplyBlocks(badFenceRaw)
+        if case .fallback(_, let fb) = badFenceBlocks.first {
+            check("reply-blocks: standalone closed stage fence with {bad json becomes inline fallback block with readable text",
+                  badFenceBlocks.count == 1
+                  && badFenceBlocks[0].isVisual
+                  && shouldRenderReplyBlocksInline(badFenceBlocks, prose: staged(badFenceRaw).body(count: nil))
+                  && fb.rawSource == "{bad json"
+                  && fb.lines.contains("{bad json"))
+        } else {
+            check("reply-blocks: standalone closed stage fence with {bad json parses as fallback", false)
+        }
+        let proseStageRaw = "```stage\nDeploy note\n```"
+        let proseStageStaged = staged(proseStageRaw)
+        let proseStageBody = proseStageStaged.body(count: nil)
+        let proseStageBlocks = parseReplyBlocks(proseStageRaw)
+        let mixedProseStageRaw = "Summary:\n```stage\nDeploy note\n```"
+        let mixedProseStageBody = staged(mixedProseStageRaw).body(count: nil)
+        let mixedProseStageBlocks = parseReplyBlocks(mixedProseStageRaw)
+        check("reply-blocks: standalone and mixed non-visual stage prose render inline and suppress auto-Canvas",
+              proseStageBody == "(no reply)"
+              && proseStageBlocks.count == 1
+              && !proseStageBlocks[0].isVisual
+              && shouldRenderReplyBlocksInline(proseStageBlocks, prose: proseStageBody)
+              && mixedProseStageBody == "Summary:"
+              && mixedProseStageBlocks.count == 2
+              && shouldRenderReplyBlocksInline(mixedProseStageBlocks, prose: mixedProseStageBody)
+              && !shouldRenderReplyBlocksInline([.prose(id: "p", text: "Plain")], prose: "Plain")
+              && !shouldRenderReplyBlocksInline([], prose: "(no reply)"))
     }
 }

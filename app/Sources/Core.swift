@@ -2439,8 +2439,9 @@ final class Core: ObservableObject {
         if r.pendingApproval == nil {
             expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })
         }
+        let renderedInline = shouldRenderReplyBlocksInline(m.blocks, prose: body)
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st),
-           !m.blocks.contains(where: \.isVisual) || call.f == "stage.html" {
+           !renderedInline || call.f == "stage.html" {
             canvas.draw(call.f, call.arg); m.canvas = true  // only draw Canvas automatically for HTML or non-inline visuals (#1308)
         }
         msgs.append(m)
