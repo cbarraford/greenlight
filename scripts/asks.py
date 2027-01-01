@@ -509,8 +509,12 @@ def _pushes_past(act, key, row, local):
 def _awaits_push_yes(rec, row, act):
     """An answer that pushes a rewritten branch, still without your yes on the publish question: its agent would only be refused
     by the push gate, so it waits, unclaimed, for that yes (or goes stale). Either question may be answered first."""
+    from orch.context import MAX_AUTO_ATTEMPTS  # noqa: PLC0415
+    import ade_common  # noqa: PLC0415
+    import audit  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
     if not _pushes_past(act, rec.get("key"), row, "diverged") or time.time() - (rec.get("answered") or 0) > LATE_SECS:
         return False
     if (rec.get("sha"), rec.get("goal")) != ((row.get("mr") or {}).get("sha"), row.get("goal")):
@@ -518,7 +522,18 @@ def _awaits_push_yes(rec, row, act):
     if act.get("past_head"):
         return False  # yolo._refusal checked the rewrite is one the gate takes, and no publish question comes while its refusal stands
     with contextlib.suppress(Exception):  # a checkout that can't be read holds up no other workspace's answer: this one goes out, to the gate
-        return fullsend.relation(row) == "diverged" and not fullsend.push_approval(row, local_gates.head_sha(row["path"]))
+        if fullsend.relation(row) != "diverged":
+            return False
+        head = local_gates.head_sha(row["path"])
+        if fullsend.push_approval(row, head):
+            return False
+        target = (local_gates._git(row["path"], "rev-parse", "--verify",
+                                   ade_common.target_ref(row["path"], (row.get("mr") or {}).get("target_branch"))) or "").strip()
+        block = head and target and audit.push_objection(row, head, target)
+        # _blocked_push never offers publish approval for a contract objection or an exhausted Audit unavailable error;
+        # recoverable Audit unavailable errors (tried < MAX_AUTO_ATTEMPTS) resume publish recovery after backoff
+        card = ws_state.load(row["card"]) if row.get("card") else {}
+        return not (block and (not block.get("error") or len(fullsend.publish_spent(row, card, head)) >= MAX_AUTO_ATTEMPTS))
     return False
 
 

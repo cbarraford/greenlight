@@ -1676,31 +1676,42 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     w.pendingRestart?.perform(); w.pendingRestart?.cancel(); w.on = false; v.on = false; AudioPick.input.set(nil)
     check("audio devices: two reasons to restart within the debounce come as one restart that asks both", asked == ["first", "second"])
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
+    AudioPick.output.set(nil)
+    check("audio devices: no output unit follows the default when nothing is picked", pinAudio(nil, .output) == .system)
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+    check("audio devices: a picked output without an audio unit is missing", pinAudio(nil, .output) == .missing)
+    AudioPick.output.set(nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
-    let e = AVAudioEngine(), def = systemAudioDevice(.output)
-    AudioPick.output.set(nil)
-    let none = e.outputNode.pin(.output)
-    ud.set("unplugged-uid", forKey: "audioOut")
-    let gone = e.outputNode.pin(.output)
-    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-    let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
-    check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
-          none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    // Release each engine and its output node before Core Audio reconfigures the next route or aggregate.
+    let def = systemAudioDevice(.output)
+    autoreleasepool {
+        let e = AVAudioEngine()
+        AudioPick.output.set(nil)
+        let none = e.outputNode.pin(.output)
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let gone = e.outputNode.pin(.output)
+        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+        let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+        check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+              none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    }
     // With a second real output (not on a CI Mac over SSH): pin to it, check the unit moved, clear the pick, check it's back
     let fake = AudioDevices.fake
     AudioDevices.fake = nil
     defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
-    if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
-        let e2 = AVAudioEngine()
-        AudioPick.output.set(other.1)
-        let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
-        AudioPick.output.set(nil)
-        let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
-        AudioPick.output.set(other.1); e2.outputNode.pin(.output)
-        ud.set("unplugged-uid", forKey: "audioOut")
-        let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
-        check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+    autoreleasepool {
+        if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+            let e2 = AVAudioEngine()
+            AudioPick.output.set(other.1)
+            let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+            AudioPick.output.set(nil)
+            let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+            AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+            ud.set("unplugged-uid", forKey: "audioOut")
+            let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
+            check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+        }
     }
     // Voice mode without voice processing runs mic and output on one unit: a private aggregate joins a separate mic and output
     if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {

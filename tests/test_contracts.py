@@ -504,7 +504,6 @@ def test_harness_list_ignores_comments():
 def test_every_harness_list_names_every_harness():
     import ade_basement
     import ade_common
-    import bughunt_quality
     import external
     import greenlight
     import harness
@@ -531,9 +530,21 @@ def test_every_harness_list_names_every_harness():
         assert m, f"{rel}: anchor {pattern!r} no longer matches; point _HARNESS_LIST_SITES at the list's new spot"
         missing += [f"{rel} /{pattern}/: {h}" for h in sorted(names - set(skip) - _listed_harnesses(m.group(1), names))]
     assert not missing, "harness lists missing a harness:\n  " + "\n  ".join(missing)
-    # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
-    hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
-    assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
+
+
+def test_harness_checklist_trigger() -> None:
+    import bughunt_quality
+
+    # Each path alone must survive bughunt's cap (first 15 entries, 320 chars each).
+    skill = ".claude/skills/harness/SKILL.md"
+    for path in (
+        "app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py",
+        "contracts/harnesses.json", "scripts/contracts.py", "scripts/web_build.py",
+        "scripts/harness_models.py", "scripts/harnesses/__init__.py", "scripts/harnesses/claude.py",
+    ):
+        hits = bughunt_quality._match_lifecycle_checklist(ROOT, {path})
+        assert any(skill in hit for hit in hits), (path, hits)
+    assert all(skill not in hit for hit in bughunt_quality._match_lifecycle_checklist(ROOT, {"scripts/away.py"}))
 
 
 def _keychain_accounts(src: str) -> tuple[set[str], set[str]]:

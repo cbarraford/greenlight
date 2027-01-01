@@ -3163,14 +3163,7 @@ def phase_cards(rows):
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
     krows = keyed(rows)
-    pre_touches: list[Any] = [ws_state._UNSET] * len(krows)
-    if len(krows) > 1:
-        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(krows))) as pool:
-            futs = [pool.submit(ws_state._prefetch_touch, row) for row in krows]
-            for i, fut in enumerate(futs):
-                with contextlib.suppress(Exception):
-                    pre_touches[i] = fut.result()
+    pre_touches = ws_state.prefetch_touches(krows, best_effort=True)
     for r, pt in zip(krows, pre_touches):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
@@ -4009,9 +4002,7 @@ def _recover_local(r, card, ask=False):
     # added since: per commit, each round's fix would start the count again. Older workers were told to stop after a fix
     # (no `one_turn`), so theirs count for their own commit only. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
-    spent = [d for d in card["dispatches"]
-             if (str(d.get("sig") or "").startswith(situation + ":") or (d.get("one_turn") and d["sig"].split(":")[1] == mr["sha"]))
-             and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
+    spent = fullsend.publish_spent(r, card, head)
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)

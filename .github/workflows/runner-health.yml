@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slot: [slot-1, slot-2, slot-3, slot-4, slot-5, slot-6, slot-7, slot-8, slot-9, slot-10, slot-11, slot-12, macOS]
+        slot: [slot-1, slot-2, slot-3, slot-4, slot-5, slot-6, slot-7, slot-8, slot-9, slot-10, slot-11, slot-12, mac-slot-1, mac-slot-2]
     runs-on: [self-hosted, "${{ matrix.slot }}"]
     timeout-minutes: 5
     steps:

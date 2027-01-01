@@ -167,6 +167,7 @@ def test_gate_requires_both_jobs():
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
     assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
     assert "iphone" in needs.group(1).split(", ")
+    assert "iphone-build" in needs.group(1).split(", ")
     assert "continue-on-error" not in WORKFLOW
 
 
@@ -202,7 +203,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "cbarraford/greenlight",
-        "IPHONE": "false", "IPHONE_UI": "skipped",
+        "IPHONE": "false", "IPHONE_BUILD": "skipped", "IPHONE_UI": "skipped",
         "GITHUB_RUN_ID": "1001",
         "GITHUB_RUN_NUMBER": "101",
         "GITHUB_REF_NAME": "main",
@@ -342,7 +343,6 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
     every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
-    every["iphone"] = "false"  # for PRs only
     no_mac = {**every, "app": "false", "native": "false"}
     swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
     ok = {"changes": "success"}
@@ -499,18 +499,44 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
 
 
 def test_only_the_chat_shards_wait_longer_for_a_screen():
-    shards = re.split(r"- shard: ", job("iphone").split("    needs:", 1)[0])[1:]
-    longer = {s.split()[0]: m[1] for s in shards if (m := re.search(r"show_secs: (\d+)", s))}
+    import iphone_ci
+
+    longer = {name: str(cfg["show_secs"]) for name, cfg in iphone_ci.SHARDS.items() if cfg["show_secs"] != 15}
     assert longer == {"chief": "30", "live": "30"}
     assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
 
 
+def test_iphone_build_cache_and_artifact_handoff():
+    # The shared iOS build cache key must cover ios/**, all three Mac-shared Swift files, scripts/ios.py, and tests.yml.
+    build_job = job("iphone-build")
+    for src in (
+        "ios/**",
+        "app/Sources/Tokens.swift",
+        "app/Sources/LiveWebSocket.swift",
+        "app/Sources/GeminiLive.swift",
+        "scripts/ios.py",
+        ".github/workflows/tests.yml",
+    ):
+        assert f"'{src}'" in build_job
+    # Partial reruns skip iphone-build; shards must download via iphone-build's job output, not github.run_attempt.
+    assert "artifact: ${{ steps.xcode.outputs.artifact }}" in build_job
+    assert "name: ${{ steps.xcode.outputs.artifact }}" in build_job
+    assert "if: failure()" in build_job and "~/.greenlight/ios/logs" in build_job
+    iphone_job = job("iphone")
+    assert "name: ${{ needs.iphone-build.outputs.artifact }}" in iphone_job
+    download_block = iphone_job.split("- name: Download built iPhone test products", 1)[1].split("- name: Run the tests", 1)[0]
+    assert "github.run_attempt" not in download_block
+
+
+@pytest.mark.parametrize("build_result", ["success", "failure", "skipped"])
 @pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
-def test_required_iphone_matrix_must_pass(result):
+def test_required_iphone_matrix_must_pass(build_result, result):
     gate = job("ci-gate")
+    assert "IPHONE_BUILD: ${{ needs.iphone-build.result }}" in gate
     assert "IPHONE_UI: ${{ needs.iphone.result }}" in gate
+    assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone-build")
     assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone")
     script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
-    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_UI=result)
+    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_BUILD=build_result, IPHONE_UI=result)
     p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
-    assert (p.returncode == 0) is (result == "success"), p.stdout + p.stderr
+    assert (p.returncode == 0) is (build_result == "success" and result == "success"), p.stdout + p.stderr

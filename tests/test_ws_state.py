@@ -532,3 +532,59 @@ def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_
     with pytest.raises(LookupError, match="not found at"):
         ws_state.resolve_card_key("#11", rows=rows, ws_path=str(p_b))
 
+
+
+@pytest.mark.parametrize("field,value", [
+    ("branch", "other"), ("target_branch", "other"), ("touched_files", ["new"]),
+    ("touched_dirty", ["dirty"]), ("touched_committed", ["committed"]), ("noted_risks", ["risk"]),
+])
+def test_prefetch_compares_original_card_under_lock(gl_home, field, value):
+    row = {"id": "w", "name": "pr", "branch": "feat", "next": {"step": "verified", "owner": "agent"}}
+    with mock.patch.object(ws_state, "touched", return_value=None):
+        card, _ = ws_state.observe(row, recs=[])
+    with mock.patch.object(ws_state, "touched", return_value=(["computed"], [], [])) as touched:
+        result = ws_state._prefetch_touch(row)
+        card[field] = value
+        ws_state.save(card)
+        updated, _ = ws_state.observe(row, recs=[], _precomputed_touch=result)
+        touched.assert_called_once()
+    if field == "noted_risks":
+        assert updated[field] == value and updated["touched_files"] == ["computed"]
+    else:
+        for key in ("touched_files", "touched_dirty", "touched_committed"):
+            assert updated[key] == card[key]
+
+
+def test_prefetch_retry_policy_and_order(gl_home):
+    rows = [{"name": name, "id": name} for name in ("bad", "ok", "detached")]
+    rows[-1]["rebase"] = True
+
+    def compute(row, *args, **kwargs):
+        if row["name"] == "bad":
+            raise OSError("failed")
+        assert row["name"] == "ok"
+
+    with mock.patch.object(ws_state, "touched", side_effect=compute) as touched:
+        assert ws_state.prefetch_touches(rows[:1]) == [ws_state._UNSET]
+        touched.assert_not_called()
+        with pytest.raises(OSError):
+            ws_state.prefetch_touches(rows)
+        bad, ok, detached = ws_state.prefetch_touches(rows, best_effort=True)
+        assert bad is detached is ws_state._UNSET
+        touched.reset_mock()
+        ws_state.observe(rows[1], recs=[], _precomputed_touch=ok)
+        ws_state.observe(rows[2], recs=[], _precomputed_touch=detached)
+        touched.assert_not_called()
+        with pytest.raises(OSError):
+            ws_state.observe(rows[0], recs=[], _precomputed_touch=bad)
+        touched.assert_called_once()
+
+
+def test_prefetch_keeps_interleaved_assignment_during_goal_backfill(gl_home):
+    row = {"id": "w", "name": "pr", "branch": "feat", "goal": "generated", "_goal_backfill": True}
+    with mock.patch.object(ws_state, "touched", return_value=(["computed"], [], [])):
+        ws_state.observe(row | {"goal": "", "_goal_backfill": False}, recs=[])
+        result = ws_state._prefetch_touch(row)
+        ws_state.observe(row | {"goal": "original", "_goal_backfill": False}, recs=[])
+        card, _ = ws_state.observe(row, recs=[], _precomputed_touch=result)
+    assert card["assignment_goal_source"] == "original" and card["touched_files"] == ["computed"]
