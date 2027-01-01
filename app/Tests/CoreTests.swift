@@ -564,6 +564,32 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let submitDrops = mainC.pointed == nil && sshLog.filter { $0.remote.contains("chat.py send") }.count == chatSends
     snap("working")
     let submitNoFire = carryOns == 1
+    // "send …" the page can't read is Chief's as it was at Return: what you typed meanwhile stays a draft, and a late word from the page does nothing
+    mainC.input = "a draft"; mainC.sendAsking = "s1"
+    mainC.sendRead("send the report to Bob", "s1", nil)
+    let sentRaw = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("send the report to Bob") == true && mainC.input == "a draft"
+    let msgsWas = mainC.msgs.count; mainC.sendRead("send the report to Bob", "s1", "Sent.")
+    check("runway: an unread “send …” goes to Chief as it was at Return, and the draft typed since stays", sentRaw && mainC.msgs.count == msgsWas)
+    let msgsKept = mainC.msgs; mainC.msgs = []  // an earlier reply that asks without a card would have it go to Chief
+    let afterReturn = Question(text: "What next?", options: ["Send the notes", "Hold"], ping: false); mainC.questions = [afterReturn]; mainC.sendAsking = "s4"; mainC.sendOpen = nil
+    mainC.sendRead("send the notes", "s4", nil)
+    check("runway: an unread “send …” doesn't answer a question Chief asked after its Return", mainC.questions.first { $0.id == afterReturn.id }?.answer == nil)
+    mainC.sendAsking = "s5"; mainC.sendOpen = afterReturn.id; mainC.sendRead("send the notes", "s5", nil)
+    check("runway: with the same question open since its Return, it's that question's answer", mainC.questions.first { $0.id == afterReturn.id }?.answer == "Send the notes")
+    mainC.questions = []; mainC.msgs = msgsKept
+    do {
+        let hadSent = sshLog.count, toChief = { sshLog.dropFirst(hadSent).filter { $0.remote.contains("chat.py send") }.map(\.stdin) + mainC.queue.map(\.text) }
+        mainC.input = "send the report to Ann"; mainC.sendRaw = mainC.input; mainC.sendAsking = "s6"
+        mainC.submit(); let twice = mainC.fileNote
+        mainC.input = "Cancel that request"; mainC.submit(); let held = toChief().isEmpty && mainC.input == "Cancel that request" && !mainC.fileNote.isEmpty
+        mainC.sendRead("send the report to Ann", "s6", nil); let first = toChief().count == 1 && mainC.input == "Cancel that request"
+        mainC.submit(); mainC.fileNote = ""
+        let went = toChief().compactMap { t in ["send the report to Ann", "Cancel that request"].first { t.contains($0) } }
+        check("runway: a message sent while the page reads a “send …” stays in the composer, so Chief never hears it first (\(went))",
+              twice.isEmpty && held && first && went == ["send the report to Ann", "Cancel that request"] && mainC.input.isEmpty)
+    }
+    mainC.input = " send ws-q"; mainC.sendAsking = "s2"; mainC.sendRead(" send ws-q", "s2", "Sent.")
+    check("runway: a “send …” with a leading space stays out of the history, as any message does", mainC.input.isEmpty && mainC.sent.first?.t != "send ws-q" && mainC.msgs.last?.text == "Sent.")
     // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)
     let unparked = sshOverride
     var pointing: ((String) -> Void)?
@@ -1044,7 +1070,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.stop()
     delayedExit?(1)
     let stoppedMsg = mainC.msgs.contains { $0.text == "Stopped." }
+    mainC.input = "send the report to Bob"; mainC.sendAsking = "s3"
     mainC.clear()
+    let cleared = mainC.msgs.count, turns = mainC.queue.count; mainC.sendRead("send the report to Bob", "s3", nil)
+    check("runway: a “send …” still being read when the chat is cleared never reaches the new one, and stays in the composer",
+          mainC.msgs.count == cleared && mainC.queue.count == turns && mainC.run == nil && mainC.input == "send the report to Bob")
+    mainC.input = ""
     check("core: reply, choose, submit, stale-backend, reset, DWIM error/retry, and stop/queue flows",
           validReplyAnswered && expiredRecorded && staleNoteHit && resetCleared && errToast?.failed == true && retryMsg && queuedWhileBusy && stoppedMsg)
 
@@ -3144,13 +3175,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
               && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app"]], typedPath: "/My$Code/app", hasProject: hasProj)
-                  == .failed("Greenlight can’t open /My$Code/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+                  == .failed("Greenlight can’t open /My$Code/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/my repo/.bare"]], typedPath: "/code/my repo/.bare", hasProject: hasProj)
                   == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app/.bare"]], typedPath: "/My$Code/app/.bare", hasProject: hasProj)
-                  == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
-              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/app..v2"]], typedPath: "/repos/app..v2", hasProject: hasProj)
-                  == .failed("Greenlight can’t open /repos/app..v2: paths with “..” aren’t supported.")
+                  == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/../app"]], typedPath: "/repos/../app", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /repos/../app: paths with “..” aren’t supported.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
                   == .failed("Greenlight can’t open .dotfiles: folder names starting with “.” aren’t supported.")
               && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/.dotfiles/.bare"]], typedPath: "/code/.dotfiles", hasProject: hasProj)
@@ -3183,13 +3214,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/\(longName)"]], typedPath: "/code", hasProject: hasProj)
                   == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); \(longName) (the folder name is over 100 characters).")
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
-                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
+              && SettingsView.validateProjectDir("/srv/../etc", local: true, hostLabel: "this Mac").path == nil
+              && SettingsView.validateProjectDir("/srv/../etc", local: true, hostLabel: "this Mac").error == "/srv/../etc: paths with “..” aren’t supported."
+              && SettingsView.validateProjectDir("/srv/../\u{0301}etc", local: true, hostLabel: "this Mac").error == "/srv/../\u{0301}etc: paths with “..” aren’t supported."
+              && SettingsView.validateProjectDir("/My$Code/app", local: true, hostLabel: "this Mac").error == "/My$Code/app isn't a full path (letters, digits, spaces and . _ - @ + ~ , ( ) # = % ' & [ ] only)."
+              && SettingsView.validateProjectDir("/tmp/Alice's Projects/R&D/[team]/v1..v2/", local: true, hostLabel: "this Mac").path == "/tmp/Alice's Projects/R&D/[team]/v1..v2"
+              && SettingsView.validateProjectDir("/tmp/Alice'\u{0301}s/repo", local: true, hostLabel: "this Mac").path == "/tmp/Alice'\u{0301}s/repo"
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/a", "/code/My$Sub/b"]], typedPath: "/code", hasProject: hasProj)
-                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/a, /code/My$Sub/b: a folder above them has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/a, /code/My$Sub/b: a folder above them has a character other than letters, digits, spaces and ._@+~(),#=%-'&[].")
               && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
-                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-).")
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[]).")
               && SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
-                  == .failed("Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."))
+                  == .failed("Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[])."))
 
         // Exercise SettingsView.assigningProject: valid move, unassign (""), and missing/deleted target project (nil, preserves assignments)
         let projFixture: [[String: Any]] = [
@@ -3215,9 +3252,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let longB = "/" + String(repeating: "a/", count: 150) + "app2"
         check("RulesStore.importRun surfaces invalid_repos in importDone",
               impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped my repo: folder names must be letters, digits and ._- only.")
-              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/My$Projects/app"]]) == "Skipped /My$Projects/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-."
-              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/code/my repo", "/My$Projects/app"]]) == "Skipped my repo (folder names must be letters, digits and ._- only); /My$Projects/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."
-              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/repos/app..v2", longA]]) == "Skipped /repos/app..v2 (paths with “..” aren’t supported); \(longA) (the path is over 301 characters)."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/My$Projects/app"]]) == "Skipped /My$Projects/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[]."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/code/my repo", "/My$Projects/app"]]) == "Skipped my repo (folder names must be letters, digits and ._- only); /My$Projects/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-'&[])."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/repos/../app", longA]]) == "Skipped /repos/../app (paths with “..” aren’t supported); \(longA) (the path is over 301 characters)."
               && RulesStore.skippedRepoNamesNote(["invalid_repos": [longA, longB]]) == "Skipped \(longA), \(longB): paths over 301 characters aren’t supported.")
     }
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",

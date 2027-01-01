@@ -204,11 +204,13 @@ import XCTest
 
     func testAConversationThatCantBeReadAnyMoreSaysSo() throws {
         try chief()
-        write("Hello")
-        see(text("Looking at it."))
+        // Start with a finished reply so a streaming turn can't replace the unreadable file.
+        try host("talked")
+        let reply = text("Reply 12 of 12.")
+        see(reply)
         try host("unreadable")
         see(text("This may be out of date"))
-        see(text("Looking at it."))
+        see(reply)
         try host("unreadable", ["on": "no"])
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: text("Something went wrong on the host"))
         XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 20), .completed)

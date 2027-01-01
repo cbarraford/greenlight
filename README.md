@@ -479,9 +479,16 @@ clear them, or press **Hide** to keep them folded to a count until **Show** (sea
 
 ## Full send
 
-Start dragging a workspace to reveal the **Full send** box at the bottom right. Drop it there to hand it to
-Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
-The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
+Send a workspace to the Runway and Chief takes it from there. In Center you can:
+
+- ⌘-click it, or press **R** on it.
+- Drag it up. The board slides down to uncover a landing strip; drop it there.
+- Type "send" and its name in the chat, or "send everything in review". What you name lights up as you type.
+- Take Chief's offer. When work needs nothing from you, one card in the chat lists it. Untick any you want to keep. **Not now** keeps it quiet until something new is ready.
+
+It lands on the strip at the stage it has reached, with an **Undo**. One that is asking you something shows its question first and goes once you answer.
+
+The workspace moves from the Overview and List into the **Full send** view: open it from a goal's **Show in Center**, or from the search note that counts what's there. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
 Chief's once it passes the semantic audit, as `automerge` would take it: only with a step of your own before merge, a lifecycle
 you trust, and into the default branch. It still stops for a sign-off, a merge you held, a stacked MR, a forge or repo that
@@ -677,6 +684,8 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+make check-fast    # fast inner-loop checks: diff-scoped lint/mypy + affected Python and page tests
+make test-affected # incremental Python and page tests affected by changes since main (pass BASE=<ref> to override)
 python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 

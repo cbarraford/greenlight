@@ -3,7 +3,208 @@ import Foundation
 import SwiftUI
 import WebKit
 
+private func checkSessionFlush(_ check: (String, Bool) -> Void) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-session-test-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func makeApp() -> App {
+        let a = App()
+        a.sessionDir = dir
+        return a
+    }
+    let app = makeApp()
+    func clearSnapshots() {
+        try? FileManager.default.removeItem(at: app.sessionFile)
+        try? FileManager.default.removeItem(at: app.dashStateFile)
+    }
+    clearSnapshots()
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let releasedInTime = DispatchSemaphore(value: 0)
+    let failOnce = DispatchSemaphore(value: 0)
+    failOnce.signal()
+    app.sessionWriter = SessionWriter { data, url in
+        if url.lastPathComponent == "session.json" {
+            started.signal()
+            if release.wait(timeout: .now() + 3) == .success { releasedInTime.signal() }
+        } else if failOnce.wait(timeout: .now()) == .success {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try data.write(to: url, options: .atomic)
+    }
+    app.dashStatesLoaded = true
+    app.dashStates = ["main": ["view": "list"]]
+    app.writeSessionSnap()
+    check("session: first replacement started", started.wait(timeout: .now() + 3) == .success)
+    app.writeDashStates()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release.signal() }
+    app.flushSessionState(isHidden: false)
+    let reopened = makeApp()
+    reopened.loadDashStatesFromDisk()
+    check("session: blocked replacement waited for release", releasedInTime.wait(timeout: .now()) == .success)
+    check("session: quit drained the pending snapshot", reopened.loadSessionState() != nil)
+    check("session: successful bytes written once", started.wait(timeout: .now()) == .timedOut)
+    check("session: quit retried identical failed dashboard bytes", reopened.dashStates["main"]?["view"] as? String == "list")
+
+    for hidden in [true, false] {
+        let mode = hidden ? "hidden" : "restoring"
+        app.restoringSession = !hidden
+        app.sessionWriter = SessionWriter()
+        let prior = Data("prior-\(hidden)".utf8)
+        app.sessionWriter.enqueue(Data("older".utf8), to: app.sessionFile)
+        app.sessionWriter.enqueue(prior, to: app.sessionFile)
+        app.dashStates = ["main": ["hidden": hidden]]
+        app.flushSessionState(isHidden: hidden)
+        check("session: \(mode) quit preserves earlier session", (try? Data(contentsOf: app.sessionFile)) == prior)
+        let restored = makeApp()
+        restored.loadDashStatesFromDisk()
+        check("session: \(mode) quit still saves dashboard", restored.dashStates["main"]?["hidden"] as? Bool == hidden)
+    }
+
+    let skipStarted = DispatchSemaphore(value: 0)
+    let skipRelease = DispatchSemaphore(value: 0)
+    let skipReleasedInTime = DispatchSemaphore(value: 0)
+    let skippedPrior = Data("prior-both-skipped".utf8)
+    clearSnapshots()
+    app.restoringSession = false
+    app.dashStatesLoaded = false
+    app.sessionWriter = SessionWriter { data, url in
+        skipStarted.signal()
+        if skipRelease.wait(timeout: .now() + 3) == .success { skipReleasedInTime.signal() }
+        try data.write(to: url, options: .atomic)
+    }
+    app.sessionWriter.enqueue(skippedPrior, to: app.sessionFile)
+    check("session: skipped-payload queued write started", skipStarted.wait(timeout: .now() + 3) == .success)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { skipRelease.signal() }
+    app.flushSessionState(isHidden: true)
+    check("session: skipped-payload write waited for release", skipReleasedInTime.wait(timeout: .now()) == .success)
+    check("session: quit drains queued writes when both payloads are skipped", (try? Data(contentsOf: app.sessionFile)) == skippedPrior)
+    check("session: unloaded dashboard stays unwritten on quit", !FileManager.default.fileExists(atPath: app.dashStateFile.path))
+
+    // Quit dashboard flush: awaits live WebViews, preserves state on nil/timeout, bounds hangs, handles re-entry & restoringSession
+    clearSnapshots()
+    let qApp = makeApp()
+    qApp.sessionWriter = SessionWriter()
+    let dummyWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+    let dummyWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [], backing: .buffered, defer: false)
+    dummyWin.contentView = dummyWeb
+    qApp.viewWindows["hex"] = dummyWin
+    qApp.dashStatesLoaded = true
+    qApp.dashStates = ["view:hex": ["view": "overview"]]
+
+    // Empty webs and restoringSession both return .terminateNow immediately
+    check("session: quit dash flush with no webs terminates immediately",
+          qApp.beginQuitDashFlush(webs: [], timeout: 0.2, query: { _, _ in }, reply: { _ in }) == .terminateNow)
+    qApp.restoringSession = true
+    check("session: quit dash flush during restoringSession terminates immediately",
+          qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 0.2, query: { _, _ in }, reply: { _ in }) == .terminateNow)
+    qApp.restoringSession = false
+
+    // Normal async flush updates dashStates and replies once, then flushSessionState persists to disk
+    var replies = 0
+    let done = DispatchSemaphore(value: 0)
+    let r1 = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 1.0, query: { _, finish in
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { finish(["view": "list"]) }
+    }, reply: { ok in
+        if ok { replies += 1 }
+        done.signal()
+    })
+    let rReentry = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 1.0, query: { _, _ in }, reply: { _ in replies += 100 })
+    check("session: quit dash flush defers termination and coalesces re-entry", r1 == .terminateLater && rReentry == .terminateLater)
+    let deadline1 = Date().addingTimeInterval(2.0)
+    while done.wait(timeout: .now()) != .success && Date() < deadline1 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    qApp.flushSessionState(isHidden: false)
+    let reloaded = makeApp()
+    reloaded.loadDashStatesFromDisk()
+    check("session: quit dash flush saves returned view and replies once",
+          replies == 1 && reloaded.dashStates["view:hex"]?["view"] as? String == "list")
+
+    // Hung WebView times out cleanly and late callback is ignored
+    var lateFinish: (([String: Any]?) -> Void)?
+    var timeoutReplies = 0
+    let done2 = DispatchSemaphore(value: 0)
+    let r2 = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 0.05, query: { _, finish in
+        lateFinish = finish
+    }, reply: { ok in
+        if ok { timeoutReplies += 1 }
+        done2.signal()
+    })
+    check("session: hung webview still returns terminateLater", r2 == .terminateLater)
+    let deadline2 = Date().addingTimeInterval(2.0)
+    while done2.wait(timeout: .now()) != .success && Date() < deadline2 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    lateFinish?(["view": "stale"])
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    check("session: hung webview times out once and ignores late state",
+          timeoutReplies == 1 && qApp.dashStates["view:hex"]?["view"] as? String == "list")
+
+    // Nil payload (unarmed page) does not overwrite existing state
+    let done3 = DispatchSemaphore(value: 0)
+    _ = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 1.0, query: { _, finish in finish(nil) }, reply: { _ in done3.signal() })
+    let deadline3 = Date().addingTimeInterval(2.0)
+    while done3.wait(timeout: .now()) != .success && Date() < deadline3 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    check("session: unarmed nil flush preserves existing dashboard state",
+          qApp.dashStates["view:hex"]?["view"] as? String == "list")
+
+    // Production wrapper discovers loadedDashboardWebs(), defers termination, and routes through saveDashState
+    var wrapperQueried = false
+    let doneSave = DispatchSemaphore(value: 0)
+    let rWrapper = qApp.beginQuitDashFlush(query: { web, finish in
+        wrapperQueried = (web === dummyWeb)
+        finish(["view": "blocked-by-saveDashState"])
+    }, reply: { _ in doneSave.signal() })
+    let deadlineSave = Date().addingTimeInterval(2.0)
+    while doneSave.wait(timeout: .now()) != .success && Date() < deadlineSave {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    check("session: quit dash flush wrapper defers and routes through saveDashState without writing in test mode",
+          rWrapper == .terminateLater && wrapperQueried && qApp.dashStates["view:hex"]?["view"] as? String == "list")
+
+    // Main-queue nested modal loop (as when NSApp.terminate(nil) is called from DispatchQueue.main):
+    // both async completion and timeout must fire via RunLoop.main (.common) without deadlocking.
+    var modalCompletedInLoop = false
+    var modalTimedOutInLoop = false
+    let modalDone = DispatchSemaphore(value: 0)
+    DispatchQueue.main.async {
+        var modalReply = false
+        var modalTimeoutReply = false
+        let rModal = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 1.0, query: { _, finish in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { finish(["view": "fullsend"]) }
+        }, reply: { ok in modalReply = ok })
+        let d1 = Date().addingTimeInterval(1.0)
+        while !modalReply && Date() < d1 { RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01)) }
+        modalCompletedInLoop = (rModal == .terminateLater && modalReply)
+        let rModalTimeout = qApp.beginQuitDashFlush(webs: [dummyWeb], timeout: 0.05, query: { _, _ in }, reply: { ok in modalTimeoutReply = ok })
+        let d2 = Date().addingTimeInterval(1.0)
+        while !modalTimeoutReply && Date() < d2 { RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01)) }
+        modalTimedOutInLoop = (rModalTimeout == .terminateLater && modalTimeoutReply)
+        modalDone.signal()
+    }
+    let deadline4 = Date().addingTimeInterval(2.5)
+    while modalDone.wait(timeout: .now()) != .success && Date() < deadline4 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    check("session: quit dash flush completes and times out inside a main-queue modal loop",
+          modalCompletedInLoop && modalTimedOutInLoop && qApp.dashStates["view:hex"]?["view"] as? String == "fullsend")
+
+    // AppSettings relaunch flag survives deferred termination and clears on cancellation
+    let settings = AppSettings()
+    settings.relaunch { /* returns while .terminateLater is pending */ }
+    let keptAcrossDefer = settings.reopens
+    settings.relaunch { settings.cancelRelaunch() }
+    let clearedOnCancel = !settings.reopens
+    check("session: relaunch preserves reopens across deferred quit and clears on cancel",
+          keptAcrossDefer && clearedOnCancel)
+}
+
 func runSessionUnitTests(check: (String, Bool) -> Void) {
+    checkSessionFlush(check)
+
     // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
     let snap = SessionSnap(
         version: 1,
@@ -74,7 +275,8 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
     // 4. clampedSplitPos keeps both dashboard (>=480) and chat (>=320) usable
     check("session: clampedSplitPos clamps divider within dashboard and chat minimums",
           clampedSplitPos(200, width: 1200) == 480
-          && clampedSplitPos(1100, width: 1200) == 880
+          && clampedSplitPos(1100, width: 1200) == 879
+          && clampedSplitPos(525, width: 801) == 480
           && clampedSplitPos(760, width: 1200) == 760)
 
     // 5. orderedRestoreIds preserves front-to-back order, excludes full-screen share guest, drops gone/hidden windows

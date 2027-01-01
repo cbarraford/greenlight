@@ -139,6 +139,11 @@ final class Core: ObservableObject {
     }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
+    @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
+    @Published var offerOff: Set<String> = []
+    var sendRaw = ""  // the "send …" the page is reading, as typed
+    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?, sendOpen: UUID?, offerAsking = false  // sendAsking: the "send …" the page is reading now, sendOpen: the question open at its Return; offerAsking: the card's Send, until the page answers
+    var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
         didSet {
@@ -383,7 +388,7 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
+    @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() }; matchSend() } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
     @Published var hp = -1  // ↑ position in `sent`; -1 = the draft
@@ -640,7 +645,19 @@ final class Core: ObservableObject {
     /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
     private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
-    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
+    /// The answers on their way: a page that opens meanwhile hears of them, since a question leaves the inbox at the click.
+    var answersOut: [(q: Question, text: String)] {
+        questions.compactMap { q in q.answer.flatMap { t in answersSending[q.id].flatMap { $0.closed == nil && !answersRecorded.contains(q.id) ? (q, t) : nil } } }
+    }
+    /// mc.answerState's word that this question's answer is on its way; nil when none is.
+    func sendingWord(_ id: String) -> [String: Any]? { answersOut.first { $0.q.id.uuidString == id }.map { answerPayload($0.q, $0.text, "sending", nil) } }
+    private var answersRecorded = Set<UUID>()  // their host has them ("sent"): only Chief's turn about them is still to come
+    /// mc.answerState's argument.
+    func answerPayload(_ q: Question, _ text: String, _ state: String, _ why: String?) -> [String: Any] {
+        ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": q.targetWorkspaces, "q": q.text, "text": text, "options": q.options, "state": state,
+         "why": why as Any? ?? NSNull()].merging(hostFields(q)) { $1 }
+    }
+    private func settleAnswer(_ id: UUID) { answersRecorded.remove(id); answersSending.removeValue(forKey: id); unmarkSending(id) }
     /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {
         launchPending.remove(id)
@@ -724,6 +741,8 @@ final class Core: ObservableObject {
             if let r = q.interrupt?.reason, q.awayHeldAt == nil, q.bannerReason != r.banner { notify(for: q) }  // it came while the answer was on its way
         }
     }
+    /// Its host has it, and Chief's turn about it is still to come.
+    func answerRecorded(_ q: Question, _ text: String) { answersRecorded.insert(q.id); onAnswer(q, text, "sent", nil) }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
     private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
@@ -1382,7 +1401,7 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
-            answersSending[q.id] = (savedHeld, nil, answerSeq)
+            answersSending[q.id] = (savedHeld, nil, answerSeq); answersRecorded.remove(q.id)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
@@ -1414,7 +1433,7 @@ final class Core: ObservableObject {
                 sink.msgs.append(Msg(.you, text)); sink.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
                 self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
-                if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
+                if r["id"] != nil { self.answerRecorded(q, text) }
                 sink.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil, owner: sink === self ? nil : self))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason
@@ -1729,12 +1748,26 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
-        newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
-        if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
-        input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
+        if sendAsking != nil {  // the page still reads a "send …": Chief could hear the two the wrong way round, so this one stays in the composer
+            return input == sendRaw && fs.isEmpty ? () : fileSays("Still reading your last message: send in a moment.")
+        }
+        if !sendSaid(input) { submitNow(input, fs) }
+    }
+    /// What Return took goes into the history and out of the composer. Anything typed since stays there, unsent.
+    func took(_ raw: String) {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty && raw.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
+        guard input == raw else { return }
+        input = ""
         if vim { vimKeys.mode = vimStart }
+    }
+    func submitNow(_ raw: String, _ fs: [ChatFile], answers: Bool = true) {  // answers: false when the question open now came after its Return
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
+        took(raw)
+        if files.count == fs.count { files = []; fileNote = ""; refused = [] }  // the composer showed them; ones added since stay for the next message
         let q = t.isEmpty ? nil : openChatQuestion
-        let option = q.flatMap { pickedOption($0.options, t) }
+        let option = !answers ? nil : q.flatMap { pickedOption($0.options, t) }
         let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
         let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
         if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
@@ -1972,6 +2005,7 @@ final class Core: ObservableObject {
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
+        sendAsking = nil  // a "send …" the page is still reading: it stays in the composer, never a message to the new conversation
         pointed = nil
         canvas.reset()  // a new conversation starts without the last one's canvas, its cards included (#208)
         dwimStore.cancelPlans()
