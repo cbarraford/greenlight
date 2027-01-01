@@ -157,7 +157,7 @@ final class Core: ObservableObject {
     @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
     @Published var offerOff: Set<String> = []
     var sendRaw = ""  // the "send …" the page is reading, as typed
-    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?, sendOpen: UUID?, offerAsking = false  // sendAsking: the "send …" the page is reading now, sendOpen: the question open at its Return; offerAsking: the card's Send, until the page answers
+    var offerSaid: [String: UUID] = [:], runwaySendTab: [String: (tab: String, origin: String)] = [:], sendLit = false, sendAsking: String?, sendOpen: UUID?, offerAsking = false  // sendAsking: the "send …" the page is reading now, sendOpen: the question open at its Return; offerAsking: the card's Send, until the page answers
     var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript

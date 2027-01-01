@@ -230,6 +230,7 @@ extension Core {
         focusSent = state.focusSent
         doneSince = state.doneSince
         questionCache = nil
+        sendAsking = nil; sendOpen = nil  // a "send …" the page is still reading stays in the previous tab's draft, never landing in the new tab
         canvas.reset()
         if !state.fileNote.isEmpty { fileSays(state.fileNote) }
         tabsRev &+= 1
