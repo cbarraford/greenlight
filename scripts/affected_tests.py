@@ -916,11 +916,10 @@ def _classify_js_inputs(
     files: list[str],
     available_by_rel: dict[str, str],
     shared_map: dict[str, tuple[str, ...]],
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], set[str]]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     selected: dict[str, str] = {}
     changed_pages: dict[str, str] = {}
     changed_assets: dict[str, str] = {}
-    changed_helpers: set[str] = set()
     layout_rel = next((r for r, name in available_by_rel.items() if name == "test_layout.cjs"), None)
     for rel in files:
         p = Path(rel)
@@ -932,9 +931,7 @@ def _classify_js_inputs(
             _add_web_asset_pages(rel, p, shared_map, changed_pages, changed_assets)
         elif layout_rel and (rel == "brand/DESIGN.md" or rel.startswith("brand/icons/")):
             selected.setdefault(layout_rel, f"changed {rel}")
-        else:
-            changed_helpers.add(rel)
-    return selected, changed_pages, changed_assets, changed_helpers
+    return selected, changed_pages, changed_assets
 
 
 def _match_js_suites(
@@ -943,7 +940,7 @@ def _match_js_suites(
     selected: dict[str, str],
     changed_pages: dict[str, str],
     changed_assets: dict[str, str],
-    changed_helpers: set[str],
+    changed_all: set[str],
 ) -> None:
     asset_set = set(changed_assets)
     for tf in all_tests:
@@ -958,9 +955,8 @@ def _match_js_suites(
                 selected.setdefault(rel, f"loads app/{page_name} ({changed_pages[page_name]})")
         for app_ref in sorted(set(_APP_REF_RE.findall(combined)) & asset_set):
             selected.setdefault(rel, f"references {app_ref}")
-        if changed_helpers:
-            for req_rel in sorted(req_rels & changed_helpers):
-                selected.setdefault(rel, f"requires {req_rel}")
+        for req_rel in sorted(req_rels & changed_all):
+            selected.setdefault(rel, f"requires {req_rel}")
 
 
 def select_affected_js_tests(
@@ -984,11 +980,10 @@ def select_affected_js_tests(
 
     all_tests = sorted(tdir.glob("test_*.cjs")) if tdir.is_dir() else []
     available_by_rel = {p.relative_to(r_res).as_posix(): p.name for p in all_tests}
-    selected, changed_pages, changed_assets, changed_helpers = _classify_js_inputs(
+    selected, changed_pages, changed_assets = _classify_js_inputs(
         files, available_by_rel, _web_shared_to_pages()
     )
-    if changed_pages or changed_assets or changed_helpers:
-        _match_js_suites(all_tests, r_res, selected, changed_pages, changed_assets, changed_helpers)
+    _match_js_suites(all_tests, r_res, selected, changed_pages, changed_assets, set(files))
     return AffectedSelection(dict(sorted(selected.items())), False, "", resolved_base, tuple(files))
 
 

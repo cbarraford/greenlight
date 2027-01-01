@@ -1087,3 +1087,59 @@ def test_js_require_whitespace_directory_package_and_failing_consumers(
     assert affected_tests.select_affected_js_tests(sample_repo, changed=["tests/probe.js/index.js"]).tests == {
         "tests/test_cjs_edge.cjs": "requires tests/probe.js/index.js"
     }
+
+
+def test_js_require_extensionless_vendor_and_asset_imports_fail_fast_targets(
+    sample_repo: Path, monkeypatch: pytest.MonkeyPatch, capfd
+) -> None:
+    """Extensionless CommonJS require() of app/vendor/* (and other asset/test paths) must select and fail consumers."""
+    _write(sample_repo, "app/vendor/localprobe.js", "module.exports = 1;\n")
+    _write(
+        sample_repo,
+        "tests/test_vendorprobe.cjs",
+        'const v = require("../app/vendor/localprobe");\nif (v !== 1) throw new Error("unexpected");\n',
+    )
+    _write(sample_repo, "tests/test_reuses_standalone.cjs", 'require("./test_standalone.cjs");\n')
+    _git(sample_repo, "add", "app/vendor/localprobe.js", "tests/test_vendorprobe.cjs", "tests/test_reuses_standalone.cjs")
+    _git(sample_repo, "commit", "-qm", "add vendor probe and test-to-test require")
+
+    # Selection covers extensionless vendor import and test-to-test require() without selecting unrelated suites
+    sel_vendor = affected_tests.select_affected_js_tests(sample_repo, changed=["app/vendor/localprobe.js"])
+    assert sel_vendor.tests == {"tests/test_vendorprobe.cjs": "requires app/vendor/localprobe.js"}
+
+    sel_test_req = affected_tests.select_affected_js_tests(sample_repo, changed=["tests/test_standalone.cjs"])
+    assert sel_test_req.tests == {
+        "tests/test_reuses_standalone.cjs": "requires tests/test_standalone.cjs",
+        "tests/test_standalone.cjs": "changed directly",
+    }
+
+    # Break only app/vendor/localprobe.js and verify real node + run_js_tests --affected --base HEAD + fast_check
+    _write(sample_repo, "app/vendor/localprobe.js", 'throw new Error("BROKEN");\n')
+    node_bin = shutil.which("node")
+    if node_bin:
+        monkeypatch.setattr(run_js_tests, "ROOT", sample_repo)
+        monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+        tests_dir = str(sample_repo / "tests")
+
+        assert run_js_tests.main(["--affected", "--base", "HEAD", "--jobs", "1", "--node", node_bin, "--tests-dir", tests_dir]) == 1
+        cap = capfd.readouterr()
+        assert "BROKEN" in (cap.out + cap.err) and "test_standalone.cjs" not in (cap.out + cap.err)
+
+        # Also exercise fast_check.py --base HEAD end-to-end against a real checkout with scripts/
+        import fast_check
+
+        fc_repo = sample_repo.parent / "fc_vendor_repo"
+        shutil.copytree(sample_repo, fc_repo)
+        shutil.copytree(ROOT / "scripts", fc_repo / "scripts", dirs_exist_ok=True)
+        _git(fc_repo, "add", "scripts")
+        _git(fc_repo, "commit", "-qm", "vendor scripts for fast_check")
+        _write(fc_repo, "app/vendor/localprobe.js", 'throw new Error("BROKEN");\n')
+        assert fast_check.main(["--root", str(fc_repo), "--base", "HEAD", "--jobs", "1"]) == 1
+        fc_cap = capfd.readouterr()
+        assert "test_vendorprobe.cjs" in (fc_cap.out + fc_cap.err) and "BROKEN" in (fc_cap.out + fc_cap.err)
+        assert "test_standalone.cjs" not in (fc_cap.out + fc_cap.err)
+
+    # Deleting the required vendor file still selects the consumer suite
+    (sample_repo / "app/vendor/localprobe.js").unlink()
+    sel_del = affected_tests.select_affected_js_tests(sample_repo, changed=["app/vendor/localprobe.js"])
+    assert sel_del.tests == {"tests/test_vendorprobe.cjs": "requires app/vendor/localprobe.js"}
