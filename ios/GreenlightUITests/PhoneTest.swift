@@ -40,7 +40,7 @@ struct HostControl {
     var heard: Int { get throws { try self("state")["heard"] as? Int ?? -1 } }  // messages Chief got
     var delaying: Bool { get throws { try self("state")["delaying"] as? Bool ?? true } }  // the request that `delay` holds hasn't come yet
     var holding: Int { get throws { try self("state")["holding"] as? Int ?? -1 } }  // requests currently parked in `hold`
-    var parked: Int { get throws { try self("state")["parked"] as? Int ?? -1 } }  // looks at Chief that `late` holds
+    var parked: Int { get throws { try self("state")["parked"] as? Int ?? -1 } }  // replies that `late` holds
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 

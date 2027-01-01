@@ -142,14 +142,14 @@ import XCTest
         try host("gemini")
         try call()
         try state("Listening")
-        try host("hold", ["path": "/send", "once": "yes"])
+        try host("late", ["path": "/v1/chief/send"])
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
-        try until("send arrived") { try host.holding > 0 }
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Where are we?"])
         see(text("Next: “Where are we?”"))
-        try host("hold", ["on": "no"])
+        try host("late", ["on": "no"])
         try until("both were read out") { try read.count == 2 }
         let aloud = try read
         XCTAssertTrue(aloud[0].contains("Something went wrong") && aloud[1].contains("Sign-in waits on you"), "\(aloud)")
@@ -159,16 +159,16 @@ import XCTest
     func testStopLeavesWhatYouAskAfterIt() throws {
         try call()
         try state("Listening")
-        try host("hold", ["path": "/send", "once": "yes"])
+        try host("late", ["path": "/v1/chief/send"])
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
-        try until("send arrived") { try host.holding > 0 }
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Stop"])
         try state("Listening")
         try host("say", ["words": "Where are we, please wait?"])
         see(text("Next: “Where are we, please wait?”"))
-        try host("hold", ["on": "no"])
+        try host("late", ["on": "no"])
         try until("Chief started on it") { try host.heard == 1 }
         RunLoop.current.run(until: .now + 3)  // the stop, were it still to come
         XCTAssertFalse(text("Stopped").exists)
@@ -180,17 +180,17 @@ import XCTest
     func testStopLeavesWhatYouAskAfterItWhenTheConversationCantBeRead() throws {
         try call()
         try state("Listening")
-        try host("hold", ["path": "/send", "once": "yes"])
+        try host("late", ["path": "/v1/chief/send"])
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
-        try until("send arrived") { try host.holding > 0 }
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Stop"])
         try state("Listening")
         try host("say", ["words": "Where are we, please wait?"])
         see(text("Next: “Where are we, please wait?”"))
         try host("blind")
-        try host("hold", ["on": "no"])
+        try host("late", ["on": "no"])
         try until("Chief started on it") { try host.heard == 1 }
         RunLoop.current.run(until: .now + 4)  // the stop comes
         try host("blind", ["on": "no"])
