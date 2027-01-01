@@ -939,12 +939,17 @@ def capture_reply(
             if spec["done_when"] == "agent_stopped" and scan_cache:
                 matched, _ = linked_rows(task, scan_cache)
                 if any(_working(r) for r in matched):
-                    task["watch"] = {"ran": True}
+                    w = task.setdefault("watch", {})
+                    w["ran"] = True
+                    _remember_paths(task, scan_cache, w)
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
                     same["tell"] = task["tell"]
                 if (task.get("watch") or {}).get("ran"):
-                    same.setdefault("watch", {})["ran"] = True
+                    sw = same.setdefault("watch", {})
+                    sw["ran"] = True
+                    if paths := (task.get("watch") or {}).get("paths"):
+                        sw.setdefault("paths", {}).update(paths)
                 continue
             active_recs.append(task)
             recs.append(task)
@@ -960,13 +965,13 @@ _TELL_TEXT = {"agent_stopped": "{} agent stops", "ci_done": "CI finishes on {}",
 
 def _tell_matches_workspace(task: dict[str, Any], path: str, row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
     """True when an active tell task targets this exact single workspace (pinned by path, or unpinned and unambiguous)."""
-    paths = (task.get("watch") or {}).get("paths") or {}
-    if paths:
-        return len(paths) == 1 and path in paths.values()
     links = _links(task)
-    ws = links.get("workspaces") or ()
+    ws = list(links.get("workspaces") or ())
     if len(ws) != 1 or links.get("mr") or links.get("issue") or task.get("due") is not None:
         return False
+    paths = (task.get("watch") or {}).get("paths") or {}
+    if paths:
+        return paths.get(str(ws[0])) == path
     projs = {p.lower() for p in task_projects(task)}
     row_proj = str(row.get("project") or "").lower()
     if projs and (not row_proj or row_proj not in projs):

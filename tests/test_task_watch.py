@@ -2332,8 +2332,17 @@ def test_chat_agent_stopped_linked_by_branch_seeds_ran(gl_home):
         "Ok.\n[task: tell me when feat/unique-branch stops | done_when: agent_stopped | links: feat/unique-branch | tell: check it]",
         chat="c1", now=T0)
     assert (t.get("watch") or {}).get("ran") is True
+    assert (t.get("watch") or {}).get("paths") == {"feat/unique-branch": "/wt/ws-br"}
     [n] = told([row("ws-br") | {"branch": "feat/unique-branch"}], T0 + 60)
     assert "agent stopped" in n["title"] and "check it" in n["body"]
+    # If the original workspace is removed and a different idle workspace takes the branch before the first check,
+    # the pinned path prevents falsely firing "agent stopped" on the new workspace (it reports the original gone instead).
+    scan(gl_home, br_row)
+    tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/unique-branch stops | done_when: agent_stopped | links: feat/unique-branch | tell: orig only]",
+        chat="c2", now=T0 + 120)
+    [gone] = told([row("ws-other") | {"branch": "feat/unique-branch"}], T0 + 150)
+    assert "is gone" in gone["title"] and "orig only" in gone["body"]
 
 
 def test_ci_done_waits_past_stale_pipeline_and_ignores_stale_forge(gl_home):
@@ -2391,3 +2400,36 @@ def test_chat_tell_does_not_mutate_or_expose_ordinary_task(gl_home):
     assert "tell" not in tasks.show(plain["id"])
     trees.tree_tell("/cancel", json.dumps({"cancel": created[0]["id"]}))
     assert tasks.show(plain["id"])["status"] == "open" and tasks.show(created[0]["id"])["status"] == "dropped"
+
+
+def test_chat_agent_stopped_linked_only_by_mr_seeds_ran(gl_home):
+    scan(gl_home, working("ws-mr", ref="#42"))
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when octo/app#42 stops | done_when: agent_stopped | links: octo/app#42 | tell: review PR]",
+        chat="c1", now=T0)
+    assert (t.get("watch") or {}).get("ran") is True
+    [n] = told([row("ws-mr", ref="#42")], T0 + 60)
+    assert "review PR" in n["body"] and "agent stopped" in n["body"].lower()
+
+
+def test_partially_pinned_multi_workspace_or_mr_tell_is_not_clobbered(gl_home):
+    # Multi-workspace tell partially pinned (only b present during a tick) must not be matched or corrupted by ask on b
+    scan(gl_home, row("b"))
+    [multi] = tasks.capture_reply(
+        "Ok.\n[task: tell me when a and b merge | done_when: mr_merged | links: a, b | tell: keep multi]", chat="c1", now=T0)
+    tasks.check([row("b")], now=T0 + 5)
+    assert (tasks.show(multi["id"]).get("watch") or {}).get("paths") == {"b": "/wt/b"}
+    single = tasks.ask_to_be_told("/wt/b", "merge", "only b", now=T0 + 10)
+    assert single["id"] != multi["id"]
+    multi_after = tasks.show(multi["id"])
+    assert multi_after["tell"]["note"] == "keep multi"
+    assert (multi_after.get("watch") or {}).get("paths") == {"b": "/wt/b"}
+    # Single-workspace tell with an MR link, once pinned, must also stay separate from a plain workspace ask
+    scan(gl_home, row("c", ref="#9"))
+    [with_mr] = tasks.capture_reply(
+        "Ok.\n[task: tell me when c #9 merges | done_when: mr_merged | links: c, octo/app#9 | tell: mr note]", chat="c1", now=T0 + 20)
+    tasks.check([row("c", ref="#9")], now=T0 + 25)
+    assert (tasks.show(with_mr["id"]).get("watch") or {}).get("paths") == {"c": "/wt/c"}
+    plain = tasks.ask_to_be_told("/wt/c", "merge", "plain c", now=T0 + 30)
+    assert plain["id"] != with_mr["id"]
+    assert tasks.show(with_mr["id"])["tell"]["note"] == "mr note"
