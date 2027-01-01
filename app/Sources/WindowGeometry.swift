@@ -300,7 +300,7 @@ func restoredWindowFrame(_ saved: NSRect, minSize: NSSize, screens: [NSRect]) ->
 
 /// Clamps a Center window's docked chat split divider so neither dashboard (480pt) nor chat (320pt) collapses.
 func clampedSplitPos(_ pos: Double, width: CGFloat) -> CGFloat {
-    let hi = max(480, width - 320)
+    let hi = max(480, width - 1 - 320)  // thin divider, then chat
     return min(max(CGFloat(pos), 480), hi)
 }
 

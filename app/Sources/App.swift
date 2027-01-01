@@ -1542,7 +1542,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: the chat: right pane or popped-out window (unified management in CenterWindowController.swift)
 
     /// ponytail: NSSplitView leaves its old divider drawn over the web view after a move; draw none, the pane draws its own edge.
-    class Split: NSSplitView { override var dividerColor: NSColor { .clear } }
+    class Split: NSSplitView {
+        override var dividerColor: NSColor { .clear }
+
+        override func resizeSubviews(withOldSize oldSize: NSSize) {
+            super.resizeSubviews(withOldSize: oldSize)
+            // AppKit can resize proportionally without applying the divider drag limits.
+            guard bounds.width >= App.paneMinWidth, arrangedSubviews.count == 2, !arrangedSubviews[1].isHidden else { return }
+            let left = arrangedSubviews[0].frame.width
+            let position = clampedSplitPos(left, width: bounds.width)
+            if left != position { setPosition(position, ofDividerAt: 0) }
+        }
+    }
     /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
     static func chatPane() -> NSView {
         let v = NSView(), edge = NSBox()
@@ -1578,7 +1589,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     // the dashboard keeps 480pt, the chat pane 320pt
     func splitView(_ v: NSSplitView, constrainMinCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { max(p, 480) }
-    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - 320) }
+    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - v.dividerThickness - 320) }
 
     // MARK: L1's projects: the Open projects dialog B1/B2 have (in the dashboard page), built at launch from projects.json + dash.py trees
 
