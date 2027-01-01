@@ -3349,10 +3349,10 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
 
 # A turn runs in its own session, apart from the `send` that started it: the app (or its ssh) can quit, restart or lose
 # the connection and the turn goes on. Its events go to turns/<id>.jsonl, which `send` and later `follow` stream.
-TURNS = "turns"
+TURNS = _cc_fast.TURNS
 TURN_ID = re.compile(r"[0-9a-f]{32}\Z")
 TURN_KEEP = 24 * 3600  # a finished turn's file is deleted after this; it holds the reply's text, like the transcript
-TURN_GRACE = 10  # seconds a turn may run before its runner's identity is on file
+TURN_GRACE = _cc_fast.TURN_GRACE  # seconds a turn may run before its runner's identity is on file
 END = {"e": "end"}  # the runner's last line: nothing more will come
 QUICK = {"new", "stop", "bg", "bgstop", "allow"}  # answered here and now, not turns
 RUN_TID: str | None = None  # in the runner: its turn's id
@@ -3360,8 +3360,7 @@ TURN_GEN = "GREENLIGHT_TURN_GEN"  # the runner's environment: the conversation g
 
 
 def turn_paths(tid):
-    base = os.path.join(DIR, TURNS, tid)
-    return base + ".jsonl", base + ".json", base + ".in"
+    return _cc_fast._turn_paths(DIR, tid)
 
 
 def turn_err_path(tid):
@@ -3374,20 +3373,7 @@ def turn_full_path(tid):
 
 def runner_alive(tid):
     """True while the turn's runner (the very process, by its start time) still runs, or it has only just started."""
-    log, meta, _ = turn_paths(tid)
-    try:
-        with open(meta) as fh:
-            rec = json.load(fh)
-        if not rec.get("birth"):  # its start time couldn't be read (ps failed): fall back to whether the pid is there at all
-            os.kill(int(rec["pid"]), 0)
-            return True
-        return auto.process_start(int(rec["pid"])) == rec["birth"]
-    except ProcessLookupError:
-        return False
-    except (OSError, ValueError, KeyError, TypeError):
-        with contextlib.suppress(OSError):
-            return time.time() - os.path.getmtime(log) < TURN_GRACE
-        return False
+    return _cc_fast._runner_alive(DIR, tid, process_start_fn=auto.process_start)
 
 
 def prune_turns(everything=False, now=None, keep=""):
