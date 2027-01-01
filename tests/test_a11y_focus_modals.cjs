@@ -218,11 +218,12 @@ test("polish-9: Answer sheet traps Tab/Alt+Tab, preserves IME Tab, and restores 
   } finally { await page.close(); }
 });
 
-test("polish-9: Decision Queue (#dq) traps Tab/Alt+Tab, preserves IME Tab, and restores #bar-dq and #bar-desk after renderBar", async browser => {
+test("polish-9: Decision Queue (#dq) traps Tab/Alt+Tab, preserves IME Tab, and restores #bar-chat and #bar-desk after renderBar", async browser => {
   const page = await bootDash(browser);
   try {
     await page.evaluate(d => window.mc.decisions(d), DECISIONS);
-    await page.click("#bar-dq");
+    await page.focus("#bar-chat");
+    await page.keyboard.press("Meta+Shift+U");
     await page.waitForSelector("#dq[role=dialog]");
     await assertFocusStaysInside(page, "#dq", 10, "Decision Queue");
     await assertImeTabIgnored(page, "#dq-reply", "Decision Queue #dq-reply");
@@ -232,7 +233,7 @@ test("polish-9: Decision Queue (#dq) traps Tab/Alt+Tab, preserves IME Tab, and r
     assert.equal(await page.evaluate(() => document.activeElement?.id), "dq-active", "first Escape from #dq-reply should return focus to #dq-active");
     await page.keyboard.press("Escape");
     assert.equal(await page.$("#dq"), null, "Escape should close Decision Queue");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #dq should restore focus to #bar-dq even after renderBar");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-chat", "Escape on #dq should restore focus to #bar-chat even after renderBar");
 
     // #bar-desk round trigger -> dqOpenRound -> Escape restores #bar-desk even after renderBar
     await page.waitForSelector("#bar-desk");
@@ -253,8 +254,8 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
     { id: "p2", name: "Beta", repos: ["api"] },
   ];
   try {
-    // Re-render bar tail while #pp is open so original #bar-dq node is detached; Escape must still restore #bar-dq
-    await page.focus("#bar-dq");
+    // Re-render bar tail while #pp is open so original #bar-chat node is detached; Escape must still restore #bar-chat
+    await page.focus("#bar-chat");
     await page.evaluate(ps => window.mc.pickProjects(ps, null, true), projects);
     await page.waitForSelector("#pp:not([hidden]) form[role=dialog]");
     assert.equal(await page.getAttribute("#pp form", "aria-modal"), "true");
@@ -269,14 +270,14 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
     }
 
     const origOpenerDetached = await page.evaluate(d => {
-      const orig = document.getElementById("bar-dq");
+      const orig = document.getElementById("bar-chat");
       window.mc.decisions(d);
-      return !orig.isConnected && !!document.getElementById("bar-dq");
+      return !orig.isConnected && !!document.getElementById("bar-chat");
     }, DECISIONS);
-    assert.ok(origOpenerDetached, "mc.decisions() should rebuild #bar-dq to exercise detached-opener fallback");
+    assert.ok(origOpenerDetached, "mc.decisions() should rebuild #bar-chat to exercise detached-opener fallback");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close #pp");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #pp should restore focus to replaced #bar-dq");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-chat", "Escape on #pp should restore focus to replaced #bar-chat");
 
     // Stacked #pp over armed #dq: arm a real Bash approval with key "1", open #pp, let the real 5s DQ_ARM timer fire dqDisarm()
     await page.clock.install();
@@ -286,7 +287,7 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
       approvals: [{ id: "11111111-2222-3333-4444-555555555555", ts: 90, calls: [{ tool: "Bash", what: "git push --force origin main" }] }],
     };
     await page.evaluate(d => window.mc.decisions(d), armedDecisions);
-    await page.click("#bar-dq");
+    await page.keyboard.press("Meta+Shift+U");
     await page.waitForSelector("#dq[role=dialog]");
     await page.keyboard.press("1");
     assert.ok(await page.$("#dq .dqarm"), "pressing 1 on a Bash approval should arm confirmation");
