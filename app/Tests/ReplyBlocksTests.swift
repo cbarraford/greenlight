@@ -963,5 +963,104 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               && shouldRenderReplyBlocksInline(mixedProseStageBlocks, prose: mixedProseStageBody)
               && !shouldRenderReplyBlocksInline([.prose(id: "p", text: "Plain")], prose: "Plain")
               && !shouldRenderReplyBlocksInline([], prose: "(no reply)"))
+
+        // 17. Selected chart details and Chart ↔ Table preserve exact numeric precision and unit (#1308 section 2)
+        let exactChart = ChartBlock(
+            kind: "bar",
+            labels: ["Mon", "Tue", "Wed", "Peak"],
+            series: [ChartSeries(name: "CI", values: [12.34, 12.31, 0, 15_432])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min")
+        )
+        let exactTable = exactChart.asTableBlock()
+        let exactCSV = exactChart.csvExport()
+        let monCtx = exactChart.followUpContext(labelIndex: 0)
+        let tueCtx = exactChart.followUpContext(labelIndex: 1)
+        let peakCtx = exactChart.followUpContext(labelIndex: 3)
+        check("reply-blocks: exact chart formatting keeps compact bar labels while inspector, table, CSV, and Ask about this preserve raw precision and unit",
+              exactChart.barRowSummary(at: 0).valueText == "12.3 min"
+              && exactChart.barRowSummary(at: 1).valueText == "12.3 min"
+              && exactChart.barRowSummary(at: 2).valueText == "0 min"
+              && exactChart.barRowSummary(at: 3).valueText == "15.4k min"
+              && exactChart.pointInspectorValues(at: 0).first?.text == "12.34 min"
+              && exactChart.pointInspectorValues(at: 1).first?.text == "12.31 min"
+              && exactChart.pointInspectorValues(at: 2).first?.text == "0 min"
+              && exactChart.pointInspectorValues(at: 3).first?.text == "15432 min"
+              && exactTable.rows.map { $0[1] } == ["12.34 min", "12.31 min", "0 min", "15432 min"]
+              && exactCSV.contains("CI (min)") && exactCSV.contains("Mon,12.34") && exactCSV.contains("Tue,12.31") && exactCSV.contains("Peak,15432")
+              && monCtx?.label == "Mon · CI: 12.34 min" && monCtx?.summary.contains("12.34 min") == true
+              && tueCtx?.label == "Tue · CI: 12.31 min" && tueCtx?.summary.contains("12.31 min") == true
+              && peakCtx?.label == "Peak · CI: 15432 min" && peakCtx?.summary.contains("15432 min") == true
+              && formatExactChartNumber(99.95, unit: "%") == "99.95%"
+              && formatExactChartNumber(-0.0, unit: "min") == "0 min"
+              && formatExactChartNumber(.nan, unit: "min") == "Unknown")
+
+        // Real hosted InlineChartView interaction: click Mon, Tue, Table, Chart, Peak via accessibility press
+        let exactHost = NSHostingView(rootView: InlineChartView(block: exactChart, parentBlock: .chart(id: "c-exact", block: exactChart), c: core, fallbackHost: nil).frame(width: 300))
+        let exactWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 520), styleMask: [.titled], backing: .buffered, defer: false)
+        exactWin.contentView = exactHost
+        exactWin.orderBack(nil)
+        defer { exactWin.orderOut(nil) }
+        func collectNodes(_ node: AnyObject, seen: inout Set<ObjectIdentifier>, into out: inout [(String, AnyObject)]) {
+            let oid = ObjectIdentifier(node)
+            guard seen.insert(oid).inserted else { return }
+            let val: String = {
+                if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue() { return v }
+                if let obj = node as? NSObject, obj.responds(to: valueSel),
+                   let s = obj.perform(valueSel)?.takeUnretainedValue() as? String { return s }
+                return ""
+            }()
+            let text = ((node.accessibilityLabel?() ?? "") + " " + (node.accessibilityTitle?() ?? "") + " " + val)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { out.append((text, node)) }
+            for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] {
+                collectNodes(child, seen: &seen, into: &out)
+            }
+        }
+        func waitExact(until pred: ([(String, AnyObject)]) -> Bool) -> [(String, AnyObject)] {
+            var nodes = [(String, AnyObject)]()
+            let limit = Date().addingTimeInterval(1.0)
+            while Date() < limit {
+                exactHost.layoutSubtreeIfNeeded()
+                nodes = []
+                var seen = Set<ObjectIdentifier>()
+                collectNodes(exactHost, seen: &seen, into: &nodes)
+                if pred(nodes) { return nodes }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return nodes
+        }
+        func pressNode(_ nodes: [(String, AnyObject)], matching needle: String) -> Bool {
+            guard let target = nodes.first(where: { $0.0.contains(needle) })?.1 else { return false }
+            return target.accessibilityPerformPress?() == true
+        }
+        let initialNodes = waitExact { $0.contains { $0.0.contains("Mon: 12.3 min") } && $0.contains { $0.0.contains("Peak: 15.4k min") } }
+        let pressedMon = pressNode(initialNodes, matching: "Mon: 12.3 min")
+        let monNodes = waitExact { $0.contains { $0.0.contains("CI: 12.34 min") } }
+        let monExactOK = pressedMon && monNodes.contains { $0.0.contains("CI: 12.34 min") } && !monNodes.contains { $0.0.contains("CI: 12.31 min") }
+
+        let pressedTue = pressNode(monNodes, matching: "Tue: 12.3 min")
+        let tueNodes = waitExact { $0.contains { $0.0.contains("CI: 12.31 min") } }
+        let tueExactOK = pressedTue && tueNodes.contains { $0.0.contains("CI: 12.31 min") } && !tueNodes.contains { $0.0.contains("CI: 12.34 min") }
+
+        let pressedTable = pressNode(tueNodes, matching: "Show as table")
+        let tableNodes = waitExact {
+            $0.contains { $0.0.contains("12.34 min") }
+            && $0.contains { $0.0.contains("12.31 min") }
+            && $0.contains { $0.0.contains("15432 min") }
+        }
+        let tableExactOK = pressedTable
+            && tableNodes.contains { $0.0.contains("12.34 min") }
+            && tableNodes.contains { $0.0.contains("CI: 12.31 min") }
+            && tableNodes.contains { $0.0.contains("15432 min") }
+
+        let pressedChart = pressNode(tableNodes, matching: "Show as chart")
+        let chartAgainNodes = waitExact { $0.contains { $0.0.contains("Peak: 15.4k min") } && $0.contains { $0.0.contains("CI: 12.31 min") } }
+        let chartAgainOK = pressedChart && chartAgainNodes.contains { $0.0.contains("CI: 12.31 min") }
+        let pressedPeak = pressNode(chartAgainNodes, matching: "Peak: 15.4k min")
+        let peakNodes = waitExact { $0.contains { $0.0.contains("CI: 15432 min") } }
+        let peakExactOK = chartAgainOK && pressedPeak && peakNodes.contains { $0.0.contains("CI: 15432 min") }
+
+        check("reply-blocks: hosted InlineChartView shows 12.34 min on Mon, 12.31 min on Tue, exact values in Table, and 15432 min on Peak",
+              monExactOK && tueExactOK && tableExactOK && peakExactOK)
     }
 }

@@ -1111,15 +1111,14 @@ struct InlineChartView: View, Looked {
         let lbl = block.labels[idx]
         let ev = block.observedEvidence(at: idx)
         let inf = block.inferredCause(at: idx)
+        let entries = block.pointInspectorValues(at: idx)
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             HStack(spacing: DS.Space.s8) {
                 Text(lbl).font(ui(DS.TypeRole.strong)).foregroundColor(fg)
-                ForEach(Array(block.series.enumerated()), id: \.offset) { _, s in
-                    let v = idx < s.values.count ? s.values[idx] : nil
-                    let valText = v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown (no measurement)"
-                    Text(s.name.isEmpty ? valText : "\(s.name): \(valText)")
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                    Text(entry.name.isEmpty ? entry.text : "\(entry.name): \(entry.text)")
                         .font(ui(DS.TypeRole.label).monospacedDigit())
-                        .foregroundColor(v == nil ? dim : fg)
+                        .foregroundColor(entry.isUnknown ? dim : fg)
                 }
                 Spacer(minLength: 0)
                 if let ctx = block.followUpContext(labelIndex: idx, fallbackHost: fallbackHost, sourceId: sourceId) {

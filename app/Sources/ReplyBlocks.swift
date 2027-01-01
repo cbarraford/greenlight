@@ -416,6 +416,16 @@ struct ChartBlock: Codable, Equatable, Sendable {
         return s
     }
 
+    func pointInspectorValues(at index: Int) -> [(name: String, text: String, isUnknown: Bool)] {
+        series.map { s in
+            let v = (index >= 0 && index < s.values.count) ? s.values[index] : nil
+            if let v, v.isFinite {
+                return (s.name, formatExactChartNumber(v, unit: meta.unit), false)
+            }
+            return (s.name, "Unknown (no measurement)", true)
+        }
+    }
+
     /// Converts the chart into an equivalent `TableBlock` with identical row indices so Chart ↔ Table switching preserves selection.
     func asTableBlock(rawNumbers: Bool = false) -> TableBlock {
         var cols = ["Label"]
@@ -445,7 +455,7 @@ struct ChartBlock: Codable, Equatable, Sendable {
                     if rawNumbers {
                         r.append(v.map(formatRawChartNumber) ?? "Unknown")
                     } else {
-                        r.append(v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown")
+                        r.append(v.map { formatExactChartNumber($0, unit: meta.unit) } ?? "Unknown")
                     }
                 }
             }
@@ -550,19 +560,9 @@ struct ChartBlock: Codable, Equatable, Sendable {
     func followUpContext(labelIndex: Int, fallbackHost: String? = nil, sourceId: String? = nil) -> VisualContext? {
         guard labels.indices.contains(labelIndex) else { return nil }
         let lbl = labels[labelIndex]
-        let unitSuffix = meta.unit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawVals = series.map { s -> String in
             let v = labelIndex < s.values.count ? s.values[labelIndex] : nil
-            let formatted = v.map { raw in
-                let num = formatRawChartNumber(raw)
-                if unitSuffix.isEmpty { return num }
-                return unitSuffix == "%" ? "\(num)%" : "\(num) \(unitSuffix)"
-            } ?? "Unknown"
-            return s.name.isEmpty ? formatted : "\(s.name): \(formatted)"
-        }.joined(separator: ", ")
-        let displayVals = series.map { s -> String in
-            let v = labelIndex < s.values.count ? s.values[labelIndex] : nil
-            let formatted = v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown"
+            let formatted = v.map { formatExactChartNumber($0, unit: meta.unit) } ?? "Unknown"
             return s.name.isEmpty ? formatted : "\(s.name): \(formatted)"
         }.joined(separator: ", ")
         var lines = [String]()
@@ -574,7 +574,7 @@ struct ChartBlock: Codable, Equatable, Sendable {
         let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(
             id: "\(srcPrefix)chart-\(meta.title ?? "")-\(labelIndex)-\(lbl)-\(resolvedHost ?? "")",
-            label: "\(lbl) · \(displayVals)",
+            label: "\(lbl) · \(rawVals)",
             kind: "point",
             summary: lines.joined(separator: "\n"),
             host: resolvedHost,
@@ -895,6 +895,13 @@ func formatRawChartNumber(_ v: Double) -> String {
         return String(Int64(clean))
     }
     return String(clean)
+}
+
+func formatExactChartNumber(_ v: Double, unit: String? = nil) -> String {
+    guard v.isFinite else { return "Unknown" }
+    let num = formatRawChartNumber(v)
+    guard let u = unit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { return num }
+    return u == "%" ? "\(num)%" : "\(num) \(u)"
 }
 
 func formatChartNumber(_ v: Double, unit: String? = nil) -> String {
