@@ -944,7 +944,7 @@ def capture_reply(
                 _seed_capture_watch(task, scan_cache)
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
-                    same["tell"] = task["tell"]
+                    same["tell"] = (dict(same["tell"]) if isinstance(same.get("tell"), dict) else {}) | task["tell"]
                 if scan_cache:
                     _seed_capture_watch(same, scan_cache)
                 continue
@@ -960,13 +960,63 @@ TELL_WHEN = {"agent": "agent_stopped", "ci": "ci_done", "merge": "mr_merged"}  #
 _TELL_TEXT = {"agent_stopped": "{} agent stops", "ci_done": "CI finishes on {}", "mr_merged": "{} merges"}
 
 
+def _row_mr_ident(row: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return (project, ref, forge) for a row with a complete MR identity, else None."""
+    mr = row.get("mr") or {}
+    project = str(row.get("project") or "").strip()
+    ref = str(mr.get("ref") or "").strip()
+    if not project or not ref:
+        return None
+    forge = str(mr.get("forge") or row.get("forge") or "").strip()
+    return project, ref, forge or ("gitlab" if ref.startswith("!") else "github")
+
+
+def _ci_live(row: dict[str, Any]) -> bool:
+    return not row.get("_stale_forge") and _row_mr_ident(row) is not None and (row.get("mr") or {}).get("pipeline") in LIVE_PIPELINE
+
+
+def _mr_open_for_tell(row: dict[str, Any]) -> bool:
+    mr = row.get("mr") or {}
+    return not row.get("_stale_forge") and _row_mr_ident(row) is not None and mr.get("state") in ("opened", "open", "locked")
+
+
+def _pin_row_mr(row: dict[str, Any], w: dict[str, Any]) -> None:
+    """Bind a tell watch to the exact forge, project, host, and PR ref carried by row at creation time."""
+    ident = _row_mr_ident(row)
+    if ident is None:
+        return
+    project, ref, forge = ident
+    w["mr"] = f"{project}{ref}"
+    w["mr_forge"] = forge
+    if host := _row_host(row):
+        w["mr_host"] = host
+    else:
+        w.pop("mr_host", None)
+    w["mr_pinned"] = True
+
+
+def _row_matches_pinned_mr(row: dict[str, Any], w: dict[str, Any], *, stale: bool = False) -> bool:
+    """True when row carries the exact pinned forge/project/host/PR recorded in w."""
+    pinned_mr = str(w.get("mr") or "")
+    if not pinned_mr:
+        return False
+    on = w.get("mr_forge")
+    row_forge = (row.get("mr") or {}).get("forge") or row.get("forge")
+    if on and row_forge and row_forge != on:
+        return False
+    return _mr_matches(row, pinned_mr, None, any_host=True) and _on_seen_host(row, w, unknown=stale)
+
+
 def _tell_matches_workspace(task: dict[str, Any], path: str, row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
-    """True when an active tell task targets this exact single workspace (pinned by path, or unpinned and unambiguous)."""
+    """True when an active tell task targets this exact single workspace (and pinned PR when bound)."""
     links = _links(task)
     ws = list(links.get("workspaces") or ())
     if len(ws) != 1 or links.get("mr") or links.get("issue") or task.get("due") is not None:
         return False
-    paths = (task.get("watch") or {}).get("paths") or {}
+    w = task.get("watch") or {}
+    if w.get("mr_pinned") and w.get("mr") and not _row_matches_pinned_mr(row, w, stale=True):
+        return False
+    paths = w.get("paths") or {}
     if paths:
         return paths.get(str(ws[0])) == path
     projs = {p.lower() for p in task_projects(task)}
@@ -975,6 +1025,22 @@ def _tell_matches_workspace(task: dict[str, Any], path: str, row: dict[str, Any]
         return False
     matched, missing = linked_rows(task, rows)
     return not missing and len(matched) == 1 and matched[0].get("path") == path
+
+
+def _validate_new_tell(dw: str, row: dict[str, Any]) -> None:
+    """Reject a new dashboard tell whose condition already ended or lacks a complete identity."""
+    if dw == "agent_stopped" and not _working(row):
+        raise ValueError("No agent is working right now")
+    if dw == "ci_done" and not _ci_live(row):
+        pipe = str((row.get("mr") or {}).get("pipeline") or "")
+        if pipe and pipe not in LIVE_PIPELINE and not row.get("_stale_forge"):
+            raise ValueError(f"CI already finished ({pipe})")
+        raise ValueError("No CI is running right now")
+    if dw == "mr_merged" and not _mr_open_for_tell(row):
+        mr = row.get("mr") or {}
+        if mr.get("state") in ("merged", "closed"):
+            raise ValueError(f"MR is already {mr['state']}")
+        raise ValueError("No open MR to watch right now")
 
 
 def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | None = None) -> dict[str, Any]:
@@ -994,20 +1060,25 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
             None,
         )
         if task:
-            task["tell"] = {"note": " ".join(note.split())[:TELL_NOTE_MAX]}
+            task["tell"] = dict(task["tell"]) | {"note": " ".join(note.split())[:TELL_NOTE_MAX]}
             ws = _links(task).get("workspaces") or ()
-            task.setdefault("watch", {}).setdefault("paths", {})[str(ws[0]) if ws else name] = path
+            w = task.setdefault("watch", {})
+            w.setdefault("paths", {})[str(ws[0]) if ws else name] = path
+            if dw in ("ci_done", "mr_merged") and not w.get("mr_pinned") and not row.get("_stale_forge"):
+                if dw == "ci_done" or _mr_open_for_tell(row):
+                    _pin_row_mr(row, w)
             if dw == "agent_stopped" and _working(row):
-                task["watch"]["ran"] = True
+                w["ran"] = True
             elif dw == "ci_done":
-                _seed_ci_watch(task, [row], task["watch"])
+                _seed_ci_watch(task, [row], w)
             return dict(task)
-        if dw == "agent_stopped" and not _working(row):
-            raise ValueError("No agent is working right now")
+        _validate_new_tell(dw, row)
         text = f"Tell me when {_TELL_TEXT[dw].format(name + ('’s' if dw == 'agent_stopped' else ''))}"
         task = _build_task(recs, text, source="chat", status="open", done_when=dw, links=None, workspaces=[name], mr=None, issue=None,
                            chat=None, due=None, next_check=None, note=None, now=now, tell=note)
         task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" else {})}
+        if dw in ("ci_done", "mr_merged"):
+            _pin_row_mr(row, task["watch"])
         task["watch"], _ = _progress(task, [row], rows, task["ts"])
         recs.append(task)
     _emit_diag("add", "chat", "open")
@@ -1128,6 +1199,10 @@ def reopen(
         for k in ("stalled_at", "due_pinged", "gone_at", "mrs"):  # mrs: the merges that closed it don't close it again
             watch.pop(k, None)
         task["watch"] = watch | {"moved_at": ts, "judged_at": ts, "since_ns": ts_ns}  # since_ns: _since, even with no note
+        if isinstance(task.get("tell"), dict):
+            task["tell"].pop("pending", None)
+            prev_seq = task["tell"].get("seq")
+            task["tell"]["seq"] = (prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0) + 1
         if next_check is not None:
             task["next_check"] = parse_when(next_check)
         else:
@@ -1351,9 +1426,11 @@ def _mr_rows(task: dict[str, Any], found: list[dict[str, Any]], *, stale: bool =
     one the watch pinned (the project and forge it was first seen in), never another linked project's namesake."""
     ref = _links(task).get("mr")
     with_mr = [r for r in found if (r.get("mr") or {}).get("ref") and (stale or not r.get("_stale_forge"))]
-    if not ref:
-        return with_mr
     w = task.get("watch") or {}
+    if not ref:
+        if w.get("mr_pinned") and w.get("mr"):
+            return [r for r in with_mr if _row_matches_pinned_mr(r, w, stale=stale)]
+        return with_mr
     if re.fullmatch(r"[#!]\d+", str(ref).strip()) and w.get("mr") and str(w["mr"]).endswith(str(ref).strip()):
         on = w.get("mr_forge")
         return [r for r in with_mr if _mr_matches(r, str(w["mr"]), None, any_host=True) and _on_seen_host(r, w, unknown=stale)
@@ -1911,12 +1988,22 @@ def _settle_closed_asks(all_recs: list[dict[str, Any]], resolve: Any) -> None:
             diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
 
 
-def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> tuple[str, dict[str, Any]] | None:
+def _end(
+    task: dict[str, Any],
+    now: int,
+    evidence: str,
+    resolve: Any,
+    *,
+    pending_tell: bool = False,
+    cant: bool = False,
+) -> tuple[str, dict[str, Any]] | None:
     """Close a task the watch looked at, only if it is still active, and settle any question it had asked about it."""
     def fn(t: dict[str, Any]) -> None:
         t.update(status="done", next_check=None, evidence=evidence)
         if isinstance(task.get("watch"), dict):
             t["watch"] = task["watch"]
+        if pending_tell and _tell_kind(t):
+            t["tell"] = dict(t["tell"]) | {"pending": told_notice(t, evidence, cant=cant)}
         t.setdefault("history", []).append({"ts": now, "note": f"closed: {evidence}"})
     closed = _apply(task, fn)
     if closed is None:
@@ -1930,6 +2017,71 @@ def _tell_kind(task: dict[str, Any]) -> bool:
     return isinstance(task.get("tell"), dict)
 
 
+def _outbox_has_told(told_id: str) -> bool:
+    """True when outbox.jsonl already contains a told notice for told_id. Raises OSError if unreadable (except missing)."""
+    path = _state() / "outbox.jsonl"
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if told_id not in line:
+                    continue
+                with contextlib.suppress(ValueError):
+                    ev = json.loads(line)
+                    if isinstance(ev, dict) and ev.get("told") == told_id:
+                        return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def _clear_pending_tell(task_id: str, told_id: str) -> None:
+    with _book() as recs:
+        try:
+            task = recs[_find_index(recs, task_id)]
+        except (KeyError, ValueError):
+            return
+        if isinstance(task.get("tell"), dict):
+            pending = task["tell"].get("pending")
+            if isinstance(pending, dict) and str(pending.get("told") or task_id) == told_id:
+                task["tell"].pop("pending", None)
+
+
+def _deliver_pending_tell(task: dict[str, Any], tell: Any) -> None:
+    if tell is None or task.get("status") != "done" or not _tell_kind(task):
+        return
+    if not isinstance(task["tell"].get("pending"), dict):
+        return
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return
+    try:
+        st = _state()
+        st.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(st / "tell_deliver.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            live = next((r for r in load() if r.get("id") == task_id), None)
+            if live is None or live.get("status") != "done" or not _tell_kind(live):
+                return
+            pending = live["tell"].get("pending")
+            if not isinstance(pending, dict):
+                return
+            told_id = str(pending.get("told") or task_id)
+            if _outbox_has_told(told_id):
+                _clear_pending_tell(task_id, told_id)
+                return
+            tell(pending)
+            _clear_pending_tell(task_id, told_id)
+    except Exception as exc:  # noqa: BLE001 - retry on the next tick; never abort the rest of check()
+        diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
+
+
+def _deliver_pending_tells(all_recs: list[dict[str, Any]], tell: Any) -> None:
+    if tell is None:
+        return
+    for task in all_recs:
+        _deliver_pending_tell(task, tell)
+
+
 def told_notice(task: dict[str, Any], evidence: str, *, cant: bool = False) -> dict[str, Any]:
     """The one notification of something you asked to be told: the news as its title, your note first in its body."""
     dw, spaces = str(task.get("done_when") or ""), [str(w) for w in _links(task).get("workspaces") or ()]
@@ -1941,22 +2093,21 @@ def told_notice(task: dict[str, Any], evidence: str, *, cant: bool = False) -> d
         title = {"mr_merged": f"{who} merged", "agent_stopped": f"{who}’s agent stopped"}.get(dw) or f"{evidence.split(' on ')[0]} on {who}"
     else:
         title = f"Done: {task['text']}"
-    note = str((task.get("tell") or {}).get("note") or "")
+    tell = task.get("tell") or {}
+    note = str(tell.get("note") or "")
+    seq = tell.get("seq")
+    told_id = f"{task['id']}:{seq}" if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else str(task["id"])
     said = (evidence[:1].upper() + evidence[1:] if evidence.split(" ")[0].isalpha() else evidence) + "."  # never a repo's name
-    return {"told": str(task["id"]), "title": _clip(title, 120), "body": f"Your note: {note}\n{said}" if note else said, **({"ws": spaces} if spaces else {})}
+    return {"told": told_id, "title": _clip(title, 120), "body": f"Your note: {note}\n{said}" if note else said, **({"ws": spaces} if spaces else {})}
 
 
 def _finish(task: dict[str, Any], now: int, evidence: str, hooks: dict[str, Any], *, cant: bool = False) -> str | None:
-    """Close a task; when you asked to be told, tell you. Closed first: whatever else happens, you're never told twice."""
-    res = _end(task, now, evidence, hooks.get("resolve"))
+    """Close a task; when you asked to be told, persist pending delivery and deliver it (retrying safely on later ticks)."""
+    res = _end(task, now, evidence, hooks.get("resolve"), pending_tell=_tell_kind(task), cant=cant)
     if not res:
         return None
     line, closed = res
-    if _tell_kind(closed) and hooks.get("tell") is not None:
-        try:
-            hooks["tell"](told_notice(closed, evidence, cant=cant))
-        except Exception as exc:  # noqa: BLE001 - an outbox that can't be written: the closed task still says it to Chief
-            diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
+    _deliver_pending_tell(closed, hooks.get("tell"))
     return line
 
 
@@ -2100,7 +2251,7 @@ def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict
     _remember_mrs(task, rows, w)
     _remember_project(task, found, w)
     carried = _mr_rows(task, [r for r in found if r.get("project")])
-    if carried:
+    if carried and not w.get("mr_pinned"):
         before, w["mr"] = w.get("mr"), f"{carried[0]['project']}{carried[0]['mr']['ref']}"
         if carried[0].get("forge"):
             w["mr_forge"] = str(carried[0]["forge"])
@@ -2292,6 +2443,7 @@ def check(
     from orchestrate.py (left out: that part is skipped)."""
     all_recs = load()
     _settle_closed_asks(all_recs, resolve)
+    _deliver_pending_tells(all_recs, tell)
     active = [t for t in all_recs if t.get("status") in ACTIVE_STATUSES]
     if only is not None:
         active = [t for t in active if _about(t, rows, only)]
