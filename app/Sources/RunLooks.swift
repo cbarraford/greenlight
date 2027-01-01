@@ -24,19 +24,23 @@ enum RunLook: String {
     }
 }
 
-/// One step on the line map: its place in the run in seconds, and its lane (steps that run at once sit side by side).
-struct StepBar: Equatable { let step: Int, lane: Int, from: TimeInterval, to: TimeInterval }
+struct StepBar: Equatable { let step: Int, lane: Int }
+
+func stepBounds(_ step: Step, start: Date, now: Date) -> (from: TimeInterval, to: TimeInterval) {
+    let from = max(0, step.start.timeIntervalSince(start))
+    return (from, max(from, (step.end ?? now).timeIntervalSince(start)))
+}
 
 /// A second of overlap isn't a parallel step: a step's end often lands just after the next one's start.
 /// ponytail: 4 lanes at most; a fifth step at the same time shares the last one.
 func stepBars(_ steps: [Step], start: Date, now: Date) -> [StepBar] {
     var free: [TimeInterval] = []  // when each lane's last step ended
     return steps.enumerated().map { i, s in
-        let from = max(0, s.start.timeIntervalSince(start)), to = max(from, (s.end ?? now).timeIntervalSince(start))
+        let (from, to) = stepBounds(s, start: start, now: now)
         let lane = free.firstIndex { $0 <= from + 1 } ?? min(free.count, 3)
         let until = s.end == nil ? .infinity : to
         if lane == free.count { free.append(until) } else { free[lane] = max(free[lane], until) }
-        return StepBar(step: i, lane: lane, from: from, to: to)
+        return StepBar(step: i, lane: lane)
     }
 }
 

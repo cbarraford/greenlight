@@ -87,6 +87,11 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         bindings["harness"] = {"CONFIG": cfg}
         bindings["usage"] = {"CONFIG": cfg}
 
+    fs = sys.modules.get("fullsend")
+    if fs is not None:
+        monkeypatch.setitem(fs.__dict__, "STATE", home)
+        monkeypatch.setitem(fs.__dict__, "FILE", home / "fullsend.json")
+
     for mod_name, attrs in bindings.items():
         mod = sys.modules.get(mod_name)
         if mod is None:
