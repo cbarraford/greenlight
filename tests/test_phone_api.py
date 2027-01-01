@@ -1288,6 +1288,23 @@ def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
     assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
 
 
+def test_ios_fixture_xctestrun_skips_xcodegen_and_forwards_flag(tmp_path):
+    co, env = _fixture_checkout(
+        tmp_path, RUN_ENDS="1", PASSES="1", GL_ENV=str(tmp_path / "env"), RESULT=json.dumps({"tests": {"passed": 1}}),
+    )
+    (co / "bin/xcodegen").write_text("#!/bin/sh\necho 'xcodegen must not run with --xctestrun' >&2\nexit 99\n")
+    (co / "bin/xcodegen").chmod(0o755)
+    run_file = tmp_path / "Greenlight Tests.xctestrun"
+    run_file.write_text("<plist/>")
+    p = subprocess.run(
+        [sys.executable, "tests/ios_fixture.py", "--xctestrun", str(run_file), "--only", "GreenlightTests"],
+        cwd=co, env=env, capture_output=True, text=True, check=False,
+    )
+    assert p.returncode == 0, p.stderr
+    argv, *_ = json.loads((tmp_path / "env").read_text())
+    assert argv[1] == "test" and "--xctestrun" in argv and argv[argv.index("--xctestrun") + 1] == str(run_file)
+
+
 @pytest.mark.parametrize("counts", [{"passed": 0}, {"passed": 1, "skipped": 1}])
 def test_a_filtered_iphone_run_needs_evidence(tmp_path, counts):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": counts}))

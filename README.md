@@ -111,7 +111,8 @@ You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
-With an enabled `--orchestrator` automation, every minute the timer runs `microtick.py poll`, which queues one when
+Hand-edited `--orchestrator` entries need a valid name, cron schedule and timeout (if set) for polls and answers to trigger work.
+With a valid enabled entry, the timer runs `microtick.py poll` every minute. It queues a micro-tick when
 a scanned workspace's agent stops working (any harness, any ADE; once it has stayed stopped for `settle` seconds,
 default 120, so a pause isn't taken for the end) or a pipeline it was waiting on finishes, then drains the queue.
 Answering one of greenlight's questions queues one too, and so does a step or dispatch the orchestrator left because
@@ -654,6 +655,10 @@ Use `--end 2026-12-30T16:50:00Z` to fix the UTC window. This reads one jobs page
 use hundreds of API requests. It includes runs created up to 12 hours before the window. Older runs and other workflows
 can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
 separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
+
+`runner_minutes` splits Mac time by hosted, self-hosted and unknown runner labels. `five_slot_utilization` counts
+only hosted `xcode-27` minutes and is null when any Mac time cannot be classified. `retry_minutes_by_job` shows
+where reruns spent Mac time. A failed-shard retry that reuses a successful iPhone build adds no build minutes.
 
 **Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
 Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.

@@ -145,6 +145,10 @@ def runnable(a):
     return not faults(a)
 
 
+def eligible(name, entry):
+    return bool(NAME_RE.fullmatch(name)) and diag.automation_on(entry) and runnable(entry)
+
+
 def run_line(r):
     """One line for a saved run; None for a record that isn't one (torn, hand-edited)."""
     try:
@@ -684,9 +688,7 @@ def tick(now=None):
         autos = {}
     for name, a in autos.items():
         try:
-            if not NAME_RE.fullmatch(name) or not runnable(a):
-                continue
-            if diag.automation_on(a) and any(due(a["schedule"], t) for t in minutes):
+            if eligible(name, a) and any(due(a["schedule"], t) for t in minutes):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
