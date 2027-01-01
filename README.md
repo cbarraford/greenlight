@@ -677,6 +677,8 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+make check-fast    # fast inner-loop checks: diff-scoped lint/mypy + affected Python and page tests
+make test-affected # incremental Python and page tests affected by changes since main (pass BASE=<ref> to override)
 python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 

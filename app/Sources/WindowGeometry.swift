@@ -3,6 +3,35 @@ import Combine
 import Foundation
 import WebKit
 
+/// Only the serial queue reads or updates the last successful replacement for each file.
+final class SessionWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    private var saved = [URL: Data]()
+    private let replace: @Sendable (Data, URL) throws -> Void
+
+    init(replace: @escaping @Sendable (Data, URL) throws -> Void = { data, url in
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }) {
+        self.replace = replace
+    }
+
+    func enqueue(_ data: Data, to url: URL) {
+        queue.async { [self] in
+            guard saved[url] != data else { return }
+            do {
+                try replace(data, url)
+                saved[url] = data
+            } catch { return }  // Leave unchanged bytes eligible for retry.
+        }
+    }
+
+    func flush() {
+        dispatchPrecondition(condition: .notOnQueue(queue))
+        queue.sync {}
+    }
+}
+
 /// Once, on the first launch where the main Center keeps its own pick (centerOnly): it starts on the one it shared with its Basement
 /// (termOnly0). Saved as an array, [] for all projects, so a key never written stays tellable from All.
 func seedCenterPick(_ d: UserDefaults) {
@@ -271,7 +300,7 @@ func restoredWindowFrame(_ saved: NSRect, minSize: NSSize, screens: [NSRect]) ->
 
 /// Clamps a Center window's docked chat split divider so neither dashboard (480pt) nor chat (320pt) collapses.
 func clampedSplitPos(_ pos: Double, width: CGFloat) -> CGFloat {
-    let hi = max(480, width - 320)
+    let hi = max(480, width - 1 - 320)  // thin divider, then chat
     return min(max(CGFloat(pos), 480), hi)
 }
 
@@ -308,8 +337,8 @@ func isValidDashStatePayload(_ state: [String: Any], maxBytes: Int = 524_288) ->
 // MARK: - App Session & Dashboard View State Persistence
 
 extension App {
-    var sessionFile: URL { support.appendingPathComponent("session.json") }
-    var dashStateFile: URL { support.appendingPathComponent("dash-state.json") }
+    var sessionFile: URL { sessionDir.appendingPathComponent("session.json") }
+    var dashStateFile: URL { sessionDir.appendingPathComponent("dash-state.json") }
 
     /// Single source of truth enumerating all instantiated tracked windows for capture, lookup, and restore.
     func trackedWindows() -> [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)] {
@@ -345,6 +374,10 @@ extension App {
         if let c = allCenters.first(where: { $0.owns(web: web) }) { return c.sessionKey }
         if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return "view:\(v)" }
         return nil
+    }
+
+    func loadedDashboardWebs() -> [WKWebView] {
+        allCenters.compactMap(\.loadedWeb) + viewWindows.values.compactMap { $0.contentView as? WKWebView }
     }
 
     /// Tracks non-zoomed, non-full-screen frames so zoomed windows restore their exact unzoomed frame + zoom state.
@@ -488,7 +521,7 @@ extension App {
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.restoringSession, !NSApp.isHidden else { return }
             self.sessionSaveWork = nil
-            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+            self.writeSessionSnap()
         }
         sessionSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
@@ -497,28 +530,24 @@ extension App {
     /// Synchronously captures and flushes `session.json` and `dash-state.json` (called before `dropShare()` on quit).
     func flushSessionState() {
         guard !selftest, !unittest else { return }
-        sessionSaveWork?.cancel(); sessionSaveWork = nil
-        if !restoringSession && !NSApp.isHidden {
-            writeSessionSnap(captureSessionSnap(), sync: true)
-        } else {
-            sessionSaveQ.sync {}
-        }
-        flushDashStates()
+        flushSessionState(isHidden: NSApp.isHidden)
     }
 
-    private func writeSessionSnap(_ snap: SessionSnap, sync: Bool) {
+    func flushSessionState(isHidden: Bool) {
+        sessionSaveWork?.cancel(); sessionSaveWork = nil
+        if !restoringSession && !isHidden {
+            writeSessionSnap()
+        }
+        dashStateSaveWork?.cancel(); dashStateSaveWork = nil
+        writeDashStates()
+        sessionWriter.flush()
+    }
+
+    func writeSessionSnap() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        guard let data = try? enc.encode(snap) else { return }
-        if lastSavedSessionData == data { return }
-        lastSavedSessionData = data
-        let url = sessionFile
-        let dir = support
-        let write = {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
-        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+        guard let data = try? enc.encode(captureSessionSnap()) else { return }
+        sessionWriter.enqueue(data, to: sessionFile)
     }
 
     /// Loads `support/session.json` if present and valid; returns `nil` on first launch or corrupt data.
@@ -550,10 +579,84 @@ extension App {
 
     func saveDashState(for web: WKWebView, state: [String: Any]) {
         guard !selftest, !unittest else { return }
+        recordDashState(for: web, state: state)
+    }
+
+    func recordDashState(for web: WKWebView, state: [String: Any]) {
         guard let key = dashStateKey(for: web), isValidDashStatePayload(state) else { return }
         loadDashStatesFromDisk()
         dashStates[key] = state
         scheduleDashStateWrite()
+    }
+
+    /// Flushes pending JS dashboard state from loaded dashboard WebViews before Quit tears them down.
+    func beginQuitDashFlush(for app: NSApplication) -> NSApplication.TerminateReply {
+        beginQuitDashFlush(reply: { app.reply(toApplicationShouldTerminate: $0) })
+    }
+
+    func beginQuitDashFlush(
+        query: ((WKWebView, @escaping ([String: Any]?) -> Void) -> Void)? = nil,
+        reply: @escaping (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        beginQuitDashFlush(
+            webs: loadedDashboardWebs(),
+            timeout: 0.5,
+            query: query ?? { web, done in
+                web.callJS("window.mc?.flushState") { val, _ in done(val as? [String: Any]) }
+            },
+            save: { [weak self] web, state in
+                self?.saveDashState(for: web, state: state)
+            },
+            reply: reply
+        )
+    }
+
+    func beginQuitDashFlush(
+        webs: [WKWebView],
+        timeout: TimeInterval,
+        query: (WKWebView, @escaping ([String: Any]?) -> Void) -> Void,
+        save: ((WKWebView, [String: Any]) -> Void)? = nil,
+        reply: @escaping (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        guard !restoringSession else { return .terminateNow }
+        if quitDashFlushPending { return .terminateLater }
+        guard !webs.isEmpty else { return .terminateNow }
+        quitDashFlushPending = true
+        final class Gate: @unchecked Sendable {
+            var remaining: Int
+            var replied = false
+            var timeoutTimer: Timer?
+            init(remaining: Int) { self.remaining = remaining }
+        }
+        let gate = Gate(remaining: webs.count)
+        let finish = { [weak self] in
+            guard !gate.replied else { return }
+            gate.replied = true
+            gate.timeoutTimer?.invalidate(); gate.timeoutTimer = nil
+            self?.quitDashFlushPending = false
+            reply(true)
+        }
+        // Schedule timeout and completions on RunLoop.main (.common) rather than DispatchQueue.main:
+        // AppKit runs a nested modal run loop during .terminateLater, so DispatchQueue.main blocks
+        // would deadlock when NSApp.terminate(nil) is invoked from an executing main-queue block.
+        let timer = Timer(timeInterval: timeout, repeats: false) { _ in finish() }
+        gate.timeoutTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        for web in webs {
+            query(web) { [weak self] state in
+                let mainLoop = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+                    guard !gate.replied else { return }
+                    if let self, let state {
+                        if let save { save(web, state) } else { self.recordDashState(for: web, state: state) }
+                    }
+                    gate.remaining -= 1
+                    if gate.remaining == 0 { finish() }
+                }
+                CFRunLoopWakeUp(mainLoop)
+            }
+        }
+        return .terminateLater
     }
 
     func removeDashState(key: String) {
@@ -567,30 +670,17 @@ extension App {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.dashStateSaveWork = nil
-            self.writeDashStates(sync: false)
+            self.writeDashStates()
         }
         dashStateSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    func flushDashStates() {
-        dashStateSaveWork?.cancel(); dashStateSaveWork = nil
-        writeDashStates(sync: true)
-    }
-
-    private func writeDashStates(sync: Bool) {
+    func writeDashStates() {
         guard dashStatesLoaded,
               JSONSerialization.isValidJSONObject(dashStates),
               let data = try? JSONSerialization.data(withJSONObject: dashStates, options: [.sortedKeys]) else { return }
-        if lastSavedDashStateData == data { return }
-        lastSavedDashStateData = data
-        let url = dashStateFile
-        let dir = support
-        let write = {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
-        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+        sessionWriter.enqueue(data, to: dashStateFile)
     }
 
     // MARK: - Session Restoration on Launch
@@ -628,7 +718,7 @@ extension App {
         nc.addObserver(forName: NSApplication.willHideNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.restoringSession, !selftest, !unittest else { return }
             self.sessionSaveWork?.cancel(); self.sessionSaveWork = nil
-            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+            self.writeSessionSnap()
         }
         sessionSubs.removeAll()
         greenlight.settings.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)

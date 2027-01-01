@@ -177,14 +177,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var pendingFSHosts = Set<ObjectIdentifier>()
     var pendingMinimize = Set<ObjectIdentifier>()
     var pendingRestoreShare: (host: NSWindow, guest: NSWindow, frame: NSRect)?
-    let sessionSaveQ = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    var sessionDir = support
+    var sessionWriter = SessionWriter()
     var sessionSaveWork: DispatchWorkItem?
-    var lastSavedSessionData: Data?
     var sessionSubs = Set<AnyCancellable>()
     var dashStates = [String: [String: Any]]()
     var dashStatesLoaded = false
     var dashStateSaveWork: DispatchWorkItem?
-    var lastSavedDashStateData: Data?
+    var quitDashFlushPending = false
 
     /// Presents a window normally, or keeps it silently in the background (`orderBack`, click-through) under `--uitest`.
     func presentWindow(_ w: NSWindow, activate: Bool = true) {
@@ -1536,7 +1536,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: the chat: right pane or popped-out window (unified management in CenterWindowController.swift)
 
     /// ponytail: NSSplitView leaves its old divider drawn over the web view after a move; draw none, the pane draws its own edge.
-    class Split: NSSplitView { override var dividerColor: NSColor { .clear } }
+    class Split: NSSplitView {
+        override var dividerColor: NSColor { .clear }
+
+        override func resizeSubviews(withOldSize oldSize: NSSize) {
+            super.resizeSubviews(withOldSize: oldSize)
+            // AppKit can resize proportionally without applying the divider drag limits.
+            guard bounds.width >= App.paneMinWidth, arrangedSubviews.count == 2, !arrangedSubviews[1].isHidden else { return }
+            let left = arrangedSubviews[0].frame.width
+            let position = clampedSplitPos(left, width: bounds.width)
+            if left != position { setPosition(position, ofDividerAt: 0) }
+        }
+    }
     /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
     static func chatPane() -> NSView {
         let v = NSView(), edge = NSBox()
@@ -1572,7 +1583,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     // the dashboard keeps 480pt, the chat pane 320pt
     func splitView(_ v: NSSplitView, constrainMinCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { max(p, 480) }
-    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - 320) }
+    func splitView(_ v: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { min(p, v.bounds.width - v.dividerThickness - 320) }
 
     // MARK: L1's projects: the Open projects dialog B1/B2 have (in the dashboard page), built at launch from projects.json + dash.py trees
 
@@ -3332,12 +3343,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// ⌘Q, Relaunch or a log out: an unfinished bug report is the one thing kept nowhere but its window.
     func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
-        guard !uitest, let lost = BugReportState.shared.quitLoses else { return .terminateNow }  // --uitest: an alert would hang the run
-        bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
-        let a = NSAlert()
-        a.messageText = lost.title; a.informativeText = lost.detail
-        a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
-        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        if !uitest, let lost = BugReportState.shared.quitLoses {  // --uitest: an alert would hang the run
+            bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = lost.title; a.informativeText = lost.detail
+            a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
+            if a.runModal() != .alertSecondButtonReturn {
+                greenlight.settings.cancelRelaunch()
+                return .terminateCancel
+            }
+        }
+        return beginQuitDashFlush(for: s)
     }
     func applicationWillTerminate(_ n: Notification) {
         Updater.shared.cameUp()
