@@ -597,7 +597,7 @@ def _task_same_active(existing: dict[str, Any], candidate: dict[str, Any]) -> bo
     """True when candidate duplicates an active task: identical base fields, plus compatible project scope
     (disjoint explicit projects on bare refs or shared workspace names stay distinct; legacy/unscoped links dedupe)."""
     ek, ck = _task_dedupe_key(existing), _task_dedupe_key(candidate)
-    if (_tell_kind(existing) and _tell_kind(candidate)):
+    if _tell_kind(existing) and _tell_kind(candidate) and existing.get("done_when") != "manual":
         if ek[1:] != ck[1:]:
             return False
     elif ek != ck:
@@ -923,7 +923,8 @@ def capture_reply(
             links = dict(spec["links"])
             if chat and not links.get("chat"):
                 links["chat"] = chat
-            if (scope_projects or spec["done_when"] == "agent_stopped") and links.get("workspaces") and scan_cache is None:
+            if ((scope_projects and links.get("workspaces"))
+                    or (spec["done_when"] == "agent_stopped" and (links.get("workspaces") or links.get("mr")))) and scan_cache is None:
                 scan_cache = _scan_rows()
             use_projects = _scope_projects_for_links(links, scope_projects, scan_cache)
             task = _build_task(
@@ -932,9 +933,9 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
-            if spec["done_when"] == "agent_stopped" and links.get("workspaces") and scan_cache:
-                ws_set = set(links["workspaces"])
-                if any((r.get("name") in ws_set or r.get("path") in ws_set) and _working(r) for r in scan_cache):
+            if spec["done_when"] == "agent_stopped" and scan_cache:
+                matched, _ = linked_rows(task, scan_cache)
+                if any(_working(r) for r in matched):
                     task["watch"] = {"ran": True}
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
@@ -954,6 +955,23 @@ TELL_WHEN = {"agent": "agent_stopped", "ci": "ci_done", "merge": "mr_merged"}  #
 _TELL_TEXT = {"agent_stopped": "{} agent stops", "ci_done": "CI finishes on {}", "mr_merged": "{} merges"}
 
 
+def _tell_matches_workspace(task: dict[str, Any], path: str, row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """True when an active tell task targets this exact single workspace (pinned by path, or unpinned and unambiguous)."""
+    paths = (task.get("watch") or {}).get("paths") or {}
+    if paths:
+        return len(paths) == 1 and path in paths.values()
+    links = _links(task)
+    ws = links.get("workspaces") or ()
+    if len(ws) != 1 or links.get("mr") or links.get("issue") or task.get("due") is not None:
+        return False
+    projs = {p.lower() for p in task_projects(task)}
+    row_proj = str(row.get("project") or "").lower()
+    if projs and (not row_proj or row_proj not in projs):
+        return False
+    matched, missing = linked_rows(task, rows)
+    return not missing and len(matched) == 1 and matched[0].get("path") == path
+
+
 def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | None = None) -> dict[str, Any]:
     """"Tell me when" from a workspace's page: one task per workspace and condition; asking again only changes the note."""
     dw = TELL_WHEN.get(when)
@@ -966,22 +984,23 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
     name = str(row.get("name") or os.path.basename(path))
     with _book() as recs:
         task = next(
-            (t for t in recs if t.get("status") in ACTIVE_STATUSES and _tell_kind(t) and t.get("done_when") == dw and (
-                path in ((t.get("watch") or {}).get("paths") or {}).values()
-                or (not (t.get("watch") or {}).get("paths") and name in (_links(t).get("workspaces") or ()))
-            )),
+            (t for t in recs if t.get("status") in ACTIVE_STATUSES and _tell_kind(t) and t.get("done_when") == dw
+             and _tell_matches_workspace(t, path, row, rows)),
             None,
         )
         if task:
             task["tell"] = {"note": " ".join(note.split())[:TELL_NOTE_MAX]}
-            task.setdefault("watch", {}).setdefault("paths", {})[name] = path
+            ws = _links(task).get("workspaces") or ()
+            task.setdefault("watch", {}).setdefault("paths", {})[str(ws[0]) if ws else name] = path
             if dw == "agent_stopped" and _working(row):
                 task["watch"]["ran"] = True
             return dict(task)
+        if dw == "agent_stopped" and not _working(row):
+            raise ValueError("No agent is working right now")
         text = f"Tell me when {_TELL_TEXT[dw].format(name + ('’s' if dw == 'agent_stopped' else ''))}"
         task = _build_task(recs, text, source="chat", status="open", done_when=dw, links=None, workspaces=[name], mr=None, issue=None,
                            chat=None, due=None, next_check=None, note=None, now=now, tell=note)
-        task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" and _working(row) else {})}
+        task["watch"] = {"paths": {name: path}, **({"ran": True} if dw == "agent_stopped" else {})}
         task["watch"], _ = _progress(task, [row], rows, task["ts"])
         recs.append(task)
     _emit_diag("add", "chat", "open")
@@ -1115,6 +1134,16 @@ def reopen(
     return out
 
 
+def _mark_dropped(task: dict[str, Any], ts: int, rs: str | None) -> bool:
+    """Mark a task dropped in place; return True if it transitioned from a non-dropped status."""
+    prev = task.get("status")
+    task["status"] = "dropped"
+    task["next_check"] = None
+    if prev != "dropped" or rs is not None:
+        task.setdefault("history", []).append({"ts": ts, "note": f"dropped: {rs}" if rs else "dropped"})
+    return prev != "dropped"
+
+
 def drop(
     task_id: str,
     *,
@@ -1126,13 +1155,9 @@ def drop(
     rs = _clean(reason)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
-        prev = task.get("status")
-        task["status"] = "dropped"
-        task["next_check"] = None
-        if prev != "dropped" or rs is not None:
-            task.setdefault("history", []).append({"ts": ts, "note": f"dropped: {rs}" if rs else "dropped"})
+        changed = _mark_dropped(task, ts, rs)
         out = dict(task)
-    if prev != "dropped":
+    if changed:
         _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
     return out
 
@@ -1150,9 +1175,7 @@ def cancel_tell(
         task = next((r for r in recs if r.get("id") == task_id and r.get("status") in ACTIVE_STATUSES and _tell_kind(r)), None)
         if task is None:
             raise LookupError("you were already told, or it was cancelled")
-        task["status"] = "dropped"
-        task["next_check"] = None
-        task.setdefault("history", []).append({"ts": ts, "note": f"dropped: {rs}" if rs else "dropped"})
+        _mark_dropped(task, ts, rs)
         out = dict(task)
     _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
     return out

@@ -59,6 +59,7 @@ final class AppSettings: ObservableObject {
     let vimDidChange = PassthroughSubject<Bool, Never>()
     let roundTimesDidChange = PassthroughSubject<[String], Never>()
     let awayHoursDidChange = PassthroughSubject<Void, Never>()
+    let quietDidChange = PassthroughSubject<Bool, Never>()
 
     private let persistQ = DispatchQueue(label: "greenlight.settings.persist", qos: .utility)
     private var sentSaveWork: DispatchWorkItem?
@@ -282,7 +283,7 @@ final class AppSettings: ObservableObject {
         NSApp.applicationIconImage = Bundle.main.image(forResource: dockIcon == "Debug" ? "GreenlightDebug" : "Greenlight")
     }
     @Published var quiet: Bool = ud.bool(forKey: "quiet") {
-        didSet { ud.set(quiet, forKey: "quiet") }
+        didSet { ud.set(quiet, forKey: "quiet"); quietDidChange.send(quiet) }
     }
     // Empty: the bundled dashboard.html.
     @Published var customPage: Bool = false

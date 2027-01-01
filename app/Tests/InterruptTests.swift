@@ -263,16 +263,20 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
           && c.lastBanner?["questionID"] == nil && c.waiting.count == open0)
     c.lastBanner = nil; c.ping(#"{"told": "t2"}"#)
     check("told: a line without a title says nothing", c.lastBanner == nil)
-    // Quiet mode holds a told notice and delivers it once Quiet turns off; project scope does not drop explicit asks
-    ud.set(true, forKey: "quiet")
+    // Quiet mode holds all told notices and delivers every one immediately when settings.quiet turns off (no 3-alert drop)
+    var quietDelivered: [(id: String, title: String, body: String)] = []
+    c.bannerSink = { req in quietDelivered.append((req.identifier, req.content.title, req.content.body)) }
+    c.settings.quiet = true
     c.lastBanner = nil
-    c.ping(#"{"told": "t-quiet", "title": "export merged", "body": "Your note: send link", "ws": ["other-project-ws"]}"#)
-    let heldDuringQuiet = c.lastBanner == nil
-    ud.set(false, forKey: "quiet")
-    let flushedAfterQuiet = c.flushAwayHeld()
-    check("told: held during Quiet and delivered when Quiet turns off",
-          heldDuringQuiet && flushedAfterQuiet == 1 && c.lastBanner?["title"] as? String == "export merged"
-          && (c.lastBanner?["body"] as? String)?.contains("send link") == true)
+    for i in 1...4 {
+        c.ping(#"{"told": "t-quiet-\#(i)", "title": "export \#(i) merged", "body": "Your note: note \#(i)", "ws": ["other-project-ws"]}"#)
+    }
+    let heldDuringQuiet = c.lastBanner == nil && quietDelivered.isEmpty
+    c.settings.quiet = false
+    c.bannerSink = nil
+    check("told: all 4 held during Quiet and delivered immediately when settings.quiet turns off",
+          heldDuringQuiet && quietDelivered.map(\.id) == ["told:t-quiet-1", "told:t-quiet-2", "told:t-quiet-3", "told:t-quiet-4"]
+          && quietDelivered.first?.body.contains("note 1") == true && quietDelivered.last?.body.contains("note 4") == true)
     let tells = [["id": "t1", "text": "Tell me when a merges", "note": "n", "path": "/w/a"], ["id": "", "text": "x"], ["id": "t2"]].compactMap { AskedTell($0, host: "h") }
     check("asked about: reads a snapshot's rows and drops broken ones", tells.map(\.text) == ["a merges"] && tells.first?.host == "h")
     let two = mergeSnapshots(["pucks": [], "asked": [["id": "t1", "text": "x"]]], ["pucks": [], "asked": [["id": "t2", "text": "y"]]], primaryHost: "h", secondaryHost: "local")

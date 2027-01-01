@@ -7186,7 +7186,7 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
     g.saving = true; post({cmd: "tree", op: "tell", path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
   if (!g.when) g.when = Object.keys(can).find(k => can[k]) || "";
-  const pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
+  const any = Object.values(can).some(Boolean), pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
   return h("form", {class:"panel wgoal wtell", "aria-labelledby":"wp-tellh", onsubmit: e => { e.preventDefault(); save() },
       onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
     h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),
@@ -7195,7 +7195,7 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
     h("div", {class:"wrow", role:"radiogroup", "aria-labelledby":"wp-tellh"}, Object.entries(TELL_SAY).map(([k, t]) =>
       h("label", {title: can[k] ? null : why[k]}, h("input", {type:"radio", id:`wp-tell-${k}`, name:"wp-tellwhen", value:k, checked: pick === k, disabled: !can[k] || g.saving, onchange: () => { g.when = k; render() }}), ` ${t}`))),
     h("input", {type:"text", id:"wp-tellnote", maxlength:"500", placeholder:"Note to yourself (optional)", "aria-label":"Note to yourself (optional)", value: g.note, disabled: g.saving, oninput: e => { g.note = e.target.value }}),
-    h("div", {class:"wrow"}, h("small", {}, pick ? "I\u2019ll tell you once, then go quiet." : g.when && why[g.when] ? `${why[g.when]}. Pick another event.` : "Nothing here can happen yet."),
+    h("div", {class:"wrow"}, h("small", {}, pick ? "I\u2019ll tell you once, then go quiet." : any && g.when && why[g.when] ? `${why[g.when]}. Pick another event.` : "Nothing here can happen yet."),
       h("button", {type:"button", id:"wp-tellno", class:"btn sm", onclick: close}, "Close"),
       h("button", {type:"submit", id:"wp-tellgo", class:"btn sm primary", disabled: g.saving || !pick}, g.saving ? "Saving\u2026" : "Tell me")));
 }

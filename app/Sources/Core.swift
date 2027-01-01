@@ -90,7 +90,7 @@ final class Core: ObservableObject {
             self?.briefCaughtUp = true
         }.store(in: &subs)
         settings.awayHoursDidChange.sink { [weak self] in self?.flushAwayHeld() }.store(in: &subs)
-        settings.$quiet.dropFirst().filter { !$0 }.sink { [weak self] _ in self?.flushAwayHeld() }.store(in: &subs)
+        settings.quietDidChange.filter { !$0 }.sink { [weak self] _ in self?.flushAwayHeld() }.store(in: &subs)
         settings.awayHoursDidChange.debounce(for: .seconds(1), scheduler: DispatchQueue.main).sink { [weak self] in self?.shareAway() }.store(in: &subs)
     }
     /// Set when the app quits: its ssh processes end, but their turns go on (chat.py runs each in its own session).
@@ -3640,15 +3640,19 @@ final class Core: ObservableObject {
             if didChange { questions = updated }
         }
         var visibleAlerts: [HeldBanner] = []
+        var visibleTold: [HeldBanner] = []
         for b in alerts {
-            if allowsBanner(workspaces: b.workspaces, pingHost: b.pingHost) {
+            if b.id.hasPrefix("told:") {
+                visibleTold.append(b)
+            } else if allowsBanner(workspaces: b.workspaces, pingHost: b.pingHost) {
                 visibleAlerts.append(b)
             } else {
                 logNotify(pingKind: b.pingKind, shown: false, why: "project", reply: b.reply && session == 0)
             }
         }
+        for b in visibleTold { post(b) }  // explicit asks are never dropped by the 3-alert cap or project scope
         for b in visibleAlerts.suffix(3) { post(b) }  // a terminal alert keeps its own banner, so a click still opens its pane
-        return visibleDue.count + min(visibleAlerts.count, 3)
+        return visibleDue.count + visibleTold.count + min(visibleAlerts.count, 3)
     }
 
     /// Updates a question's banner/deferral metadata in a single `questions` write (only if changed).

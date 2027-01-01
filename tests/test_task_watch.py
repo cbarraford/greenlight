@@ -2278,3 +2278,50 @@ def test_closed_mr_with_running_ci_waits_for_ci_to_finish(gl_home):
     assert told([row("a", state="closed", pipeline="running")], T0 + 60) == []
     [n] = told([row("a", state="closed", pipeline="failed")], T0 + 120)
     assert n["title"] == "CI failed on a" and "check logs" in n["body"]
+
+
+def test_stale_agent_stop_ask_is_rejected_instead_of_hanging(gl_home):
+    scan(gl_home, row("a"))  # agent already idle before the dashboard submit arrives
+    with pytest.raises(ValueError, match="No agent is working"):
+        tasks.ask_to_be_told("/wt/a", "agent", "check output", now=T0)
+    assert tasks.load() == []
+
+
+def test_dashboard_dedupe_does_not_clobber_multi_workspace_or_other_project_tells(gl_home):
+    # Multi-workspace chat tell for a,b must stay separate from a dashboard ask on a alone
+    scan(gl_home, row("a"), row("b"))
+    [multi] = tasks.capture_reply(
+        "Ok.\n[task: tell me when a and b merge | done_when: mr_merged | links: a, b | tell: keep multi]", chat="c1", now=T0)
+    single = tasks.ask_to_be_told("/wt/a", "merge", "only a", now=T0 + 10)
+    assert single["id"] != multi["id"]
+    assert tasks.show(multi["id"])["tell"]["note"] == "keep multi"
+    # Same workspace name in two projects: project-scoped chat tell for org/one must not be hijacked by org/two
+    r1 = row("dup") | {"path": "/wt/one/dup", "id": "dup-1", "project": "org/one"}
+    r2 = row("dup") | {"path": "/wt/two/dup", "id": "dup-2", "project": "org/two"}
+    scan(gl_home, r1, r2)
+    [p1] = tasks.capture_reply(
+        "Ok.\n[task: tell me when dup merges | done_when: mr_merged | links: dup | tell: one note]",
+        chat="c1", projects=["org/one"], now=T0 + 20)
+    p2 = tasks.ask_to_be_told("/wt/two/dup", "merge", "two note", now=T0 + 30)
+    assert p2["id"] != p1["id"]
+    assert tasks.show(p1["id"])["tell"]["note"] == "one note"
+
+
+def test_distinct_manual_tell_tasks_do_not_collapse(gl_home):
+    scan(gl_home, row("a"))
+    [t1] = tasks.capture_reply("Ok.\n[task: tell me when QA signs off on a | links: a | tell: note 1]", chat="c1", now=T0)
+    [t2] = tasks.capture_reply("Ok.\n[task: tell me when docs are updated on a | links: a | tell: note 2]", chat="c1", now=T0 + 10)
+    assert t1["id"] != t2["id"]
+    assert tasks.show(t1["id"])["tell"]["note"] == "note 1"
+    assert tasks.show(t2["id"])["tell"]["note"] == "note 2"
+
+
+def test_chat_agent_stopped_linked_by_branch_seeds_ran(gl_home):
+    br_row = working("ws-br") | {"branch": "feat/unique-branch"}
+    scan(gl_home, br_row)
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/unique-branch stops | done_when: agent_stopped | links: feat/unique-branch | tell: check it]",
+        chat="c1", now=T0)
+    assert (t.get("watch") or {}).get("ran") is True
+    [n] = told([row("ws-br") | {"branch": "feat/unique-branch"}], T0 + 60)
+    assert "agent stopped" in n["title"] and "check it" in n["body"]

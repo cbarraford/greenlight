@@ -297,6 +297,11 @@ test("Tell me when: preserves radio focus, never silently switches event on refr
   await page.evaluate(s => window.mc.update(s), ciDone);
   assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "does not silently flip to another event");
   assert.match(await page.textContent(".wtell small"), /No CI is running/);
+  // If every choice becomes disabled while open, say nothing can happen yet (not "Pick another event.")
+  const allDone = {...live, ts: 12, pucks: [{...live.pucks[0], agent: {state: "idle"}, mr: {...live.pucks[0].mr, pipeline: "success", state: "merged"}}, live.pucks[1]]};
+  await page.evaluate(s => window.mc.update(s), allDone);
+  assert.equal(await page.textContent(".wtell small"), "Nothing here can happen yet.");
+  await page.evaluate(s => window.mc.update(s), ciDone);
   // Explicitly pick merge and save on host-a: host-b's ask on the same path must stay intact
   await page.click("#wp-tell-merge");
   await page.click("#wp-tellgo");
