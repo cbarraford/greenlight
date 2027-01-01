@@ -936,31 +936,14 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects, tell=spec.get("tell"),
             )
-            if spec["done_when"] in ("agent_stopped", "ci_done") and scan_cache:
-                matched, _ = linked_rows(task, scan_cache)
-                if spec["done_when"] == "agent_stopped" and any(_working(r) for r in matched):
-                    w = task.setdefault("watch", {})
-                    w["ran"] = True
-                    _remember_paths(task, scan_cache, w)
-                elif spec["done_when"] == "ci_done":
-                    w_init: dict[str, Any] = {}
-                    _seed_ci_watch(task, matched, w_init)
-                    if w_init:
-                        task.setdefault("watch", {}).update(w_init)
             if same := next((r for r in active_recs if _task_same_active(r, task)), None):
                 if task.get("tell"):  # asked again, now to be told, or with another note
                     same["tell"] = task["tell"]
-                tw = task.get("watch") or {}
-                if tw.get("ran"):
-                    sw = same.setdefault("watch", {})
-                    sw["ran"] = True
-                    if paths := tw.get("paths"):
-                        sw.setdefault("paths", {}).update(paths)
-                if tw.get("ci_ran"):
-                    sw = same.setdefault("watch", {})
-                    sw["ci_ran"] = True
-                    sw.pop("ci_before", None)
+                if scan_cache:
+                    _seed_capture_watch(same, scan_cache)
                 continue
+            if scan_cache:
+                _seed_capture_watch(task, scan_cache)
             active_recs.append(task)
             recs.append(task)
             created.append(dict(task))
@@ -2067,6 +2050,26 @@ def _seed_ci_watch(task: dict[str, Any], found: list[dict[str, Any]], w: dict[st
             w["ci_before"] = [str(fin[0]["mr"].get("sha") or ""), str(fin[0]["mr"].get("pipeline") or "")]
         else:
             w["ci_before"] = ["", ""]
+
+
+def _seed_capture_watch(target: dict[str, Any], scan_cache: list[dict[str, Any]]) -> None:
+    """Seed initial agent/CI watch state and pin resolved workspace paths without overwriting existing pins."""
+    dw = target.get("done_when")
+    if dw not in ("agent_stopped", "ci_done") or not scan_cache:
+        return
+    matched, _ = linked_rows(target, scan_cache)
+    if dw == "agent_stopped":
+        if any(_working(r) for r in matched):
+            w = target.setdefault("watch", {})
+            w["ran"] = True
+            _remember_paths(target, scan_cache, w)
+    elif dw == "ci_done":
+        prev = target.get("watch") or {}
+        w_init = dict(prev)
+        _seed_ci_watch(target, matched, w_init)
+        if w_init != prev:
+            _remember_paths(target, scan_cache, w_init)
+            target["watch"] = w_init
 
 
 def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict[str, Any]], now: int) -> tuple[dict[str, Any], str | None]:

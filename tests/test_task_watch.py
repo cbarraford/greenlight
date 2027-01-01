@@ -2454,3 +2454,58 @@ def test_chat_ci_done_seeds_watch_and_catches_fast_completion(gl_home):
     assert (t2.get("watch") or {}).get("ci_before") == ["old11111", "failed"]
     [n2] = told([row("fast2", pipeline="success", sha="new22222")], T0 + 90)
     assert n2["title"] == "CI passed on fast2" and "recheck" in n2["body"]
+
+
+def test_capture_reply_ci_pins_path_preserves_existing_pins_and_seeds_duplicate_baseline(gl_home):
+    # 1. Chat ci_done linked by branch pins the workspace path so branch reuse before tick 1 cannot fire falsely
+    orig = row("ws-ci-orig", pipeline="running", sha="aaa11111") | {"branch": "feat/ci-pin"}
+    scan(gl_home, orig)
+    [t_ci] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ci-pin CI finishes | done_when: ci_done | links: feat/ci-pin | tell: orig note]",
+        chat="c1", now=T0,
+    )
+    assert (t_ci.get("watch") or {}).get("paths") == {"feat/ci-pin": "/wt/ws-ci-orig"}
+    other = row("ws-ci-other", pipeline="success", sha="bbb22222") | {"branch": "feat/ci-pin"}
+    assert told([other], T0 + 30, full=False) == []  # replacement workspace on same branch does not falsely fire
+
+    # 2. Repeated agent_stopped ask must not overwrite an existing watch's pinned path after branch reuse
+    orig_ag = working("ws-ag-orig") | {"branch": "feat/ag-pin"}
+    scan(gl_home, orig_ag)
+    [t_ag] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ag-pin stops | done_when: agent_stopped | links: feat/ag-pin | tell: note 1]",
+        chat="c1", now=T0 + 40,
+    )
+    assert (t_ag.get("watch") or {}).get("paths") == {"feat/ag-pin": "/wt/ws-ag-orig"}
+    other_ag = working("ws-ag-other") | {"branch": "feat/ag-pin"}
+    scan(gl_home, other_ag)
+    tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ag-pin stops | done_when: agent_stopped | links: feat/ag-pin | tell: note 2]",
+        chat="c1", now=T0 + 50,
+    )
+    assert (tasks.show(t_ag["id"]).get("watch") or {}).get("paths") == {"feat/ag-pin": "/wt/ws-ag-orig"}
+
+    # 3. Duplicate chat ci_done ask seeds ci_before when the original ask had no fresh CI data yet
+    scan(gl_home)
+    [t_dup] = tasks.capture_reply(
+        "Ok.\n[task: tell me when late CI finishes | done_when: ci_done | links: late | tell: v1]",
+        chat="c1", now=T0 + 60,
+    )
+    assert not (t_dup.get("watch") or {})
+    scan(gl_home, row("late", pipeline="failed", sha="old99999"))
+    tasks.capture_reply(
+        "Ok.\n[task: notify when late CI finishes | done_when: ci_done | links: late | tell: v2]",
+        chat="c1", now=T0 + 70,
+    )
+    assert (tasks.show(t_dup["id"]).get("watch") or {}).get("ci_before") == ["old99999", "failed"]
+    [n_dup] = told([orig, orig_ag, row("late", pipeline="success", sha="new88888")], T0 + 80)
+    assert n_dup["title"] == "CI passed on late" and "v2" in n_dup["body"]
+
+    # 4. Updating an existing ci_done ask via ask_to_be_told while CI is running seeds ci_ran
+    scan(gl_home, row("upd", pipeline="failed", sha="old77777"))
+    t_upd = tasks.ask_to_be_told("/wt/upd", "ci", "n1", now=T0 + 90)
+    assert (t_upd.get("watch") or {}).get("ci_before") == ["old77777", "failed"]
+    scan(gl_home, row("upd", pipeline="running", sha="new77777"))
+    t_upd2 = tasks.ask_to_be_told("/wt/upd", "ci", "n2", now=T0 + 100)
+    assert t_upd2["id"] == t_upd["id"] and (t_upd2.get("watch") or {}).get("ci_ran") is True
+    [n_upd] = told([orig, orig_ag, row("upd", pipeline="success", sha="new77777")], T0 + 110)
+    assert n_upd["title"] == "CI passed on upd" and "n2" in n_upd["body"]
