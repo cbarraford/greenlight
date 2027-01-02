@@ -26,6 +26,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -145,7 +146,11 @@ jobs:
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
         run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
@@ -254,17 +259,26 @@ jobs:
   iphone-build-route:
     needs: [changes, python-and-lint]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       mac_routes: ${{ steps.route.outputs.mac_routes }}
     steps: &iphone-routing
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       - id: route
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: "false"
           WANT_NATIVE: "false"
           WANT_IPHONE: "true"
@@ -279,6 +293,7 @@ jobs:
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
     outputs:
       artifact: ${{ steps.xcode.outputs.artifact }}
+      xcode_ver: ${{ steps.xcode.outputs.xcode_ver }}
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.iphone-build-route.outputs.mac_routes != '' && fromJSON(needs.iphone-build-route.outputs.mac_routes).build || 'xcode-27' }}
     timeout-minutes: 25
     steps:
@@ -288,7 +303,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
-            developer="/Applications/Xcode.app/Contents/Developer"
+            # Prefer Xcode 27.2 when installed locally so built test products match hosted xcode-27 shards.
+            if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+              developer="/Applications/Xcode_27.2.app/Contents/Developer"
+            else
+              developer="/Applications/Xcode.app/Contents/Developer"
+            fi
           else
             developer="/Applications/Xcode_27.2.app/Contents/Developer"
           fi
@@ -297,8 +317,10 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcode_ver="$(xcodebuild -version)"
           echo "$xcode_ver"
+          xcode_num="$(printf '%s\n' "$xcode_ver" | awk 'NR==1{print $2}')"
           echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"
           echo "artifact=ios-products-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "xcode_ver=$xcode_num" >> "$GITHUB_OUTPUT"
       - name: Restore built iPhone test products
         id: ios-build
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -340,39 +362,58 @@ jobs:
   iphone-test-route:
     needs: [changes, iphone-build]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.iphone-build.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
-      mac_routes: ${{ steps.route.outputs.mac_routes }}
+      iphone_self_matrix: ${{ steps.route.outputs.iphone_self_matrix || '[]' }}
+      iphone_hosted_matrix: ${{ steps.route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix }}
     steps: *iphone-routing
 
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
   # scripts/iphone_ci.py picks the affected shards (or the full matrix on shared/unrecognized diffs).
+  # Hosted and self-hosted pools run as separate matrices sharing steps so hosted xcode-27 strictly keeps max-parallel: 2
+  # while self-hosted shards run concurrently on their own pool.
   iphone:
     name: iphone (${{ matrix.shard }})
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        include: ${{ fromJSON(needs.changes.outputs.iphone_matrix) }}
+        include: ${{ fromJSON(needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix) }}
     needs: [changes, iphone-build, iphone-test-route]
-    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success'
-    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.iphone-test-route.outputs.mac_routes != '' && fromJSON(needs.iphone-test-route.outputs.mac_routes).iphone[matrix.shard] || 'xcode-27' }}
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success' && (needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix) != '[]'
+    runs-on: xcode-27
     # The catch-all also runs unit tests and has taken 51 minutes on hosted Macs.
     timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}
-    steps:
+    steps: &iphone-test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode
+        env:
+          BUILD_XCODE: ${{ needs.iphone-build.outputs.xcode_ver }}
         run: |
           set -euo pipefail
-          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+          developer=""
+          if [[ "${BUILD_XCODE:-}" =~ ^[0-9]+(\.[0-9]+)*$ ]] && [ -d "/Applications/Xcode_${BUILD_XCODE}.app/Contents/Developer" ]; then
+            developer="/Applications/Xcode_${BUILD_XCODE}.app/Contents/Developer"
+          elif [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
             developer="/Applications/Xcode.app/Contents/Developer"
           else
             developer="/Applications/Xcode_27.2.app/Contents/Developer"
           fi
           test -d "$developer"
+          export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          xcode_ver="$(xcodebuild -version)"
+          echo "$xcode_ver"
+          shard_xcode="$(printf '%s\n' "$xcode_ver" | awk 'NR==1{print $2}')"
+          if [ -n "${BUILD_XCODE:-}" ] && [ -n "$shard_xcode" ] && [ "$shard_xcode" != "$BUILD_XCODE" ]; then
+            echo "::warning::Cross-Xcode iPhone test run: built with Xcode $BUILD_XCODE, running on Xcode $shard_xcode"
+          fi
       - name: Download built iPhone test products
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
@@ -409,6 +450,18 @@ jobs:
           path: |
             ~/.greenlight/ios/logs
             ~/Library/Logs/DiagnosticReports
+
+  iphone-self:
+    name: iphone (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.iphone-test-route.outputs.iphone_self_matrix || '[]') }}
+    needs: [changes, iphone-build, iphone-test-route]
+    if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && needs.iphone-build.result == 'success' && needs.iphone-test-route.outputs.iphone_self_matrix != '' && needs.iphone-test-route.outputs.iphone_self_matrix != '[]'
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "mac-headless"]') || 'xcode-27' }}
+    timeout-minutes: ${{ matrix.shard == 'remaining' && 60 || 45 }}
+    steps: *iphone-test-steps
 
   macos-swift:
     name: macos-swift (swift)
@@ -542,7 +595,7 @@ jobs:
             /tmp/gl-uitest-*/shots
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone-build, iphone]
+    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone-build, iphone-test-route, iphone, iphone-self]
     if: always() && !cancelled() && (github.event_name != 'schedule' || needs.changes.result != 'skipped')
     permissions:
       contents: read
@@ -561,8 +614,12 @@ jobs:
           PERF: ${{ needs.changes.outputs.perf }}
           PERF_GATE: ${{ needs.perf-gate.result }}
           IPHONE: ${{ needs.changes.outputs.iphone }}
+          IPHONE_MATRIX: ${{ needs.changes.outputs.iphone_matrix }}
+          IPHONE_HOSTED_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix }}
+          IPHONE_SELF_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_self_matrix || '[]' }}
           IPHONE_BUILD: ${{ needs.iphone-build.result }}
           IPHONE_UI: ${{ needs.iphone.result }}
+          IPHONE_SELF: ${{ needs.iphone-self.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
           GH_TOKEN: ${{ github.token }}
@@ -583,7 +640,44 @@ jobs:
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
           echo "iphone-build:    $IPHONE_BUILD (required=$IPHONE)"
           echo "iphone:          $IPHONE_UI (required=$IPHONE)"
-          case "$IPHONE:$IPHONE_BUILD:$IPHONE_UI" in true:success:success | false:skipped:skipped) ;; *) exit 1 ;; esac
+          echo "iphone-self:     $IPHONE_SELF (required=$IPHONE)"
+          if [ "$IPHONE" = "false" ]; then
+            case "$IPHONE_BUILD:$IPHONE_UI:$IPHONE_SELF" in
+              skipped:skipped:skipped) ;;
+              *) exit 1 ;;
+            esac
+          elif [ "$IPHONE" = "true" ]; then
+            [ "$IPHONE_BUILD" = "success" ] || exit 1
+            python3 - <<'PY'
+          import json, os, sys
+
+          def shards_of(env_name: str) -> list[str]:
+              raw = (os.environ.get(env_name) or "").strip()
+              if not raw:
+                  sys.exit(f"::error::Missing {env_name}")
+              data = json.loads(raw)
+              if not isinstance(data, list) or not all(isinstance(e, dict) and isinstance(e.get("shard"), str) for e in data):
+                  sys.exit(f"::error::Invalid {env_name}")
+              return sorted(e["shard"] for e in data)
+
+          selected = shards_of("IPHONE_MATRIX")
+          hosted = shards_of("IPHONE_HOSTED_MATRIX")
+          self_m = shards_of("IPHONE_SELF_MATRIX")
+          if not selected:
+              sys.exit("::error::IPHONE=true with empty IPHONE_MATRIX")
+          if sorted(hosted + self_m) != selected:
+              sys.exit(f"::error::iPhone pool matrices do not cover selected shards: selected={selected} hosted={hosted} self={self_m}")
+          want_hosted = "success" if hosted else "skipped"
+          want_self = "success" if self_m else "skipped"
+          if os.environ.get("IPHONE_UI") != want_hosted or os.environ.get("IPHONE_SELF") != want_self:
+              sys.exit(
+                  f"::error::iPhone pool mismatch: iphone={os.environ.get('IPHONE_UI')} (want {want_hosted}) "
+                  f"iphone-self={os.environ.get('IPHONE_SELF')} (want {want_self})"
+              )
+          PY
+          else
+            exit 1
+          fi
           check_mac() {
             local result="$1" label="$2" job_prefix="$3" needed="$4"
             if [ "$needed" = "true" ]; then
