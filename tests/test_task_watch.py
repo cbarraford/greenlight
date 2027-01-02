@@ -2263,7 +2263,8 @@ def test_cancel_tell_is_atomic_and_untruncated_past_50_asks(gl_home):
     all_asked = tasks.asked_to_be_told()
     assert len(all_asked) == 52 and first["id"] in [a["id"] for a in all_asked]
     # Updating the oldest ask's note persists it and includes it in both tree_tell response and snapshot state
-    upd = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "updated oldest"}))
+    mr_a = {"project": "octo/app", "ref": "#7", "forge": "github", "host": "github.com"}
+    upd = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "updated oldest", "mr": mr_a}))
     assert upd["ok"] and upd["cancelled"] is False and len(upd["asked"]) == 52
     assert any(a["id"] == first["id"] and a["note"] == "updated oldest" for a in upd["asked"])
     snap_asked, snap_rev = tasks.asked_state()
@@ -2598,34 +2599,195 @@ def test_tell_pins_original_pr_for_ci_and_merge_when_path_switches_pr(gl_home):
 
 
 def test_late_ci_and_merge_tell_saves_are_rejected(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
     # last.json advanced from running to success on the same SHA before tree_tell arrived
     scan(gl_home, _gl_row("export", ref="!7", pipeline="success", sha="aaa11111"))
     with pytest.raises(ValueError, match="CI already finished"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me"}))
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
     assert tasks.load() == []
 
     # Same when CI has no pipeline or forge read is stale
     scan(gl_home, _gl_row("export", ref="!7", pipeline=None, sha="aaa11111"))
     with pytest.raises(ValueError, match="No CI is running"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me"}))
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
     assert tasks.load() == []
 
     # Same when MR already merged or closed before tree_tell arrived
     scan(gl_home, _gl_row("export", ref="!7", state="merged", pipeline="success", sha="aaa11111"))
     with pytest.raises(ValueError, match="already merged"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me"}))
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
     assert tasks.load() == []
 
     # Same when forge read is stale or MR identity/state is incomplete
     scan(gl_home, _gl_row("export", ref="!7", state="opened") | {"_stale_forge": True})
     with pytest.raises(ValueError, match="No open MR"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me"}))
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
     scan(gl_home, _gl_row("export", ref="!7", project="", state="opened", pipeline="running"))
+    with pytest.raises(ValueError, match="no longer shows !7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
+    with pytest.raises(ValueError, match="no longer shows !7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
     with pytest.raises(ValueError, match="No CI is running"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me"}))
+        tasks.ask_to_be_told("/wt/export", "ci", "ping me", now=T0)
     with pytest.raises(ValueError, match="No open MR"):
-        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me"}))
+        tasks.ask_to_be_told("/wt/export", "merge", "ping me", now=T0)
     assert tasks.load() == []
+
+
+def test_tell_rejects_mismatched_displayed_mr_on_create_and_update(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    mr99 = {"project": "org/app", "ref": "!99", "forge": "gitlab", "host": "gitlab.com"}
+
+    # Stale page showing !7 submits CI and merge after last.json already switched to open running !99
+    scan(gl_home, _gl_row("export", ref="!99", state="opened", pipeline="running", sha="bbb22222"))
+    for when in ("ci", "merge"):
+        with pytest.raises(ValueError, match=r"now shows !99, not !7"):
+            trees.tree_tell("/wt/export", json.dumps({"when": when, "note": f"for !7 ({when})", "mr": mr7}))
+    assert tasks.load() == []
+    done99 = _gl_row("export", ref="!99", state="merged", pipeline="success", sha="bbb22222", merged_at="2027-01-15T09:00:00Z")
+    assert told([done99], T0 + 60, forge=never) == []
+
+    # Save valid watches on !99, then confirm stale !7 submissions cannot update !99's notes either
+    scan(gl_home, _gl_row("export", ref="!99", state="opened", pipeline="running", sha="bbb22222"))
+    trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "keep !99 ci", "mr": mr99}))
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep !99 merge", "mr": mr99}))
+    for when in ("ci", "merge"):
+        with pytest.raises(ValueError, match=r"now shows !99, not !7"):
+            trees.tree_tell("/wt/export", json.dumps({"when": when, "note": "overwrite from !7", "mr": mr7}))
+    assert sorted(a["note"] for a in tasks.asked_to_be_told()) == ["keep !99 ci", "keep !99 merge"]
+
+
+def test_tell_rejects_project_forge_and_host_mismatches(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    other_proj = _gl_row("export", ref="!7", project="other/app", state="opened", pipeline="running")
+    scan(gl_home, other_proj)
+    with pytest.raises(ValueError, match=r"now shows other/app!7, not org/app!7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "proj mismatch", "mr": mr7}))
+
+    other_host = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    other_host["mr"]["web_url"] = "https://gitlab.corp.test/org/app/-/merge_requests/7"
+    scan(gl_home, other_host)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "host mismatch", "mr": mr7}))
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "empty host mismatch", "mr": {**mr7, "host": ""}}))
+
+    no_url = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    no_url["mr"]["web_url"] = ""
+    scan(gl_home, no_url)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "host vanished", "mr": mr7}))
+    # Non-empty malformed scan web_url (including nonnumeric/out-of-range/empty ports) is rejected without mutating watches
+    good_row = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    scan(gl_home, good_row)
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep valid", "mr": mr7}))
+    for bad_url in (
+        "not-a-url",
+        "https://[bad/org/app/-/merge_requests/7",
+        "https://gitlab.com:bad/org/app/-/merge_requests/7",
+        "https://gitlab.com:99999/org/app/-/merge_requests/7",
+        "https://gitlab.com:/org/app/-/merge_requests/7",
+    ):
+        bad_row = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+        bad_row["mr"]["web_url"] = bad_url
+        scan(gl_home, bad_row)
+        for target in (
+            {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": ""},
+            {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"},
+        ):
+            with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+                trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "should reject", "mr": target}))
+    assert [(a["when"], a["note"]) for a in tasks.asked_to_be_told() if a["path"] == "/wt/export"] == [("merge", "keep valid")]
+    # Both hostless matches cleanly
+    scan(gl_home, no_url)
+    ok_hostless = trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "both hostless", "mr": {**mr7, "host": ""}}))
+    assert ok_hostless["ok"] and any(a["note"] == "both hostless" for a in ok_hostless["asked"])
+
+
+def test_tell_rejects_missing_or_malformed_payload_without_mutating_watches(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    scan(gl_home, _gl_row("export", ref="!7", state="opened", pipeline="running"))
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep original", "mr": mr7}))
+    for bad_payload in (
+        {"when": "ci", "note": "missing mr"},
+        {"when": "merge", "note": "null mr", "mr": None},
+        {"when": "merge", "note": "empty mr", "mr": {}},
+        {"when": "ci", "note": "empty ref", "mr": {"project": "org/app", "ref": "", "forge": "gitlab", "host": "gitlab.com"}},
+        {"when": "merge", "note": "missing host", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab"}},
+        {"when": "merge", "note": "malformed url", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "not-a-url"}},
+        {"when": "merge", "note": "bad port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:bad/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "oob port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:99999/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "empty port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "bad forge", "mr": {"project": "org/app", "ref": "!7", "forge": "github", "host": "gitlab.com"}},
+        {"when": "agent", "note": "agent with mr", "mr": mr7},
+        {"when": "merge", "note": None, "mr": mr7},
+        {"when": "merge", "note": 123, "mr": mr7},
+        {"when": "merge", "note": ["bad"], "mr": mr7},
+        {"when": 123, "note": "bad when", "mr": mr7},
+    ):
+        with pytest.raises(ValueError):
+            trees.tree_tell("/wt/export", json.dumps(bad_payload))
+    assert [(a["when"], a["note"]) for a in tasks.asked_to_be_told()] == [("merge", "keep original")]
+
+
+def test_tell_matches_web_url_hosts_without_idn_collision_and_keeps_persisted_watches(gl_home):
+    # www. + uppercase host and project case-insensitivity match via web_url and host
+    gh_row = row("ghw", project="Octo/App", ref="#7", state="opened", pipeline="running")
+    scan(gl_home, gh_row)
+    res = trees.tree_tell(
+        "/wt/ghw",
+        json.dumps({"when": "ci", "note": "norm ok", "mr": {"project": "octo/app", "ref": "#7", "forge": "github",
+                                                            "web_url": "https://WWW.GITHUB.COM/Octo/App/pull/7"}}),
+    )
+    assert res["ok"] and any(a["note"] == "norm ok" for a in res["asked"])
+
+    # Distinct IDN host faß.de must match faß.de and reject stale fass.de (no IDNA2003 ß->ss collision)
+    fass_unicode = _gl_row("idn", ref="!7", project="org/app", state="opened", pipeline="running")
+    fass_unicode["mr"]["web_url"] = "https://faß.de/org/app/-/merge_requests/7"
+    scan(gl_home, fass_unicode)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/idn", json.dumps({"when": "merge", "note": "stale fass", "mr": {
+            "project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://fass.de/org/app/-/merge_requests/7"}}))
+    ok_idn = trees.tree_tell("/wt/idn", json.dumps({"when": "merge", "note": "live faß", "mr": {
+        "project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://faß.de/org/app/-/merge_requests/7"}}))
+    assert ok_idn["ok"] and any(a["note"] == "live faß" for a in ok_idn["asked"])
+
+    # Expanded IPv6, IPv4-mapped IPv6, and Unicode IDN web_urls match identically and preserve previously persisted watches
+    for idx, web_url in enumerate([
+        "https://[2001:0db8:0:0:0:0:0:1]/org/app/-/merge_requests/7",
+        "https://[::ffff:192.0.2.128]/org/app/-/merge_requests/7",
+        "https://münchen.de/org/app/-/merge_requests/7",
+    ]):
+        name = f"host{idx}"
+        r = _gl_row(name, ref="!7", project="org/app", state="opened", pipeline="running")
+        r["mr"]["web_url"] = web_url
+        scan(gl_home, r)
+        mr_target = {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": web_url}
+        ok_ci = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "ci", "note": f"ci {idx}", "mr": mr_target}))
+        ok_m = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "merge", "note": f"merge {idx}", "mr": mr_target}))
+        assert ok_ci["ok"] and ok_m["ok"]
+        # Updating the persisted watch updates in place rather than duplicating
+        upd_m = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "merge", "note": f"merge {idx} v2", "mr": mr_target}))
+        assert upd_m["ok"] and sum(1 for a in upd_m["asked"] if a["path"] == f"/wt/{name}" and a["when"] == "merge") == 1
+
+
+def test_tell_legacy_mixed_case_mr_forge_matches_without_duplicating(gl_home):
+    legacy_row = row("legacy", project="Octo/App", ref="#9", state="opened", pipeline="running")
+    scan(gl_home, legacy_row)
+    with tasks._book() as recs:
+        recs.append({
+            "id": "t-legacy-forge", "ts": T0, "source": "chat", "text": "Tell me when legacy merges", "status": "open",
+            "links": {"workspaces": ["legacy"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+            "next_check": None, "due": None, "evidence": None, "history": [], "tell": {"note": "old"},
+            "watch": {"paths": {"legacy": "/wt/legacy"}, "mr": "Octo/App#9", "mr_forge": "GitHub", "mr_host": "github.com", "mr_pinned": True},
+        })
+    legacy_target = {"project": "Octo/App", "ref": "#9", "forge": "github", "web_url": legacy_row["mr"]["web_url"]}
+    upd_legacy = trees.tree_tell("/wt/legacy", json.dumps({"when": "merge", "note": "updated legacy", "mr": legacy_target}))
+    assert upd_legacy["ok"] and [a["id"] for a in upd_legacy["asked"] if a["path"] == "/wt/legacy"] == ["t-legacy-forge"]
+    assert tasks.show("t-legacy-forge")["tell"]["note"] == "updated legacy"
+    merged_legacy = row("legacy", project="Octo/App", ref="#9", state="merged", pipeline="success")
+    merged_legacy["mr"]["merged_at"] = "2027-01-15T09:00:00Z"
+    assert [n["told"] for n in told([merged_legacy], T0 + 60)] == ["t-legacy-forge"]
 
 
 def test_failed_outbox_append_persists_pending_delivery_and_retries_without_duplicates(gl_home):
@@ -2756,7 +2918,8 @@ def test_tell_chat_pr_pinning_cross_project_dedupe_and_refless_guard(gl_home):
 
 def test_ci_done_waits_for_known_terminal_pipeline_status(gl_home):
     scan(gl_home, row("ciw", project="acme/widgets", ref="#7", pipeline="running", sha="aaa11111"))
-    res = trees.tree_tell("/wt/ciw", json.dumps({"when": "ci", "note": "real terminal only"}))
+    mr_ciw = {"project": "acme/widgets", "ref": "#7", "forge": "github", "host": "github.com"}
+    res = trees.tree_tell("/wt/ciw", json.dumps({"when": "ci", "note": "real terminal only", "mr": mr_ciw}))
     tid = res["asked"][0]["id"]
     for non_terminal in ("nonsense", "canceling", "unknown_state", "", None):
         cur = [row("ciw", project="acme/widgets", ref="#7", pipeline=non_terminal, sha="aaa11111")]
@@ -2859,7 +3022,8 @@ def test_pending_tell_hardening_whitelist_malformed_and_read_error(gl_home, monk
 def test_asked_rev_monotonically_orders_save_and_cancel(gl_home):
     scan(gl_home, row("a"))
     assert tasks.asked_state() == ([], 0)
-    r_save = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "v1"}))
+    mr_a = {"project": "octo/app", "ref": "#7", "forge": "github", "host": "github.com"}
+    r_save = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "v1", "mr": mr_a}))
     assert r_save["asked_rev"] == 1
     asked1, rev1 = tasks.asked_state()
     assert rev1 == 1 and len(asked1) == 1

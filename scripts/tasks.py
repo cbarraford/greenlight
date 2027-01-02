@@ -614,7 +614,7 @@ def _watch_mr_differs(existing: dict[str, Any], candidate: dict[str, Any]) -> bo
         return False
     if emr.lower() != cmr.lower():
         return True
-    if ew.get("mr_forge") and cw.get("mr_forge") and ew["mr_forge"] != cw["mr_forge"]:
+    if ew.get("mr_forge") and cw.get("mr_forge") and str(ew["mr_forge"]).strip().lower() != str(cw["mr_forge"]).strip().lower():
         return True
     return bool(ew.get("mr_host") and cw.get("mr_host") and ew["mr_host"] != cw["mr_host"])
 
@@ -991,6 +991,14 @@ TELL_WHEN = {"agent": "agent_stopped", "ci": "ci_done", "merge": "mr_merged"}  #
 _TELL_TEXT = {"agent_stopped": "{} agent stops", "ci_done": "CI finishes on {}", "mr_merged": "{} merges"}
 
 
+def _infer_forge(forge: Any, ref: str) -> str:
+    """Normalize an explicit forge name or infer it from a ref prefix ('!' -> gitlab, '#' -> github)."""
+    f = str(forge or "").strip().lower()
+    if f:
+        return f
+    return "gitlab" if ref.startswith("!") else "github" if ref.startswith("#") else ""
+
+
 def _row_mr_ident(row: dict[str, Any]) -> tuple[str, str, str] | None:
     """Return (project, ref, forge) for a row with a complete MR identity, else None."""
     mr = row.get("mr") or {}
@@ -998,8 +1006,8 @@ def _row_mr_ident(row: dict[str, Any]) -> tuple[str, str, str] | None:
     ref = str(mr.get("ref") or "").strip()
     if not project or not ref:
         return None
-    forge = str(mr.get("forge") or row.get("forge") or "").strip()
-    return project, ref, forge or ("gitlab" if ref.startswith("!") else "github")
+    forge = _infer_forge(mr.get("forge") or row.get("forge"), ref)
+    return (project, ref, forge) if forge else None
 
 
 def _ci_live(row: dict[str, Any]) -> bool:
@@ -1029,10 +1037,7 @@ def _pin_row_mr(row: dict[str, Any], w: dict[str, Any]) -> None:
 def _row_forge(row: dict[str, Any]) -> str:
     """The forge of a row's MR (explicit forge first, else inferred from '#' vs '!')."""
     mr = row.get("mr") or {}
-    if f := (mr.get("forge") or row.get("forge")):
-        return str(f)
-    ref = str(mr.get("ref") or "")
-    return "gitlab" if ref.startswith("!") else "github" if ref.startswith("#") else ""
+    return _infer_forge(mr.get("forge") or row.get("forge"), str(mr.get("ref") or "").strip())
 
 
 def _row_matches_pinned_mr(row: dict[str, Any], w: dict[str, Any], *, stale: bool = False) -> bool:
@@ -1041,7 +1046,7 @@ def _row_matches_pinned_mr(row: dict[str, Any], w: dict[str, Any], *, stale: boo
     if not pinned_mr:
         return False
     on = w.get("mr_forge")
-    if on and _row_forge(row) != on:
+    if on and _row_forge(row) != str(on).strip().lower():
         return False
     return _mr_matches(row, pinned_mr, None, any_host=True) and _on_seen_host(row, w, unknown=stale)
 
@@ -1067,6 +1072,72 @@ def _tell_matches_workspace(task: dict[str, Any], path: str, row: dict[str, Any]
     return not missing and len(matched) == 1 and matched[0].get("path") == path
 
 
+def _expected_mr_host(expected_mr: dict[str, Any]) -> str:
+    """Extract the expected forge host using the same _host/_canonical_host rules as scan rows."""
+    has_url, has_host = "web_url" in expected_mr, "host" in expected_mr
+    if not has_url and not has_host:
+        raise ValueError("invalid MR target")
+    url_host: str | None = None
+    if has_url:
+        raw_url = expected_mr["web_url"]
+        if not isinstance(raw_url, str):
+            raise ValueError("invalid MR target")
+        try:
+            url_host = _host(raw_url)
+        except ValueError as exc:
+            raise ValueError("invalid MR target") from exc
+        if raw_url.strip() and not url_host:
+            raise ValueError("invalid MR target")
+    raw_host_val: str | None = None
+    if has_host:
+        raw_host = expected_mr["host"]
+        if not isinstance(raw_host, str):
+            raise ValueError("invalid MR target")
+        raw_host_val = _canonical_host(raw_host.strip().strip("[]"))
+    if url_host is not None and raw_host_val is not None and url_host != raw_host_val:
+        raise ValueError("invalid MR target")
+    return url_host if url_host is not None else (raw_host_val or "")
+
+
+def _norm_expected_mr(expected_mr: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Validate and normalize a caller's displayed MR target: (project, ref, forge, host)."""
+    if not isinstance(expected_mr, dict):
+        raise ValueError("invalid MR target")
+    project, ref, forge = expected_mr.get("project"), expected_mr.get("ref"), expected_mr.get("forge")
+    if not isinstance(project, str) or not isinstance(ref, str):
+        raise ValueError("invalid MR target")
+    if forge is not None and not isinstance(forge, str):
+        raise ValueError("invalid MR target")
+    project, ref = project.strip(), ref.strip()
+    if not project or not ref:
+        raise ValueError("invalid MR target")
+    host = _expected_mr_host(expected_mr)
+    norm_forge = _infer_forge(forge, ref)
+    if norm_forge not in ("github", "gitlab"):
+        raise ValueError("invalid MR target")
+    return project, ref, norm_forge, host
+
+
+def _validate_tell_mr_target(dw: str, row: dict[str, Any], expected_mr: dict[str, Any] | None) -> None:
+    """Reject a CI or merge tell whose displayed MR no longer matches the workspace's current scan row."""
+    if dw not in ("ci_done", "mr_merged") or expected_mr is None:
+        return
+    exp_project, exp_ref, exp_forge, exp_host = _norm_expected_mr(expected_mr)
+    ident = _row_mr_ident(row)
+    if ident is None:
+        raise ValueError(f"Workspace no longer shows {exp_ref} — refresh and try again")
+    act_project, act_ref, act_forge = ident
+    raw_row_url = (row.get("mr") or {}).get("web_url")
+    act_host = _row_host(row)
+    if act_ref != exp_ref:
+        raise ValueError(f"Workspace now shows {act_ref}, not {exp_ref} — refresh and try again")
+    if act_project.lower() != exp_project.lower():
+        raise ValueError(f"Workspace now shows {act_project}{act_ref}, not {exp_project}{exp_ref} — refresh and try again")
+    bad_row_url = raw_row_url is not None and (not isinstance(raw_row_url, str) or (bool(raw_row_url.strip()) and not act_host))
+    if bad_row_url or act_forge.lower() != exp_forge or act_host != exp_host:
+        raise ValueError(f"Workspace’s MR changed ({act_project}{act_ref}) — refresh and try again")
+
+
 def _validate_new_tell(dw: str, row: dict[str, Any]) -> None:
     """Reject a new dashboard tell whose condition already ended or lacks a complete identity."""
     if dw == "agent_stopped" and not _working(row):
@@ -1083,7 +1154,14 @@ def _validate_new_tell(dw: str, row: dict[str, Any]) -> None:
         raise ValueError("No open MR to watch right now")
 
 
-def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | None = None) -> dict[str, Any]:
+def ask_to_be_told(
+    path: str,
+    when: str,
+    note: str = "",
+    *,
+    now: int | float | None = None,
+    expected_mr: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """"Tell me when" from a workspace's page: one task per workspace and condition; asking again only changes the note."""
     dw = TELL_WHEN.get(when)
     if dw is None:
@@ -1092,6 +1170,7 @@ def ask_to_be_told(path: str, when: str, note: str = "", *, now: int | float | N
     row = next((r for r in rows if r.get("path") == path), None)
     if row is None:
         raise LookupError("that workspace isn't in the last scan yet")
+    _validate_tell_mr_target(dw, row, expected_mr)
     name = str(row.get("name") or os.path.basename(path))
     with _book() as recs:
         task = next(
@@ -1405,11 +1484,16 @@ def _mr_matches(row: dict[str, Any], ref: str, projects: set[str] | None, *, any
 
 
 def _canonical_host(host: str) -> str:
-    return host.removeprefix("www.") if host in ("www.github.com", "www.gitlab.com") else host
+    h = host.strip().lower()
+    return h.removeprefix("www.") if h in ("www.github.com", "www.gitlab.com") else h
 
 
 def _host(url: str) -> str:
-    return _canonical_host(urllib.parse.urlsplit(url.strip()).hostname or "")
+    u = urllib.parse.urlsplit(url.strip())
+    if u.netloc.endswith(":"):
+        raise ValueError("empty port")
+    _ = u.port
+    return _canonical_host(u.hostname or "")
 
 
 def _row_host(row: dict[str, Any]) -> str:

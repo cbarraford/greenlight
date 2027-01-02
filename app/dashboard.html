@@ -7189,6 +7189,13 @@ function tellAskLabel(a, all){
     : a.mr_host && peers.filter(x => x.mr === a.mr).length > 1 ? `${a.mr} \u00b7 ${a.mr_host}` : a.mr;
   return `${base} (${tag})`;
 }
+function tellMrTarget(p, when){
+  if (when !== "ci" && when !== "merge") return {};
+  const mr = p.mr || {};
+  const ref = String(mr.ref || (mr.iid ? mrRef(mr) : "")).trim();
+  const forge = String(mr.forge || p.forge || "").trim().toLowerCase() || (ref.startsWith("!") ? "gitlab" : ref.startsWith("#") ? "github" : "");
+  return {mr: {project: String(p.project || "").trim(), ref, forge, web_url: String(mr.web_url || "").trim()}};
+}
 /* what you're still waiting to be told about this workspace (the snapshot's `asked`, from dash.py) */
 const askedOf = p => p ? arr(ui.snap?.asked).filter(a => a.path === p.path && (!a._runHost || !reviewHost(p) || a._runHost === reviewHost(p))) : [];
 function tellBox(p){  // "Tell me when": one notification, with your note, then quiet
@@ -7203,7 +7210,7 @@ function tellBox(p){  // "Tell me when": one notification, with your note, then 
     g.saving = true; post({cmd: "tree", op: "tell", req, path: p.path, ...onHost(p), text: JSON.stringify(o)}); render() };
   const close = () => { ui.page.tell = null; render(); document.getElementById("wp-tell")?.focus() };
   if (!g.when) g.when = Object.keys(can).find(k => can[k]) || "";
-  const any = Object.values(can).some(Boolean), pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim()}) };
+  const any = Object.values(can).some(Boolean), pick = can[g.when] ? g.when : "", save = () => { if (pick) send({when: pick, note: g.note.trim(), ...tellMrTarget(p, pick)}) };
   return h("form", {class:"panel wgoal wtell", "aria-labelledby":"wp-tellh", onsubmit: e => { e.preventDefault(); save() },
       onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }},
     h("div", {id:"wp-tellh", class:"sect"}, "Tell me when"),

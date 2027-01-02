@@ -250,7 +250,11 @@ test("Tell me when: offers what can still happen, sends the note, lists the ask 
   assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "a snapshot keeps the draft");
   await page.focus("#wp-tellnote"); await page.keyboard.press("Enter");
   const sent = await lastPost(page, "tree");
-  assert.deepEqual([sent.op, sent.path, JSON.parse(sent.text)], ["tell", "/w/feat-x", {when: "merge", note: "Send Priya the new export link"}]);
+  assert.deepEqual([sent.op, sent.path, JSON.parse(sent.text)], ["tell", "/w/feat-x", {
+    when: "merge",
+    note: "Send Priya the new export link",
+    mr: {project: "acme/widgets", ref: "!7", forge: "gitlab", web_url: "https://gitlab.example/acme/widgets/-/merge_requests/7"},
+  }]);
   assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "sent once");
   await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", error: "that workspace isn't in the last scan yet"}), sent.req);
   assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "kept after an error");
@@ -515,6 +519,67 @@ test("Tell me when: delayed save reply never overwrites a newer snapshot or hear
   assert.deepEqual(await page.evaluate(() => ui.snap.asked || []), [], "single-to-merged transition keeps cancelled ask gone in snapshot");
   await page.evaluate(() => openPage("feat-x"));
   assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "single-to-merged transition keeps cancelled ask gone");
+});
+
+test("Tell me when: sends displayed MR target for CI and merge (not agent) and keeps form open on mismatch error", async page => {
+  const ghLive = {
+    ...SNAP, ts: 70, asked_rev: 0, asked: [],
+    pucks: [
+      puck("feat-x", {
+        project: "Octo/Widgets",
+        forge: "github",
+        agent: {state: "working", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+        mr: {iid: 42, ref: "#42", state: "opened", pipeline: "running", web_url: "https://WWW.GITHUB.COM/Octo/Widgets/pull/42"},
+      }),
+    ],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, ghLive);
+  await page.click("#wp-tell");
+  // Agent watch sends no MR target
+  await page.click("#wp-tell-agent");
+  await page.fill("#wp-tellnote", "agent note");
+  await page.click("#wp-tellgo");
+  const sentAgent = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentAgent.text), {when: "agent", note: "agent note"});
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 1,
+    asked: [{id: "t-ag", path: "/w/feat-x", when: "agent", text: "Tell me when feat-x’s agent stops", note: "agent note"}]}), sentAgent.req);
+  // CI watch sends displayed MR project, ref, forge, and canonicalized host; mismatch error keeps draft and form open
+  await page.click("#wp-tell");
+  await page.click("#wp-tell-ci");
+  await page.fill("#wp-tellnote", "watch #42 CI");
+  await page.click("#wp-tellgo");
+  const sentCi = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentCi.text), {
+    when: "ci",
+    note: "watch #42 CI",
+    mr: {project: "Octo/Widgets", ref: "#42", forge: "github", web_url: "https://WWW.GITHUB.COM/Octo/Widgets/pull/42"},
+  });
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", error: "Workspace now shows #99, not #42 — refresh and try again"}), sentCi.req);
+  assert.ok(await page.$(".wtell"), "form stays open on mismatch rejection");
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "watch #42 CI", "draft kept on mismatch rejection");
+  assert.match(await page.textContent(".toast"), /Workspace now shows #99, not #42/);
+  await page.click(".toast .btn.x");
+  // When mr.ref is absent on a GitHub row with iid, tellMrTarget matches the displayed mrRef() rather than fabricating #7
+  const noRef = {
+    ...SNAP, ts: 71, asked_rev: 1, asked: [],
+    pucks: [
+      puck("feat-x", {
+        project: "Octo/Widgets",
+        forge: "github",
+        mr: {iid: 7, state: "opened", pipeline: "running", web_url: "https://[2001:0db8::1]/Octo/Widgets/pull/7"},
+      }),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), noRef);
+  await page.click("#wp-tell-merge");
+  await page.fill("#wp-tellnote", "displayed ref");
+  await page.click("#wp-tellgo");
+  const sentNoRef = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentNoRef.text), {
+    when: "merge",
+    note: "displayed ref",
+    mr: {project: "Octo/Widgets", ref: "!7", forge: "github", web_url: "https://[2001:0db8::1]/Octo/Widgets/pull/7"},
+  });
 });
 
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {
