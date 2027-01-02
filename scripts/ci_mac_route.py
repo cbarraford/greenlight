@@ -188,10 +188,14 @@ def plan_routes(
     # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
     if want_iphone:
-        # Only a dedicated iPhone dispatch can queue behind multiple busy Macs.
-        if not headless_slots and not (want_app or want_native):
+        # Dedicated iPhone dispatches can queue behind busy self-hosted Macs (which run 2-3x faster than hosted xcode-27).
+        if not (want_app or want_native):
             _, headless, dual = _count_macs(runners, include_busy=True)
-            headless_slots = int(headless + dual >= 2)
+            online_headless = headless + dual
+            if online_headless >= 3:
+                headless_slots = max(min(online_headless, headless_slots + 1), online_headless - 1)
+            elif not headless_slots and online_headless == 2:
+                headless_slots = 1
         if headless_slots and selected is None:
             routes["build"] = list(SELF_HEADLESS)
         for shard in IPHONE_SHARDS:

@@ -606,6 +606,36 @@ def test_plan_routes_yield_to_priority_sends_ordinary_pr_to_hosted():
     assert summary == {"idle_gui": 1, "idle_headless": 1, "native_self": 0, "swift_self": 0, "iphone_self": 0}
 
 
+def test_plan_routes_three_online_headless_macs_deepens_iphone_queue():
+    # 3 online mac-headless Macs, all busy: dedicated iPhone dispatch queues 2 shards locally (leaving 1 slot margin).
+    all_busy = [
+        _runner("cb-mbp-m2", busy=True, labels=("mac-headless",)),
+        _runner("mgmt", busy=True, labels=("mac-headless",)),
+        _runner("mini", busy=True, labels=("mac-gui", "mac-headless")),
+    ]
+    selected = {"remaining", "live", "board", "chief", "pair-and-answer"}
+    routes_busy, summary_busy = ci_mac_route.plan_routes(
+        all_busy, want_app=False, want_native=False, want_iphone=True, selected=selected,
+    )
+    assert summary_busy["iphone_self"] == 2
+    assert routes_busy["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
+    assert routes_busy["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
+    assert routes_busy["iphone"]["board"] == "xcode-27"
+
+    # 2 idle + 1 busy across 3 online mac-headless Macs: assigns 3 shards (2 immediate + 1 queued locally).
+    two_idle = [
+        _runner("cb-mbp-m2", busy=False, labels=("mac-headless",)),
+        _runner("mgmt", busy=False, labels=("mac-headless",)),
+        _runner("mini", busy=True, labels=("mac-gui", "mac-headless")),
+    ]
+    routes_two, summary_two = ci_mac_route.plan_routes(
+        two_idle, want_app=False, want_native=False, want_iphone=True, selected=selected,
+    )
+    assert summary_two["iphone_self"] == 3
+    assert routes_two["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
+    assert routes_two["iphone"]["chief"] == "xcode-27"
+
+
 def _pr_entry(num: int, *, branch: str = "feat", repo: str = "octo/repo", labels: tuple[str, ...] = ()):
     return {
         "number": num,
