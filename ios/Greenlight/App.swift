@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 @main struct GreenlightApp: App {
     static let store = makeStore()  // a push can start the app with no screen to own one
@@ -91,7 +92,23 @@ struct Root: View {
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
-        .task(id: phase) { if phase == .active { await store.follow() } }
+        .task(id: phase) {
+            if phase == .active { await store.follow() }
+        }
+        .onChange(of: phase) { was, now in
+            if GreenlightApp.argument("vault") == nil,
+               LastLooked.shouldRecord(wasActive: was == .active, nowActive: now == .active, locked: Lock.shared.isShut),
+               LastLooked().record() {
+                WidgetCenter.shared.reloadTimelines(ofKind: "runway")
+            }
+        }
+        .onChange(of: Lock.shared.isShut) { was, now in
+            if GreenlightApp.argument("vault") == nil,
+               LastLooked.shouldRecordOnUnlock(wasLocked: was, nowLocked: now, existing: LastLooked().load()),
+               LastLooked().record() {
+                WidgetCenter.shared.reloadTimelines(ofKind: "runway")
+            }
+        }
         .task(id: Lock.shared.isShut ? [] : reachable) {  // a host just paired, or back after it was away, hears it too
             guard !Lock.shared.isShut, !reachable.isEmpty else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
@@ -109,6 +126,7 @@ struct Root: View {
             switch target {
             case .loft: (store.floor, loft) = (.loft, [])
             case .answer(let id): (store.floor, loft) = (.loft, [.answer(id)])
+            case .space(let place): (store.floor, center) = (.center, [.space(place)])
             }
         }
         .onOpenURL { url in
@@ -132,7 +150,7 @@ struct Root: View {
                     case .answer(let id, let every): Answer(id: id, everyProject: every, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
-                    case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
+                    case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }.id(place)  // a widget can swap one for another: no page or words of the last one
                     case .terminal(let place): Terminal(place: place)
                     }
                 }
