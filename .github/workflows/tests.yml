@@ -26,6 +26,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -145,7 +146,11 @@ jobs:
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
         run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
@@ -254,6 +259,10 @@ jobs:
   iphone-build-route:
     needs: [changes, python-and-lint]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -264,7 +273,11 @@ jobs:
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: "false"
           WANT_NATIVE: "false"
           WANT_IPHONE: "true"
@@ -340,6 +353,10 @@ jobs:
   iphone-test-route:
     needs: [changes, iphone-build]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.iphone-build.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -547,6 +564,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
