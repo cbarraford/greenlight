@@ -4128,7 +4128,8 @@ def _ask_unasked(r):
     saved = greenlight.asked().get(r["id"])
     raw_q = q_val if isinstance(saved, dict) and isinstance(q_val := saved.get("q"), str) else ""
     saved_ts = saved.get("ts") if isinstance(saved, dict) else None
-    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), raw_q.strip()
+    stripped_q = raw_q.strip()
+    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), "" if not stripped_q or greenlight.push_only(stripped_q) else stripped_q
     if (r.get("agent") or {}).get("state") == "working" or not (rebase or q and not _agent_waits(r)):
         return  # at work, or at its own prompt: phase_me asks that one
     if rebase:

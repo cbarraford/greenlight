@@ -1712,13 +1712,23 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert asked_key not in greenlight.pinged()
     assert not orchestrate.open_question(green_row)
 
-    # _ask_unasked retires stale saved question even with trailing whitespace, and skips when saved_ts is missing
+    # _ask_unasked retires stale saved question even with trailing whitespace, ignores push-only asks, and skips missing ts
     greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?\n")
     assert orchestrate.open_question(green_row)
     idle_row = {**green_row, "card": "ci-ws", "agent": {"state": "idle"}}
     orchestrate._ask_unasked(idle_row)
     assert not orchestrate.open_question(idle_row)
     assert not any(decisions.is_open(d) and str(d.get("key") or "").startswith("@stuck:ci-ws:asked@") for d in decisions.load())
+
+    # _ask_unasked preserves open_question()'s push_only exclusion (never pings "Should I push?")
+    greenlight.remember_ask(wid, "Should I push?")
+    orchestrate._ask_unasked(idle_row)
+    assert not any(decisions.is_open(d) and str(d.get("key") or "").startswith("@stuck:ci-ws:asked@") for d in decisions.load())
+
+    # _ask_unasked skips malformed asked.json entries missing `ts` (never creates @stuck:...:asked@None)
+    (greenlight.STATE / "asked.json").write_text(json.dumps({wid: {"q": "Unrelated question without ts?"}}), encoding="utf-8")
+    orchestrate._ask_unasked(idle_row)
+    assert not any(str(d.get("key") or "").endswith("@None") for d in decisions.load())
 
     # close_moot_stuck does NOT delete a different non-stale question saved in the same second (same ts)
     greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?")
