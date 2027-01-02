@@ -65,7 +65,15 @@ def test_native_ci(tmp_path):
         assert got_push == {"iphone": "false", "iphone_matrix": "[]", "app": "true", "native": "true", "page": "true", "perf": "true"}, name
         ran = "success" if app else "skipped"
         iphone_ran = "success" if name in iphone else "skipped"
-        env.update(IPHONE=str(name in iphone).lower(), IPHONE_BUILD=iphone_ran, IPHONE_UI=iphone_ran, IPHONE_SELF="skipped")
+        env.update(
+            IPHONE=str(name in iphone).lower(),
+            IPHONE_MATRIX=got["iphone_matrix"],
+            IPHONE_HOSTED_MATRIX=got["iphone_matrix"],
+            IPHONE_SELF_MATRIX="[]",
+            IPHONE_BUILD=iphone_ran,
+            IPHONE_UI=iphone_ran,
+            IPHONE_SELF="skipped",
+        )
         env.update(APP=str(app).lower(), NATIVE=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)
         for result in ("success", "failure", "cancelled", "skipped", ""):
             env["PERF_GATE"] = result
@@ -152,6 +160,9 @@ def test_main_and_nightly(tmp_path):
         assert {k: got[k] for k in ("app", "native", "page", "perf", "iphone")} == dict(
             app=desktop, native=desktop, page=linux, perf=linux, iphone=ios)
         env.update(CHANGES="success", APP=desktop, NATIVE=desktop, PAGE=linux, PERF=linux, IPHONE=ios,
+                   IPHONE_MATRIX=got["iphone_matrix"],
+                   IPHONE_HOSTED_MATRIX=got["iphone_matrix"],
+                   IPHONE_SELF_MATRIX="[]",
                    PY="success" if linux == "true" else "skipped",
                    IPHONE_BUILD="success" if ios == "true" else "skipped",
                    IPHONE_UI="success" if ios == "true" else "skipped",
@@ -162,7 +173,7 @@ def test_main_and_nightly(tmp_path):
         if ios == "true":
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_BUILD="skipped"), cwd=tmp_path).returncode != 0
-            subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped", IPHONE_SELF="success"), cwd=tmp_path, check=True)
+            subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_HOSTED_MATRIX="[]", IPHONE_SELF_MATRIX=got["iphone_matrix"], IPHONE_UI="skipped", IPHONE_SELF="success"), cwd=tmp_path, check=True)
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_SELF="failure"), cwd=tmp_path).returncode != 0
         env["PY"] = "failure"
         assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0

@@ -586,7 +586,7 @@ jobs:
             /tmp/gl-uitest-*/shots
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone-build, iphone, iphone-self]
+    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone-build, iphone-test-route, iphone, iphone-self]
     if: always() && !cancelled() && (github.event_name != 'schedule' || needs.changes.result != 'skipped')
     permissions:
       contents: read
@@ -605,6 +605,9 @@ jobs:
           PERF: ${{ needs.changes.outputs.perf }}
           PERF_GATE: ${{ needs.perf-gate.result }}
           IPHONE: ${{ needs.changes.outputs.iphone }}
+          IPHONE_MATRIX: ${{ needs.changes.outputs.iphone_matrix }}
+          IPHONE_HOSTED_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix }}
+          IPHONE_SELF_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_self_matrix || '[]' }}
           IPHONE_BUILD: ${{ needs.iphone-build.result }}
           IPHONE_UI: ${{ needs.iphone.result }}
           IPHONE_SELF: ${{ needs.iphone-self.result }}
@@ -629,10 +632,43 @@ jobs:
           echo "iphone-build:    $IPHONE_BUILD (required=$IPHONE)"
           echo "iphone:          $IPHONE_UI (required=$IPHONE)"
           echo "iphone-self:     $IPHONE_SELF (required=$IPHONE)"
-          case "$IPHONE:$IPHONE_BUILD:$IPHONE_UI:$IPHONE_SELF" in
-            true:success:success:success | true:success:success:skipped | true:success:skipped:success | false:skipped:skipped:skipped) ;;
-            *) exit 1 ;;
-          esac
+          if [ "$IPHONE" = "false" ]; then
+            case "$IPHONE_BUILD:$IPHONE_UI:$IPHONE_SELF" in
+              skipped:skipped:skipped) ;;
+              *) exit 1 ;;
+            esac
+          elif [ "$IPHONE" = "true" ]; then
+            [ "$IPHONE_BUILD" = "success" ] || exit 1
+            python3 - <<'PY'
+          import json, os, sys
+
+          def shards_of(env_name: str) -> list[str]:
+              raw = (os.environ.get(env_name) or "").strip()
+              if not raw:
+                  sys.exit(f"::error::Missing {env_name}")
+              data = json.loads(raw)
+              if not isinstance(data, list) or not all(isinstance(e, dict) and isinstance(e.get("shard"), str) for e in data):
+                  sys.exit(f"::error::Invalid {env_name}")
+              return sorted(e["shard"] for e in data)
+
+          selected = shards_of("IPHONE_MATRIX")
+          hosted = shards_of("IPHONE_HOSTED_MATRIX")
+          self_m = shards_of("IPHONE_SELF_MATRIX")
+          if not selected:
+              sys.exit("::error::IPHONE=true with empty IPHONE_MATRIX")
+          if sorted(hosted + self_m) != selected:
+              sys.exit(f"::error::iPhone pool matrices do not cover selected shards: selected={selected} hosted={hosted} self={self_m}")
+          want_hosted = "success" if hosted else "skipped"
+          want_self = "success" if self_m else "skipped"
+          if os.environ.get("IPHONE_UI") != want_hosted or os.environ.get("IPHONE_SELF") != want_self:
+              sys.exit(
+                  f"::error::iPhone pool mismatch: iphone={os.environ.get('IPHONE_UI')} (want {want_hosted}) "
+                  f"iphone-self={os.environ.get('IPHONE_SELF')} (want {want_self})"
+              )
+          PY
+          else
+            exit 1
+          fi
           check_mac() {
             local result="$1" label="$2" job_prefix="$3" needed="$4"
             if [ "$needed" = "true" ]; then

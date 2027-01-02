@@ -398,14 +398,56 @@ def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(mo
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
         parsed = _parse_route_outputs(out)["mac_routes"]
-        # m1 is offset by queued_gui=1 and m2 by queued_headless=2 -> everything spills cleanly to hosted!
+        # Run 100's own queued mac-gui job is counted alongside run 200/400 -> m1/m2 offset cleanly to hosted!
         assert parsed == ci_mac_route.default_routes()
-        assert "queued_gui=1 queued_headless=2" in err
+        assert "queued_gui=2 queued_headless=2" in err
 
         # Missing token or bad repo returns (0, 0); unreachable/500 runs list fails open to (0, 0).
         assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "") == (0, 0)
         assert ci_mac_route.fetch_queued_mac_demand(api_url, "bad/repo?x=1", "ghtok") == (0, 0)
-        assert ci_mac_route._safe_queued_demand(api_url, "octo/missing", "ghtok", "100") == (0, 0)
+        assert ci_mac_route._safe_queued_demand(api_url, "octo/missing", "ghtok") == (0, 0)
+
+
+def test_cmd_route_counts_same_run_queued_native_job_for_iphone_build(monkeypatch, capsys):
+    # Two dual-capability Macs are busy, and the current run already queued native-ui-multi on mac-gui.
+    # iphone-build-route must see that same-run queued job and keep build on hosted xcode-27.
+    routes = {
+        "/repos/octo/repo/actions/runners?per_page=100": (
+            200,
+            {"runners": [_runner("m1", busy=True), _runner("m2", busy=True)]},
+        ),
+        "/repos/octo/repo/actions/workflows/tests.yml/runs?status=in_progress&per_page=12": (
+            200,
+            {"workflow_runs": [{"id": 100}]},
+        ),
+        "/repos/octo/repo/actions/workflows/tests.yml/runs?status=queued&per_page=12": (
+            200,
+            {"workflow_runs": []},
+        ),
+        "/repos/octo/repo/actions/runs/100/jobs?per_page=100": (
+            200,
+            {"jobs": [{"status": "queued", "labels": ["self-hosted", "macOS", "mac-gui"]}]},
+        ),
+    }
+    with _fake_github_api(routes) as api_url:
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "tok",
+            "GH_TOKEN": "ghtok",
+            "GITHUB_RUN_ID": "100",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": api_url,
+            "WANT_APP": "false",
+            "WANT_NATIVE": "false",
+            "WANT_IPHONE": "true",
+            "IPHONE_MATRIX": "",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        parsed = _parse_route_outputs(out)["mac_routes"]
+        assert parsed["build"] == "xcode-27"
+        assert "queued_gui=1 queued_headless=0" in err
 
 
 def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit(monkeypatch):

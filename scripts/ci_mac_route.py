@@ -186,10 +186,9 @@ def partition_iphone_matrix(
     """Split selected iPhone matrix entries into self-hosted and hosted pools so each pool keeps its own cap."""
     self_entries: list[dict[str, Any]] = []
     hosted_entries: list[dict[str, Any]] = []
-    iphone_routes = routes.get("iphone") if isinstance(routes, dict) else None
+    iphone_routes = routes.get("iphone") or {}
     for entry in matrix_entries:
-        shard = entry.get("shard") if isinstance(entry, dict) else None
-        if isinstance(shard, str) and isinstance(iphone_routes, dict) and iphone_routes.get(shard, HOSTED) != HOSTED:
+        if iphone_routes.get(entry["shard"], HOSTED) != HOSTED:
             self_entries.append(entry)
         else:
             hosted_entries.append(entry)
@@ -333,7 +332,7 @@ def fetch_queued_mac_demand(
     total_timeout: float = 10.0,
     max_runs: int = 12,
 ) -> tuple[int, int]:
-    """Count already-queued self-hosted macOS jobs across other active tests.yml runs."""
+    """Count already-queued self-hosted macOS jobs across active tests.yml runs."""
     if not token or not _REPO_RE.fullmatch(repo):
         return 0, 0
     _validate_api_origin(api_url)
@@ -371,13 +370,12 @@ def fetch_queued_mac_demand(
     return queued_gui, queued_headless
 
 
-def _safe_queued_demand(api_url: str, repo: str, token: str, run_id_raw: str) -> tuple[int, int]:
+def _safe_queued_demand(api_url: str, repo: str, token: str) -> tuple[int, int]:
     """Fail-open wrapper around fetch_queued_mac_demand so transient API errors never break routing."""
     if not token:
         return 0, 0
-    exclude = int(run_id_raw) if run_id_raw.isdigit() else None
     try:
-        return fetch_queued_mac_demand(api_url, repo, token, exclude_run_id=exclude)
+        return fetch_queued_mac_demand(api_url, repo, token)
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return 0, 0
 
@@ -398,7 +396,6 @@ def cmd_route() -> int:
     gh_token = (os.environ.get("GH_TOKEN") or "").strip()
     repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
     api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip()
-    run_id_raw = (os.environ.get("GITHUB_RUN_ID") or "").strip()
     want_app = _env_bool("WANT_APP", True)
     want_native = _env_bool("WANT_NATIVE", True)
     want_iphone = _env_bool("WANT_IPHONE", False)
@@ -420,7 +417,7 @@ def cmd_route() -> int:
         try:
             with diag.span("ci_mac_route"):
                 runners = fetch_runners(api_url, repo, token)
-                queued_gui, queued_headless = _safe_queued_demand(api_url, repo, gh_token, run_id_raw)
+                queued_gui, queued_headless = _safe_queued_demand(api_url, repo, gh_token)
             if matrix_raw and matrix_entries is None:
                 raise ValueError("invalid IPHONE_MATRIX")
             selected = {entry["shard"] for entry in matrix_entries} if matrix_entries is not None else None
