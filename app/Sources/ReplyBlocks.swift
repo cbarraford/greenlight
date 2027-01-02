@@ -912,7 +912,7 @@ enum ReplyBlock: Codable, Equatable, Identifiable, Sendable {
         case .prose, .streamingPlaceholder:
             return nil
         case .code(_, let c):
-            let fence = "```\(c.language)\n\(c.code)\n```"
+            let fence = fencedCodeMarkdown(code: c.code, language: c.language)
             return ("stage.text", ["lead": "", "md": fence])
         case .table(_, let t):
             return ("stage.spec", t.stageSpecDict())
@@ -932,6 +932,24 @@ enum ReplyBlock: Codable, Equatable, Identifiable, Sendable {
             return ("stage.spec", spec)
         }
     }
+}
+
+/// Wraps code in a backtick fence longer than any consecutive backtick run inside `code`
+/// so nested fenced code blocks expand intact as a single preformatted block.
+func fencedCodeMarkdown(code: String, language: String) -> String {
+    var maxRun = 0
+    var cur = 0
+    for ch in code {
+        if ch == "`" {
+            cur += 1
+            if cur > maxRun { maxRun = cur }
+        } else {
+            cur = 0
+        }
+    }
+    let ticks = String(repeating: "`", count: max(3, maxRun + 1))
+    let safeLang = language.filter { $0 != "`" && $0 != "\n" && $0 != "\r" }
+    return "\(ticks)\(safeLang)\n\(code)\n\(ticks)"
 }
 
 /// An editable follow-up context chip attached to the composer when the user clicks "Ask about this"

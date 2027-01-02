@@ -1026,10 +1026,12 @@ final class UITestServer {
                 app.greenlight.canvas.collapsed.toggle()
                 done(["ok": true, "collapsed": app.greenlight.canvas.collapsed])
             case "expandLastVisual":  // inline visual header's Expand in Canvas button (#1308)
-                guard let block = app.greenlight.msgs.last?.resolvedBlocks.first(where: \.isVisual) else {
-                    return done(["ok": false, "error": "no visual block in last reply"])
+                let visuals = (app.greenlight.msgs.last?.resolvedBlocks ?? []).filter(\.isVisual)
+                let idx = req["index"] as? Int ?? 0
+                guard visuals.indices.contains(idx) else {
+                    return done(["ok": false, "error": "no visual block at index \(idx) in last reply"])
                 }
-                app.greenlight.canvas.inspect(block, popout: req["popout"] as? Bool ?? false)
+                app.greenlight.canvas.inspect(visuals[idx], popout: req["popout"] as? Bool ?? false)
                 done(["ok": true, "canvasShown": app.greenlight.canvas.has])
             case "openPalette":
                 app.basement()

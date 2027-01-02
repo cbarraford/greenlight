@@ -475,8 +475,11 @@ const fmtObs = v => {
 const wrapTable = t => { const w = $("div", "table-wrap"); w.append(t); return w; };
 const metaFoot = (o, extra = []) => {
   const partialNote = o.partial_note && str(o.partial_note).trim();
-  const partialLabel = partialNote || ((o.partial === true || o.truncated === true) ? "Partial data" : "");
-  const notes = [...extra, o.note && str(o.note).trim(), o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, partialLabel].filter(Boolean);
+  const truncNote = o.truncated_note && str(o.truncated_note).trim();
+  const partialLabel = partialNote || (o.partial === true ? "Partial data" : (!truncNote && o.truncated === true ? "Partial data" : ""));
+  const truncLabel = truncNote && truncNote !== partialLabel ? truncNote
+    : (o.truncated === true && partialLabel && !/\btruncated\b/i.test(partialLabel) ? "truncated data" : "");
+  const notes = [...extra, o.note && str(o.note).trim(), o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, partialLabel, truncLabel].filter(Boolean);
   return notes.length ? $("div", "foot", notes.join(" · ")) : null;
 };
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
@@ -554,7 +557,7 @@ const TEMPLATES = {
   },
   // {files: [{path, add, del}], add, del, lines?: [{t: "+"|"-"|" "|"@", s}]}
   diff(o){
-    const fs = arr(o.files).slice(0, 10).map(Object), out = [], max = Math.max(1, ...fs.map(f => int(f.add) + int(f.del)));
+    const rawFiles = arr(o.files), fs = rawFiles.slice(0, 10).map(Object), out = [], max = Math.max(1, ...fs.map(f => int(f.add) + int(f.del)));
     const add = o.add ?? fs.reduce((a, f) => a + int(f.add), 0), del = o.del ?? fs.reduce((a, f) => a + int(f.del), 0);
     const sum = $("div", "diff-sum"); sum.append($("span", "a", "+" + int(add)), " ", $("span", "d", "−" + int(del))); out.push(sum);
     const wi = wsIdx(o.eyebrow);  // the workspace the diff is of, by the name it's under
@@ -563,9 +566,15 @@ const TEMPLATES = {
         a.style.width = int(f.add) / max * 100 + "%"; d.style.width = int(f.del) / max * 100 + "%"; m.append(a, d);
         const p = $("span", "p"), bd = $("bdi", null, str(f.path)); p.append(wi == null ? bd : wsLink(wi, [bd], `Open ${str(o.eyebrow).trim()}: ${str(f.path)}`)); r.append(p, $("span", "a", "+" + int(f.add)), $("span", "d", "−" + int(f.del)), m); g.append(r) });
       out.push(g) }
-    if (arr(o.lines).length) { const pre = $("pre", "hunk");
-      arr(o.lines).slice(0, 40).map(Object).forEach(l => { const t = str(l.t)[0] || " "; pre.append($("span", t === "+" ? "a" : t === "-" ? "d" : "c", (t === "@" ? "" : t) + str(l.s) + "\n")) });
+    const rawLines = arr(o.lines), lines = rawLines.slice(0, 40).map(Object);
+    if (lines.length) { const pre = $("pre", "hunk");
+      lines.forEach(l => { const t = str(l.t)[0] || " "; pre.append($("span", t === "+" ? "a" : t === "-" ? "d" : "c", (t === "@" ? "" : t) + str(l.s) + "\n")) });
       out.push(pre) }
+    const foot = metaFoot(o, [
+      rawFiles.length > fs.length && `Showing ${fs.length} of ${rawFiles.length} files`,
+      rawLines.length > lines.length && `showing ${lines.length} of ${rawLines.length} lines`,
+    ]);
+    if (foot) out.push(foot);
     return out;
   },
   // The idle board: {sections: [{label, tone, rows: [{ref, title, age, why}]}]}: what needs you, then what's being worked on.
@@ -587,13 +596,17 @@ const TEMPLATES = {
   },
   // {stages: [{label, state: done|now|todo, detail}], holder, at}
   lifecycle(o){
-    const ol = $("ol", "life");
-    for (const st of arr(o.stages).slice(0, 12).map(Object)) { const li = $("li", ["done", "now", "todo"].includes(st.state) ? st.state : "todo");
+    const rawStages = arr(o.stages).filter(x => x && typeof x === "object"), stages = rawStages.slice(0, 64), ol = $("ol", "life");
+    for (const st of stages) { const li = $("li", ["done", "now", "todo"].includes(st.state) ? st.state : "todo");
       const b = $("b", null, str(st.label)); li.append(b); if (Object.hasOwn(TONE, st.tone)) { li.classList.add(st.tone); b.prepend(toneGlyph(st.tone)); }
       if (st.detail) li.append($("span", null, str(st.detail))); ol.append(li) }
     if (!ol.children.length) return null;
-    const foot = [o.at && "at " + str(o.at), o.holder && "with " + str(o.holder)].filter(Boolean).join(" · ");
-    return [ol].concat(foot ? [$("div", "foot", foot)] : []);
+    const foot = metaFoot(o, [
+      rawStages.length > stages.length && `Showing ${stages.length} of ${rawStages.length} stages`,
+      o.at && "at " + str(o.at),
+      o.holder && "with " + str(o.holder),
+    ]);
+    return foot ? [ol, foot] : [ol];
   },
 };
 // Markdown's inline marks as nodes, text only: `code`, ***bold+em***, **bold**, *em* or _em_, a [link](url) as its formatted text.
@@ -1348,9 +1361,10 @@ function specNodes(o){
   if (Object.prototype.hasOwnProperty.call(TEMPLATES, o.kind)) return head(o).concat(TEMPLATES[o.kind](o) || []);
   const kind = ["list", "steps", "stat", "flow", "compare", "quote"].includes(o.kind) ? o.kind : "list";
   const ul = $(kind === "steps" ? "ol" : "ul", "items " + kind);
-  for (const it of arr(o.items).filter(x => x && typeof x === "object").slice(0, 8)) { const li = $("li"), b = $("b", null, str(it.label)); li.append(b);
+  const rawItems = arr(o.items).filter(x => x && typeof x === "object"), items = rawItems.slice(0, 64);
+  for (const it of items) { const li = $("li"), b = $("b", null, str(it.label)); li.append(b);
     if (Object.hasOwn(TONE, it.tone)) { li.classList.add(it.tone); b.prepend(toneGlyph(it.tone)); } if (it.detail) li.append($("span", null, str(it.detail))); ul.append(li); }
-  const foot = metaFoot(o);
+  const foot = metaFoot(o, [rawItems.length > items.length && `Showing ${items.length} of ${rawItems.length} items`]);
   return (o.eyebrow ? [$("div", "eyebrow", str(o.eyebrow))] : []).concat([$("h1", null, str(o.title))], o.stat ? [$("div", "stat", str(o.stat))] : [], ul.children.length ? [ul] : [], foot ? [foot] : []);
 }
 window.stage = {

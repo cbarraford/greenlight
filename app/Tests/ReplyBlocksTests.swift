@@ -1566,6 +1566,253 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                   && (expandedDict["partial_note"] as? String) == "Estimated values"
                   && (expandedDict["truncated"] as? Bool) == true
                   && (expandedDict["truncated_note"] as? String) == "Earlier days omitted")
+
+            // Nested fenced code expansion uses a fence strictly longer than any internal backtick run
+            let nestedBody = "```sh\necho hi\n```\n# Literal heading\n- literal bullet"
+            let nestedBlock = ReplyBlock.code(id: "c-nested", block: CodeBlock(language: "md`bad\nlang", code: nestedBody))
+            let nestedPayload = nestedBlock.stageCallPayload()
+            let nestedMd = (nestedPayload?.arg as? [String: Any])?["md"] as? String ?? ""
+            let reparsedNested = parseReplyBlocks(nestedMd, streaming: false)
+            var reparsedCode = ""
+            if case .code(_, let c) = reparsedNested.first { reparsedCode = c.code }
+            let quadBody = "````md\ninner\n````"
+            let quadMd = fencedCodeMarkdown(code: quadBody, language: "markdown")
+            check("reply-blocks: code stageCallPayload uses dynamic fence longer than nested backticks and sanitizes language",
+                  nestedPayload?.f == "stage.text"
+                  && nestedMd.hasPrefix("````mdbadlang\n")
+                  && nestedMd.hasSuffix("\n````")
+                  && reparsedNested.count == 1
+                  && reparsedCode == nestedBody
+                  && quadMd.hasPrefix("`````markdown\n")
+                  && quadMd.hasSuffix("\n`````"))
+
+            // 13-stage lifecycle CardBlock.stageSpecDict preserves all 13 stages and provenance metadata
+            var thirteenStages = (1...12).map { CardBlockItem(label: "Check \($0)", detail: "passed", tone: "ok", state: "done") }
+            thirteenStages.append(CardBlockItem(label: "Blocked", detail: "pending approval", tone: "needs", state: "now"))
+            let lifeCard = CardBlock(
+                kind: "lifecycle",
+                items: thirteenStages,
+                meta: ReplyVisualMeta(title: "Release", source: "gitlab-ci", observedAt: Date(timeIntervalSince1970: 1_798_800_000), partial: true, partialNote: "Latest checks only")
+            )
+            let lifeSpec = lifeCard.stageSpecDict()
+            let lifeStages = lifeSpec["stages"] as? [[String: Any]] ?? []
+            check("reply-blocks: 13-stage lifecycle stageSpecDict keeps all stages and provenance",
+                  lifeStages.count == 13
+                  && (lifeStages.last?["label"] as? String) == "Blocked"
+                  && (lifeStages.last?["state"] as? String) == "now"
+                  && (lifeSpec["partial"] as? Bool) == true
+                  && (lifeSpec["partial_note"] as? String) == "Latest checks only"
+                  && (lifeSpec["source"] as? String) == "gitlab-ci"
+                  && (lifeSpec["observed_at"] as? String)?.isEmpty == false)
+
+            // End-to-end native hosted SwiftUI checks for all 5 pinned acceptance scenarios
+            func runHosted<V: View>(_ view: V, width: CGFloat = 340, height: CGFloat = 560, body: (NSView, (@escaping ([(String, AnyObject)]) -> Bool) -> [(String, AnyObject)], (String, [(String, AnyObject)]) -> Bool) -> Void) {
+                let h = NSHostingView(rootView: view.frame(width: width))
+                let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width + 20, height: height), styleMask: [.titled], backing: .buffered, defer: false)
+                w.contentView = h
+                w.orderBack(nil)
+                defer { w.orderOut(nil) }
+                func waitSnap(_ pred: @escaping ([(String, AnyObject)]) -> Bool) -> [(String, AnyObject)] {
+                    var out = [(String, AnyObject)]()
+                    let limit = Date().addingTimeInterval(0.8)
+                    while Date() < limit {
+                        h.layoutSubtreeIfNeeded()
+                        out = []
+                        var seen = Set<ObjectIdentifier>()
+                        collectNodes(h, seen: &seen, into: &out)
+                        if pred(out) { return out }
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                    }
+                    return out
+                }
+                func pressMatching(_ needle: String, in nodes: [(String, AnyObject)]) -> Bool {
+                    for (label, node) in nodes where label.contains(needle) {
+                        if node.accessibilityPerformPress?() == true { return true }
+                    }
+                    return false
+                }
+                body(h, waitSnap, pressMatching)
+            }
+
+            // Pin 1: Mixed reply (prose, table, chart, code) — wrap, copy, expand in Canvas without breaking order
+            let mixedMd = """
+            Intro summary.
+
+            | Workspace | State |
+            |---|---|
+            | alpha | Needs me |
+
+            ```stage
+            {"chart":"line","title":"CI","unit":"min","labels":["Mon","Tue"],"series":[{"name":"Build","values":[10,5]}]}
+            ```
+
+            ````markdown
+            ```sh
+            echo hi
+            ```
+            # Literal heading
+            ````
+            """
+            let mixedBlocks = parseReplyBlocks(mixedMd, streaming: false)
+            var mixedOK = false
+            let pin1Core = Core(session: -1321)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1321))
+                ud.removeObject(forKey: Core.scrollKey(-1321))
+                try? FileManager.default.removeItem(at: pin1Core.transcriptFile)
+                try? FileManager.default.removeItem(at: pin1Core.questionsURL)
+            }
+            runHosted(ReplyBlocksView(blocks: mixedBlocks, c: pin1Core, host: nil, observedAt: observed, failed: false)) { _, waitSnap, press in
+                let n0 = waitSnap { $0.contains { $0.0.contains("Wrap long lines") } }
+                let wrapped = press("Wrap long lines", n0)
+                let n1 = waitSnap { $0.contains { $0.0.contains("Disable line wrapping") } }
+                let wrapToggled = n1.contains { $0.0.contains("Disable line wrapping") }
+                let copied = press("Copy code", n1)
+                let n1b = waitSnap { $0.contains { $0.0.contains("Copied code") } }
+                let pbText = NSPasteboard.general.string(forType: .string) ?? ""
+                let expectedCode = "```sh\necho hi\n```\n# Literal heading"
+                let copyOK = copied && pbText == expectedCode
+                let expanded = press("Expand code in Canvas", n1b)
+                _ = waitSnap { _ in pin1Core.canvas.has }
+                mixedOK = mixedBlocks.count == 4 && wrapped && wrapToggled && copyOK && expanded && pin1Core.canvas.has
+            }
+            check("reply-blocks: pin 1 hosted mixed reply wraps, copies exact code, and expands in Canvas", mixedOK)
+
+            // Pin 2: Relaunch persistence after 8 visual replies + legacy plain-text transcript (via production Core.msgs save path)
+            let pin2Session = -1322
+            let pin2Core = Core(session: pin2Session)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(pin2Session))
+                ud.removeObject(forKey: Core.scrollKey(pin2Session))
+                try? FileManager.default.removeItem(at: pin2Core.transcriptFile)
+                try? FileManager.default.removeItem(at: pin2Core.questionsURL)
+            }
+            var savedMsgs = [Msg(.greenlight, "Legacy plain text reply without blocks")]
+            for i in 1...8 {
+                let txt = "Visual #\(i)\n\n```stage\n{\"chart\":\"line\",\"title\":\"Metric \(i)\",\"unit\":\"min\",\"source\":\"gitlab-ci\",\"observed_at\":\"2027-01-01T10:15:00Z\",\"labels\":[\"A\",\"B\"],\"series\":[{\"name\":\"S\",\"values\":[\(i),0]}]}\n```"
+                let m = Msg(.greenlight, txt)
+                m.blocks = parseReplyBlocks(txt, streaming: false, observedAt: observed)
+                savedMsgs.append(m)
+            }
+            pin2Core.msgs = savedMsgs  // production saveTranscript() runs synchronously under --unittest
+            let reloadedCore = Core(session: pin2Session)
+            // Inspect persisted `msg.blocks` directly (not `resolvedBlocks`, which would reparse from Markdown)
+            let reloadedVisuals = reloadedCore.msgs.dropFirst().compactMap { msg -> ChartBlock? in
+                for b in msg.blocks { if case .chart(_, let ch) = b { return ch } }
+                return nil
+            }
+            check("reply-blocks: pin 2 relaunch preserves 8 visual replies in persisted blocks with metadata and reads legacy plain transcript",
+                  reloadedCore.msgs.count == 9
+                  && reloadedCore.msgs.first?.blocks.isEmpty == true
+                  && reloadedCore.msgs.first?.text == "Legacy plain text reply without blocks"
+                  && reloadedVisuals.count == 8
+                  && reloadedVisuals.first?.meta.title == "Metric 1"
+                  && reloadedVisuals.first?.meta.unit == "min"
+                  && reloadedVisuals.first?.meta.source == "gitlab-ci"
+                  && reloadedVisuals.first?.meta.observedAt != nil
+                  && reloadedVisuals.last?.meta.title == "Metric 8")
+
+            // Pin 3: Workspace table sort by Age, filter Needs me, select row for blocker, Ask about this without sending or clobbering draft
+            let pin3Core = Core(session: -1323)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1323))
+                ud.removeObject(forKey: Core.scrollKey(-1323))
+                try? FileManager.default.removeItem(at: pin3Core.transcriptFile)
+                try? FileManager.default.removeItem(at: pin3Core.questionsURL)
+            }
+            pin3Core.input = "Keep my draft: "
+            let wsTable = TableBlock(
+                columns: ["Workspace", "State", "Age"],
+                rows: [
+                    ["beta", "Working", "1h"],
+                    ["alpha", "Needs me", "4h"],
+                    ["gamma", "Needs me", "2h"],
+                ],
+                tones: ["now", "needs", "needs"],
+                details: ["Running tests", "Waiting for security sign-off", "Rebase conflict"],
+                meta: ReplyVisualMeta(title: "Workspaces", source: "greenlight")
+            )
+            let msgsBefore = pin3Core.msgs.count
+            var pin3OK = false
+            runHosted(InlineTableView(block: wsTable, parentBlock: .table(id: "t-ws", block: wsTable), c: pin3Core, fallbackHost: nil)) { _, waitSnap, press in
+                let n0 = waitSnap { $0.contains { $0.0.contains("Sort by Age") } }
+                let sorted = press("Sort by Age", n0)
+                let n1 = waitSnap { $0.contains { $0.0.contains("Filter table: Needs me") } }
+                let filtered = press("Filter table: Needs me", n1)
+                let n2 = waitSnap { !$0.contains { $0.0.contains("beta") } && $0.contains { $0.0.contains("alpha") } }
+                let filteredOutBeta = !n2.contains { $0.0.contains("beta") }
+                let gammaIdx = n2.firstIndex { $0.0.contains("gamma, Needs me") }
+                let alphaIdx = n2.firstIndex { $0.0.contains("alpha, Needs me") }
+                let sortedOrderOK = (gammaIdx != nil && alphaIdx != nil && gammaIdx! < alphaIdx!)
+                let blockerHiddenBeforeSelect = !n2.contains { $0.0.contains("Waiting for security sign-off") }
+                let selected = press("alpha", n2)
+                let n3 = waitSnap { $0.contains { $0.0.contains("Ask about this") } && $0.contains { $0.0.contains("Waiting for security sign-off") } }
+                let blockerShown = n3.contains { $0.0.contains("Waiting for security sign-off") }
+                let asked = press("Ask about this", n3)
+                _ = waitSnap { _ in pin3Core.visualContexts.count == 1 }
+                pin3OK = sorted && filtered && filteredOutBeta && sortedOrderOK && blockerHiddenBeforeSelect
+                    && selected && blockerShown && asked
+                    && pin3Core.visualContexts.count == 1
+                    && pin3Core.input == "Keep my draft: "
+                    && pin3Core.msgs.count == msgsBefore
+            }
+            check("reply-blocks: pin 3 hosted workspace table sorts by Age, filters Needs me, reveals inspector blocker, and Ask preserves draft without sending", pin3OK)
+
+            // Pin 4: CI chart [10, nil, 0] shows Unknown, keeps 0, mean 5 across 2 of 3, separates Observed vs Inferred, survives Chart/Table switch
+            let pin4Chart = ChartBlock(
+                kind: "line",
+                labels: ["Mon", "Tue", "Wed"],
+                series: [ChartSeries(name: "CI", values: [10, nil, 0], color: nil)],
+                evidence: ["Runner queue 8m", nil, nil],
+                inferredCauses: ["Likely cache miss", nil, nil],
+                meta: ReplyVisualMeta(title: "CI duration", unit: "min", source: "gitlab-ci", observedAt: observed)
+            )
+            var pin4OK = false
+            runHosted(InlineChartView(block: pin4Chart, parentBlock: .chart(id: "c-pin4", block: pin4Chart), c: core, fallbackHost: nil)) { _, waitSnap, press in
+                let n0 = waitSnap { $0.contains { $0.0.contains("Mean 5 min across 2 of 3") } }
+                let statsOK = n0.contains { $0.0.contains("Mean 5 min across 2 of 3") }
+                let hiddenBeforePick = !n0.contains { $0.0.contains("Runner queue 8m") }
+                let picked = press("Mon: 10 min", n0)
+                let n1 = waitSnap { $0.contains { $0.0.contains("Runner queue 8m") } }
+                let obsInfOK = n1.contains { $0.0.contains("Observed") }
+                    && n1.contains { $0.0.contains("Runner queue 8m") }
+                    && n1.contains { $0.0.contains("Inferred") }
+                    && n1.contains { $0.0.contains("Likely cache miss") }
+                let toTable = press("Show as table", n1)
+                let hasExactZero: ([(String, AnyObject)]) -> Bool = { list in
+                    list.contains { $0.0.range(of: #"(^|\s|,)0 min($|\s|,)"#, options: .regularExpression) != nil }
+                }
+                let n2 = waitSnap { $0.contains { $0.0.contains("Unknown") } && hasExactZero($0) }
+                let tableKeepsSel = n2.contains { $0.0.contains("Unknown") }
+                    && hasExactZero(n2)
+                    && n2.contains { $0.0.contains("Runner queue 8m") }
+                pin4OK = statsOK && hiddenBeforePick && picked && obsInfOK && toTable && tableKeepsSel
+            }
+            check("reply-blocks: pin 4 hosted CI chart [10, null, 0] keeps 0/Unknown/mean 5, separates Observed vs Inferred, survives Chart/Table switch", pin4OK)
+
+            // Pin 5: Merge timeline 76m (47m review wait) renders proportional phases and selecting phase reveals bounding events
+            let pin5Tl = TimelineBlock(
+                items: [
+                    TimelineEntry(at: "10:00", label: "Build", durationMinutes: 18, events: ["10:00 pipeline started", "10:18 build passed"]),
+                    TimelineEntry(at: "10:18", label: "Review wait", tone: "needs", durationMinutes: 47, events: ["10:18 review requested", "11:05 approved by reviewer"]),
+                    TimelineEntry(at: "11:05", label: "Merge", durationMinutes: 11, events: ["11:05 merge queued", "11:16 merged to main"]),
+                ],
+                meta: ReplyVisualMeta(title: "Merge !42", source: "gitlab-ci", observedAt: observed)
+            )
+            let pin5Layout = pin5Tl.segmentLayout(totalWidth: 300, preferredGap: 2, preferredMinWidth: 8)
+            let pin5Proportional = pin5Layout.widths.count == 3 && pin5Layout.widths[1] > pin5Layout.widths[0] && pin5Layout.widths[0] > pin5Layout.widths[2]
+            var pin5OK = false
+            runHosted(InlineTimelineView(block: pin5Tl, parentBlock: .timeline(id: "tl-pin5", block: pin5Tl), c: core, fallbackHost: nil)) { _, waitSnap, press in
+                let n0 = waitSnap { $0.contains { $0.0.contains("Review wait, 47m") } }
+                let hiddenBeforeSelect = !n0.contains { $0.0.contains("10:18 review requested") }
+                let picked = press("Review wait, 47m", n0)
+                let n1 = waitSnap { $0.contains { $0.0.contains("Bounding events") } && $0.contains { $0.0.contains("10:18 review requested") } }
+                pin5OK = pin5Proportional && hiddenBeforeSelect && picked
+                    && n1.contains { $0.0.contains("Bounding events") }
+                    && n1.contains { $0.0.contains("10:18 review requested") }
+                    && n1.contains { $0.0.contains("11:05 approved by reviewer") }
+            }
+            check("reply-blocks: pin 5 hosted merge timeline renders proportional 76m phases and selecting 47m Review wait reveals bounding events", pin5OK)
         }
     }
 }

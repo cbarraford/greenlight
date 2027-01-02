@@ -2251,6 +2251,83 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.ok(completeStackFoot.includes("Build: total 15 min · avg 5 min") && completeStackFoot.includes("Review: total 6 min · avg 2 min")
       && !completeStackFoot.includes("measured subtotal"),
       `complete stacked bar keeps unqualified total: ${completeStackFoot}`);
+
+    // Lifecycle >12 stages keeps the 13th blocking stage, partial warning and provenance across Back navigation
+    await bp.evaluate(() => {
+      const stages = Array.from({ length: 12 }, (_, i) => ({ label: `Check ${i + 1}`, state: "done", detail: "passed" }));
+      stages.push({ label: "Blocked", state: "now", detail: "pending approval", tone: "needs" });
+      stage.spec({
+        kind: "lifecycle",
+        title: "Release pipeline",
+        stages,
+        partial: true,
+        partial_note: "Latest checks only",
+        source: "gitlab-ci",
+        observed_at: "2027-01-01T10:15:00Z",
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    assert.equal(await bp.locator("ol.life li").count(), 13, "lifecycle keeps 13th blocking stage");
+    assert.ok((await bp.textContent("ol.life li.now") || "").includes("Blocked") && (await bp.textContent("ol.life li.now") || "").includes("pending approval"),
+      "13th blocking stage survives Back navigation");
+    const lifeFoot = await bp.textContent(".foot") || "";
+    assert.ok(lifeFoot.includes("Latest checks only") && lifeFoot.includes("gitlab-ci") && lifeFoot.includes("Observed "),
+      `lifecycle preserves partial warning and provenance: ${lifeFoot}`);
+
+    // Lifecycle past the 64-stage cap labels the omission count
+    await bp.evaluate(() => {
+      const stages = Array.from({ length: 70 }, (_, i) => ({ label: `Stage ${i + 1}`, state: i < 69 ? "done" : "now" }));
+      stage.spec({ kind: "lifecycle", title: "Huge lifecycle", stages });
+    });
+    assert.equal(await bp.locator("ol.life li").count(), 64);
+    assert.ok((await bp.textContent(".foot") || "").includes("Showing 64 of 70 stages"), "lifecycle labels omission past cap");
+
+    // metaFoot preserves distinct and identical partial_note / truncated_note with truncated: true
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "lifecycle",
+        title: "Dup notes lifecycle",
+        stages: [{ label: "Check 1", state: "done" }],
+        partial_note: "Runner outage",
+        truncated_note: "Runner outage",
+        truncated: true,
+        source: "gitlab-ci",
+      });
+    });
+    const dupLifeFoot = await bp.textContent(".foot") || "";
+    assert.ok(dupLifeFoot.includes("Runner outage") && dupLifeFoot.includes("truncated data") && dupLifeFoot.includes("gitlab-ci"),
+      `identical partial_note and truncated_note keep truncated warning: ${dupLifeFoot}`);
+
+    // Diff past file/line caps labels omission counts and preserves provenance
+    await bp.evaluate(() => {
+      const files = Array.from({ length: 11 }, (_, i) => ({ path: `f${i + 1}.swift`, add: 2, del: 1 }));
+      const lines = Array.from({ length: 41 }, (_, i) => ({ t: "+", s: `line ${i + 1}` }));
+      stage.spec({ kind: "diff", title: "Large diff", files, lines, source: "git", truncated_note: "Earlier hunks omitted" });
+    });
+    const diffFoot = await bp.textContent(".foot") || "";
+    assert.ok(diffFoot.includes("Showing 10 of 11 files") && diffFoot.includes("showing 40 of 41 lines")
+      && diffFoot.includes("git") && diffFoot.includes("Earlier hunks omitted"),
+      `diff labels file/line omissions and provenance: ${diffFoot}`);
+
+    // Generic card (list) past the 64-item cap labels omission count and preserves provenance
+    await bp.evaluate(() => {
+      const items = Array.from({ length: 65 }, (_, i) => ({ label: `Item ${i + 1}` }));
+      stage.spec({ kind: "list", title: "Long list", items, source: "greenlight" });
+    });
+    assert.equal(await bp.locator("ul.items li").count(), 64);
+    const listFoot = await bp.textContent(".foot") || "";
+    assert.ok(listFoot.includes("Showing 64 of 65 items") && listFoot.includes("greenlight"),
+      `generic card labels omission past cap: ${listFoot}`);
+
+    // Four-backtick fenced code containing a triple-backtick shell fence and literal Markdown stays one exact <pre>
+    const nestedMd = "```sh\necho hi\n```\n# Literal heading\n- literal bullet";
+    await bp.evaluate(src => {
+      stage.text({ lead: "", md: "````markdown\n" + src + "\n````" });
+    }, nestedMd);
+    assert.equal(await bp.locator("#s pre").count(), 1, "nested fenced code renders as one pre block");
+    assert.equal(await bp.locator("#s h1, #s h2, #s ul, #s li").count(), 0, "literal markdown inside nested fence must not become prose");
+    assert.equal(await bp.textContent("#s pre"), nestedMd, "nested fenced code preserves bytes exactly");
     await bp.close();
   }
   console.log("stage ok"); await b.close();
