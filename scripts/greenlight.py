@@ -4484,7 +4484,8 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
         try:
             row = _mod("autonomy").resolve_row(decision_ws, text)
-            if pred := _mod("ping_validity").build_for_row(row, kind=eff_kind):
+            pred_text = f"{text}\n{q['text']}" if q and isinstance(q.get("text"), str) else text
+            if pred := _mod("ping_validity").build_for_row(row, kind=eff_kind, text=pred_text):
                 auto_valid_while = {"valid_while": pred}
         except Exception as e:  # noqa: BLE001 - predicate capture never blocks a ping
             diag.event("ping_validity", op="build", err=type(e).__name__)
@@ -4742,7 +4743,11 @@ def stuck_moot(key, rec, row, card):
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:
         saved = asked().get(row.get("id")) or {}
-        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
+        if not key.endswith(f"@{saved.get('ts')}"):
+            return "its agent's question was answered"
+        if working:
+            return working
+        return _mod("ping_validity").stale_agent_waiting_reason(row, rec=rec)[0]
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -4765,6 +4770,8 @@ def stuck_moot(key, rec, row, card):
         return working
     if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
+    if ci_why := _mod("ping_validity").stale_ci_retry_reason(row, rec=rec)[0]:
+        return ci_why
     return ""
 
 

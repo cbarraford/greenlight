@@ -453,8 +453,25 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
+def _normalize_agent_waiting_valid_while(valid_while, *, kind):
+    """Never stamp a lagging mismatched `(head_sha, local_head_sha)` pair on an `agent-waiting` predicate."""
+    if kind != "agent-waiting" or not isinstance(valid_while, dict):
+        return valid_while
+    head = str(valid_while.get("head_sha") or "")
+    local = str(valid_while.get("local_head_sha") or "")
+    if not head or not local or head == local:
+        return valid_while
+    import ping_validity  # noqa: PLC0415
+    ws_id = str(valid_while.get("ws_id") or "")
+    ws_path = ws_id.split("::")[-1] if ws_id else ""
+    if ping_validity.local_lags_remote(ws_path, local, head):
+        return valid_while | {"head_sha": local}
+    return valid_while
+
+
 def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
     """Refresh or attach `valid_while` on a matched ping without unmasking stale composed `acts`."""
+    valid_while = _normalize_agent_waiting_valid_while(valid_while, kind=latest.get("kind"))
     if reopened:
         if not isinstance(valid_while, dict) or not valid_while:
             latest.pop("valid_while", None)  # never keep stale pre-reopen predicates
@@ -522,7 +539,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                     latest["key"] = key
             _update_matched_valid_while(latest, valid_while, still_open=still_open, reopened=reopened)
             if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
-                latest["sha"] = cand["sha"]
+                lw = latest.get("valid_while") if isinstance(latest.get("valid_while"), dict) else {}
+                latest["sha"] = lw["head_sha"] if latest.get("kind") == "agent-waiting" and lw.get("head_sha") else cand["sha"]
             return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
                     "open": still_open or reopened, "reopened": reopened,
                     "old_key": old_key, "key": latest.get("key"), "fp": fp,

@@ -3396,6 +3396,17 @@ def phase_me(rows, cards):
         question_text = _me_question_text(r)
         step = r["next"]["step"]
         kind, text = _me_prompt(r, question_text)
+        if kind == "agent-waiting":
+            stale_why, _ = greenlight._mod("ping_validity").stale_agent_waiting_reason(r, question_text)
+            if stale_why:
+                if r["id"] in open_keys:
+                    decs = load_decisions()
+                    if not any(d.get("key") == r["id"] and greenlight.decisions.is_open(d) and d.get("user_reopened") for d in decs):
+                        greenlight.resolve(r["id"], stale_why)
+                        all_decisions = None
+                        marker_file.unlink(missing_ok=True)
+                        generated_file.unlink(missing_ok=True)
+                continue
         if r["id"] in open_keys:
             decs = load_decisions()
             if _open_question_matches(r, question_text, generated_file, decs):
@@ -4129,6 +4140,8 @@ def _ask_unasked(r):
     if rec and not str(rec.get("closed") or "").startswith(("resolved:", "superseded")) and (
             sent <= (rec.get("answered") or rec["ts"]) or time.time() - sent < 120):
         return  # you answered or dismissed it, or the agent sent for your answer is only starting
+    if not rebase and greenlight._mod("ping_validity").stale_agent_waiting_reason(r, text)[0]:
+        return
     greenlight.ping(text, key=key, ws=[r["id"]], kind="agent-stuck" if rebase else "agent-waiting", ask=True, verbatim=bool(rebase))
     diag.event("guard", guard="recovery", did="ask")
 
