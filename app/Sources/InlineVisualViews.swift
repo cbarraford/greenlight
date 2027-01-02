@@ -26,7 +26,7 @@ private struct VisualHoverChrome<Content: View>: View {
     let active: Bool
     let pressed: Bool
     let radius: CGFloat
-    let restFill: Color
+    let restFill: Color?
     let hoverFill: Color
     let activeFill: Color
     let border: Color?
@@ -34,14 +34,15 @@ private struct VisualHoverChrome<Content: View>: View {
     let content: Content
 
     var body: some View {
-        let fill: Color = (pressed || active) ? activeFill : (hoverState.hovering ? hoverFill : restFill)
-        let shape = RoundedRectangle(cornerRadius: radius)
+        let fill: Color? = (pressed || active) ? activeFill : (hoverState.hovering ? hoverFill : restFill)
         content
-            .background(shape.fill(fill))
-            .overlay {
-                if let border { shape.strokeBorder(border, lineWidth: 1) }
+            .background {
+                if let fill { RoundedRectangle(cornerRadius: radius).fill(fill) }
             }
-            .contentShape(shape)
+            .overlay {
+                if let border { RoundedRectangle(cornerRadius: radius).strokeBorder(border, lineWidth: 1) }
+            }
+            .contentShape(Rectangle())
             .onHover { hoverState.hovering = $0 }
     }
 }
@@ -49,7 +50,7 @@ private struct VisualHoverChrome<Content: View>: View {
 private struct VisualHoverButtonStyle: ButtonStyle {
     let active: Bool
     let radius: CGFloat
-    let restFill: Color
+    let restFill: Color?
     let hoverFill: Color
     let activeFill: Color
     let border: Color?
@@ -124,7 +125,7 @@ private extension Looked {
         .buttonStyle(VisualHoverButtonStyle(
             active: active,
             radius: mono ? 0 : DS.Radius.xs,
-            restFill: .clear,
+            restFill: nil,
             hoverFill: visualHover,
             activeFill: visualSelected,
             border: nil
@@ -250,12 +251,13 @@ struct ReplyBlocksView: View, Looked {
     let failed: Bool
     var streaming: Bool = false
     var messageId: String = ""
+    var copiedProseID: String? = nil
 
     var prose: Font { chatFace(size: DS.TypeRole.bodyCopy.size) }
     var leading: CGFloat { DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s12) {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
                 let isLast = idx == blocks.count - 1
                 let srcId = messageId.isEmpty ? block.id : "\(messageId)-\(block.id)"
@@ -267,15 +269,7 @@ struct ReplyBlocksView: View, Looked {
                             .font(prose).lineSpacing(leading).textSelection(.enabled)
                             .foregroundColor(failed ? crashedInk : fg)
                     } else {
-                        MDText(text: text)
-                            .font(prose).lineSpacing(leading).textSelection(.enabled)
-                            .foregroundColor(failed ? crashedInk : fg)
-                            .contextMenu {
-                                Button("Ask about this excerpt") {
-                                    c.attachVisualContext(VisualContext.forExcerpt(text, host: host, observedAt: observedAt, sourceId: srcId))
-                                }
-                                Button("Copy text") { copyToPasteboard(text) }
-                            }
+                        InlineProseBlockView(text: text, c: c, host: host, observedAt: observedAt, failed: failed, sourceId: srcId, copiedProseID: copiedProseID)
                     }
                 case .code(_, let code):
                     InlineCodeBlockView(block: code, parentBlock: block, c: c)
@@ -302,6 +296,231 @@ struct ReplyBlocksView: View, Looked {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Inline Prose Block (Selectable text + reachable excerpt & copy actions)
+
+struct InlineProseBlockView: View, Looked {
+    let text: String
+    let c: Core
+    let host: String?
+    let observedAt: Date?
+    let failed: Bool
+    let sourceId: String
+    var copiedProseID: String? = nil
+
+    var prose: Font { chatFace(size: DS.TypeRole.bodyCopy.size) }
+    var leading: CGFloat { DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3 }
+
+    private static func normalizedPlainText(_ raw: String) -> String {
+        let blockPlain = MDText.parseBlocks(raw)
+            .map { String(md($0.text).characters) }
+            .joined(separator: " ")
+        return blockPlain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// True when `needle` is contained in `fullText` (raw, whitespace-normalized, or MDText-rendered plain text).
+    static func textContains(_ needle: String, in fullText: String) -> Bool {
+        let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if fullText.contains(trimmed) { return true }
+        let normNeedle = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !normNeedle.isEmpty else { return false }
+        let normFull = fullText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if normFull.contains(normNeedle) { return true }
+        return normalizedPlainText(fullText).contains(normNeedle)
+    }
+
+    /// Returns the trimmed selected text when non-empty and contained in `fullText` (raw, whitespace-normalized,
+    /// or markdown-rendered plain text); otherwise falls back to `fullText`.
+    static func resolveExcerptText(fullText: String, selected: String?) -> String {
+        guard let raw = selected else { return fullText }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fullText }
+        return textContains(trimmed, in: fullText) ? trimmed : fullText
+    }
+
+    /// True when a text element's full container text matches `fullText` or one of its rendered `MDText` blocks
+    /// (prevents a short selection like "Done." in reply A from hijacking a longer reply B that merely contains it).
+    static func containerMatches(_ container: String, in fullText: String) -> Bool {
+        let normContainer = container.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !normContainer.isEmpty else { return false }
+        let normFull = fullText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if normContainer == normFull || normContainer == normalizedPlainText(fullText) { return true }
+        for b in MDText.parseBlocks(fullText) {
+            let normRaw = b.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let normPlain = String(md(b.text).characters).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if normContainer == normRaw || normContainer == normPlain { return true }
+            for line in b.text.split(separator: "\n") {
+                let rawL = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                let plainL = String(md(String(line)).characters).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                if normContainer == rawL || normContainer == plainL { return true }
+            }
+        }
+        return false
+    }
+
+    /// Reads selected text only from a non-editable text element whose full container text belongs to `fullText`,
+    /// so selections in the composer, table filter, or a different reply never hijack this block's excerpt or copy.
+    @MainActor
+    static func currentSelectedText(in window: NSWindow? = NSApp.keyWindow, matching fullText: String) -> String? {
+        guard let responder = window?.firstResponder else { return nil }
+        if let tv = responder as? NSTextView {
+            guard !tv.isEditable else { return nil }  // never steal selections from the composer or inline filter fields
+            let s = tv.string as NSString
+            guard containerMatches(tv.string, in: fullText) else { return nil }
+            let parts = tv.selectedRanges.compactMap { v -> String? in
+                let r = v.rangeValue
+                guard r.length > 0, r.location != NSNotFound, NSMaxRange(r) <= s.length else { return nil }
+                return s.substring(with: r)
+            }
+            let joined = parts.joined(separator: "\n")
+            return joined.isEmpty ? nil : joined
+        }
+        var queue: [AnyObject] = [responder]
+        var head = 0
+        var seen = Set<ObjectIdentifier>()
+        let maxNodes = 512
+        while head < queue.count && seen.count < maxNodes {
+            let obj = queue[head]
+            head += 1
+            guard seen.insert(ObjectIdentifier(obj)).inserted else { continue }
+            if let tv = obj as? NSTextView, tv.isEditable { continue }
+            if obj is NSTextField { continue }
+            if let sel = obj.accessibilitySelectedText?(), !sel.isEmpty {
+                let container: String? = {
+                    if let tv = obj as? NSTextView { return tv.string }
+                    if let p = obj as? NSAccessibilityProtocol { return p.accessibilityValue() as? String }
+                    return nil
+                }()
+                if let container, !container.isEmpty, containerMatches(container, in: fullText) {
+                    return sel
+                }
+            }
+            if let kids = obj.accessibilityChildren?() as? [AnyObject] {
+                queue.append(contentsOf: kids)
+            }
+            if let v = obj as? NSView {
+                queue.append(contentsOf: v.subviews)
+            }
+        }
+        return nil
+    }
+
+    private func chosenExcerpt() -> String {
+        Self.resolveExcerptText(fullText: text, selected: Self.currentSelectedText(matching: text))
+    }
+
+    @ViewBuilder
+    private var askExcerptButton: some View {
+        Button {
+            let chosen = chosenExcerpt()
+            c.attachVisualContext(VisualContext.forExcerpt(chosen, host: host, observedAt: observedAt, sourceId: sourceId))
+        } label: {
+            Text("Ask about this excerpt")
+                .font(ui(DS.TypeRole.labelSm))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(dim)
+                .padding(.horizontal, DS.Space.s8)
+                .frame(height: DS.Layout.controlHeightSm)
+        }
+        .buttonStyle(VisualHoverButtonStyle(
+            active: false,
+            radius: mono ? 0 : DS.Radius.sm,
+            restFill: nil,
+            hoverFill: visualHover,
+            activeFill: visualSelected,
+            border: nil
+        ))
+        .background { if uitest { UITestTag(id: "prose-ask-excerpt") } }
+        .accessibilityLabel("Ask about this excerpt")
+    }
+
+    @ViewBuilder
+    private var copyExcerptButton: some View {
+        let isCopied = copiedProseID == sourceId
+        Button {
+            copyToPasteboard(chosenExcerpt())
+            c.copiedProseGen &+= 1
+            let gen = c.copiedProseGen
+            let sid = sourceId
+            c.copiedProseID = sid
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if c.copiedProseGen == gen && c.copiedProseID == sid { c.copiedProseID = nil }
+            }
+        } label: {
+            Text(isCopied ? "Copied" : "Copy text")
+                .font(ui(DS.TypeRole.labelSm))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(isCopied ? fg : dim)
+                .padding(.horizontal, DS.Space.s8)
+                .frame(height: DS.Layout.controlHeightSm)
+        }
+        .buttonStyle(VisualHoverButtonStyle(
+            active: isCopied,
+            radius: mono ? 0 : DS.Radius.sm,
+            restFill: nil,
+            hoverFill: visualHover,
+            activeFill: visualSelected,
+            border: nil
+        ))
+        .background { if uitest { UITestTag(id: "prose-copy-text") } }
+        .accessibilityLabel(isCopied ? "Copied text" : "Copy text")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            MDText(text: text)
+                .font(prose).lineSpacing(leading).textSelection(.enabled)
+                .foregroundColor(failed ? crashedInk : fg)
+            FlowRowLayout(hSpacing: DS.Space.s4, vSpacing: DS.Space.s2) {
+                askExcerptButton
+                copyExcerptButton
+            }
+        }
+    }
+}
+
+/// Eager single-pass wrapping row for compact action strips (avoids ViewThatFits double-instantiation).
+private struct FlowRowLayout: Layout {
+    let hSpacing: CGFloat
+    let vSpacing: CGFloat
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> (width: CGFloat, height: CGFloat, positions: [CGPoint]) {
+        let limit = (maxWidth.isFinite && maxWidth > 0) ? maxWidth : .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+        var positions: [CGPoint] = []
+        positions.reserveCapacity(subviews.count)
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + sz.width > limit {
+                x = 0
+                y += rowH + vSpacing
+                rowH = 0
+            }
+            positions.append(CGPoint(x: x, y: y))
+            x += sz.width + hSpacing
+            usedW = max(usedW, x - hSpacing)
+            rowH = max(rowH, sz.height)
+        }
+        return (min(usedW, limit), y + rowH, positions)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let r = computeRows(maxWidth: proposal.width ?? .infinity, subviews: subviews)
+        return CGSize(width: r.width, height: r.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let r = computeRows(maxWidth: bounds.width, subviews: subviews)
+        for (sub, pt) in zip(subviews, r.positions) {
+            sub.place(at: CGPoint(x: bounds.minX + pt.x, y: bounds.minY + pt.y), anchor: .topLeading, proposal: .unspecified)
+        }
     }
 }
 
@@ -344,8 +563,9 @@ struct InlineCodeBlockView: View, Looked {
 
             Rectangle().fill(line).frame(height: 1)
 
+            let needsHScroll = !uiState.wrapped && block.code.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.count > 24 }
             Group {
-                if uiState.wrapped {
+                if !needsHScroll {
                     Text(block.code)
                         .font(ds(DS.TypeRole.code, mono: true))
                         .foregroundColor(fg)
@@ -372,12 +592,51 @@ struct InlineCodeBlockView: View, Looked {
 // MARK: - Inline Interactive Table
 
 final class InlineTableUI: ObservableObject {
+    let focusId = UUID().uuidString
     @Published var filter: TableFilter = .all
     @Published var search = ""
     @Published var sortColumn: Int? = nil
     @Published var ascending = true
     @Published var selectedRow: Int? = nil
     @Published var copiedKind: String? = nil
+}
+
+private struct InlineTableFilterField: View, Looked {
+    @Binding var search: String
+    let focusKey: String
+    let c: Core
+    @FocusState private var filterFocused: Bool
+
+    var body: some View {
+        HStack(spacing: DS.Space.s4) {
+            Image(ds: "search", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(dim)
+            TextField("Filter rows…", text: $search)
+                .textFieldStyle(.plain)
+                .font(ui(DS.TypeRole.caption))
+                .foregroundColor(fg)
+                .focused($filterFocused)
+                .accessibilityIdentifier("inline-table-filter")
+                .onChange(of: filterFocused) { _, focused in
+                    if focused {
+                        c.focusedInlineInputs.insert(focusKey)
+                    } else {
+                        c.focusedInlineInputs.remove(focusKey)
+                    }
+                }
+                .onDisappear {
+                    c.focusedInlineInputs.remove(focusKey)
+                }
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(ds: "close", size: iconSize(9)).foregroundColor(dim)
+                }.buttonStyle(.plain).accessibilityLabel("Clear table filter")
+            }
+        }
+        .padding(.horizontal, DS.Space.s8)
+        .frame(height: DS.Layout.controlHeightSm)
+        .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(visualWell))
+        .overlay(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).strokeBorder(line, lineWidth: 1))
+    }
 }
 
 struct InlineTableView: View, Looked {
@@ -387,6 +646,8 @@ struct InlineTableView: View, Looked {
     let fallbackHost: String?
     var sourceId: String = ""
     @StateObject private var uiState = InlineTableUI()
+
+    private var filterFocusKey: String { "table-\(uiState.focusId)" }
 
     private var visibleRows: [Int] {
         block.visibleRowIndices(filter: uiState.filter, search: uiState.search, sortColumn: uiState.sortColumn, ascending: uiState.ascending)
@@ -444,22 +705,7 @@ struct InlineTableView: View, Looked {
                         }
                     }
                     if block.rows.count > 5 {
-                        HStack(spacing: DS.Space.s4) {
-                            Image(ds: "search", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(dim)
-                            TextField("Filter rows…", text: $uiState.search)
-                                .textFieldStyle(.plain)
-                                .font(ui(DS.TypeRole.caption))
-                                .foregroundColor(fg)
-                            if !uiState.search.isEmpty {
-                                Button { uiState.search = "" } label: {
-                                    Image(ds: "close", size: iconSize(9)).foregroundColor(dim)
-                                }.buttonStyle(.plain).accessibilityLabel("Clear table filter")
-                            }
-                        }
-                        .padding(.horizontal, DS.Space.s8)
-                        .frame(height: DS.Layout.controlHeightSm)
-                        .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(visualWell))
-                        .overlay(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).strokeBorder(line, lineWidth: 1))
+                        InlineTableFilterField(search: $uiState.search, focusKey: filterFocusKey, c: c)
                     }
                     Spacer(minLength: 0)
                     if rows.count != block.rows.count {
@@ -472,42 +718,47 @@ struct InlineTableView: View, Looked {
 
             Rectangle().fill(line).frame(height: 1)
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                let colWidths = sharedColumnWidths(for: rows)
-                VStack(alignment: .leading, spacing: 0) {
-                    // Header row
-                    HStack(spacing: DS.Space.s8) {
-                        ForEach(Array(block.columns.enumerated()), id: \.offset) { colIdx, col in
-                            let isSorted = uiState.sortColumn == colIdx
-                            let w = colIdx < colWidths.count ? colWidths[colIdx] : columnMinWidth(colIdx)
-                            Button { toggleSort(colIdx) } label: {
-                                HStack(spacing: DS.Space.s4) {
-                                    Text(unmark(col)).font(ui(DS.TypeRole.labelSm)).foregroundColor(isSorted ? fg : dim).lineLimit(1)
-                                    Image(ds: isSorted ? (uiState.ascending ? "chevron-up" : "chevron-down") : "chevron-up-down", size: iconSize(9))
-                                        .foregroundColor(isSorted ? accent : faint)
-                                }
-                                .frame(width: w, alignment: .leading)
-                                .frame(minHeight: DS.Layout.hitTargetMin)
-                                .contentShape(Rectangle())
+            let colWidths = sharedColumnWidths(for: rows)
+            let totalColW = colWidths.reduce(0, +) + CGFloat(max(0, colWidths.count - 1)) * DS.Space.s8 + DS.Space.s24
+            let tableGrid = VStack(alignment: .leading, spacing: 0) {
+                // Header row
+                HStack(spacing: DS.Space.s8) {
+                    ForEach(Array(block.columns.enumerated()), id: \.offset) { colIdx, col in
+                        let isSorted = uiState.sortColumn == colIdx
+                        let w = colIdx < colWidths.count ? colWidths[colIdx] : columnMinWidth(colIdx)
+                        Button { toggleSort(colIdx) } label: {
+                            HStack(spacing: DS.Space.s4) {
+                                Text(unmark(col)).font(ui(DS.TypeRole.labelSm)).foregroundColor(isSorted ? fg : dim).lineLimit(1)
+                                Image(ds: isSorted ? (uiState.ascending ? "chevron-up" : "chevron-down") : "chevron-up-down", size: iconSize(9))
+                                    .foregroundColor(isSorted ? accent : faint)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Sort by \(unmark(col))")
+                            .frame(width: w, alignment: .leading)
+                            .frame(minHeight: DS.Layout.hitTargetMin)
+                            .contentShape(Rectangle())
                         }
-                    }
-                    .padding(.horizontal, DS.Space.s12)
-                    .background(card.opacity(0.3))
-
-                    if rows.isEmpty {
-                        Text("No rows match the current filter.")
-                            .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
-                            .padding(DS.Space.s12)
-                    } else {
-                        ForEach(rows, id: \.self) { rowIdx in
-                            tableRow(rowIdx, colWidths: colWidths)
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Sort by \(unmark(col))")
                     }
                 }
-                .frame(minWidth: 260, alignment: .leading)
+                .padding(.horizontal, DS.Space.s12)
+                .background(card.opacity(0.3))
+
+                if rows.isEmpty {
+                    Text("No rows match the current filter.")
+                        .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                        .padding(DS.Space.s12)
+                } else {
+                    ForEach(rows, id: \.self) { rowIdx in
+                        tableRow(rowIdx, colWidths: colWidths)
+                    }
+                }
+            }
+            if totalColW <= 260 {
+                tableGrid.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    tableGrid.frame(minWidth: 260, alignment: .leading)
+                }
             }
 
             if let sel = uiState.selectedRow, block.rows.indices.contains(sel) {
@@ -1298,6 +1549,81 @@ struct InlineTimelineView: View, Looked {
     }
 }
 
+// MARK: - Equal-Column Wrapping Grid (Eager, ScrollView-safe)
+
+struct EqualColumnGridLayout: Layout {
+    let minColumnWidth: CGFloat
+    let hSpacing: CGFloat
+    let vSpacing: CGFloat
+
+    static func columnCount(availableWidth: CGFloat, itemCount: Int, minColumnWidth: CGFloat, hSpacing: CGFloat) -> Int {
+        guard itemCount > 0 else { return 1 }
+        guard availableWidth.isFinite else { return itemCount }
+        guard availableWidth > 0 else { return 1 }
+        let safeMin = max(1, minColumnWidth)
+        let fit = max(1, Int(floor((availableWidth + hSpacing) / (safeMin + hSpacing))))
+        return min(itemCount, fit)
+    }
+
+    static func columnWidth(availableWidth: CGFloat, columns: Int, hSpacing: CGFloat) -> CGFloat {
+        let c = max(1, columns)
+        let totalGap = CGFloat(c - 1) * hSpacing
+        return max(1, (availableWidth - totalGap) / CGFloat(c))
+    }
+
+    private func rowHeights(subviews: Subviews, cols: Int, colW: CGFloat) -> [CGFloat] {
+        var heights: [CGFloat] = []
+        var idx = 0
+        while idx < subviews.count {
+            let end = min(idx + cols, subviews.count)
+            var rowH: CGFloat = 0
+            for j in idx..<end {
+                let sz = subviews[j].sizeThatFits(ProposedViewSize(width: colW, height: nil))
+                rowH = max(rowH, sz.height)
+            }
+            heights.append(rowH)
+            idx = end
+        }
+        return heights
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let naturalW = CGFloat(subviews.count) * minColumnWidth + CGFloat(max(0, subviews.count - 1)) * hSpacing
+        let availW: CGFloat = {
+            guard let w = proposal.width, w.isFinite else { return naturalW }
+            return max(0, w)
+        }()
+        let cols = Self.columnCount(availableWidth: availW, itemCount: subviews.count, minColumnWidth: minColumnWidth, hSpacing: hSpacing)
+        let colW = Self.columnWidth(availableWidth: availW, columns: cols, hSpacing: hSpacing)
+        let heights = rowHeights(subviews: subviews, cols: cols, colW: colW)
+        let totalH = heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * vSpacing
+        return CGSize(width: availW, height: totalH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let cols = Self.columnCount(availableWidth: bounds.width, itemCount: subviews.count, minColumnWidth: minColumnWidth, hSpacing: hSpacing)
+        let colW = Self.columnWidth(availableWidth: bounds.width, columns: cols, hSpacing: hSpacing)
+        let heights = rowHeights(subviews: subviews, cols: cols, colW: colW)
+        var y = bounds.minY
+        var idx = 0
+        for rowH in heights {
+            let end = min(idx + cols, subviews.count)
+            for col in 0..<(end - idx) {
+                let x = bounds.minX + CGFloat(col) * (colW + hSpacing)
+                subviews[idx + col].place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: colW, height: rowH)
+                )
+            }
+            y += rowH + vSpacing
+            idx = end
+        }
+    }
+}
+
 // MARK: - Inline Card / Diagram View (Flow, Lifecycle, Diff, List, Steps, Stat, Compare, Quote)
 
 final class InlineCardUI: ObservableObject {
@@ -1376,6 +1702,31 @@ struct InlineCardView: View, Looked {
         }
     }
 
+    /// Minimum column width so lifecycle stage label and detail words wrap onto rows instead of splitting mid-word.
+    static func lifecycleColumnMinWidth(items: [CardBlockItem], fontScale: CGFloat = 1.0, mono: Bool = false) -> CGFloat {
+        let scale = max(0.85, fontScale)
+        let labelFont: NSFont = mono
+            ? NSFont.monospacedSystemFont(ofSize: DS.TypeRole.labelSm.size * scale, weight: .medium)
+            : NSFont.systemFont(ofSize: DS.TypeRole.labelSm.size * scale, weight: .medium)
+        let detailFont: NSFont = mono
+            ? NSFont.monospacedSystemFont(ofSize: DS.TypeRole.caption.size * scale, weight: .regular)
+            : NSFont.systemFont(ofSize: DS.TypeRole.caption.size * scale, weight: .regular)
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: labelFont]
+        let detailAttrs: [NSAttributedString.Key: Any] = [.font: detailFont]
+        var maxWordW: CGFloat = 0
+        for item in items {
+            for word in item.label.split(whereSeparator: \.isWhitespace) {
+                maxWordW = max(maxWordW, ceil((String(word) as NSString).size(withAttributes: labelAttrs).width))
+            }
+            for word in item.detail.split(whereSeparator: \.isWhitespace) {
+                maxWordW = max(maxWordW, ceil((String(word) as NSString).size(withAttributes: detailAttrs).width))
+            }
+        }
+        // Horizontal padding (DS.Space.s4 * 2) plus a breathing buffer so wide glyphs and detail words stay intact.
+        let needed = maxWordW + DS.Space.s16
+        return min(180 * scale, max(76 * scale, needed))
+    }
+
     @ViewBuilder
     private var cardBody: some View {
         if block.kind == "flow" {
@@ -1401,21 +1752,32 @@ struct InlineCardView: View, Looked {
                 .padding(DS.Space.s12)
             }
         } else if block.kind == "lifecycle" {
-            HStack(alignment: .top, spacing: DS.Space.s4) {
+            let minColW = Self.lifecycleColumnMinWidth(items: block.items, fontScale: fontSize / 13.0, mono: mono)
+            EqualColumnGridLayout(minColumnWidth: minColW, hSpacing: DS.Space.s4, vSpacing: DS.Space.s8) {
                 ForEach(Array(block.items.enumerated()), id: \.offset) { idx, st in
                     let sel = uiState.selectedIndex == idx
                     let barColor: Color = st.state == "now" ? accent : st.state == "done" ? dim : line
                     Button { uiState.selectedIndex = sel ? nil : idx } label: {
                         VStack(alignment: .leading, spacing: DS.Space.s4) {
                             Rectangle().fill(barColor).frame(height: 2)
-                            Text(st.label).font(ui(DS.TypeRole.labelSm)).foregroundColor(st.state == "todo" ? dim : fg)
-                            if !st.detail.isEmpty { Text(st.detail).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(2) }
+                            Text(st.label)
+                                .font(ui(DS.TypeRole.labelSm))
+                                .foregroundColor(st.state == "todo" ? dim : fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !st.detail.isEmpty {
+                                Text(st.detail)
+                                    .font(ui(DS.TypeRole.caption))
+                                    .foregroundColor(dim)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         .padding(DS.Space.s4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                         .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(sel ? visualSelected : .clear))
                     }
                     .buttonStyle(.plain)
+                    .background { if uitest { UITestTag(id: "lifecycle-stage-\(idx)") } }
                 }
             }
             .padding(DS.Space.s12)

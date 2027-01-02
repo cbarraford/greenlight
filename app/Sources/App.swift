@@ -348,30 +348,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
         }
         vimMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            let paste = e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
-                && { let ch = e.charactersIgnoringModifiers?.lowercased(); return ch == "v" || (Int(e.keyCode) == kVK_ANSI_V && ch?.first?.isASCII != true) }()  // the layout's V; a non-Latin layout's on the V key
-            if let self, self.capture == nil, paste, let w = e.window, let c = self.stageUnder(w) { return c.pasteFiles() ? nil : e }  // voice mode's stage: ⌘V of files or an image attaches them
-            guard let self, self.capture == nil, let tv = e.window?.firstResponder as? NSTextView,
-                  let c = self.allCenters.first(where: { tv.isDescendant(of: $0.chat) })?.core else { return e }
-            if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
-            if c.voice.on { return e }  // the stage's quick-type bar (#14): no composer history or vim keys there
-            if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
-                guard c.toEnd else { return nil }
-                c.toEnd = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak w = e.window] in  // caret to the end once the text lands
-                    if let tv = w?.firstResponder as? NSTextView { tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0)) }
-                }
-                return nil
-            }
-            guard c.vim else { return e }
-            let m = e.modifierFlags.intersection([.command, .control, .option])
-            if m.contains(.command) || m.contains(.option) { return e }  // ⌘A, ⌘V… still work
-            let esc = e.keyCode == kVK_Escape || (m == .control && e.charactersIgnoringModifiers == "[")
-            let passthrough = [kVK_Return, kVK_ANSI_KeypadEnter, kVK_Delete, kVK_ForwardDelete, kVK_Tab,
-                               kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Home, kVK_End]
-            if !esc && passthrough.contains(Int(e.keyCode)) { return e }  // Enter still sends
-            let k = esc ? "\u{1b}" : m == .control ? "^" + (e.charactersIgnoringModifiers ?? "") : e.characters ?? ""
-            return c.vimKeys.key(k, tv) ? nil : e
+            guard let self else { return e }
+            return self.handleChatKeyDown(e)
         }
         pttMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] e in  // push to talk's hold key on the stage (#14)
             guard let self, Int(e.keyCode) == Voice.pttKey else { return e }
@@ -660,6 +638,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let center = allCenters.first(where: { $0.core === core }),
               let w = (center.chat as NSView).window, w.firstResponder is WKWebView else { return }
         if core.run?.picked != nil { w.makeFirstResponder(nil) }
+    }
+
+    func handleChatKeyDown(_ e: NSEvent) -> NSEvent? {
+        let paste = e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
+            && { let ch = e.charactersIgnoringModifiers?.lowercased(); return ch == "v" || (Int(e.keyCode) == kVK_ANSI_V && ch?.first?.isASCII != true) }()  // the layout's V; a non-Latin layout's on the V key
+        if capture == nil, paste, let w = e.window, let c = stageUnder(w) { return c.pasteFiles() ? nil : e }  // voice mode's stage: ⌘V of files or an image attaches them
+        guard capture == nil, let tv = e.window?.firstResponder as? NSTextView,
+              let c = allCenters.first(where: { tv.isDescendant(of: $0.chat) })?.core else { return e }
+        let inInlineInput = !c.focusedInlineInputs.isEmpty || Core.isNonComposerTextView(tv)
+        if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil && !inInlineInput, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
+        if c.voice.on || inInlineInput { return e }  // the stage's quick-type bar (#14) and inline table filters: no composer history or vim keys there
+        if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
+            guard c.toEnd else { return nil }
+            c.toEnd = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak w = e.window] in  // caret to the end once the text lands
+                if let tv = w?.firstResponder as? NSTextView { tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0)) }
+            }
+            return nil
+        }
+        guard c.vim else { return e }
+        let m = e.modifierFlags.intersection([.command, .control, .option])
+        if m.contains(.command) || m.contains(.option) { return e }  // ⌘A, ⌘V… still work
+        let esc = e.keyCode == kVK_Escape || (m == .control && e.charactersIgnoringModifiers == "[")
+        let passthrough = [kVK_Return, kVK_ANSI_KeypadEnter, kVK_Delete, kVK_ForwardDelete, kVK_Tab,
+                           kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Home, kVK_End]
+        if !esc && passthrough.contains(Int(e.keyCode)) { return e }  // Enter still sends
+        let k = esc ? "\u{1b}" : m == .control ? "^" + (e.charactersIgnoringModifiers ?? "") : e.characters ?? ""
+        return c.vimKeys.key(k, tv) ? nil : e
     }
 
     func handleChatEscape(in w: NSWindow) -> Bool {

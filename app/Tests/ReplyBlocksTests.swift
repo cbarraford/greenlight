@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 import Foundation
 import SwiftUI
@@ -1446,8 +1447,11 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             let rssGrowthMB = rssAfter > rssBefore ? Double(rssAfter - rssBefore) / (1024 * 1024) : 0
             let elapsed = CFAbsoluteTimeGetCurrent() - t0
             let webViews = countWebViews(bigView)
-            check("reply-blocks: 60-message visual thread round-trips cleanly, caches legacy resolvedBlocks (parseCount==1), uses bounded memory (<150MB) and zero WKWebViews",
-                  decoded.count == 60 && cacheReused && allLegacyCachedOnce && webViews == 0 && rssBefore > 0 && rssAfter > 0 && rssGrowthMB < 150.0 && elapsed < 5.0)
+            let ok60 = decoded.count == 60 && cacheReused && allLegacyCachedOnce && webViews == 0 && rssBefore > 0 && rssAfter > 0 && rssGrowthMB < 150.0 && elapsed < 5.0
+            let msg60 = ok60
+                ? "reply-blocks: 60-message visual thread round-trips cleanly, caches legacy resolvedBlocks (parseCount==1), uses bounded memory (<150MB) and zero WKWebViews"
+                : "reply-blocks: 60-message visual thread (decoded=\(decoded.count) cache=\(cacheReused) legacy=\(allLegacyCachedOnce) web=\(webViews) rssMB=\(String(format: "%.1f", rssGrowthMB)) elapsed=\(String(format: "%.2f", elapsed))s)"
+            check(msg60, ok60)
         }
 
         // 21. Full native loading-to-loaded transition and live resize matrix across one mounted view (332 -> 489 -> 900 -> 1280 -> 332 × light/dark/high-contrast)
@@ -2014,6 +2018,187 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                     && n1.contains { $0.0.contains("11:05 approved by reviewer") }
             }
             check("reply-blocks: pin 5 hosted merge timeline renders proportional 76m phases and selecting 47m Review wait reveals bounding events", pin5OK)
+
+            // 15. InlineProseBlockView: reachable Ask about this excerpt + Copy text controls and selected-text resolution (#1318)
+            let proseSample = "The deploy failed because **retry budget** exceeded on runner-2.\nCheck runner logs."
+            let exactSel = InlineProseBlockView.resolveExcerptText(fullText: proseSample, selected: "exceeded on runner-2")
+            let mdSel = InlineProseBlockView.resolveExcerptText(fullText: proseSample, selected: "because retry budget exceeded")
+            let unrelatedSel = InlineProseBlockView.resolveExcerptText(fullText: proseSample, selected: "text from another message")
+            let emptySel = InlineProseBlockView.resolveExcerptText(fullText: proseSample, selected: "   \n ")
+            check("reply-blocks: InlineProseBlockView.resolveExcerptText uses matching selection (including rendered markdown) and falls back otherwise",
+                  exactSel == "exceeded on runner-2"
+                  && mdSel == "because retry budget exceeded"
+                  && unrelatedSel == proseSample
+                  && emptySel == proseSample)
+
+            // Real currentSelectedText(in:matching:) scoping: accepts non-editable selection in this block, rejects other-reply and editable composer selections
+            let selWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+            selWin.orderBack(nil)
+            defer { selWin.orderOut(nil) }
+            let ownTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 280, height: 60))
+            ownTV.isEditable = false
+            ownTV.string = "The deploy failed because retry budget exceeded on runner-2."
+            let otherTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 280, height: 60))
+            otherTV.isEditable = false
+            otherTV.string = "Unrelated earlier reply also mentioning runner-2."
+            let composerTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 280, height: 60))
+            composerTV.isEditable = true
+            composerTV.string = "Draft mentioning runner-2"
+            selWin.contentView?.addSubview(ownTV)
+            selWin.contentView?.addSubview(otherTV)
+            selWin.contentView?.addSubview(composerTV)
+            let (selFromOwn, selFromOther, selFromComposer): (String?, String?, String?) = MainActor.assumeIsolated {
+                selWin.makeFirstResponder(ownTV)
+                ownTV.setSelectedRange((ownTV.string as NSString).range(of: "runner-2"))
+                let a = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                selWin.makeFirstResponder(otherTV)
+                otherTV.setSelectedRange((otherTV.string as NSString).range(of: "runner-2"))
+                let b = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                selWin.makeFirstResponder(composerTV)
+                composerTV.setSelectedRange((composerTV.string as NSString).range(of: "runner-2"))
+                let c = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                return (a, b, c)
+            }
+            check("reply-blocks: currentSelectedText accepts non-editable selection in matching block and rejects other replies and editable composer",
+                  selFromOwn == "runner-2" && selFromOther == nil && selFromComposer == nil)
+
+            // Accessibility-tree BFS fallback in currentSelectedText (when firstResponder is a container NSView, not an NSTextView):
+            // accepts matching non-editable AX node, rejects partial substring from another reply ("Done.") and editable NSTextField
+            final class FakeAXContainer: NSView {
+                var fakeKids: [AnyObject] = []
+                override var acceptsFirstResponder: Bool { true }
+                override func accessibilityChildren() -> [Any]? { fakeKids }
+            }
+            final class FakeAXTextNode: NSAccessibilityElement {
+                let textVal: String
+                let selVal: String
+                init(value: String, selected: String) {
+                    self.textVal = value
+                    self.selVal = selected
+                    super.init()
+                }
+                override func accessibilityValue() -> Any? { textVal }
+                override func accessibilitySelectedText() -> String? { selVal }
+            }
+            let (axOwn, axShortOther, axEditableSkip): (String?, String?, String?) = MainActor.assumeIsolated {
+                let hostView = FakeAXContainer(frame: NSRect(x: 0, y: 0, width: 280, height: 60))
+                selWin.contentView?.addSubview(hostView)
+                selWin.makeFirstResponder(hostView)
+                hostView.fakeKids = [FakeAXTextNode(value: "The deploy failed because retry budget exceeded on runner-2.", selected: "retry budget")]
+                let a = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                // A short reply "runner-2" from another message must not match the full prose block
+                hostView.fakeKids = [FakeAXTextNode(value: "runner-2", selected: "runner-2")]
+                let b = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                // Editable NSTextField subview with matching text and selection must be skipped
+                final class FakeEditableField: NSTextField {
+                    override func accessibilityValue() -> String? { "The deploy failed because retry budget exceeded on runner-2." }
+                    override func accessibilitySelectedText() -> String? { "retry budget" }
+                }
+                hostView.fakeKids = []
+                let edTF = FakeEditableField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+                hostView.addSubview(edTF)
+                let c = InlineProseBlockView.currentSelectedText(in: selWin, matching: proseSample)
+                return (a, b, c)
+            }
+            check("reply-blocks: currentSelectedText AX fallback accepts matching paragraph node and rejects short foreign substring or editable field",
+                  axOwn == "retry budget" && axShortOther == nil && axEditableSkip == nil)
+
+            let proseCore = Core(session: -1324)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1324))
+                ud.removeObject(forKey: Core.scrollKey(-1324))
+                try? FileManager.default.removeItem(at: proseCore.transcriptFile)
+                try? FileManager.default.removeItem(at: proseCore.questionsURL)
+            }
+            proseCore.input = "Existing draft: "
+            let proseMsgsBefore = proseCore.msgs.count
+            var proseHostedOK = false
+            runHosted(InlineProseBlockView(text: proseSample, c: proseCore, host: "mini", observedAt: observed, failed: false, sourceId: "m-prose-1")) { _, waitSnap, press in
+                let n0 = waitSnap { $0.contains { $0.0.contains("Ask about this excerpt") } && $0.contains { $0.0.contains("Copy text") } }
+                let hasBoth = n0.contains { $0.0.contains("Ask about this excerpt") } && n0.contains { $0.0.contains("Copy text") }
+                let asked = press("Ask about this excerpt", n0)
+                _ = waitSnap { _ in proseCore.visualContexts.count == 1 }
+                let copied = press("Copy text", n0)
+                _ = waitSnap { _ in proseCore.copiedProseID == "m-prose-1" }
+                let clip = NSPasteboard.general.string(forType: .string) ?? ""
+                proseHostedOK = hasBoth && asked && copied
+                    && proseCore.copiedProseID == "m-prose-1"
+                    && proseCore.visualContexts.count == 1
+                    && proseCore.visualContexts[0].kind == "excerpt"
+                    && proseCore.visualContexts[0].summary.contains("retry budget")
+                    && proseCore.input == "Existing draft: "
+                    && proseCore.msgs.count == proseMsgsBefore
+                    && clip == proseSample
+            }
+            check("reply-blocks: hosted InlineProseBlockView exposes reachable Ask about this excerpt and Copy text controls without clobbering draft", proseHostedOK)
+
+            // 16. Lifecycle cards wrap onto rows at narrow chat widths instead of breaking labels mid-word (#1318)
+            let sevenStages = ["MR open", "Reviewed", "No conflicts", "CI green", "Threads", "Verified", "Merge"].enumerated().map { idx, lbl in
+                CardBlockItem(label: lbl, detail: "", tone: "", state: idx < 4 ? "done" : (idx == 4 ? "now" : "todo"))
+            }
+            let minW7 = InlineCardView.lifecycleColumnMinWidth(items: sevenStages)
+            let cols7Docked = EqualColumnGridLayout.columnCount(availableWidth: 276, itemCount: 7, minColumnWidth: minW7, hSpacing: DS.Space.s4)
+            let colW7Docked = EqualColumnGridLayout.columnWidth(availableWidth: 276, columns: cols7Docked, hSpacing: DS.Space.s4)
+            let wrapStages13 = (1...12).map { CardBlockItem(label: "Check \($0)", detail: "ok", tone: "", state: "done") }
+                + [CardBlockItem(label: "Blocked", detail: "pending", tone: "needs", state: "now")]
+            let minW13 = InlineCardView.lifecycleColumnMinWidth(items: wrapStages13)
+            let cols13Popout = EqualColumnGridLayout.columnCount(availableWidth: 384, itemCount: 13, minColumnWidth: minW13, hSpacing: DS.Space.s4)
+            let colW13Popout = EqualColumnGridLayout.columnWidth(availableWidth: 384, columns: cols13Popout, hSpacing: DS.Space.s4)
+            let zeroCols = EqualColumnGridLayout.columnCount(availableWidth: 0, itemCount: 7, minColumnWidth: minW7, hSpacing: DS.Space.s4)
+            let infCols = EqualColumnGridLayout.columnCount(availableWidth: .infinity, itemCount: 7, minColumnWidth: minW7, hSpacing: DS.Space.s4)
+            let wideDetailStages = [CardBlockItem(label: "CI", detail: "authentication", tone: "", state: "now")]
+            let minWWide = InlineCardView.lifecycleColumnMinWidth(items: wideDetailStages)
+            check("reply-blocks: 7-stage and 13-stage lifecycle grid wraps onto multiple rows with >= 76pt columns and handles zero/infinity/detail widths",
+                  minW7 >= 76 && cols7Docked < 7 && colW7Docked >= 76
+                  && minW13 >= 76 && cols13Popout < 13 && colW13Popout >= 76
+                  && zeroCols == 1 && infCols == 7 && minWWide > 76)
+
+            let sevenBlock = CardBlock(kind: "lifecycle", items: sevenStages, rawSource: "{}", meta: ReplyVisualMeta(title: "PR lifecycle"))
+            var lifeHostedOK = false
+            runHosted(InlineCardView(block: sevenBlock, parentBlock: .card(id: "c-life-7", block: sevenBlock), c: core, fallbackHost: nil), width: 300) { host, waitSnap, _ in
+                let n0 = waitSnap { $0.contains { $0.0.contains("No conflicts") } && $0.contains { $0.0.contains("Merge") } }
+                let h = host.fittingSize.height
+                lifeHostedOK = n0.contains { $0.0.contains("Reviewed") }
+                    && n0.contains { $0.0.contains("No conflicts") }
+                    && n0.contains { $0.0.contains("Merge") }
+                    && h > 110  // multi-row wrapped lifecycle is taller than a cramped single row (~75pt)
+            }
+            check("reply-blocks: hosted 7-stage lifecycle card wraps onto multiple rows at 300pt width", lifeHostedOK)
+
+            // 17. Filter rows text field does not let Core.historyKey clear composer draft on Control-C or open history on Control-R (#1318)
+            let filterCore = Core(session: -1325)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1325))
+                ud.removeObject(forKey: Core.scrollKey(-1325))
+                try? FileManager.default.removeItem(at: filterCore.transcriptFile)
+                try? FileManager.default.removeItem(at: filterCore.questionsURL)
+            }
+            filterCore.input = "Unsent composer draft"
+            let plainTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+            let filterTF = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+            filterTF.setAccessibilityIdentifier("inline-table-filter")
+            let filterWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+            filterWin.contentView?.addSubview(filterTF)
+            filterWin.orderBack(nil)
+            defer { filterWin.orderOut(nil) }
+            filterWin.makeFirstResponder(filterTF)
+            let filterTV = (filterWin.firstResponder as? NSTextView) ?? {
+                let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+                tv.setAccessibilityIdentifier("inline-table-filter")
+                return tv
+            }()
+            let evCtrlC = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control, timestamp: 0, windowNumber: 0, context: nil, characters: "\u{03}", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: UInt16(kVK_ANSI_C))!
+            let evCtrlR = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control, timestamp: 0, windowNumber: 0, context: nil, characters: "\u{12}", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: UInt16(kVK_ANSI_R))!
+            let ignoredByDelegate = !filterCore.historyKey(evCtrlC, filterTV) && !filterCore.historyKey(evCtrlR, filterTV)
+                && filterCore.input == "Unsent composer draft" && filterCore.hq == nil
+            filterCore.focusedInlineInputs.insert("table-test")
+            let ignoredByFocusSet = !filterCore.historyKey(evCtrlC, plainTV) && !filterCore.historyKey(evCtrlR, plainTV)
+                && filterCore.input == "Unsent composer draft" && filterCore.hq == nil
+            filterCore.focusedInlineInputs.remove("table-test")
+            // Once focus leaves the filter field, composer Control-C still works as expected
+            let composerWorksAfter = filterCore.historyKey(evCtrlC, plainTV) && filterCore.input.isEmpty
+            check("reply-blocks: Filter rows field prevents Control-C from clearing composer draft and Control-R from opening prompt history",
+                  ignoredByDelegate && ignoredByFocusSet && composerWorksAfter)
         }
     }
 }

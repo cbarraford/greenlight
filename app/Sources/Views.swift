@@ -290,7 +290,7 @@ struct RunCard: View, Looked {
         let blocks = parseReplyBlocks(r.live, streaming: true, host: nil, observedAt: nil)
         let hasStructured = blocks.contains(where: \.isStructured)
         if hasStructured {
-            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: nil, failed: false, streaming: true, messageId: "live")
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: nil, failed: false, streaming: true, messageId: "live", copiedProseID: c.copiedProseID)
             if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
         } else {
             let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
@@ -317,6 +317,7 @@ struct MsgView: View, Looked {
     var ask: Question? = nil  // the inbox question this message asked, if any: open, or answered with which choice
     var busy: Bool = false  // passed in so MsgView re-renders when Core.run or Core.clearing changes
     var canApprove: Bool  // updates when switching harnesses
+    var copiedProseID: String? = nil  // passed in from ChatView so MsgView never subscribes to Core
     var body: some View {
         switch m.role {
         case .you: you
@@ -365,18 +366,9 @@ struct MsgView: View, Looked {
             let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
             let replyHost = m.host ?? m.originHost
             if shouldRenderReplyBlocksInline(blocks, prose: answer.prose) {
-                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString)
+                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString, copiedProseID: copiedProseID)
             } else if !answer.prose.isEmpty {
-                MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg)
-                    .contextMenu {
-                        Button("Ask about this excerpt") {
-                            c.attachVisualContext(VisualContext.forExcerpt(unmood(answer.prose), host: replyHost, observedAt: nil, sourceId: m.id.uuidString))
-                        }
-                        Button("Copy text") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(unmood(answer.prose), forType: .string)
-                        }
-                    }
+                InlineProseBlockView(text: unmood(answer.prose), c: c, host: replyHost, observedAt: nil, failed: m.failed, sourceId: m.id.uuidString, copiedProseID: copiedProseID)
             }
             work
         }
@@ -716,7 +708,7 @@ struct ChatView: View, Looked {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; eager VStack avoids SwiftUI macOS LazyVStack stale row-height estimates (#722) and nested-LazyVStack blank rendering
                         ForEach(shown) { m in
-                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m), copiedProseID: c.copiedProseID).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
