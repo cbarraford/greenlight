@@ -98,7 +98,8 @@ def test_native_ci(tmp_path):
     iphone_if = iphone_section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
     assert "needs.changes.outputs.iphone == 'true'" in iphone_if and iphone_if.count("needs.changes.outputs.") == 1
     assert "fromJSON(needs.changes.outputs.iphone_matrix)" in iphone_section
-    assert iphone_section.count("needs.changes.outputs.") == 4
+    assert iphone_section.count("needs.changes.outputs.") == 2
+    assert iphone_section.count("needs.iphone-test-route.outputs.mac_routes") == 2
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
             one = {**env, **dict.fromkeys(flags, "success"), **dict.fromkeys(flags.values(), "true"), flag: "false", job: result}
