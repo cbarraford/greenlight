@@ -278,4 +278,49 @@ import XCTest
         see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'bill-tax, '")).firstMatch)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'docs-guide, '")).firstMatch.exists)
     }
+
+    func testProjectNameMatchingAnotherProjectsRepoAndLegacyRawSelection() throws {
+        try host("projects", ["data": #"[{"id":"p1","name":"Commerce","repos":["Shop","billing"],"dirs":[]},{"id":"p2","name":"shop","repos":["pos","inventory"],"dirs":[]}]"#])
+        try host("ask", ["name": "job", "id": "a1-1", "workspace": "shop-cart", "repo": "Shop", "question": "Retry the shop checkout check?"])
+        try host("ask", ["name": "job", "id": "a2-1", "workspace": "bill-tax", "repo": "acme/billing", "question": "Retry the billing tax job?"])
+        try host("ask", ["name": "job", "id": "a3-1", "workspace": "pos-term", "repo": "pos", "question": "Approve POS terminal rollout?"])
+        try host("ask", ["name": "job", "id": "a4-1", "workspace": "inv-sync", "repo": "inventory", "question": "Sync inventory stock counts?"])
+
+        launch()
+        try pair()
+        title("Four answers needed")
+
+        // Fresh selection of "shop" (differing case from Commerce's "Shop" repo) shows only pos + inventory, never Commerce's Shop.
+        openPicker()
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'Commerce'")).firstMatch)
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'shop'")).firstMatch)
+        tick("shop")
+        app.buttons["Done"].tap()
+
+        title("Two answers needed")
+        see(text("2 questions hidden"))
+        see(text("Approve POS terminal rollout?"))
+        see(text("Sync inventory stock counts?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Retry the billing tax job?").exists)
+
+        // Pre-upgrade legacy raw selection ("acme/billing") still matches until unticked, then switching to "shop" stays scoped to shop.
+        relaunch(["-legacy-projects", "acme/billing"])
+        title("One answer needed")
+        see(text("3 questions hidden"))
+        see(text("Retry the billing tax job?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Approve POS terminal rollout?").exists)
+
+        openPicker()
+        tick("acme/billing")
+        tick("shop")
+        app.buttons["Done"].tap()
+
+        title("Two answers needed")
+        see(text("Approve POS terminal rollout?"))
+        see(text("Sync inventory stock counts?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Retry the billing tax job?").exists)
+    }
 }

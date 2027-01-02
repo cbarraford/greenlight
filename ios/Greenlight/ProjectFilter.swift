@@ -109,6 +109,7 @@ private struct ProjectPickerSheet: View {
     var body: some View {
         let projects = store.pickerProjects
         let resolver = store.makeProjectResolver()
+        let legacyKeys = store.legacyRawKeys(using: resolver)
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.s16) {
@@ -130,7 +131,7 @@ private struct ProjectPickerSheet: View {
 
                         ForEach(projects, id: \.self) { project in
                             let on = store.isProjectSelected(project)
-                            let note = store.projectNote(for: project, resolver: resolver)
+                            let note = store.projectNote(for: project, resolver: resolver, legacyKeys: legacyKeys)
                             Rectangle().fill(Color.hairline).frame(height: 1)
                             row(
                                 icon: "folder",

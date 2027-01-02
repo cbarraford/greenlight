@@ -296,6 +296,13 @@ import Testing
         #expect(known.selectedProjects == ["acme/a"], "one more ticked and unticked again, and neither saved")
         known.saveSelectedProjects(["acme/b"], write: full)
         #expect(known.selectedProjects.isEmpty, "a forgotten host's project can't come back after a restart")
+
+        // Structured v2 ProjectSelection follows the same write-failure recovery rules.
+        known.saveProjectSelection(.init(selected: ["Commerce"], legacy: []))
+        known.saveProjectSelection(.init(selected: ["Commerce", "Shop"], legacy: []), write: full)
+        #expect(known.loadProjectSelection() == .init(selected: ["Commerce"], legacy: []))
+        known.saveProjectSelection(.init(selected: ["Shop"], legacy: []), write: full)
+        #expect(known.loadProjectSelection() == .init(selected: [], legacy: []))
     }
 
     /// Project names are what a host said, so they go with it. What another host also has stays chosen.
@@ -904,6 +911,74 @@ import Testing
         reloaded.clearProjectFilter()
         reloaded.toggleProject("Commerce")
         #expect(reloaded.filteredAsked.map(\.q.id) == ["q-ade"])
+    }
+
+    @Test @MainActor func projectNameMatchingAnotherProjectsRepoNeverCrossesProjectBoundaries() throws {
+        let h = host("studio", "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        // Commerce owns Shop (differing case) & billing; shop owns pos & inventory.
+        let groups = [
+            ProjectGroup(id: "p1", name: "Commerce", repos: ["Shop", "billing"]),
+            ProjectGroup(id: "p2", name: "shop", repos: ["pos", "inventory"]),
+        ]
+        known.keep(groups, "qprojects", h)
+        let qShop = try decode(Question.self, #"{"id":"q-shop","seen":"s1","question":"Shop q?","asked":10,"options":[],"project":"Shop"}"#)
+        let qBill = try decode(Question.self, #"{"id":"q-bill","seen":"s2","question":"Bill q?","asked":11,"options":[],"project":"acme/billing"}"#)
+        let qPos = try decode(Question.self, #"{"id":"q-pos","seen":"s3","question":"Pos q?","asked":12,"options":[],"project":"pos"}"#)
+        let qInv = try decode(Question.self, #"{"id":"q-inv","seen":"s4","question":"Inv q?","asked":13,"options":[],"project":"inventory"}"#)
+        let qDocs = try decode(Question.self, #"{"id":"q-docs","seen":"s5","question":"Docs q?","asked":14,"options":[],"project":"docs"}"#)
+        known.keep([qShop, qBill, qPos, qInv, qDocs], "questions", h)
+        known.keep(try decode(LoftPage.self, #"""
+        {"goals":[
+            {"id":"g-shop","title":"Shop goal","project":"shop","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":10,"asks":[]},
+            {"id":"g-pos","title":"Pos goal","project":"pos","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":9,"asks":[]}
+        ],"shipped":[],"decided":[],"confidence":"auto",
+         "projects":[{"id":"p1","name":"Commerce","repos":["Shop","billing"]},{"id":"p2","name":"shop","repos":["pos","inventory"]}]}
+        """#), "loft", h)
+        known.keep(try decode(BoardPage.self, #"""
+        {"workspaces":[
+            {"id":"w-shop","name":"shop-ws","title":"Shop ws","project":"Shop","ref":"","url":"","state":"quiet","agent":"none","next":""},
+            {"id":"w-pos","name":"pos-ws","title":"Pos ws","project":"pos","ref":"","url":"","state":"quiet","agent":"none","next":""}
+        ],"projects":[{"id":"p1","name":"Commerce","repos":["Shop","billing"]},{"id":"p2","name":"shop","repos":["pos","inventory"]}]}
+        """#), "board", h)
+
+        let store = makeStore([h], known: known)
+        #expect(store.availableProjects == ["Commerce", "docs", "shop"])
+        #expect(store.askedCount(in: "Commerce") == 2)
+        #expect(store.askedCount(in: "shop") == 2, "shop must not count Commerce's Shop repo")
+        #expect(store.projectNote(for: "shop").text == "2 answers needed")
+
+        // Fresh selection of "shop" (differing case from Commerce's "Shop" repo) shows only pos + inventory.
+        store.toggleProject("shop")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-pos", "q-inv"])
+        #expect(store.filteredGoals.map(\.id) == ["g-pos"])
+        #expect(store.filteredSpots.map(\.space.id) == ["w-pos"])
+        #expect(!store.matchesProject("Shop") && !store.matchesProject("shop"))
+        #expect(store.matchesProject("pos"))
+
+        // Persisted current selection stays non-legacy across relaunch even if the "shop" project is later deleted.
+        known.keep([ProjectGroup(id: "p1", name: "Commerce", repos: ["Shop", "billing"])], "qprojects", h)
+        known.keep(try decode(LoftPage.self, #"{"goals":[],"shipped":[],"decided":[],"confidence":"auto","projects":[{"id":"p1","name":"Commerce","repos":["Shop","billing"]}]}"#), "loft", h)
+        known.keep(try decode(BoardPage.self, #"{"workspaces":[],"projects":[{"id":"p1","name":"Commerce","repos":["Shop","billing"]}]}"#), "board", h)
+        let afterDelete = makeStore([h], known: known)
+        #expect(afterDelete.selectedProjects == ["shop"])
+        #expect(afterDelete.filteredAsked.isEmpty, "a deleted current selection must never fall back to matching Commerce's raw Shop repo")
+
+        // Pre-upgrade legacy raw selection ["shop"] with both Commerce and shop present does not cross into Commerce.
+        known.keep(groups, "qprojects", h)
+        known.saveSelectedProjects(["shop"])
+        let legacyCollision = makeStore([h], known: known)
+        #expect(legacyCollision.filteredAsked.map(\.q.id) == ["q-pos", "q-inv"])
+
+        // Pre-upgrade legacy raw selection ["acme/billing"] (not a project name) still matches until unticked.
+        known.saveSelectedProjects(["acme/billing"])
+        let legacyRaw = makeStore([h], known: known)
+        #expect(legacyRaw.filteredAsked.map(\.q.id) == ["q-bill"])
+        #expect(legacyRaw.askedCount(in: "acme/billing") == 1)
+        legacyRaw.toggleProject("acme/billing")
+        #expect(!legacyRaw.isProjectFiltered && legacyRaw.legacyRawProjects.isEmpty)
     }
 }
 

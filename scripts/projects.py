@@ -86,6 +86,12 @@ _EXT_PICT_ENDS: tuple[int, ...] = (
 )
 
 
+# Unicode Grapheme_Cluster_Break=Prepend (UAX #29 GB9b, Unicode 15.1/16.0) for parity with Swift String.count.
+_PREPEND: frozenset[int] = frozenset((
+    0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x0D4E, 0x110BD, 0x110CD,
+    0x111C2, 0x111C3, 0x113D1, 0x1193F, 0x11941, 0x11A3A, 0x11A84, 0x11A85, 0x11A86, 0x11A87, 0x11A88, 0x11A89, 0x11D46,
+    0x11F02,
+))
 _INCB_LINKERS: frozenset[int] = frozenset((0x094D, 0x09CD, 0x0ACD, 0x0B4D, 0x0C4D, 0x0D4D))
 _MC_EXTEND: frozenset[int] = frozenset((
     0x09BE, 0x09D7, 0x0B3E, 0x0B57, 0x0BBE, 0x0BD7, 0x0CC0, 0x0CC2, 0x0CC7, 0x0CC8, 0x0CCA, 0x0CCB, 0x0CD5, 0x0CD6,
@@ -140,6 +146,8 @@ def _grapheme_class(ch: str) -> str:
     hangul = _hangul_class(cp)
     if hangul is not None:
         return hangul
+    if cp in _PREPEND:
+        return "Prepend"
     if cp in _INCB_LINKERS:
         return "InCB_Linker"
     cat = unicodedata.category(ch)
@@ -151,7 +159,7 @@ def _grapheme_class(ch: str) -> str:
         return "InCB_Consonant"
     if _in_ranges(cp, _EXT_PICT_STARTS, _EXT_PICT_ENDS):
         return "ExtPict"
-    return "Control" if cat in ("Cc", "Zl", "Zp") else "Other"
+    return "Control" if cat in ("Cc", "Cf", "Zl", "Zp") else "Other"
 
 
 def _grapheme_breaks(prev: str, curr: str, ri_odd: bool, ep_zwj: bool, incb_ready: bool) -> bool:
@@ -166,6 +174,8 @@ def _grapheme_breaks(prev: str, curr: str, ri_odd: bool, ep_zwj: bool, incb_read
     if prev in ("LVT", "T") and curr == "T":
         return False
     if curr in ("Extend", "SpacingMark", "InCB_Linker", "ZWJ", "ZWNJ"):
+        return False
+    if prev == "Prepend":
         return False
     if incb_ready and curr == "InCB_Consonant":
         return False
@@ -212,7 +222,7 @@ def _iter_graphemes(s: str) -> Iterator[str]:
             ep_state = _next_ep_state(0, curr)
             incb_state = _next_incb_state(0, curr)
         else:
-            ri_odd = False
+            ri_odd = curr == "RI" and not ri_odd
             ep_state = _next_ep_state(ep_state, curr)
             incb_state = _next_incb_state(incb_state, curr)
         prev = curr

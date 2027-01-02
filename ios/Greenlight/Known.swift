@@ -66,17 +66,34 @@ struct Known: Sendable {
 
     // ---- chosen project filter
 
+    struct ProjectSelection: Codable, Equatable, Sendable {
+        let selected: [String]
+        let legacy: [String]
+    }
+
     private var projectsFile: URL { root.appending(path: "projects") }
-    var selectedProjects: [String] { (try? JSONDecoder().decode([String].self, from: Data(contentsOf: projectsFile))) ?? [] }
-    func saveSelectedProjects(_ now: [String], write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
-        if now.isEmpty {
+    var selectedProjects: [String] { loadProjectSelection().selected }
+    func loadProjectSelection() -> ProjectSelection {
+        guard let data = try? Data(contentsOf: projectsFile) else { return ProjectSelection(selected: [], legacy: []) }
+        if let v2 = try? JSONDecoder().decode(ProjectSelection.self, from: data) { return v2 }
+        if let legacy = try? JSONDecoder().decode([String].self, from: data) { return ProjectSelection(selected: legacy, legacy: legacy) }
+        return ProjectSelection(selected: [], legacy: [])
+    }
+    private func writeProjects<T: Encodable>(_ value: T, selected: [String], write: (Data, URL) throws -> Void) {
+        if selected.isEmpty {
             try? FileManager.default.removeItem(at: projectsFile)
             return
         }
         ready()
-        if (try? write(JSONEncoder().encode(now), projectsFile)) != nil { return }
+        if (try? write(JSONEncoder().encode(value), projectsFile)) != nil { return }
         // no room, say: the choice saved before stays, unless it names a project since taken off, whose host may be gone
-        if !Set(now).isSuperset(of: selectedProjects) { try? FileManager.default.removeItem(at: projectsFile) }
+        if !Set(selected).isSuperset(of: selectedProjects) { try? FileManager.default.removeItem(at: projectsFile) }
+    }
+    func saveProjectSelection(_ now: ProjectSelection, write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+        writeProjects(now, selected: now.selected, write: write)
+    }
+    func saveSelectedProjects(_ now: [String], write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+        writeProjects(now, selected: now, write: write)
     }
 }
 

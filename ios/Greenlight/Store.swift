@@ -199,7 +199,16 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
-    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
+    private(set) var selectedProjects: Set<String> = [] {
+        didSet {
+            if selectedProjects != oldValue {
+                let active = Set(selectedProjects.map { $0.lowercased() })
+                legacyRawProjects = legacyRawProjects.filter { active.contains($0.lowercased()) }
+                known.saveProjectSelection(Known.ProjectSelection(selected: selectedProjects.sorted(), legacy: legacyRawProjects.sorted()))
+            }
+        }
+    }
+    private(set) var legacyRawProjects: Set<String> = []
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
@@ -222,8 +231,12 @@ struct Draft {
                 hosts = loaded.map { HostState(host: $0, known: known) }
                 let waiting = known.held
                 if !waiting.isEmpty { held = waiting }
-                let saved = known.selectedProjects.compactMap(Self.cleanProject)
-                if !saved.isEmpty { selectedProjects = Set(saved) }
+                let loadedSelection = known.loadProjectSelection()
+                let saved = loadedSelection.selected.compactMap(Self.cleanProject)
+                if !saved.isEmpty {
+                    legacyRawProjects = Set(loadedSelection.legacy.compactMap(Self.cleanProject))
+                    selectedProjects = Set(saved)
+                }
             }
             return true
         case .failure(let err):
@@ -485,31 +498,50 @@ struct Draft {
 
     private var selectedProjectKeys: Set<String> { Set(selectedProjects.map { $0.lowercased() }) }
 
-    private func matchesRaw(_ raw: String?, on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>) -> Bool {
+    private func availableProjectKeys(using resolver: ProjectResolver) -> Set<String> {
+        hosts.reduce(into: Set<String>()) { acc, h in
+            for name in projects(of: h, resolver: resolver) { acc.insert(name.lowercased()) }
+        }
+    }
+
+    /// Pre-upgrade saved raw repo selections that do not name any currently available project.
+    func legacyRawKeys(using resolver: ProjectResolver) -> Set<String> {
+        guard !legacyRawProjects.isEmpty else { return [] }
+        return Set(legacyRawProjects.map { $0.lowercased() }).subtracting(availableProjectKeys(using: resolver))
+    }
+
+    private func matchesRaw(_ raw: String?, on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
         guard isProjectFiltered, let clean = Self.cleanProject(raw) else { return true }
         if let resolved = resolver.resolve(clean, on: host), keys.contains(resolved.lowercased()) { return true }
-        return keys.contains(clean.lowercased())  // keeps a pre-upgrade saved repo selection working until unticked
+        return legacyKeys.contains(clean.lowercased())  // keeps a pre-upgrade saved repo selection working until unticked
     }
 
-    private func matchesRawList(_ projects: [String], on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>) -> Bool {
+    private func matchesRawList(_ projects: [String], on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
         guard isProjectFiltered, !projects.isEmpty else { return true }
-        return projects.contains { matchesRaw($0, on: host, resolver: resolver, keys: keys) }
+        return projects.contains { matchesRaw($0, on: host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
     }
 
-    private func belongs(_ raw: String?, on host: URL? = nil, to projectKey: String, resolver: ProjectResolver) -> Bool {
+    private func belongs(_ raw: String?, on host: URL? = nil, to projectKey: String, resolver: ProjectResolver, isLegacy: Bool) -> Bool {
         guard let clean = Self.cleanProject(raw) else { return false }
-        return resolver.resolve(clean, on: host)?.lowercased() == projectKey || clean.lowercased() == projectKey
+        if resolver.resolve(clean, on: host)?.lowercased() == projectKey { return true }
+        return isLegacy && clean.lowercased() == projectKey
     }
 
     /// Items carrying no project (e.g. from an older host, or host-wide questions) stay visible while filtered.
-    func matchesProject(_ raw: String?) -> Bool { matchesRaw(raw, resolver: makeProjectResolver(), keys: selectedProjectKeys) }
+    func matchesProject(_ raw: String?) -> Bool {
+        let resolver = makeProjectResolver()
+        return matchesRaw(raw, resolver: resolver, keys: selectedProjectKeys, legacyKeys: legacyRawKeys(using: resolver))
+    }
 
-    func matchesProjects(_ projects: [String]) -> Bool { matchesRawList(projects, resolver: makeProjectResolver(), keys: selectedProjectKeys) }
+    func matchesProjects(_ projects: [String]) -> Bool {
+        let resolver = makeProjectResolver()
+        return matchesRawList(projects, resolver: resolver, keys: selectedProjectKeys, legacyKeys: legacyRawKeys(using: resolver))
+    }
 
     var filteredAsked: [Asked] {
         guard isProjectFiltered else { return asked }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return asked.filter { matchesRawList($0.q.allProjects, on: $0.host.id, resolver: resolver, keys: keys) }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return asked.filter { matchesRawList($0.q.allProjects, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
     }
     /// The questions "Later" goes through from this one. One the filter hides (opened from a notification) is among them all, and so are those after it.
     func queue(for id: String, everyProject: Bool = false) -> (asked: [Asked], every: Bool) {
@@ -519,62 +551,63 @@ struct Draft {
     }
     var hiddenAskedCount: Int { asked.count - filteredAsked.count }
     func askedCount(in project: String) -> Int {
-        let resolver = makeProjectResolver(), key = project.lowercased()
-        return asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver) } }
+        let resolver = makeProjectResolver(), key = project.lowercased(), isLegacy = legacyRawKeys(using: resolver).contains(key)
+        return asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
     }
-    func projectNote(for project: String, resolver precomputed: ProjectResolver? = nil) -> (text: String, urgent: Bool) {
+    func projectNote(for project: String, resolver precomputed: ProjectResolver? = nil, legacyKeys precomputedLegacy: Set<String>? = nil) -> (text: String, urgent: Bool) {
         let resolver = precomputed ?? makeProjectResolver(), key = project.lowercased()
-        let q = asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver) } }
+        let isLegacy = (precomputedLegacy ?? legacyRawKeys(using: resolver)).contains(key)
+        let q = asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
         if q > 0 { return (q == 1 ? "1 answer needed" : "\(q) answers needed", true) }
         let g = goalsWithCopies.count { entry in
-            entry.copies.contains { c in c.goal.allProjects.contains { belongs($0, on: c.host.id, to: key, resolver: resolver) } }
+            entry.copies.contains { c in c.goal.allProjects.contains { belongs($0, on: c.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
         }
         if g > 0 { return (g == 1 ? "1 goal" : "\(g) goals", false) }
-        let w = spots.count { belongs($0.space.project, on: $0.host.id, to: key, resolver: resolver) }
+        let w = spots.count { belongs($0.space.project, on: $0.host.id, to: key, resolver: resolver, isLegacy: isLegacy) }
         if w > 0 { return (w == 1 ? "1 workspace" : "\(w) workspaces", false) }
         return ("No active items", false)
     }
     var filteredGoals: [Goal] {
         guard isProjectFiltered else { return goals }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
         return goalsWithCopies.compactMap { entry in
             if entry.goal.allProjects.isEmpty { return entry.goal }
             let hit = entry.copies.contains { c in
-                c.goal.allProjects.contains { matchesRaw($0, on: c.host.id, resolver: resolver, keys: keys) }
+                c.goal.allProjects.contains { matchesRaw($0, on: c.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
             }
             return hit ? entry.goal : nil
         }
     }
-    private func matchesAnyCopy(_ copies: [(host: URL, project: String?)], resolver: ProjectResolver, keys: Set<String>) -> Bool {
+    private func matchesAnyCopy(_ copies: [(host: URL, project: String?)], resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
         guard copies.contains(where: { Self.cleanProject($0.project) != nil }) else { return true }
-        return copies.contains { Self.cleanProject($0.project) != nil && matchesRaw($0.project, on: $0.host, resolver: resolver, keys: keys) }
+        return copies.contains { Self.cleanProject($0.project) != nil && matchesRaw($0.project, on: $0.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
     }
     var filteredShipped: [LoftPage.Shipped] {
         guard isProjectFiltered else { return shipped }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return shippedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys) ? $0.item : nil }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return shippedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys, legacyKeys: legacyKeys) ? $0.item : nil }
     }
     var filteredDecided: [Decided] {
         guard isProjectFiltered else { return decided }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
         return decidedWithCopies.compactMap { entry in
             guard entry.copies.contains(where: { Self.cleanProject($0.what.project) != nil }) else { return entry.item }
             if Self.cleanProject(entry.item.what.project) != nil,
-               matchesRaw(entry.item.what.project, on: entry.item.host, resolver: resolver, keys: keys) {
+               matchesRaw(entry.item.what.project, on: entry.item.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) {
                 return entry.item
             }
-            return entry.copies.first { Self.cleanProject($0.what.project) != nil && matchesRaw($0.what.project, on: $0.host, resolver: resolver, keys: keys) }
+            return entry.copies.first { Self.cleanProject($0.what.project) != nil && matchesRaw($0.what.project, on: $0.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
         }
     }
     var filteredRunwayTracks: [RunwayItem] {
         guard isProjectFiltered else { return runwayTracks }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return runwayTracks.filter { matchesRaw($0.track.project, on: $0.host.id, resolver: resolver, keys: keys) }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return runwayTracks.filter { matchesRaw($0.track.project, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
     }
     var filteredRunwayMerged: [RunwayPage.Merged] {
         guard isProjectFiltered else { return runwayMerged }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return runwayMergedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys) ? $0.item : nil }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return runwayMergedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys, legacyKeys: legacyKeys) ? $0.item : nil }
     }
     /// Per-host raw project copies for each merged Runway item, so search resolves project names with exact host provenance.
     var runwayMergedCopies: [String: [(host: URL, project: String?)]] {
@@ -582,8 +615,8 @@ struct Draft {
     }
     var filteredSpots: [Spot] {
         guard isProjectFiltered else { return spots }
-        let resolver = makeProjectResolver(), keys = selectedProjectKeys
-        return spots.filter { matchesRaw($0.space.project, on: $0.host.id, resolver: resolver, keys: keys) }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return spots.filter { matchesRaw($0.space.project, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
     }
 
     // ---- the Loft, across hosts

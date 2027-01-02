@@ -382,3 +382,49 @@ def test_truncate_graphemes_and_repo_config_preserve_clusters(home, tmp_path):
     (repo_dir / ".greenlight.json").write_text(json.dumps({"name": syl_nfd * 85}), encoding="utf-8")
     groups = projects.phone_groups({"trees": [{"project": "ko", "path": str(repo_dir), "main": True}]}, saved=[])
     assert groups == [{"id": "pproject", "name": syl_nfd * 80, "repos": ["ko"]}]
+
+
+def test_unicode_prepend_batch_sync_and_checked_in_truncation(home, tmp_path):
+    # UAX #29 GB9b: Unicode Prepend (e.g. U+0600 ARABIC NUMBER SIGN) joins with the following char, matching Swift String.count.
+    name_80 = "A" * 79 + "\u0600\u0661"
+    name_81 = "A" * 80 + "\u0600\u0661"
+    assert projects._grapheme_len(name_80) == 80
+    assert projects._grapheme_len(name_81) == 81
+    assert projects._grapheme_len("\u0600\u0601\u0661") == 1
+    assert projects._grapheme_len("\u0600\n") == 2
+    assert projects._grapheme_len("\u0600\u200b") == 2  # Cf Control breaks after Prepend
+    assert projects._grapheme_len("\u0600\U0001f1fa\U0001f1f8") == 1  # Prepend + RI + RI
+    assert projects._grapheme_len("A" * 79 + "\U00011a3a\U00011a0b") == 80  # U+11A3A Zanabazar Square Prepend
+    assert projects._grapheme_len("A" * 80 + "\U00011a3a\U00011a0b") == 81
+    assert projects._truncate_graphemes(name_81) == "A" * 80  # does not split \u0600\u0661 cluster
+
+    env = {**os.environ, "GREENLIGHT_HOME": str(home)}
+    initial = [
+        {"id": "p1", "name": "A" * 78 + "\u0600\u0661", "repos": ["shop", "billing"], "dirs": []},
+        {"id": "p2", "name": "Ops2", "repos": ["db"], "dirs": []},
+    ]
+    updated = [
+        {"id": "p1", "name": name_80, "repos": ["shop", "billing"], "dirs": []},
+        {"id": "p2", "name": "Ops3", "repos": ["db"], "dirs": []},
+    ]
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "projects.py"), "set", "--at", "50"],
+        input=json.dumps(initial), capture_output=True, text=True, env=env, check=True,
+    )
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "projects.py"), "set", "--at", "100"],
+        input=json.dumps(updated), capture_output=True, text=True, env=env, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    loaded = projects.load()
+    assert loaded[0]["name"] == name_80 and loaded[1]["name"] == "Ops3"
+
+    with pytest.raises(ValueError):
+        projects.clean([{"id": "p1", "name": name_81, "repos": [], "dirs": []}])
+
+    # Checked-in .greenlight.json name exceeding 80 clusters with Prepend truncates cleanly without splitting the cluster.
+    repo_dir = tmp_path / "prepend-repo"
+    repo_dir.mkdir()
+    (repo_dir / ".greenlight.json").write_text(json.dumps({"name": "A" * 79 + "\u0600\u0661" + "Z" * 5}), encoding="utf-8")
+    groups = projects.phone_groups({"trees": [{"project": "ar", "path": str(repo_dir), "main": True}]}, saved=[])
+    assert groups == [{"id": "p" + "a" * 40, "name": name_80, "repos": ["ar"]}]
