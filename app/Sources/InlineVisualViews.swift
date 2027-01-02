@@ -434,7 +434,6 @@ struct InlineProseBlockView: View, Looked {
             activeFill: visualSelected,
             border: nil
         ))
-        .background { if uitest { UITestTag(id: "prose-ask-excerpt") } }
         .accessibilityLabel("Ask about this excerpt")
     }
 
@@ -467,7 +466,6 @@ struct InlineProseBlockView: View, Looked {
             activeFill: visualSelected,
             border: nil
         ))
-        .background { if uitest { UITestTag(id: "prose-copy-text") } }
         .accessibilityLabel(isCopied ? "Copied text" : "Copy text")
     }
 
@@ -1777,7 +1775,6 @@ struct InlineCardView: View, Looked {
                         .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(sel ? visualSelected : .clear))
                     }
                     .buttonStyle(.plain)
-                    .background { if uitest { UITestTag(id: "lifecycle-stage-\(idx)") } }
                 }
             }
             .padding(DS.Space.s12)

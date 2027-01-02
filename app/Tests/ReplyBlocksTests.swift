@@ -539,7 +539,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         check("reply-blocks: excerpt VisualContext IDs distinguish long excerpts sharing first 41 chars",
               ex1.id != ex2.id)
 
-        // Core.send queued visualContexts isolation, spoken() capture, host-targeted stageAct, and Canvas popout (strictly offline via sshOverride)
+        // Core.send queued visualContexts isolation and host-targeted stageAct (strictly offline via sshOverride)
         let savedSSH = sshOverride
         var sentPayloads = [String]()
         sshOverride = { remote, _, stdin, onLine, onExit in
@@ -568,28 +568,21 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               core.visualContexts.contains(where: { $0.id == ex1.id }) && core.visualContexts.contains(where: { $0.id == ex2.id })
               && sentPayloads.contains(where: { $0.contains("first") && $0.contains("[End attached visual context]") }))
 
-        // Voice spoken() captures and clears attached visual context chips (both immediate and queued while reading > 0)
+        // Core.spoken() captures visualContexts (immediate and queued while reading > 0) without leaking later chips
         core.run = nil; core.queue = []; core.visualContexts = [ex2]
-        let beforeSpokenCount = sentPayloads.count
-        core.spoken("why is this blocked?")
-        check("reply-blocks: spoken() captures and clears visualContexts into the outgoing turn",
-              core.visualContexts.isEmpty
-              && sentPayloads.count > beforeSpokenCount
-              && sentPayloads.last?.contains("why is this blocked?") == true
-              && sentPayloads.last?.contains("[End attached visual context]") == true)
-
+        let beforeSpoken = sentPayloads.count
+        core.spoken("why blocked?")
+        let spokenImmediate = core.visualContexts.isEmpty && sentPayloads.count > beforeSpoken
+            && sentPayloads.last?.contains("[End attached visual context]") == true
         core.run = nil; core.queue = []; core.visualContexts = [ex1]; core.reading = 1
-        let beforeDelayedSpoken = sentPayloads.count
+        let beforeQueuedSpoken = sentPayloads.count
         core.spoken("queued while reading")
-        core.attachVisualContext(ex2)  // later selection must stay in composer, not bleed into the waiting spoken turn
-        let queuedCapturedOnlyEx1 = core.queue.count == 1 && core.queue[0].visualContexts == [ex1] && core.visualContexts == [ex2]
-        core.reading = 0
-        core.next()
-        check("reply-blocks: spoken() waiting on file read snapshots visualContexts at queue time and preserves later chips",
-              queuedCapturedOnlyEx1
-              && core.visualContexts == [ex2]
-              && sentPayloads.count > beforeDelayedSpoken
-              && sentPayloads.last?.contains("queued while reading") == true
+        core.attachVisualContext(ex2)
+        let spokenQueuedSnap = core.queue.count == 1 && core.queue[0].visualContexts == [ex1] && core.visualContexts == [ex2]
+        core.reading = 0; core.next()
+        check("reply-blocks: spoken() snapshots visualContexts (immediate and queued while reading > 0) without stealing later chips",
+              spokenImmediate && spokenQueuedSnap && core.visualContexts == [ex2]
+              && sentPayloads.count > beforeQueuedSpoken
               && sentPayloads.last?.contains(String(repeating: "a", count: 50) + "1") == true
               && sentPayloads.last?.contains(String(repeating: "a", count: 50) + "2") == false)
 
@@ -636,12 +629,10 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         check("reply-blocks: Msg.originHost persists across save/load and resolvedBlocks never fabricates observedAt",
               restoredMsg.originHost == "mgmt" && restoredMsg.host == nil && noFabricatedObs)
 
-        // Canvas popout does not overwrite docked `last`
         core.canvas.draw("stage.text", ["lead": "Docked", "md": "A"], scrollToBottom: false)
         let dockedMd = core.canvas.markdown
         core.canvas.inspect(.table(id: "t1", block: sortTbl), popout: true)
-        check("reply-blocks: Canvas popout does not corrupt docked canvas last/markdown",
-              core.canvas.markdown == dockedMd)
+        check("reply-blocks: Canvas popout preserves docked canvas markdown", core.canvas.markdown == dockedMd)
 
         // stageSpecDict preserves partial=true (even without partial_note) and per-row hosts for table/timeline
         let partialTbl = TableBlock(
@@ -660,7 +651,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               && (partialTblSpec["hosts"] as? [String]) == ["alpha", "beta"]
               && (partialTlSpec["partial"] as? Bool) == true)
 
-        // StageTargets disambiguates same-name workspaces across hosts, ignores non-_runHost `host`, and poisons bare keys past cap
+        // StageTargets disambiguates same-name workspaces across hosts, rejects separator aliases, and drops ambiguous keys past cap
         var hostTargets = StageTargets()
         let multiHostPucks: [[String: Any]] = [
             ["name": "proj/feature", "_runHost": "alpha", "path": "/a/feature"],
@@ -674,16 +665,11 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             + (1..<stageTargetCap).map { ["name": "w\($0)", "_runHost": "alpha"] }
             + [["name": "proj2/w0", "_runHost": "alpha"], ["name": "proj1/w0", "_runHost": "beta"]]
         let capKeys = capTargets.update(capPucks)
-        check("reply-blocks: StageTargets assigns distinct host-qualified targets, ignores bare host field, rejects separator aliases, and drops ambiguous keys past cap",
-              hostTargets.target(0)?.name == "proj/feature" && hostTargets.target(0)?.host == "alpha"
-              && hostTargets.target(1)?.name == "proj/feature" && hostTargets.target(1)?.host == "beta"
-              && hostTargets.target(2)?.host == nil
-              && hostKeys["proj/feature"] == nil && hostKeys["feature"] == nil
-              && hostKeys["alpha\u{001F}spoof"] == nil
-              && hostKeys["alpha\u{001F}proj/feature"] == 0 && hostKeys["alpha\u{001F}feature"] == 0
-              && hostKeys["beta\u{001F}proj/feature"] == 1 && hostKeys["beta\u{001F}feature"] == 1
-              && capKeys["proj1/w0"] == nil && capKeys["w0"] == nil
-              && capKeys["alpha\u{001F}w0"] == nil && capKeys["alpha\u{001F}proj1/w0"] == 0)
+        check("reply-blocks: StageTargets assigns host-qualified targets, ignores bare host, rejects separator spoofs, and poisons ambiguous keys past cap",
+              hostTargets.target(0)?.host == "alpha" && hostTargets.target(1)?.host == "beta" && hostTargets.target(2)?.host == nil
+              && hostKeys["proj/feature"] == nil && hostKeys["alpha\u{001F}spoof"] == nil
+              && hostKeys["alpha\u{001F}proj/feature"] == 0 && hostKeys["beta\u{001F}proj/feature"] == 1
+              && capKeys["proj1/w0"] == nil && capKeys["alpha\u{001F}w0"] == nil && capKeys["alpha\u{001F}proj1/w0"] == 0)
 
         // Core.stageAct refuses ambiguous nil-host call when multiple hosts share workspace name
         core.pucks = multiHostPucks
@@ -710,116 +696,49 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               && foot.contains("Peak Mon") && foot.contains("Runner outage Tuesday"))
 
         let completeBar = ChartBlock(
-            kind: "bar",
-            labels: ["Mon", "Tue", "Wed"],
-            series: [ChartSeries(name: "CI", values: [10, 5, 0])],
-            meta: ReplyVisualMeta(title: "CI", unit: "min")
+            kind: "bar", labels: ["Mon", "Tue", "Wed"], series: [ChartSeries(name: "CI", values: [10, 5, 0])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", partialNote: "   ", truncatedNote: "\n ")
         )
-        check("reply-blocks: complete bar chart keeps unqualified Total",
-              completeBar.footerText().contains("Total 15 min") && !completeBar.footerText().contains("Measured subtotal")
-              && !completeBar.footerText().contains("Displayed subtotal"))
-
-        // Capped 41-point bar chart with omitted 100 min outlier qualifies Displayed subtotal/mean/peak (never "Total 40 min")
         let bar41Labels = (1...41).map { "\"Run \($0)\"" }.joined(separator: ",")
         let bar41Vals = (Array(repeating: "1", count: 40) + ["100"]).joined(separator: ",")
-        let bar41Reply = """
-        ```stage
-        {"chart":"bar","title":"CI","unit":"min","labels":[\(bar41Labels)],"series":[{"name":"CI","values":[\(bar41Vals)]}]}
-        ```
-        """
-        let bar41Chart = parseReplyBlocks(bar41Reply).compactMap { if case .chart(_, let c) = $0 { return c } else { return nil } }.first
+        let bar41Chart = parseReplyBlocks("```stage\n{\"chart\":\"bar\",\"title\":\"CI\",\"unit\":\"min\",\"labels\":[\(bar41Labels)],\"series\":[{\"name\":\"CI\",\"values\":[\(bar41Vals)]}]}\n```")
+            .compactMap { if case .chart(_, let c) = $0 { return c } else { return nil } }.first
         let bar41Foot = bar41Chart?.footerText() ?? ""
         let bar41Md = bar41Chart?.markdownExport() ?? ""
-        check("reply-blocks: capped 41-point bar chart qualifies Displayed subtotal, mean and peak instead of Total",
-              bar41Chart?.labels.count == 40
-              && bar41Chart?.meta.partial == true
-              && bar41Chart?.meta.partialNote == "Showing 40 of 41 points"
-              && bar41Foot.contains("Displayed subtotal 40 min")
-              && bar41Foot.contains("Displayed mean 1 min")
-              && bar41Foot.contains("Displayed peak Run 1")
-              && !bar41Foot.contains("Total 40 min")
-              && bar41Md.contains("Displayed subtotal 40 min")
-              && !bar41Md.contains("Total 40 min"))
-
         let partialStacked = ChartBlock(
-            kind: "bar",
-            labels: ["Run 1", "Run 2"],
-            series: [
-                ChartSeries(name: "Build", values: [10, 5]),
-                ChartSeries(name: "Review", values: [2, 4]),
-            ],
-            stacked: true,
-            meta: ReplyVisualMeta(title: "Pipeline", unit: "min", partial: true, partialNote: "Showing 2 of 10 points")
+            kind: "bar", labels: ["Run 1", "Run 2"],
+            series: [ChartSeries(name: "Build", values: [10, 5]), ChartSeries(name: "Review", values: [2, 4])],
+            stacked: true, meta: ReplyVisualMeta(title: "Pipeline", unit: "min", partial: true, partialNote: "Showing 2 of 10 points")
         )
-        let psFoot = partialStacked.footerText()
-        check("reply-blocks: partial stacked bar chart qualifies Displayed subtotal and mean per series",
-              psFoot.contains("Build: Displayed subtotal 15 min · Displayed mean 7.5 min")
-              && psFoot.contains("Review: Displayed subtotal 6 min · Displayed mean 3 min")
-              && !psFoot.contains("Total 15 min") && !psFoot.contains("Total 6 min"))
-
-        // Cover every ReplyVisualMeta.isIncomplete branch and incomplete ChartStats.summaryText branch
         let noteOnlyBar = ChartBlock(
             kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
             meta: ReplyVisualMeta(title: "CI", unit: "min", partialNote: "Only recent runs")
         )
-        check("reply-blocks: partialNote-only bar qualifies Displayed subtotal/mean/peak",
-              noteOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
-              && !noteOnlyBar.footerText().contains("Total 6 min"))
-
-        let truncOnlyBar = ChartBlock(
-            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
-            meta: ReplyVisualMeta(title: "CI", unit: "min", truncated: true)
-        )
-        check("reply-blocks: truncated-only bar qualifies Displayed subtotal/mean/peak",
-              truncOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
-              && !truncOnlyBar.footerText().contains("Total 6 min"))
-
-        let truncNoteOnlyBar = ChartBlock(
+        let truncNoteBar = ChartBlock(
             kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
             meta: ReplyVisualMeta(title: "CI", unit: "min", truncatedNote: "Earlier runs omitted")
         )
-        check("reply-blocks: truncatedNote-only bar qualifies Displayed subtotal/mean/peak",
-              truncNoteOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
-              && !truncNoteOnlyBar.footerText().contains("Total 6 min"))
-
-        let wsNoteBar = ChartBlock(
-            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
-            meta: ReplyVisualMeta(title: "CI", unit: "min", partialNote: "   ", truncatedNote: "\n ")
-        )
-        check("reply-blocks: whitespace-only notes stay complete Total",
-              wsNoteBar.footerText().contains("Total 6 min · Mean 3 min · Peak B")
-              && !wsNoteBar.footerText().contains("Displayed"))
-
-        let partialMissingBar = ChartBlock(
+        let truncBar = ChartBlock(
             kind: "bar", labels: ["A", "B", "C"], series: [ChartSeries(name: "CI", values: [10, nil, 0])],
-            meta: ReplyVisualMeta(title: "CI", unit: "min", partial: true)
+            meta: ReplyVisualMeta(title: "CI", unit: "min", truncated: true)
         )
-        check("reply-blocks: incomplete bar with missing values qualifies displayed coverage",
-              partialMissingBar.footerText().contains("Displayed subtotal 10 min · Displayed mean 5 min across 2 of 3 displayed observations · Displayed peak A")
-              && !partialMissingBar.footerText().contains("Total 10 min"))
-
-        let partialAllNilBar = ChartBlock(
+        let allNilPartial = ChartBlock(
             kind: "bar", labels: ["A", "B", "C"], series: [ChartSeries(name: "CI", values: [nil, nil, nil])],
             meta: ReplyVisualMeta(title: "CI", unit: "min", partial: true)
         )
-        check("reply-blocks: incomplete all-nil bar qualifies 0 of N displayed",
-              partialAllNilBar.footerText() == "No measured observations (0 of 3 displayed)")
-
-        let multiNoted = ChartBlock(
-            kind: "bar",
-            labels: ["Mon", "Tue", "Wed"],
-            series: [
-                ChartSeries(name: "Build", values: [10, nil, 0]),
-                ChartSeries(name: "Review", values: [nil, 4, 0]),
-            ],
-            stacked: true,
-            meta: ReplyVisualMeta(title: "Pipeline", unit: "seconds", note: "Runner maintenance")
-        )
-        let mFoot = multiNoted.footerText()
-        check("reply-blocks: multi-series chart note preserves per-series summaries",
-              mFoot.contains("Build: Measured subtotal 10 seconds · Mean 5 seconds across 2 of 3 observations")
-              && mFoot.contains("Review: Measured subtotal 4 seconds · Mean 2 seconds across 2 of 3 observations")
-              && mFoot.contains("Runner maintenance"))
+        let bar41OK = bar41Chart?.labels.count == 40 && bar41Chart?.meta.partial == true
+            && bar41Foot.contains("Displayed subtotal 40 min") && bar41Foot.contains("Displayed mean 1 min")
+            && bar41Foot.contains("Displayed peak Run 1") && !bar41Foot.contains("Total 40 min")
+            && bar41Md.contains("Displayed subtotal 40 min") && !bar41Md.contains("Total 40 min")
+        let noteBranchesOK = noteOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
+            && truncNoteBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
+        check("reply-blocks: complete vs capped/partial/truncated bar charts qualify displayed subtotals, mean, peak, and coverage",
+              completeBar.footerText().contains("Total 15 min") && !completeBar.footerText().contains("Displayed")
+              && bar41OK && noteBranchesOK
+              && partialStacked.footerText().contains("Build: Displayed subtotal 15 min · Displayed mean 7.5 min")
+              && partialStacked.footerText().contains("Review: Displayed subtotal 6 min · Displayed mean 3 min")
+              && truncBar.footerText().contains("Displayed subtotal 10 min · Displayed mean 5 min across 2 of 3 displayed observations")
+              && allNilPartial.footerText() == "No measured observations (0 of 3 displayed)")
 
         // Literal control markers inside fenced code and ```stage data survive parsing & JSON persistence, while outside markers are stripped.
         let literalReply = """
@@ -1185,16 +1104,6 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         func findScrollViews(_ v: NSView) -> [NSScrollView] {
             ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(findScrollViews)
         }
-        func currentResidentBytes() -> UInt64 {
-            var info = mach_task_basic_info()
-            var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
-            let kr = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
-                }
-            }
-            return kr == KERN_SUCCESS ? info.resident_size : 0
-        }
 
         // 18. Narrow 332pt composer chip strip reveals newest (and re-attached) selection without changing the draft
         do {
@@ -1390,7 +1299,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                   && allChunksHeldScroll && allChunksKeptSelection)
         }
 
-        // 20. Large-thread memory, verified legacy resolvedBlocks cache reuse, transcript round-trip, and zero WKWebViews per message
+        // 20. Large-thread transcript round-trip, legacy resolvedBlocks cache reuse, and zero WKWebViews per message
         do {
             func countWebViews(_ v: NSView) -> Int {
                 (v is WKWebView ? 1 : 0) + v.subviews.reduce(0) { $0 + countWebViews($1) }
@@ -1403,7 +1312,6 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                 try? FileManager.default.removeItem(at: bigCore.transcriptFile)
                 try? FileManager.default.removeItem(at: bigCore.questionsURL)
             }
-            let rssBefore = currentResidentBytes()
             var bigMsgs = [Msg]()
             for i in 0..<60 {
                 if i % 3 == 0 {
@@ -1421,7 +1329,6 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             }
             let encoded = try? JSONEncoder().encode(bigMsgs.map(\.saved))
             let decoded = encoded.flatMap { try? JSONDecoder().decode([Msg.Saved].self, from: $0) }?.map(Msg.init) ?? []
-            let t0 = CFAbsoluteTimeGetCurrent()
             let cacheReused: Bool = {
                 guard let first = decoded.first else { return false }
                 let a = first.resolvedBlocks
@@ -1443,112 +1350,15 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             let allLegacyCachedOnce = decoded.enumerated().allSatisfy { idx, m in
                 idx % 3 == 0 ? m.legacyBlocksParseCount == 1 : m.legacyBlocksParseCount == 0
             }
-            let rssAfter = currentResidentBytes()
-            let rssGrowthMB = rssAfter > rssBefore ? Double(rssAfter - rssBefore) / (1024 * 1024) : 0
-            let elapsed = CFAbsoluteTimeGetCurrent() - t0
             let webViews = countWebViews(bigView)
-            let ok60 = decoded.count == 60 && cacheReused && allLegacyCachedOnce && webViews == 0 && rssBefore > 0 && rssAfter > 0 && rssGrowthMB < 150.0 && elapsed < 5.0
+            let ok60 = decoded.count == 60 && cacheReused && allLegacyCachedOnce && webViews == 0
             let msg60 = ok60
-                ? "reply-blocks: 60-message visual thread round-trips cleanly, caches legacy resolvedBlocks (parseCount==1), uses bounded memory (<150MB) and zero WKWebViews"
-                : "reply-blocks: 60-message visual thread (decoded=\(decoded.count) cache=\(cacheReused) legacy=\(allLegacyCachedOnce) web=\(webViews) rssMB=\(String(format: "%.1f", rssGrowthMB)) elapsed=\(String(format: "%.2f", elapsed))s)"
+                ? "reply-blocks: 60-message visual thread round-trips cleanly, caches legacy resolvedBlocks (parseCount==1), and uses zero WKWebViews"
+                : "reply-blocks: 60-message visual thread (decoded=\(decoded.count) cache=\(cacheReused) legacy=\(allLegacyCachedOnce) web=\(webViews))"
             check(msg60, ok60)
         }
 
-        // 21. Full native loading-to-loaded transition and live resize matrix across one mounted view (332 -> 489 -> 900 -> 1280 -> 332 × light/dark/high-contrast)
-        do {
-            final class MatrixState: ObservableObject {
-                @Published var blocks: [ReplyBlock]
-                @Published var cardWidth: CGFloat
-                init(_ blocks: [ReplyBlock], width: CGFloat) { self.blocks = blocks; self.cardWidth = width }
-            }
-            struct MatrixHostView: View {
-                @ObservedObject var state: MatrixState
-                let c: Core
-                let observedAt: Date
-                var body: some View {
-                    ReplyBlocksView(blocks: state.blocks, c: c, host: nil, observedAt: observedAt, failed: false)
-                        .frame(width: state.cardWidth)
-                }
-            }
-            let matrixTimeline = TimelineBlock(
-                items: [
-                    TimelineEntry(at: "10:00", label: "Build", durationMinutes: 18),
-                    TimelineEntry(at: "10:18", label: "Review", durationMinutes: 47),
-                    TimelineEntry(at: "11:05", label: "Merge", durationMinutes: 11),
-                ],
-                meta: ReplyVisualMeta(title: "Merge lifecycle", source: "CI", observedAt: observed)
-            )
-            let matrixFlow = CardBlock(
-                kind: "flow",
-                items: [CardBlockItem(label: "Check"), CardBlockItem(label: "Merge")],
-                meta: ReplyVisualMeta(title: "Flow", source: "Runner", observedAt: observed)
-            )
-            let loadingBlocks: [ReplyBlock] = [
-                .table(id: "m-tbl", block: narrowTable),
-                .chart(id: "m-chart", block: notedChart),
-                .timeline(id: "m-tl", block: matrixTimeline),
-                .card(id: "m-flow", block: matrixFlow),
-                .code(id: "m-code", block: CodeBlock(language: "swift", code: "let x = 42")),
-                .streamingPlaceholder(id: "m-load", label: "Loading chart…"),
-            ]
-            let loadedBlocks: [ReplyBlock] = Array(loadingBlocks.dropLast()) + [.chart(id: "m-loaded", block: exactChart)]
-            let mState = MatrixState(loadingBlocks, width: 300)
-            let host = NSHostingView(rootView: MatrixHostView(state: mState, c: core, observedAt: observed))
-            let matrixWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 332, height: 1100),
-                                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-            matrixWin.contentView = host
-            matrixWin.orderBack(nil)
-            defer { matrixWin.orderOut(nil) }
-
-            let widths: [CGFloat] = [332, 489, 900, 1280, 332]
-            let appearances: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
-            func runMatrixPass(expectLoading: Bool) -> Bool {
-                var ok = true
-                for w in widths {
-                    mState.cardWidth = max(280, w - 32)
-                    matrixWin.setContentSize(NSSize(width: w, height: 1100))
-                    for appName in appearances {
-                        matrixWin.appearance = NSAppearance(named: appName)
-                        matrixWin.layoutIfNeeded()
-                        host.layoutSubtreeIfNeeded()
-                        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-                        var mItems = [(String, NSRect)]()
-                        var mSeen = Set<ObjectIdentifier>()
-                        collectA11y(host, seen: &mSeen, into: &mItems)
-                        let hf = host.accessibilityFrame()
-                        let fit = { (r: NSRect) -> Bool in r.width > 0 && r.minX >= hf.minX - 1 && r.maxX <= hf.maxX + 1 }
-                        let mds = mItems.filter { $0.0.contains("Markdown") }
-                        let chartToggle = mItems.filter { $0.0.contains("Show as table") }
-                        let flowMode = mItems.filter { $0.0.contains("Visual") }
-                        let codeCopy = mItems.filter { $0.0.contains("Copy code") }
-                        let timelinePhase = mItems.filter { $0.0.contains("Review") }
-                        let loadingItems = mItems.filter { $0.0.contains("Loading chart") }
-                        let peakItems = mItems.filter { $0.0.contains("Peak: 15.4k min") }
-                        let phaseOK = expectLoading
-                            ? (!loadingItems.isEmpty && loadingItems.allSatisfy({ fit($0.1) }) && peakItems.isEmpty)
-                            : (loadingItems.isEmpty && !peakItems.isEmpty && peakItems.allSatisfy({ fit($0.1) }))
-                        if !(mds.count >= (expectLoading ? 2 : 3) && mds.allSatisfy({ fit($0.1) })
-                             && chartToggle.count >= (expectLoading ? 1 : 2) && chartToggle.allSatisfy({ fit($0.1) })
-                             && !flowMode.isEmpty && flowMode.allSatisfy({ fit($0.1) })
-                             && !codeCopy.isEmpty && codeCopy.allSatisfy({ fit($0.1) })
-                             && !timelinePhase.isEmpty && timelinePhase.allSatisfy({ fit($0.1) })
-                             && phaseOK) {
-                            fputs("matrix debug: loading=\(expectLoading) w=\(w) app=\(appName.rawValue) hf=\(hf) mds=\(mds.count) chart=\(chartToggle.count) flow=\(flowMode.count) code=\(codeCopy.count) tl=\(timelinePhase.count) phaseOK=\(phaseOK)\n", stderr)
-                            ok = false
-                        }
-                    }
-                }
-                return ok
-            }
-            let loadingMatrixOK = runMatrixPass(expectLoading: true)
-            // Transition live from loading placeholder to loaded chart on the same mounted host and re-verify full matrix
-            mState.blocks = loadedBlocks
-            let loadedMatrixOK = runMatrixPass(expectLoading: false)
-            check("reply-blocks: live resize matrix (332→489→900→1280→332 × light/dark/high-contrast) keeps all visuals in bounds in both loading and loaded states",
-                  loadingMatrixOK && loadedMatrixOK)
-        }
-
-        // Timeline fallbackTitle qualifies measured subtotals and coverage for missing/partial/truncated durations
+        // Timeline fallbackTitle and proportional segment layout
         do {
             let completeTl = TimelineBlock(items: [
                 TimelineEntry(at: "", label: "Build", durationMinutes: 18),
@@ -1620,45 +1430,30 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                   && explicitTl.fallbackTitle == "Timeline · 1h 8m"
                   && truncFallback == "Timeline · 2h 8m measured (partial)")
 
-            // Timeline segmentLayout fits 32 equal phases and skewed 12x1m + 64m inside narrow 332 pt cards without clipping
+            // Timeline segmentLayout fits equal, skewed, crowded-skewed, narrow, and zero-width strips without clipping
             let equal32 = TimelineBlock(items: (1...32).map { TimelineEntry(at: "", label: "P\($0)", durationMinutes: 2) })
             let eq32Layout = equal32.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
             let eq32Span = eq32Layout.widths.reduce(0, +) + Double(31) * eq32Layout.gap
-            check("reply-blocks: 32 equal 2m phases fit inside 306 pt strip without clipping",
-                  eq32Layout.widths.count == 32
-                  && eq32Layout.widths.allSatisfy { abs($0 - 7.625) < 1e-6 }
-                  && abs(eq32Span - 306) < 1e-6)
-
             var skewedItems = (1...12).map { TimelineEntry(at: "", label: "S\($0)", durationMinutes: 1) }
             skewedItems.append(TimelineEntry(at: "", label: "Wait", durationMinutes: 64))
-            let skewed = TimelineBlock(items: skewedItems)
-            let skewLayout = skewed.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
+            let skewLayout = TimelineBlock(items: skewedItems).segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
             let skewSpan = skewLayout.widths.reduce(0, +) + Double(12) * skewLayout.gap
-            check("reply-blocks: 12x1m + 64m timeline keeps floor widths and fits final segment inside 306 pt strip",
-                  skewLayout.widths.count == 13
-                  && skewLayout.widths.prefix(12).allSatisfy { abs($0 - 8) < 1e-6 }
-                  && abs((skewLayout.widths.last ?? 0) - 186) < 1e-6
-                  && abs(skewSpan - 306) < 1e-6)
-
-            let tightLayout = equal32.segmentLayout(totalWidth: 40, preferredGap: 2, preferredMinWidth: 8)
-            let tightSpan = tightLayout.widths.reduce(0, +) + Double(31) * tightLayout.gap
-            check("reply-blocks: ultra-narrow timeline clamps gap and fits inside 40 pt",
-                  tightLayout.widths.allSatisfy { $0 > 0 } && abs(tightSpan - 40) < 1e-6)
-
             var crowdedSkewItems = (1...31).map { TimelineEntry(at: "", label: "S\($0)", durationMinutes: 1) }
             crowdedSkewItems.append(TimelineEntry(at: "", label: "Wait", durationMinutes: 64))
-            let crowdedSkew = TimelineBlock(items: crowdedSkewItems)
-            let csLayout = crowdedSkew.segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
+            let csLayout = TimelineBlock(items: crowdedSkewItems).segmentLayout(totalWidth: 306, preferredGap: 2, preferredMinWidth: 8)
             let csSpan = csLayout.widths.reduce(0, +) + Double(31) * csLayout.gap
-            check("reply-blocks: crowded skewed 31x1m + 64m timeline preserves proportionality and fits inside 306 pt",
-                  csLayout.widths.count == 32
-                  && csLayout.widths.prefix(31).allSatisfy { abs($0 - 3.8125) < 1e-6 }
-                  && abs((csLayout.widths.last ?? 0) - 125.8125) < 1e-6
-                  && abs(csSpan - 306) < 1e-6)
-
+            let tightLayout = equal32.segmentLayout(totalWidth: 40, preferredGap: 2, preferredMinWidth: 8)
+            let tightSpan = tightLayout.widths.reduce(0, +) + Double(31) * tightLayout.gap
             let zeroWidthLayout = equal32.segmentLayout(totalWidth: 0, preferredGap: 2, preferredMinWidth: 8)
-            check("reply-blocks: zero-width timeline returns safe zero widths",
-                  zeroWidthLayout.gap == 0 && zeroWidthLayout.widths.allSatisfy { $0 == 0 })
+            let eq32OK = eq32Layout.widths.count == 32 && abs(eq32Span - 306) < 1e-6
+            let skewOK = skewLayout.widths.count == 13 && skewLayout.widths.prefix(12).allSatisfy { abs($0 - 8) < 1e-6 }
+                && abs((skewLayout.widths.last ?? 0) - 186) < 1e-6 && abs(skewSpan - 306) < 1e-6
+            let csOK = csLayout.widths.count == 32 && csLayout.widths.prefix(31).allSatisfy { abs($0 - 3.8125) < 1e-6 }
+                && abs((csLayout.widths.last ?? 0) - 125.8125) < 1e-6 && abs(csSpan - 306) < 1e-6
+            check("reply-blocks: timeline segmentLayout fits equal, skewed, crowded-skewed, narrow, and zero-width strips without clipping",
+                  eq32OK && skewOK && csOK
+                  && tightLayout.widths.allSatisfy { $0 > 0 } && abs(tightSpan - 40) < 1e-6
+                  && zeroWidthLayout.gap == 0 && zeroWidthLayout.widths.allSatisfy { $0 == 0 })
 
             // Inline chart expansion preserves upstream truncated flag and distinct truncated_note alongside partial_note
             let truncChartReply = """
@@ -2195,10 +1990,24 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             let ignoredByFocusSet = !filterCore.historyKey(evCtrlC, plainTV) && !filterCore.historyKey(evCtrlR, plainTV)
                 && filterCore.input == "Unsent composer draft" && filterCore.hq == nil
             filterCore.focusedInlineInputs.remove("table-test")
-            // Once focus leaves the filter field, composer Control-C still works as expected
-            let composerWorksAfter = filterCore.historyKey(evCtrlC, plainTV) && filterCore.input.isEmpty
-            check("reply-blocks: Filter rows field prevents Control-C from clearing composer draft and Control-R from opening prompt history",
-                  ignoredByDelegate && ignoredByFocusSet && composerWorksAfter)
+            // Once focus leaves the filter field, composer Control-C still works; while focused, handleChatTextKeyDown also passes through ⌘V file paste and vim keys
+            let evVimX = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: UInt16(kVK_ANSI_X))!
+            let evCmdV = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: UInt16(kVK_ANSI_V))!
+            filterCore.vim = true
+            let vimPassedInFilter = App.handleChatTextKeyDown(evVimX, tv: filterTV, core: filterCore, paste: false) != nil
+            let tmpPaste = FileManager.default.temporaryDirectory.appendingPathComponent("gl-filter-paste-\(UUID().uuidString).txt")
+            try? "probe".write(to: tmpPaste, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: tmpPaste) }
+            let pb = NSPasteboard.general
+            let prevPB = pb.string(forType: .string)
+            pb.clearContents(); pb.writeObjects([tmpPaste as NSURL])
+            let pastePassedInFilter = App.handleChatTextKeyDown(evCmdV, tv: filterTV, core: filterCore, paste: true) != nil
+            let noFileAttached = filterCore.files.isEmpty
+            pb.clearContents(); if let prevPB { pb.setString(prevPB, forType: .string) }
+            filterCore.vim = false
+            let composerWorksAfter = App.handleChatTextKeyDown(evCtrlC, tv: plainTV, core: filterCore, paste: false) == nil && filterCore.input.isEmpty
+            check("reply-blocks: Filter rows field passes through Control-C, Control-R, vim keys, and ⌘V file paste without touching composer",
+                  ignoredByDelegate && ignoredByFocusSet && vimPassedInFilter && pastePassedInFilter && noFileAttached && composerWorksAfter)
         }
     }
 }

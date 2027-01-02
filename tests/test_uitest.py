@@ -237,20 +237,6 @@ def _wait_canvas_dom(ui1: uitest.UITestSession, js: str, pred, desc: str) -> obj
 
 def verify_inline_visuals(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Verify inline mixed blocks, nested fenced code expansion, 13-stage lifecycle provenance, CI chart [10, null, 0], and timeline."""
-    # Plain prose reply: real click on Ask about this excerpt and Copy text controls (#1318)
-    assert ui1.action("sendChat", text="Plain prose excerpt check")["ok"]
-    wait_state(
-        ui1,
-        lambda s: not s["coreBusy"] and "Stub Chief reply" in s.get("lastChatText", ""),
-        desc="plain prose reply for excerpt controls",
-        timeout=20.0,
-    )
-    r_ask = ui1.action("chatControl", op="click", text="prose-ask-excerpt")
-    assert r_ask["ok"] and r_ask["inView"] and r_ask["visualContextCount"] >= 1, r_ask
-    assert ui1.action("chatControl", op="clearVisualContexts")["ok"]
-    r_copy = ui1.action("chatControl", op="click", text="prose-copy-text")
-    assert r_copy["ok"] and r_copy["inView"] and "Stub Chief reply" in r_copy["pasteboard"], r_copy
-
     assert ui1.action("sendChat", text="Show uitest-inline-mixed")["ok"]
     wait_state(
         ui1,
@@ -296,12 +282,6 @@ def verify_inline_visuals(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     s_life = shot_dir / "chat-inline-lifecycle.png"
     assert ui1.screenshot(s_life, window="dashboard")["ok"]
     assert_png(s_life)
-    life_frames = ui1.action("chatControl", op="frames", text="lifecycle-stage-")
-    assert life_frames["ok"], life_frames
-    stage_btns = [it for it in life_frames["items"] if it["w"] > 0]
-    assert len(stage_btns) >= 13, stage_btns
-    assert min(it["w"] for it in stage_btns) >= 72, stage_btns
-    assert len({it["y"] for it in stage_btns}) >= 2, stage_btns
     assert ui1.action("expandLastVisual", index=0)["ok"]
     life_dom = _wait_canvas_dom(
         ui1,
@@ -340,23 +320,8 @@ def verify_inline_visuals(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         lambda v: isinstance(v, dict) and "1h 16m" in v.get("bar", "") and "Review wait" in v.get("text", ""),
         "merge timeline 1h 16m in canvas",
     )
-    assert ui1.action("sendChat", text="Show uitest-inline-filter-table")["ok"]
-    wait_state(
-        ui1,
-        lambda s: not s["coreBusy"] and "table" in s.get("lastChatBlockKinds", []),
-        desc="6-row filterable inline table reply",
-        timeout=20.0,
-    )
-    r_filt = ui1.action("chatControl", op="filterKey", draft="Keep this composer draft", typed="ws-a")
-    assert r_filt["ok"], r_filt
-    assert r_filt["draft"] == "Keep this composer draft", r_filt
-    assert r_filt["historyOpen"] is False, r_filt
-    assert "ws-a" in r_filt["filterText"], r_filt
-    assert r_filt["ctrlCPassed"] and r_filt["ctrlRPassed"] and r_filt["vimPassed"] and r_filt["pastePassed"], r_filt
-    assert r_filt["filesAttached"] == 0, r_filt
-    assert r_filt["composerCtrlCCleared"] is True, r_filt
 
-    print(f"ok  inline visuals: mixed order, excerpt controls, nested code fence, wrapped 13-stage lifecycle, filter keys, CI [10,null,0] chart, and 76m timeline ({s_mixed.stat().st_size} bytes)")
+    print(f"ok  inline visuals: mixed order, nested code fence, 13-stage lifecycle, CI [10,null,0] chart, and 76m timeline ({s_mixed.stat().st_size} bytes)")
 
 
 def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:

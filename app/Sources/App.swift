@@ -640,12 +640,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if core.run?.picked != nil { w.makeFirstResponder(nil) }
     }
 
-    func handleChatKeyDown(_ e: NSEvent) -> NSEvent? {
+    private func handleChatKeyDown(_ e: NSEvent) -> NSEvent? {
         let paste = e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
             && { let ch = e.charactersIgnoringModifiers?.lowercased(); return ch == "v" || (Int(e.keyCode) == kVK_ANSI_V && ch?.first?.isASCII != true) }()  // the layout's V; a non-Latin layout's on the V key
         if capture == nil, paste, let w = e.window, let c = stageUnder(w) { return c.pasteFiles() ? nil : e }  // voice mode's stage: ⌘V of files or an image attaches them
         guard capture == nil, let tv = e.window?.firstResponder as? NSTextView,
               let c = allCenters.first(where: { tv.isDescendant(of: $0.chat) })?.core else { return e }
+        return Self.handleChatTextKeyDown(e, tv: tv, core: c, paste: paste)
+    }
+
+    static func handleChatTextKeyDown(_ e: NSEvent, tv: NSTextView, core c: Core, paste: Bool) -> NSEvent? {
         let inInlineInput = !c.focusedInlineInputs.isEmpty || Core.isNonComposerTextView(tv)
         if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil && !inInlineInput, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
         if c.voice.on || inInlineInput { return e }  // the stage's quick-type bar (#14) and inline table filters: no composer history or vim keys there
