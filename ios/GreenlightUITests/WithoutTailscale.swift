@@ -113,19 +113,21 @@ import XCTest
 
         XCUIDevice.shared.press(.home)
         RunLoop.current.run(until: .now + 61)
-        try host("delay", ["secs": "8", "path": "/v1/chief"])
+        try host("hold", ["path": "/v1/chief"])
         app.activate()  // the screen it left is an old one by now
-        see(text("Checking now"), 8)
+        see(text("Checking now"), Self.showSecs)
+        try host("hold", ["on": "no"])
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
 
         app.terminate()
         RunLoop.current.run(until: .now + 61)  // long enough to say how old they are
-        try host("delay", ["secs": "8", "path": "/v1/center/"])
+        try host("hold", ["path": "/v1/center/"])
         relaunch([])
         app.tabBars.buttons["Center"].tap()
         see(hex)
         hex.tap()
-        see(text("Checking now"), 8)
+        see(text("Checking now"), Self.showSecs)
+        try host("hold", ["on": "no"])
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
         XCTAssertFalse(text("Can't reach").exists)
         try host("delay", ["secs": "20", "path": "/v1/host"])  // the voice service: the conversation doesn't wait for it

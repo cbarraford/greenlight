@@ -24,7 +24,11 @@ def chief(home, tmp_path_factory, monkeypatch):  # noqa: F811
     here = tmp_path_factory.mktemp("claude")
     monkeypatch.setenv("PATH", chief_standin.install(here))
     monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
-    (home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))  # a board to check its questions against
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", f"gl-test-phone-chief-{os.getpid()}")
+    now = int(time.time())
+    (home / "last.json").write_text(json.dumps({"ts": now, "rows": []}))  # a board to check its questions against
+    (home / "repos.json").write_text("[]")
+    (home / "imported.json").write_text(json.dumps({"ts": now, "pending": []}))
     yield here
     (here / "go").touch()
     phone_chief.stop()

@@ -1229,9 +1229,9 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     capture("appearance-preview")
     assert ui.action("textSize", to=17)["ok"]
     assert ui.action("restyle", colors=json.dumps({"dark": {"canvas": "102030"}}))["ok"]
-    wait_for_settings("custom colour populated before reset", lambda s: s["custom"] == {"dark": {"canvas": "102030"}})
+    wait_for_settings("custom colour and text size populated before reset", lambda s: s["size"] == 17 and s["custom"] == {"dark": {"canvas": "102030"}})
     reflowed()
-    press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
+    press(ui, "click:id:resetAppearance@settings")  # Reset appearance stays pinned while scrolling
     wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13
                       and s["theme"] == "forest" and not s["custom"])
 
@@ -4255,8 +4255,12 @@ PROBE_JS = """(() => {
       el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}), {passive: true});
   }
   document.body.appendChild(box);
-  // The DOM can receive wheel events before WebKit commits its new scroll layer.
-  requestAnimationFrame(() => requestAnimationFrame(() => { box.dataset.painted = 'yes' }));
+  // The DOM can receive wheel events before WebKit commits its new scroll layer; force layout and fall back to a timer
+  // because headless/occluded Macs can throttle requestAnimationFrame in background windows.
+  void box.offsetHeight;
+  const markPainted = (how) => { if (!box.dataset.painted) box.dataset.painted = how; };
+  requestAnimationFrame(() => requestAnimationFrame(() => markPainted('raf')));
+  setTimeout(() => { void box.offsetHeight; markPainted('timer'); }, 250);
   return true;
 })()"""
 
@@ -4278,7 +4282,8 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     hover = "(id) => document.getElementById(id).matches(':hover')"
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
-        ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
+        painted_via = ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted || null", timeout=5)
+        assert painted_via in ("raf", "timer"), f"unexpected probe paint source: {painted_via!r}"
         ui.wait_for("dashboard", """(() => {
           const s = document.getElementById('up-s');
           return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;

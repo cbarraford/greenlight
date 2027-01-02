@@ -87,10 +87,13 @@ import XCTest
         try host("say", ["words": "Never mind."])
         see(text("Stopped"))
         try state("Listening")
-        try host("delay", ["secs": "2", "path": "/send"])
+        try host("hold", ["path": "/send", "once": "yes"])
         try host("say", ["words": "Look at receipts, please wait"])  // still on its way when you say stop
         try state("Chief is working on it")
+        try until("send arrived") { try host.holding > 0 }
         try host("say", ["words": "Stop"])
+        try state("Listening")
+        try host("hold", ["on": "no"])
         let both = ["Look at search, please wait", "Look at receipts, please wait"]
         try until("the host got the second") { try sent == both }
         see(text("You: “Look at receipts, please wait”"))
@@ -143,6 +146,7 @@ import XCTest
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Where are we?"])
         see(text("Next: “Where are we?”"))
         try host("late", ["on": "no"])
@@ -159,6 +163,7 @@ import XCTest
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Stop"])
         try state("Listening")
         try host("say", ["words": "Where are we, please wait?"])
@@ -179,6 +184,7 @@ import XCTest
         try host("fail_tell")
         try host("say", ["words": "Look at search"])
         try state("Chief is working on it")
+        try until("send arrived") { try host.parked > 0 }
         try host("say", ["words": "Stop"])
         try state("Listening")
         try host("say", ["words": "Where are we, please wait?"])
@@ -271,13 +277,15 @@ import XCTest
         var field: XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
         see(field)
         field.typeText("Look at search")
-        try host("delay", ["secs": "8", "path": "/send"])
+        try host("hold", ["path": "/send", "once": "yes"])
         try host("cut")
         app.buttons["Send"].tap()
+        try until("send arrived") { try host.holding > 0 }
         try host("say", ["words": "And receipts"])
         see(text("Next: “And receipts”"))
         app.buttons["End"].tap()
         title("Chief")
+        try host("hold", ["on": "no"])
         wait(note: "may not have arrived")
         let kept = field.value as? String ?? ""
         XCTAssertTrue(kept.contains("And receipts") && kept.contains("Look at search"), "what waited and what failed are both back: \(kept)")
