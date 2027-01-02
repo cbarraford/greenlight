@@ -644,6 +644,32 @@ def _pr_entry(num: int, *, branch: str = "feat", repo: str = "octo/repo", labels
     }
 
 
+def _active_run_routes(**by_status: list[dict]):
+    return {
+        f"/repos/octo/repo/actions/workflows/tests.yml/runs?status={st}&per_page=100": (
+            200,
+            {"workflow_runs": by_status.get(st, [])},
+        )
+        for st in ci_mac_route._ACTIVE_RUN_STATUSES
+    }
+
+
+def test_ci_label_priority_wired_into_all_mac_route_steps():
+    changes = WORKFLOW.split("\n  changes:\n", 1)[1].split("\n  python-and-lint:\n", 1)[0]
+    iphone_build_route = WORKFLOW.split("\n  iphone-build-route:\n", 1)[1].split("\n  iphone-build:\n", 1)[0]
+    iphone_test_route = WORKFLOW.split("\n  iphone-test-route:\n", 1)[1].split("\n  iphone:\n", 1)[0]
+    ci_gate = WORKFLOW.split("\n  ci-gate:\n", 1)[1].split("    steps:\n", 1)[0]
+    for section in (changes, iphone_build_route, iphone_test_route):
+        assert "actions: read" in section
+        assert "pull-requests: read" in section
+    assert "pull-requests: read" not in ci_gate
+    for route_block in (changes, iphone_build_route):
+        assert "contains(github.event.pull_request.labels.*.name, 'ci')" in route_block
+        assert "GH_TOKEN: ${{ github.token }}" in route_block
+        assert "PR_NUMBER: ${{ github.event.pull_request.number || '' }}" in route_block
+        assert "RUN_ID: ${{ github.run_id }}" in route_block
+
+
 def test_fetch_ci_priority_state_detects_self_active_ci_and_ignores_forks():
     pulls = [
         _pr_entry(10, branch="ci/fix", labels=("CI", "bug")),
@@ -652,14 +678,11 @@ def test_fetch_ci_priority_state_detects_self_active_ci_and_ignores_forks():
         "malformed",
         {"number": True, "head": {"ref": "bad", "repo": {"full_name": "octo/repo"}}, "labels": [{"name": "ci"}]},
     ]
-    runs_by_pr = {
-        "workflow_runs": [
-            {"id": 500, "status": "in_progress", "pull_requests": [{"number": 10}], "head_branch": "ci/fix"},
-        ],
-    }
     routes = {
         "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls),
-        "/repos/octo/repo/actions/workflows/tests.yml/runs?per_page=30": (200, runs_by_pr),
+        **_active_run_routes(
+            in_progress=[{"id": 500, "status": "in_progress", "pull_requests": [{"number": 10}], "head_branch": "ci/fix"}],
+        ),
     }
     with _fake_github_api(routes) as api_url:
         # PR #10 itself has the ci label (case-insensitive) -> self-priority
@@ -669,23 +692,30 @@ def test_fetch_ci_priority_state_detects_self_active_ci_and_ignores_forks():
         # Same run_id ignored -> no other active run
         assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=500) == (False, False)
 
-    # Branch fallback when pull_requests is empty, plus completed/fork runs ignored
-    runs_branch = {
-        "workflow_runs": [
-            {"id": 600, "status": "completed", "pull_requests": [], "head_branch": "ci/fix",
-             "head_repository": {"full_name": "octo/repo"}},
-            {"id": 601, "status": "queued", "pull_requests": [], "head_branch": "ci/fix",
-             "head_repository": {"full_name": "other/repo"}},
-            {"id": 602, "status": "waiting", "pull_requests": [], "head_branch": "ci/fix",
-             "head_repository": {"full_name": "octo/repo"}},
-        ],
-    }
-    routes2 = {
-        "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls),
-        "/repos/octo/repo/actions/workflows/tests.yml/runs?per_page=30": (200, runs_branch),
-    }
-    with _fake_github_api(routes2) as api_url:
-        assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=700) == (False, True)
+    # Branch fallback matches active same-repo pending/waiting runs
+    for st in ("waiting", "pending", "requested"):
+        routes_st = {
+            "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls),
+            **_active_run_routes(**{st: [{"id": 602, "status": st, "pull_requests": [], "head_branch": "ci/fix",
+                                          "head_repository": {"full_name": "octo/repo"}}]}),
+        }
+        with _fake_github_api(routes_st) as api_url:
+            assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=700) == (False, True)
+
+    # Independent negative cases: completed run, same-branch fork run, and deleted-fork (null head_repository) run must NOT yield
+    for negative_runs in (
+        [{"id": 600, "status": "completed", "pull_requests": [{"number": 10}], "head_branch": "ci/fix",
+          "head_repository": {"full_name": "octo/repo"}}],
+        [{"id": 601, "status": "queued", "pull_requests": [], "head_branch": "ci/fix",
+          "head_repository": {"full_name": "other/repo"}}],
+        [{"id": 603, "status": "in_progress", "pull_requests": [], "head_branch": "ci/fix", "head_repository": None}],
+    ):
+        neg_routes = {
+            "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls),
+            **_active_run_routes(in_progress=negative_runs, queued=negative_runs),
+        }
+        with _fake_github_api(neg_routes) as api_url:
+            assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=700) == (False, False)
 
     # Only fork PR has ci label -> no active same-repo ci PR
     routes3 = {"/repos/octo/repo/pulls?state=open&per_page=100": (200, [_pr_entry(11, repo="other/repo", labels=("ci",))])}
@@ -696,40 +726,125 @@ def test_fetch_ci_priority_state_detects_self_active_ci_and_ignores_forks():
         ci_mac_route.fetch_ci_priority_state("https://api.github.com", "bad/repo/x", "tok")
 
 
+def test_fetch_ci_priority_state_paginates_active_runs():
+    port_box: dict[str, int] = {}
+    seen_paths: list[str] = []
+
+    class _PagedHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(self.path)
+            if self.path == "/repos/octo/repo/pulls?state=open&per_page=100":
+                payload = [_pr_entry(10, branch="ci/fix", labels=("ci",))]
+                link = None
+            elif self.path == "/repos/octo/repo/actions/workflows/tests.yml/runs?status=in_progress&per_page=100":
+                payload = {"workflow_runs": [{"id": 800, "status": "in_progress", "pull_requests": [{"number": 99}]}]}
+                link = (
+                    f"<http://127.0.0.1:{port_box['port']}/repos/octo/repo/actions/workflows/"
+                    'tests.yml/runs?status=in_progress&per_page=100&page=2>; rel="next"'
+                )
+            elif self.path == "/repos/octo/repo/actions/workflows/tests.yml/runs?status=in_progress&per_page=100&page=2":
+                payload = {"workflow_runs": [{"id": 801, "status": "in_progress", "pull_requests": [{"number": 10}]}]}
+                link = None
+            else:
+                payload = {"workflow_runs": []}
+                link = None
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if link:
+                self.send_header("Link", link)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), _PagedHandler)
+    port_box["port"] = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        api_url = f"http://127.0.0.1:{srv.server_port}"
+        assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=999) == (False, True)
+        assert any(p.endswith("&page=2") for p in seen_paths)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsys):
     busy_runners = {"runners": [_runner("m1", busy=True, labels=("mac-gui",)), _runner("m2", busy=True, labels=("mac-headless",))]}
     idle_runners = {"runners": [_runner("m1", labels=("mac-gui",)), _runner("m2", labels=("mac-headless",))]}
     pulls_ci = [_pr_entry(42, branch="ci/fast", labels=("ci",))]
-    active_runs = {"workflow_runs": [{"id": 900, "status": "in_progress", "pull_requests": [{"number": 42}]}]}
+    active_runs = _active_run_routes(in_progress=[{"id": 900, "status": "in_progress", "pull_requests": [{"number": 42}]}])
 
-    # 1. PR_PRIORITY=true uses busy self-hosted Macs without calling pulls/runs APIs
-    with _fake_github_api({"/repos/octo/repo/actions/runners?per_page=100": (200, busy_runners)}) as api_url:
-        for k, v in {
-            "SAME_REPO": "true",
-            "RUNNERS_READ_TOKEN": "tok",
-            "GH_TOKEN": "gh-tok",
-            "GITHUB_REPOSITORY": "octo/repo",
-            "GITHUB_API_URL": api_url,
-            "WANT_APP": "true",
-            "WANT_NATIVE": "true",
-            "WANT_IPHONE": "false",
-            "PR_PRIORITY": "true",
-            "PR_NUMBER": "42",
-            "RUN_ID": "900",
-        }.items():
-            monkeypatch.setenv(k, v)
+    base_env = {
+        "SAME_REPO": "true",
+        "RUNNERS_READ_TOKEN": "tok",
+        "GH_TOKEN": "gh-tok",
+        "GITHUB_REPOSITORY": "octo/repo",
+        "WANT_APP": "true",
+        "WANT_NATIVE": "true",
+        "WANT_IPHONE": "false",
+        "PR_PRIORITY": "true",
+        "PR_NUMBER": "42",
+        "RUN_ID": "900",
+    }
+    for k, v in base_env.items():
+        monkeypatch.setenv(k, v)
+
+    # 1. PR_PRIORITY=true with live `ci` label uses busy self-hosted Macs
+    routes_live = {
+        "/repos/octo/repo/actions/runners?per_page=100": (200, busy_runners),
+        "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls_ci),
+    }
+    with _fake_github_api(routes_live) as api_url:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
         parsed = json.loads(out.removeprefix("mac_routes="))
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
         assert all(v == ci_mac_route.SELF_GUI for v in parsed["native"].values())
-        assert "priority=ci" in err
+        assert "priority=ci)" in err
 
-    # 2. PR_PRIORITY=false: rerun after adding `ci` label detects self-priority; ordinary PR yields
+    # 2. Removing `ci` label before rerun drops stale PR_PRIORITY=true (and yields if another `ci` PR is active)
+    routes_removed = {
+        "/repos/octo/repo/actions/runners?per_page=100": (200, busy_runners),
+        "/repos/octo/repo/pulls?state=open&per_page=100": (200, [_pr_entry(42, branch="ci/fast", labels=())]),
+    }
+    with _fake_github_api(routes_removed) as api_url:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
+        monkeypatch.setenv("PR_PRIORITY", "true")
+        monkeypatch.setenv("PR_NUMBER", "42")
+        assert ci_mac_route.cmd_route() == 0
+        out_drop, err_drop = capsys.readouterr()
+        assert json.loads(out_drop.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "priority=normal)" in err_drop
+
+    routes_transferred = {
+        "/repos/octo/repo/actions/runners?per_page=100": (200, idle_runners),
+        "/repos/octo/repo/pulls?state=open&per_page=100": (
+            200,
+            [_pr_entry(42, branch="ci/fast", labels=()), _pr_entry(50, branch="ci/other", labels=("ci",))],
+        ),
+        **_active_run_routes(in_progress=[{"id": 950, "status": "in_progress", "pull_requests": [{"number": 50}]}]),
+    }
+    with _fake_github_api(routes_transferred) as api_url:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
+        monkeypatch.setenv("PR_PRIORITY", "true")
+        monkeypatch.setenv("PR_NUMBER", "42")
+        monkeypatch.setenv("RUN_ID", "900")
+        assert ci_mac_route.cmd_route() == 0
+        out_xfer, err_xfer = capsys.readouterr()
+        assert json.loads(out_xfer.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "priority=yield)" in err_xfer
+
+    # 3. PR_PRIORITY=false: rerun after adding `ci` label detects self-priority; ordinary PR yields
     routes = {
         "/repos/octo/repo/actions/runners?per_page=100": (200, idle_runners),
         "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls_ci),
-        "/repos/octo/repo/actions/workflows/tests.yml/runs?per_page=30": (200, active_runs),
+        **active_runs,
     }
     with _fake_github_api(routes) as api_url:
         monkeypatch.setenv("GITHUB_API_URL", api_url)
@@ -739,7 +854,7 @@ def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsy
         out_rerun, err_rerun = capsys.readouterr()
         parsed_rerun = json.loads(out_rerun.removeprefix("mac_routes="))
         assert all(v == ci_mac_route.SELF_GUI for v in parsed_rerun["native"].values())
-        assert "priority=ci" in err_rerun
+        assert "priority=ci)" in err_rerun
 
         # Ordinary PR #99 yields all idle Macs to active PR #42
         monkeypatch.setenv("PR_NUMBER", "99")
@@ -747,9 +862,20 @@ def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsy
         assert ci_mac_route.cmd_route() == 0
         out_yield, err_yield = capsys.readouterr()
         assert json.loads(out_yield.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
-        assert "priority=yield" in err_yield
+        assert "priority=yield)" in err_yield
 
-    # 3. Priority API error fails open to normal idle-first routing
+    # 4. Priority API error retains PR_PRIORITY event fallback and surfaces the error in notice
+    with _fake_github_api({"/repos/octo/repo/actions/runners?per_page=100": (200, busy_runners)}) as api_url:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
+        monkeypatch.setenv("PR_PRIORITY", "true")
+        monkeypatch.setenv("PR_NUMBER", "42")
+        assert ci_mac_route.cmd_route() == 0
+        out_fb, err_fb = capsys.readouterr()
+        parsed_fb = json.loads(out_fb.removeprefix("mac_routes="))
+        assert parsed_fb["swift"] == ci_mac_route.SELF_HEADLESS
+        assert all(v == ci_mac_route.SELF_GUI for v in parsed_fb["native"].values())
+        assert "priority=ci, priority_fallback=HTTPError)" in err_fb
+
     with _fake_github_api({"/repos/octo/repo/actions/runners?per_page=100": (200, idle_runners)}) as api_url:
         monkeypatch.setenv("GITHUB_API_URL", api_url)
         monkeypatch.setenv("PR_PRIORITY", "false")
@@ -759,4 +885,4 @@ def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsy
         parsed_open = json.loads(out_open.removeprefix("mac_routes="))
         assert parsed_open["swift"] == ci_mac_route.SELF_HEADLESS
         assert parsed_open["native"]["settings"] == ci_mac_route.SELF_GUI
-        assert "priority=normal" in err_open
+        assert "priority=normal, priority_fallback=HTTPError)" in err_open

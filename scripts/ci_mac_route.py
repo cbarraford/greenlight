@@ -31,7 +31,17 @@ HOSTED = "xcode-27"
 SELF_GUI = ["self-hosted", "macOS", "mac-gui"]
 SELF_HEADLESS = ["self-hosted", "macOS", "mac-headless"]
 PRIORITY_LABEL = "ci"
-_ACTIVE_RUN_STATUSES = frozenset({"in_progress", "queued", "waiting"})
+_ACTIVE_RUN_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
+_ACTIVE_RUN_STATUS_SET = frozenset(_ACTIVE_RUN_STATUSES)
+_API_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+)
 _SELF_GUI_LABELS = frozenset(lab.lower() for lab in SELF_GUI)
 _SELF_HEADLESS_LABELS = frozenset(lab.lower() for lab in SELF_HEADLESS)
 NATIVE_SHARDS = ("settings", "floors", "multi")
@@ -86,6 +96,36 @@ def _count_macs(runners: list[Any], *, include_busy: bool = False) -> tuple[int,
     return gui_only, headless_only, both
 
 
+def _summary(
+    idle_gui: int,
+    idle_headless: int,
+    *,
+    native_self: int = 0,
+    swift_self: int = 0,
+    iphone_self: int = 0,
+) -> dict[str, int]:
+    return {
+        "idle_gui": idle_gui,
+        "idle_headless": idle_headless,
+        "native_self": native_self,
+        "swift_self": swift_self,
+        "iphone_self": iphone_self,
+    }
+
+
+def _iphone_headless_slots(runners: list[Any], idle_slots: int, *, dedicated: bool) -> int:
+    """Compute self-hosted mac-headless slots for iPhone routing; dedicated runs can queue behind busy Macs."""
+    if not dedicated:
+        return idle_slots
+    _, headless, dual = _count_macs(runners, include_busy=True)
+    online_headless = headless + dual
+    if online_headless >= 3:
+        return max(min(online_headless, idle_slots + 1), online_headless - 1)
+    if not idle_slots and online_headless == 2:
+        return 1
+    return idle_slots
+
+
 def _plan_priority_routes(
     runners: list[Any],
     *,
@@ -121,14 +161,13 @@ def _plan_priority_routes(
                     routes["iphone"][shard] = list(SELF_HEADLESS)
                     assigned_iphone += 1
 
-    summary = {
-        "idle_gui": idle_gui,
-        "idle_headless": idle_headless,
-        "native_self": assigned_native,
-        "swift_self": int(routes["swift"] != HOSTED),
-        "iphone_self": assigned_iphone,
-    }
-    return routes, summary
+    return routes, _summary(
+        idle_gui,
+        idle_headless,
+        native_self=assigned_native,
+        swift_self=int(routes["swift"] != HOSTED),
+        iphone_self=assigned_iphone,
+    )
 
 
 def plan_routes(
@@ -158,13 +197,7 @@ def plan_routes(
         )
 
     if yield_to_priority:
-        return routes, {
-            "idle_gui": idle_gui,
-            "idle_headless": idle_headless,
-            "native_self": 0,
-            "swift_self": 0,
-            "iphone_self": 0,
-        }
+        return routes, _summary(idle_gui, idle_headless)
 
     # Assign native-ui shards first: consume gui_only before both so dual-capability Macs stay free for headless if unneeded.
     assigned_native = 0
@@ -188,14 +221,7 @@ def plan_routes(
     # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
     if want_iphone:
-        # Dedicated iPhone dispatches can queue behind busy self-hosted Macs (which run 2-3x faster than hosted xcode-27).
-        if not (want_app or want_native):
-            _, headless, dual = _count_macs(runners, include_busy=True)
-            online_headless = headless + dual
-            if online_headless >= 3:
-                headless_slots = max(min(online_headless, headless_slots + 1), online_headless - 1)
-            elif not headless_slots and online_headless == 2:
-                headless_slots = 1
+        headless_slots = _iphone_headless_slots(runners, headless_slots, dedicated=not (want_app or want_native))
         if headless_slots and selected is None:
             routes["build"] = list(SELF_HEADLESS)
         for shard in IPHONE_SHARDS:
@@ -206,14 +232,13 @@ def plan_routes(
             routes["iphone"][shard] = list(SELF_HEADLESS)
             assigned_iphone += 1
 
-    summary = {
-        "idle_gui": idle_gui,
-        "idle_headless": idle_headless,
-        "native_self": assigned_native,
-        "swift_self": int(routes["swift"] != HOSTED),
-        "iphone_self": assigned_iphone,
-    }
-    return routes, summary
+    return routes, _summary(
+        idle_gui,
+        idle_headless,
+        native_self=assigned_native,
+        swift_self=int(routes["swift"] != HOSTED),
+        iphone_self=assigned_iphone,
+    )
 
 
 def _validate_api_origin(api_url: str) -> tuple[str, str]:
@@ -324,10 +349,45 @@ def _run_matches_prs(run: dict[str, Any], pr_nums: set[int], branches: set[str],
                 return True
     head_repo = run.get("head_repository")
     full_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
-    if isinstance(full_name, str) and full_name.lower() != repo.lower():
+    if not isinstance(full_name, str) or full_name.lower() != repo.lower():
         return False
     branch = run.get("head_branch")
     return isinstance(branch, str) and bool(branch) and branch in branches
+
+
+def _has_active_pr_run(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    origin: tuple[str, str],
+    pr_nums: set[int],
+    branches: set[str],
+    run_id: int | None,
+    timeout: float,
+    max_pages: int,
+) -> bool:
+    base = f"{api_url.rstrip('/')}/repos/{repo}/actions/workflows/tests.yml/runs"
+    for status in _ACTIVE_RUN_STATUSES:
+        url: str | None = f"{base}?status={status}&per_page=100"
+        seen_urls: set[str] = set()
+        for _ in range(max_pages):
+            if not url or url in seen_urls:
+                break
+            seen_urls.add(url)
+            runs_data, next_url = _api_get_json(url, token, origin=origin, timeout=timeout)
+            runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
+            if not isinstance(runs, list):
+                break
+            for run in runs:
+                if not isinstance(run, dict) or run.get("status") not in _ACTIVE_RUN_STATUS_SET:
+                    continue
+                if run_id is not None and run.get("id") == run_id:
+                    continue
+                if _run_matches_prs(run, pr_nums, branches, repo):
+                    return True
+            url = next_url
+    return False
 
 
 def fetch_ci_priority_state(
@@ -363,25 +423,18 @@ def fetch_ci_priority_state(
     if not other_prs:
         return False, False
 
-    runs_url = f"{api_url.rstrip('/')}/repos/{repo}/actions/workflows/tests.yml/runs?per_page=30"
-    runs_data, _ = _api_get_json(runs_url, token, origin=origin, timeout=timeout)
-    runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
-    if not isinstance(runs, list):
-        return False, False
-
-    other_nums = set(other_prs)
-    other_branches = {b for b in other_prs.values() if b}
-    for run in runs:
-        if not isinstance(run, dict):
-            continue
-        if run.get("status") not in _ACTIVE_RUN_STATUSES:
-            continue
-        rid = run.get("id")
-        if run_id is not None and rid == run_id:
-            continue
-        if _run_matches_prs(run, other_nums, other_branches, repo):
-            return False, True
-    return False, False
+    active = _has_active_pr_run(
+        api_url,
+        repo,
+        token,
+        origin=origin,
+        pr_nums=set(other_prs),
+        branches={b for b in other_prs.values() if b},
+        run_id=run_id,
+        timeout=timeout,
+        max_pages=max_pages,
+    )
+    return False, active
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -412,6 +465,7 @@ def cmd_route() -> int:
     pr_number = _env_int("PR_NUMBER")
     run_id = _env_int("RUN_ID")
     yield_to_priority = False
+    priority_err = ""
 
     routes, summary = plan_routes([], want_app=False, want_native=False, want_iphone=False)
     if not same_repo:
@@ -423,15 +477,21 @@ def cmd_route() -> int:
     elif not repo:
         reason = "missing repo"
     else:
-        if not priority and gh_token:
-            try:
-                priority, yield_to_priority = fetch_ci_priority_state(
-                    api_url, repo, gh_token, pr_number=pr_number, run_id=run_id,
-                )
-            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, KeyError, TypeError):
-                yield_to_priority = False
         try:
             with diag.span("ci_mac_route"):
+                if gh_token:
+                    try:
+                        live_priority, live_yield = fetch_ci_priority_state(
+                            api_url, repo, gh_token, pr_number=pr_number, run_id=run_id,
+                        )
+                        if pr_number is not None:
+                            priority = live_priority
+                        elif live_priority:
+                            priority = True
+                        yield_to_priority = False if priority else live_yield
+                    except _API_ERRORS as e:
+                        yield_to_priority = False
+                        priority_err = type(e).__name__
                 runners = fetch_runners(api_url, repo, token)
             matrix = os.environ.get("IPHONE_MATRIX")
             selected = {entry["shard"] for entry in json.loads(matrix)} if matrix else None
@@ -445,12 +505,13 @@ def cmd_route() -> int:
                 yield_to_priority=yield_to_priority,
             )
             reason = "ok"
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, KeyError, TypeError) as e:
+        except _API_ERRORS as e:
             reason = f"fallback ({type(e).__name__})"
 
     mode = "ci" if priority else ("yield" if yield_to_priority else "normal")
+    priority_note = f"{mode}, priority_fallback={priority_err}" if priority_err else mode
     sys.stderr.write(
-        f"::notice::Mac runner routing ({reason}, priority={mode}): "
+        f"::notice::Mac runner routing ({reason}, priority={priority_note}): "
         f"idle_gui={summary['idle_gui']} idle_headless={summary['idle_headless']} "
         f"-> self-hosted swift={summary['swift_self']} native={summary['native_self']}/{len(NATIVE_SHARDS)} "
         f"build={int(routes['build'] != HOSTED)} iphone={summary['iphone_self']}\n"

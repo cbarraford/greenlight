@@ -29,17 +29,3 @@ def test_nightly_coverage_reserves_tryout_desktop():
     coverage = nightly.split("\n  macos-swift-coverage:", 1)[1]
     assert "runs-on: [self-hosted, macOS, mac-gui]" in coverage
     assert int(coverage.split("timeout-minutes:")[1].split()[0]) >= (tryout.GUI_WAIT_SECS + sum(tryout.CI_UI_SECS.values())) / 60 + 25
-
-
-def test_ci_label_priority_wired_into_all_mac_route_steps():
-    changes = WORKFLOW.split("\n  changes:\n", 1)[1].split("\n  python-and-lint:\n", 1)[0]
-    iphone_build_route = WORKFLOW.split("\n  iphone-build-route:\n", 1)[1].split("\n  iphone-build:\n", 1)[0]
-    iphone_test_route = WORKFLOW.split("\n  iphone-test-route:\n", 1)[1].split("\n  iphone:\n", 1)[0]
-    for section in (changes, iphone_build_route, iphone_test_route):
-        assert "actions: read" in section
-        assert "pull-requests: read" in section
-    for route_block in (changes, iphone_build_route):
-        assert "contains(github.event.pull_request.labels.*.name, 'ci')" in route_block
-        assert "GH_TOKEN: ${{ github.token }}" in route_block
-        assert "PR_NUMBER: ${{ github.event.pull_request.number || '' }}" in route_block
-        assert "RUN_ID: ${{ github.run_id }}" in route_block
