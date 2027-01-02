@@ -23,7 +23,8 @@ let geminiRule = "You are the voice of Chief, an assistant whose answers come fr
     + "Call ask_chief for every request the user makes, including small talk, goodbyes, and asking you to stop or to reset, "
     + "passing their words as `request`: never answer from your own knowledge, and never from an earlier result, even for a question "
     + "asked before (the work changes by the minute): call ask_chief again. While you wait, at most a few words of acknowledgement. "
-    + "When a result gives text in <say> tags, read it aloud exactly, word for word, with nothing added, then stop. Stop speaking when the user interrupts."
+    + "When a result gives text in <say> tags, read it aloud exactly, word for word, with nothing added, then stop. Stop speaking when the user interrupts. "
+    + "When told the user switched tabs, treat earlier turns as a separate conversation and stay silent until the user speaks."
 let geminiTool = "ask_chief"
 
 /// The setup message: the model, the voice, the rule, ask_chief, both transcripts, a sliding context window (an audio session
@@ -48,6 +49,10 @@ func geminiRead(_ call: String, _ text: String, last: Bool) -> [String: Any] {
 }
 /// Closes a hand-off nothing will answer (a voice command, a muted turn, a reply already read): nothing is said.
 func geminiDone(_ call: String) -> [String: Any] { geminiResponse(call, "", scheduling: "SILENT", more: false) }
+/// Tells Gemini Live silently (turnComplete: false) that the user switched to another chat tab mid-call.
+func geminiSwitchTab(_ tabTitle: String) -> [String: Any] {
+    ["clientContent": ["turns": [["role": "user", "parts": [["text": tabSwitchNote(tabTitle)]]]], "turnComplete": false]]
+}
 private func geminiResponse(_ call: String, _ result: String, scheduling: String, more: Bool) -> [String: Any] {
     ["toolResponse": ["functionResponses": [["id": call, "name": geminiTool, "response": ["result": result], "scheduling": scheduling, "willContinue": more]]]]
 }
@@ -92,6 +97,7 @@ struct LiveAPI {
     let audio: (_ base64: String) -> [String: Any]
     let read: (_ call: String, _ text: String, _ last: Bool) -> [String: Any]
     let done: ((String) -> [String: Any])?  // closes a hand-off with nothing said; nil: they need no closing
+    let switchTab: (_ call: String?, _ tabTitle: String) -> [String: Any]?  // tells the voice service a tab switch happened mid-call
     var holdsCalls: Bool { done != nil }  // each hand-off stays open until it's answered or closed (Gemini Live's calls)
     let events: (Data) -> [LiveEvent]
     let closed: (Int, String) -> String?  // a close's reason in its own words, else nil
@@ -106,7 +112,7 @@ struct LiveAPI {
         voices: ["marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
                  "nuri", "juni", "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul"], voiceKey: "liveVoice", defaultVoice: "marin",
         hello: { v, p, _ in liveStart(voice: v, instructions: p ? livePreviewRule : liveRule) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
-        read: { d, t, _ in liveRead(d, t) }, done: nil, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
+        read: { d, t, _ in liveRead(d, t) }, done: nil, switchTab: { d, tab in d.map { liveSwitchTab($0, tab) } }, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
         bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil)
     /// Voices: Google's 30 named presets, every one in the Live API's voice list (GET /v1beta/voices, 2,150 in all) on 2026-12-02.
     static let gemini = LiveAPI(
@@ -118,7 +124,7 @@ struct LiveAPI {
         voiceKey: "geminiVoice", defaultVoice: "Puck",
         hello: { v, p, h in geminiSetup(voice: v, instructions: p ? geminiPreviewRule : geminiRule, tools: !p, handle: h) },
         audio: { ["realtimeInput": ["audio": ["data": $0, "mimeType": "audio/pcm;rate=16000"]]] },
-        read: { geminiRead($0, $1, last: $2) }, done: geminiDone, events: geminiEvents, closed: geminiClosed,
+        read: { geminiRead($0, $1, last: $2) }, done: geminiDone, switchTab: { _, tab in geminiSwitchTab(tab) }, events: geminiEvents, closed: geminiClosed,
         bye: nil, waitsForStart: true,
         previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]])
 }

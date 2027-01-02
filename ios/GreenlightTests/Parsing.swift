@@ -2133,4 +2133,85 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(third.hosts[0].trouble == .unpaired && third.runwayTracks.isEmpty)
         #expect(known.last(RunwayPage.self, "runway", revHost) == nil)
     }
+
+    @Test func chiefChatTabsAPIAddListAndClose() async throws {
+        let srv = try LocalHTTP { req in
+            if req.method == "POST", req.path == "/v1/chief/tabs" {
+                return .json(200, #"{"did":"created","rev":2,"tab":{"id":"tab-1","title":"Tab 2"},"tabs":[{"id":"main","title":"Main"},{"id":"tab-1","title":"Tab 2"}]}"#)
+            }
+            if req.method == "DELETE", req.path == "/v1/chief/tabs/tab-1" {
+                return .json(200, #"{"did":"closed","rev":3,"tabs":[{"id":"main","title":"Main"}]}"#)
+            }
+            if req.path.hasPrefix("/v1/chief/turns/") {
+                return .json(200, #"{"turn":"t1","rev":2,"state":"running","text":"","status":"Thinking","steps":[],"options":[],"approvals":[],"tabs_rev":4,"selected":"tab-1","select_seq":3,"tabs":[{"id":"main","title":"Main","running":true,"asking":false,"reply_at":0},{"id":"tab-1","title":"Tab 2","running":false,"asking":false,"reply_at":0}]}"#)
+            }
+            if req.path.hasPrefix("/v1/chief") {
+                return .json(200, #"{"tab":"tab-1","tabs_rev":2,"selected":"tab-1","select_seq":2,"tabs":[{"id":"main","title":"Main","running":true,"asking":false,"reply_at":0},{"id":"tab-1","title":"Tab 2","running":false,"asking":true,"reply_at":123.5}],"messages":[]}"#)
+            }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+
+        let created = try await API.addChatTab(host)
+        #expect(created.tab.id == "tab-1" && created.tabs.map(\.id) == ["main", "tab-1"] && created.rev == 2)
+
+        let got = try #require(try await API.chief(host, tab: "tab-1", etag: nil))
+        #expect(got.0.tab == "tab-1" && got.0.tabs_rev == 2 && got.0.selected == "tab-1" && got.0.select_seq == 2 && got.0.tabs?.count == 2)
+        #expect(got.0.tabs?[0].running == true && got.0.tabs?[1].asking == true && got.0.tabs?[1].reply_at == 123.5)
+
+        let polled = try #require(try await API.turn(host, "t1", tab: "main", after: 1, tabsRev: 2))
+        #expect(polled.tabs_rev == 4 && polled.selected == "tab-1" && polled.select_seq == 3 && polled.tabs?.count == 2)
+
+        let closed = try await API.closeChatTab(host, "tab-1")
+        #expect(closed.tabs.map(\.id) == ["main"] && closed.rev == 3)
+
+        let s1 = Saying.next("Hi", after: nil, tab: "tab-1")
+        let s2 = Saying.next("Hi", after: s1, tab: "tab-1")
+        let s3 = Saying.next("Hi", after: s1, tab: "main")
+        #expect(s1.id == s2.id && s1.id != s3.id)
+    }
+
+    @Test func chiefTabMetaSyncRejectsStaleRevZeroDefersBootAndPrunesAll() throws {
+        let main = ChatTab(id: "main", title: "Main", running: false, asking: false, reply_at: 10)
+        let t1 = ChatTab(id: "tab-1", title: "Tab 2", running: false, asking: false, reply_at: 20)
+        var lastRev = 0, booted = false, lastSeq = 0
+        var seen: [String: Double] = ["tab-stale": 5]
+
+        // 1. Pre-refresh addTab (selectSeq == nil) advances rev without booting select_seq and prunes seenReplyAt
+        let preBoot = try #require(ChiefTabMetaSync.apply(
+            hostTabs: [main, t1], rev: 2, selected: nil, selectSeq: nil,
+            activeTab: "main", selectedTab: "main",
+            lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
+            seenReplyAt: &seen, trackedKeys: ["main", "tab-1", "tab-stale"]
+        ))
+        #expect(!booted && lastRev == 2 && preBoot.prunedIDs == ["tab-stale"] && seen["tab-stale"] == nil && preBoot.selectTabID == nil)
+
+        // 2. Stale rev 0 and lower rev 1 snapshots are rejected once lastRev > 0
+        let staleZero = ChiefTabMetaSync.apply(
+            hostTabs: [main], rev: 0, selected: "main", selectSeq: 5,
+            activeTab: "main", selectedTab: "tab-1",
+            lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
+            seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
+        )
+        #expect(staleZero == nil && lastRev == 2 && !booted)
+
+        // 3. First real refresh with historical select_seq == 5 boots without jumping to old selection
+        let bootRes = try #require(ChiefTabMetaSync.apply(
+            hostTabs: [main, t1], rev: 2, selected: "main", selectSeq: 5,
+            activeTab: "tab-1", selectedTab: "tab-1",
+            lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
+            seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
+        ))
+        #expect(booted && lastSeq == 5 && bootRes.selectTabID == nil)
+
+        // 4. Newer Chief selection (select_seq == 6) switches tab and prunes removed tabs
+        let sw = try #require(ChiefTabMetaSync.apply(
+            hostTabs: [main], rev: 3, selected: "main", selectSeq: 6,
+            activeTab: "tab-1", selectedTab: "tab-1",
+            lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
+            seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
+        ))
+        #expect(sw.selectTabID == "main" && sw.prunedIDs == ["tab-1"] && seen["tab-1"] == nil && lastRev == 3 && lastSeq == 6)
+    }
 }

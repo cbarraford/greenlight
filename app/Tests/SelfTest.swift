@@ -62,6 +62,7 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
         ("rescan-cleanup", { runRescanCleanupUnitTests(check: check) }),
         ("rpc", { runRPCUnitTests(check: check) }),
         ("center-window", { runCenterWindowUnitTests(check: check) }),
+        ("chat-tabs", { runChatTabsUnitTests(check: check) }),
         ("test-host-worker", { runTestHostWorkerUnitTests(check: check) }),
         ("input-validation", {
             check("InputValidation rejects trailing newline in paths and names",

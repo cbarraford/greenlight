@@ -43,6 +43,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import away
 import bins
+import chat_tabs
 import diag
 import phone_answers
 import phone_center
@@ -79,6 +80,7 @@ UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
 CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
 CHIEF_PATH = re.compile(r"/v1/chief/(send|decide|stop|clear)")
+CHIEF_TAB_PATH = re.compile(r"/v1/chief/tabs/([^/]+)")
 TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
 STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
 
@@ -236,12 +238,19 @@ def revoke(device: str, waiting: bool = False) -> bool:
 def _let_go() -> bool:
     """Stop what Chief is doing for a phone that isn't paired any more. False: it couldn't be stopped.
     The two files are read one after the other, never one inside the other: phone_push.register locks them in the opposite order."""
-    device = phone_chief.worker()
-    if not device or device in _paired():
+    active = phone_chief.workers()
+    if not active:
         return True
-    did = phone_chief.stop(only=device)["did"]
-    diag.event("phone", op="let_go", did=did, name_h=diag.h(device))
-    return bool(did == "stopped")
+    paired = _paired()
+    ok = True
+    for tab_id, device in active:
+        if not device or device in paired:
+            continue
+        did = phone_chief.stop(only=device, tab_id=tab_id)["did"]
+        diag.event("phone", op="let_go", did=did, name_h=diag.h(device))
+        if did != "stopped":
+            ok = False
+    return ok
 
 
 def _ask_here(device: str, name: str) -> None:
@@ -450,6 +459,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._live(device)
         if m := TURN_PATH.fullmatch(path):
             return self._turn(m[1])
+        if path == "/v1/chief":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            tab = qs.get("tab", [None])[0]
+            if tab is not None and not chat_tabs.valid_id(tab):
+                return self._refuse(400, "bad_request", "Unknown tab id.")
+            chief_doc = phone_chief.thread(tab)
+            etag = f'"{hashlib.sha256(json.dumps(chief_doc, sort_keys=True).encode()).hexdigest()[:32]}"'
+            return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, chief_doc, etag)
         if (doc := self._page(path)) is not None:
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
             return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
@@ -465,8 +482,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return phone_runway.current()
         if path == "/v1/center":
             return phone_center.board()
-        if path == "/v1/chief":
-            return phone_chief.thread()
         m = CENTER_PATH.fullmatch(path)
         return None if not m or m[2] == "/tell" else (phone_center.terminal if m[2] else phone_center.workspace)(m[1])
 
@@ -478,6 +493,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if (m := CENTER_PATH.fullmatch(path)) and m[2] == "/tell":
             return self._tell(m[1], device)
+        if path == "/v1/chief/tabs":
+            return self._chief_tab_add(device)
         if m := CHIEF_PATH.fullmatch(path):
             return self._chief(m[1], device)
         m = ANSWER_PATH.fullmatch(path)
@@ -510,8 +527,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _turn(self, tid: str) -> None:
         """Chief's reply so far, once there's more than `after` (its `rev`): the phone asks again until it's over."""
-        after = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("after", ["0"])[0]
-        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        after = qs.get("after", ["0"])[0]
+        tab = qs.get("tab", [None])[0]
+        raw_rev = qs.get("tabs_rev", [None])[0]
+        if tab is not None and not chat_tabs.valid_id(tab):
+            return self._refuse(400, "bad_request", "Unknown tab id.")
+        tabs_rev = int(raw_rev) if raw_rev is not None and re.fullmatch(r"[0-9]{1,18}", raw_rev) else None
+        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped, tab_id=tab, tabs_rev=tabs_rev)
         if not self._device():  # revoked while it waited
             return None
         return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
@@ -540,9 +563,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             self.server.calls.end(device, self.connection)
 
+    def _chief_tab_add(self, device: str) -> None:
+        if (doc := self._said()) is None:
+            return None
+        title = doc.get("title")
+        if title is not None and (not isinstance(title, str) or len(title) > chat_tabs.MAX_TITLE * 2):
+            return self._refuse(400, "bad_request", "A tab title must be short text.")
+        with diag.span("phone", op="chief_tab_add", name_h=diag.h(device)) as sp:
+            res = chat_tabs.add(title=title)
+            sp["did"] = "created" if res.get("ok") else "failed"
+        if res.get("ok"):
+            return self._reply(200, {"did": "created", "tab": res["tab"], "tabs": res["tabs"], "rev": res.get("rev", 0)})
+        return self._reply(409, {"did": "failed", "why": res.get("error") or "Couldn't add a tab."})
+
     def _chief(self, op: str, device: str) -> None:
         if (doc := self._said()) is None:
             return None
+        tab = doc.get("tab")
+        if tab is not None and not chat_tabs.valid_id(tab):
+            return self._refuse(400, "bad_request", "Unknown tab id.")
         text, ids, yes = doc.get("text"), doc.get("ids"), doc.get("allow")
         if op in ("send", "decide") and not re.fullmatch(r"[\w-]{8,64}", str(doc.get("id") or "")):
             return self._refuse(400, "bad_request", "A message needs its id.")
@@ -556,13 +595,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
             mid = f"{device}:{doc.get('id')}"
             if op == "send":
-                res = phone_chief.send(mid, str(text).strip(), by=device, paired=_active_paired_lock)
+                res = phone_chief.send(mid, str(text).strip(), by=device, paired=_active_paired_lock, tab_id=tab)
             elif op == "decide":
-                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True, by=device, paired=_active_paired_lock)
+                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True, by=device, paired=_active_paired_lock, tab_id=tab)
             elif op == "stop":
-                res = phone_chief.stop((of, f"{device}:{of}") if of else (), by=device, paired=_paired_sets_lock)
+                res = phone_chief.stop((of, f"{device}:{of}") if of else (), by=device, paired=_paired_sets_lock, tab_id=tab)
             else:
-                res = phone_chief.clear(by=device, paired=_paired_sets_lock)
+                res = phone_chief.clear(by=device, paired=_paired_sets_lock, tab_id=tab)
             sp["did"] = res["did"]
         if res["did"] == "revoked":
             return self._refuse(401, "unpaired", "This phone isn't paired with this host.")
@@ -604,8 +643,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             revoke(str(dev["id"]))  # allowed or still waiting: a phone may always take itself off
             return self._reply(200, {"did": "revoked"})
-        if not self._device():
+        if not (device := self._device()):
             return
+        if m := CHIEF_TAB_PATH.fullmatch(path):
+            if not chat_tabs.valid_id(m[1]):
+                return self._refuse(400, "bad_request", "Unknown tab id.")
+            with diag.span("phone", op="chief_tab_close", name_h=diag.h(device)) as sp:
+                res = chat_tabs.close(m[1])
+                sp["did"] = "closed" if res.get("ok") else ("gone" if res.get("gone") else "failed")
+            if res.get("ok"):
+                return self._reply(200, {"did": "closed", "tabs": res["tabs"], "rev": res.get("rev", 0)})
+            return self._reply(409, {"did": "gone" if res.get("gone") else "failed", "why": res.get("error") or "Couldn't close that tab."})
         return self._refuse(404, "not_found", "No such page.")
 
 
@@ -671,7 +719,14 @@ def _push(srv: Server) -> None:
 def _relay(srv: Server) -> None:
     """Hand Chief the answers it acts on, one at a time, for as long as the server runs."""
     pause: float = RELAY_SECS
+    sweep_err = ""
     while not srv.stopped.wait(pause):
+        try:
+            chat_tabs.sweep_orphans()
+            sweep_err = ""
+        except Exception as e:  # noqa: BLE001 - orphan cleanup must never block relaying answers
+            if sweep_err != (sweep_err := type(e).__name__):
+                diag.event("phone", op="sweep_orphans", **diag.failure(e))
         try:
             phone_chief.relay(_paired_lock)
             pause = RELAY_SECS

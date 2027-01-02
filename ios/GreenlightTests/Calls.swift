@@ -277,4 +277,37 @@ import Testing
     }
 
     @Test func aProviderThisAppDoesNotKnowIsNoCall() { #expect(Call(kind: "other", at: URL(string: "https://a.example.com/v1/live")!, token: "t") == nil) }
+
+    @Test func switchingTabsStaysConnectedAndTellsVoiceService() async throws {
+        // OpenAI: sends session.instructions.append with tab switch note and invalidates delayed pre-switch hand-off
+        let oa = try call("openai")
+        oa.on(.started)
+        oa.on(.heard("First tab question"))
+        oa.on(.delegated("d1"))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(oa.phase == .thinking)
+        oa.switchTab(to: "Deploy")
+        #expect(oa.phase == .listening, "call stays connected on tab switch")
+        #expect(oa.heard.isEmpty)
+
+        // Delayed pre-switch OpenAI delegation must NOT consume words spoken in the newly selected tab
+        let prevAsked = oa.asked
+        oa.on(.delegated("d-stale"))
+        oa.switchTab(to: "Release")
+        oa.on(.heard("Words in new tab"))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(oa.asked == prevAsked, "stale pre-switch delegation must not consume new-tab speech")
+        #expect(oa.heard == "Words in new tab")
+
+        // Gemini: closes open call and sends silent clientContent without hanging up
+        let gem = try call("gemini")
+        gem.on(.started)
+        gem.on(.heard("First tab question"))
+        gem.on(.asked("g1", "First tab question"))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(gem.phase == .thinking)
+        gem.switchTab(to: "Deploy")
+        #expect(gem.phase == .listening, "gemini call stays connected on tab switch")
+        #expect(gem.heard.isEmpty)
+    }
 }

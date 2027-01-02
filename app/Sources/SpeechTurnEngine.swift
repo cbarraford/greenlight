@@ -385,11 +385,12 @@ extension Voice {
     /// Its transcript of your turn can trail the hand-off a little (Gemini Live's call can come first: it waits up to 1.2 s for your words).
     /// A call that came with your words already heard (`took`: heardTakes then) whose words another call took is its twin: it closes
     /// (waiting on, it would take the start of your next sentence).
-    private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
-        // as it was when the call came: a mute since then makes it the muted turn's
-        let s = since ?? (startGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
+    private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, sw: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
+        // as it was when the call came: a mute or tab switch since then makes it the previous turn's
+        let s = since ?? (startGen, tabSwitchGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
         DispatchQueue.main.asyncAfter(deadline: .now() + handOffDelay) { [weak self] in
             guard let self, self.startGen == s.gen else { return }
+            if self.tabSwitchGen != s.sw { return self.endCall(id) }
             if let w = s.took, self.heardTakes != w, self.asking.contains(id) { return self.endCall(id) }
             if tries < 3, self.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, self.asking.contains(id) {
                 return self.handOffSoon(id, tries: tries + 1, since: s)
@@ -409,7 +410,7 @@ extension Voice {
         guard !holds || asking.contains(id) else { return }
         guard !micMuted, !dropped else { return endCall(id) }
         let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        heard = ""; heardTakes += 1; delegation = id; liveDrop = false
+        heard = ""; heardTakes += 1; delegation = id; if !live.api.holdsCalls { lastDelegation = id }; liveDrop = false
         guard !t.isEmpty else { return endCall(id) }
         // Gemini Live: "undo" with nothing of ours to undo is Chief's, read under this call (GPT-Live's run(.undo) asks Chief itself)
         let cmd = voiceCommand(t)
@@ -456,6 +457,36 @@ extension Voice {
     /// Clear or a project switch: a call still waiting for your words isn't the new conversation's (it closes), nor are the words.
     /// GPT-Live and Gemini Live only: Apple's speech keeps its half-heard turn, as before.
     func dropPending() { guard isLive else { return }; asking.forEach { endCall($0, move: false) }; heard = "" }
+
+    /// Switched to another Chief chat tab while voice mode stays connected: silence any playback from the old tab,
+    /// close old-tab hand-offs, notify the voice service so conversations don't mix, and refresh the stage for the new tab.
+    func switchTab(to title: String) {
+        guard on else { return }
+        tabSwitchGen &+= 1
+        hush()
+        clearStatus()
+        endStream()
+        stageOptions = []
+        js("stage.options", [[String]()])
+        if isLive {
+            let prevDelegation = delegation ?? lastDelegation
+            dropPending()
+            calls.forEach { endCall($0, move: false) }
+            liveBuf = []; reads = []; awaiting = nil
+            liveDrop = true  // suppress any stray speech if the provider responds to the switch notice
+            if let note = live.api.switchTab(prevDelegation, title) {
+                live.send(note)
+            }
+            delegation = nil
+            moveIfIdle()
+        } else {
+            endTurn?.cancel()
+            heard = ""; words = Transcript()
+            if !micMuted { listen() }
+        }
+        listening()
+        if let r = core?.run, !r.watch, !r.checkIn { startStatus(r) }
+    }
 
     /// Turns went without an answer (Clear, a project switch, "stop"): their calls close now, and a move that waited on them can go.
     /// A cleared turn's lines still waiting are its last: they close its call.

@@ -322,7 +322,7 @@ def tick(devices: Any, now: float | None = None) -> None:
     open_items = [(n, r["id"]) for idx, r in open_pings if (n := news(r, attention.sent(r, all_recs, idx)))]
     ping_ids = {r["id"] for _, r in open_pings}
     due = [] if away.holds("", now, hours) else list(open_items)
-    if waits := phone_chief.waiting():  # its approval is no question of the journal's, but it blocks Chief the same way
+    for waits in phone_chief.waiting_all():  # its approval is no question of the journal's, but it blocks Chief the same way
         chief = (CHIEF + waits, CHIEF + waits)
         open_items.append(chief)
         ping_ids.add(chief[1])
@@ -385,7 +385,7 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                             told.append(n)
                             if r["id"] != (origin := n.rstrip("+")):
                                 ids[origin] = [r["id"]]
-                    if waits := phone_chief.waiting():
+                    for waits in phone_chief.waiting_all():
                         told.append(CHIEF + waits)
                     push = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told} | ({"ids": ids} if ids else {})
                 d["push"] = push

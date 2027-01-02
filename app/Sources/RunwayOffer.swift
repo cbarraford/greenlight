@@ -31,7 +31,7 @@ extension Core {
         board?()?.offerPick(offerPicked)  // its outline on the board
     }
     func offerSend() {
-        let id = UUID().uuidString, keys = offerPicked
+        let id = UUID().uuidString, keys = offerPicked, originTab = activeTabID, originHost = chatHost
         guard !keys.isEmpty, !offerAsking, let b = board?() else { return }  // a double-click's second would find them gone already
         offerAsking = true
         b.offerSend(keys, id: id, shown: offer.map(\.id)) { [weak self] said in
@@ -39,12 +39,31 @@ extension Core {
             self.offerAsking = false
             guard let said else { return }
             let m = Msg(.greenlight, said)
-            self.offerSaid[id] = m.id; self.msgs.append(m)
+            self.offerSaid[id] = m.id
+            self.runwaySendTab[id] = (originTab, originHost)
+            self.appendTabMsg(m, tab: originTab, origin: originHost)
         }
     }
     /// Undo on the board's toast. An offer comes back as its card, so its reply goes; what you typed stays, with a line under it.
     func sentBack(_ id: String) {
-        if let m = offerSaid.removeValue(forKey: id) { msgs.removeAll { $0.id == m } } else { msgs.append(Msg(.note, "Undone: back on the board.")) }
+        let loc = runwaySendTab.removeValue(forKey: id)
+        if let m = offerSaid.removeValue(forKey: id) {
+            if let loc, !isActiveTab(loc.tab, on: loc.origin) {
+                if let bg = tabStates[tabStateKey(loc.tab, on: loc.origin)] {
+                    bg.msgs.removeAll { $0.id == m }
+                    if !closed && tabExists(loc.tab, on: loc.origin) {
+                        saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: loc.tab, on: loc.origin))
+                    }
+                    tabsRev &+= 1
+                }
+            } else {
+                msgs.removeAll { $0.id == m }
+            }
+        } else if let loc {
+            appendTabMsg(Msg(.note, "Undone: back on the board."), tab: loc.tab, origin: loc.origin)
+        } else {
+            msgs.append(Msg(.note, "Undone: back on the board."))
+        }
     }
 
     /// As you type "send …", what it names stays lit on the board.
@@ -74,6 +93,7 @@ extension Core {
         guard sendAsking == id else { return }
         let same = openChatQuestion?.id == sendOpen; sendAsking = nil; sendOpen = nil
         guard let said else { return submitNow(raw, [], answers: same) }
+        runwaySendTab[id] = (activeTabID, chatHost)
         took(raw)
         msgs.append(Msg(.you, raw.trimmingCharacters(in: .whitespacesAndNewlines))); msgs.append(Msg(.greenlight, said))
     }

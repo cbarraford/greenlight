@@ -73,9 +73,21 @@ func pyCmd(on targetHost: String = host, env: String = "") -> String {
     return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(extra)\(pythonPath(on: targetHost))python3 \(shellPath(p.code))/scripts"
 }
 
-func chatCmdFor(session: Int, on targetHost: String = host) -> String {
+func chatDirName(session: Int, tab: String = "main") -> String {
+    let t = ChatTabInfo.isValidID(tab) ? tab : ChatTabInfo.mainID
+    if session > 0 { return t == ChatTabInfo.mainID ? "chat-\(session)" : "chat-\(session)-\(t)" }
+    return t == ChatTabInfo.mainID ? "" : "chat-\(t)"
+}
+
+func chatCmdFor(session: Int, tab: String = "main", on targetHost: String = host) -> String {
     let p = hostPaths(for: targetHost), base = "\(pyCmd(on: targetHost))/chat.py"
-    if session > 0 { return "CHAT_DIR=\(shellPath(p.home))/chat-\(session) \(base)" }
+    let t = ChatTabInfo.isValidID(tab) ? tab : ChatTabInfo.mainID
+    let baseDir = chatDirName(session: session, tab: t)
+    if session > 0 { return "CHAT_DIR=\(shellPath(p.home))/\(shellQuote(baseDir)) \(base)" }
+    if !baseDir.isEmpty {
+        let dir = selftest ? "chat-test-\(t)" : baseDir
+        return "CHAT_DIR=\(shellPath(p.home))/\(shellQuote(dir)) \(base)"
+    }
     return (selftest ? "CHAT_DIR=\(shellPath(p.home))/chat-test " : "") + base
 }
 

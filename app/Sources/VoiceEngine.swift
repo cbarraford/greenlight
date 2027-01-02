@@ -117,6 +117,8 @@ final class Voice: NSObject, ObservableObject {
     let live = LiveVoice()
     var isLive = false, liveUp = false
     var delegation: String?  // the latest hand-off: GPT-Live reads Chief's lines under it (Gemini Live reads under each turn's own call)
+    var lastDelegation: String?  // kept across tab switches so consecutive OpenAI GPT-Live tab switches can still send switch notices without allowing old-tab playback
+    var tabSwitchGen = 0  // incremented on every chat tab switch so delayed pre-switch OpenAI hand-offs cannot consume speech from the new tab
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var liveTurnOpen = false  // Gemini Live is mid-turn (between first audible chunk and turnDone/interrupted)
     var livePendingReads = [(seq: Int, call: String)]()  // Gemini Live read batches sent and waiting to open their turn (FIFO)
@@ -551,7 +553,7 @@ final class Voice: NSObject, ObservableObject {
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1
         if stageWebLoaded && stageNav?.ready == true { stageWeb.callJS("stage.voice", ["off", 0]) }
-        live.close(); liveUp = false; delegation = nil; forgetCalls()
+        live.close(); liveUp = false; delegation = nil; lastDelegation = nil; forgetCalls()
         endTurn?.cancel()
         task?.cancel(); task = nil
         audioTap.reset()

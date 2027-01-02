@@ -416,8 +416,24 @@ extension App {
 
     // MARK: Secondary Greenlight Center windows (id > 0)
 
+    static func serializeL1Window(id: Int, only: [String]?, core: Core) -> [String: Any] {
+        var entry: [String: Any] = ["id": id, "localNextTab": core.localNextTab, "activeTab": core.activeTabID]
+        if let only { entry["only"] = only }
+        if let data = try? JSONEncoder().encode(core.tabs), let raw = String(data: data, encoding: .utf8) {
+            entry["tabs"] = raw
+        }
+        return entry
+    }
+
+    static func applySavedL1Tabs(from d: [String: Any], to core: Core) {
+        guard let rawTabs = d["tabs"] as? String, let data = rawTabs.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([ChatTabInfo].self, from: data), !decoded.isEmpty else { return }
+        let nextN = d["localNextTab"] as? Int ?? 1
+        core.restoreSecondaryTabs(decoded, nextTab: nextN, active: d["activeTab"] as? String)
+    }
+
     func saveL1s() {
-        ud.set(secondaryCenters.map { l in l.only.map { ["id": l.id, "only": $0] as [String: Any] } ?? ["id": l.id] }, forKey: "l1Windows")
+        ud.set(secondaryCenters.map { Self.serializeL1Window(id: $0.id, only: $0.only, core: $0.core) }, forKey: "l1Windows")
     }
 
     /// Its Chief's scope: its projects, the whole time it's open (it's a window: it closes rather than hides).
@@ -451,6 +467,7 @@ extension App {
             l.web.dashboardJS.answerState(l.core.answerPayload(q, text, state, why))
         }
         c.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
+        c.onSecondaryTabsChanged = { [weak self] in self?.saveL1s() }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
         c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
         c.light = { [weak self, weak l] names, open in
@@ -533,6 +550,7 @@ extension App {
         for d in saved {
             if let id = d["id"] as? Int, id > 0 {
                 let l = makeL1(id, only: livePick(d["only"] as? [String], known: nil))
+                Self.applySavedL1Tabs(from: d, to: l.core)
                 revealOnPaint(l.window, l.web)
                 l.window.orderFront(nil)
             }
@@ -544,12 +562,13 @@ extension App {
         guard !l.isPrimary else { return }
         l.core.closed = true
         l.core.abandonPendingAnswers(reason: "window closed before sending")
-        l.core.queue = []; l.core.proc?.terminate(); l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
+        l.core.queue = []; if let p = l.core.proc, p.isRunning { p.terminate() }; l.core.proc = nil; l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.core.voice.idle { l.core.voice.stopAll() }
         l.core.recorder?.stop(); l.core.recorder.map { try? FileManager.default.removeItem(at: $0.url) }; l.core.recorder = nil; l.core.recording = nil
         l.core.cancelPlans()
         for work in l.core.launchWorks.values { work.cancel() }
         l.core.launchWorks.removeAll(); l.core.toastListeners.removeAll()
+        l.core.closeAllSecondaryTabs()
         let h = l.core.chatHost, p = hostPaths(for: h)
         ssh("\(l.core.chief(on: h)) stop; \(l.core.chief(on: h)) new; cd \(shellPath(p.home)) && rm -rf chat-\(l.id)", on: h)
         if h != host {
@@ -557,7 +576,7 @@ extension App {
         }
         [l.core.transcriptFile, l.core.questionsURL].forEach { try? FileManager.default.removeItem(at: $0) }
         l.core.cancelPendingDraftAndScrollSaves()
-        [l.core.meterKeys.context, l.core.meterKeys.window, l.core.pendingKey, l.core.lostKey, l.core.draftKey, l.core.scrollKey].forEach { ud.removeObject(forKey: $0) }
+        [l.core.meterKeys.context, l.core.meterKeys.window, l.core.pendingKey, l.core.lostKey, l.core.pendingTurnsKey, l.core.lostTurnsKey, l.core.draftKey, l.core.scrollKey].forEach { ud.removeObject(forKey: $0) }
         let wid = ObjectIdentifier(l.web); readyDash.remove(wid); waitingDash.remove(wid); paintedWebs.remove(wid)  // a freed view's id comes back
         l.web.configuration.userContentController.removeScriptMessageHandler(forName: "mc")  // it retains self
         if hintCore === l.core { hintCore = nil; showTab("") }  // closed mid-hover: its hover-exit won't come

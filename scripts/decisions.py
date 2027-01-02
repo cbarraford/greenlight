@@ -860,6 +860,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     r.pop("chief", None)
+    r.pop("chief_tab", None)
     _pick(r, text)
     if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
         pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
@@ -888,7 +889,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
 def undo_answer(r: dict[str, Any]) -> None:
     """Undo a recorded answer that was never acted on, returning the record to open."""
     r.update(answer=None, answered=None, answer_via=None, choice=None)
-    for k in ("answered_ns", "answered_head", "chief", "device", "answer_seen", "picked", "retired"):
+    for k in ("answered_ns", "answered_head", "chief", "chief_tab", "device", "answer_seen", "picked", "retired"):
         r.pop(k, None)
     if r.get("via") == "ping":
         _restart_ping(r)

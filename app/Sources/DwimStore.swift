@@ -53,7 +53,7 @@ final class DwimStore: ObservableObject {
             otherwise("")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.planDeadline, execute: late)
-        let targetHost = c.chatHost
+        let targetHost = c.chatHost, originTab = c.activeTabID
         c.executor.run("\(pyCmd(on: targetHost))/dwim.py plan", on: targetHost, stdin: body) { [weak self] result in
             guard let self, self.plans.finish(request), !answered else { return }
             answered = true; late.cancel()
@@ -65,19 +65,20 @@ final class DwimStore: ObservableObject {
                 let verb = o["verb"] as? String ?? ""  // a board action it read but won't do alone: Chief hears why, and asks or confirms
                 return otherwise(verb.isEmpty ? "" : "(Greenlight's fast path read this as \(verb) but didn't do it: \(why). Confirm with the user, or ask which, before acting.)\n")
             }
-            self.direct(o, text: text, ms: ms, on: targetHost, onToast: onToast)
+            self.direct(o, text: text, ms: ms, on: targetHost, originTab: originTab, onToast: onToast)
         }
     }
 
-    private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, onToast: ((DwimToast?) -> Void)?) {
+    private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, originTab: String, onToast: ((DwimToast?) -> Void)?) {
         guard let c = core else { return }
         let acts = o["actions"] as? [[String: Any]] ?? [], line = o["toast"] as? String ?? "", say = o["say"] as? String ?? line
-        c.msgs.append(Msg(.you, text))  // the chat keeps the record: Chief reads the board, not this
+        let stillActive = c.isActiveTab(originTab, on: targetHost)
+        c.appendTabMsg(Msg(.you, text), tab: originTab, origin: targetHost)  // the chat keeps the record: Chief reads the board, not this
         let pending = o["launch"] as? Bool == true
         let notice = acts.isEmpty ? say : (pending ? "Starting after \(Int(Self.launchGrace)) seconds: \(line)" : "Applying: \(text)") + dwimSkipped(o)
-        c.msgs.append(Msg(.note, notice))
+        c.appendTabNote(notice, tab: originTab, origin: targetHost)
         c.log(.greenlight, "dwim", .status, "\(o["verb"] as? String ?? "") planned in \(ms) ms: \(notice)")
-        if c.voice.on {
+        if stillActive && c.voice.on {
             c.voice.say(notice, own: true)
             if acts.isEmpty && c.run == nil { c.voice.show(["kind": "list", "eyebrow": "nothing to do", "title": line, "stat": "", "items": []]) }
         }
@@ -89,18 +90,18 @@ final class DwimStore: ObservableObject {
                 guard let self else { return }
                 guard self.launchWorks.removeValue(forKey: t.id) != nil else { return }  // Undo may have cancelled its grace
                 var now = t; now.pending = false; self.show(now, for: nil)
-                self.apply(o, text: text, id: t.id, on: targetHost)
+                self.apply(o, text: text, id: t.id, on: targetHost, originTab: originTab)
             }
             launchWorks[t.id] = w
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchGrace, execute: w)
         } else {
             let t = DwimToast(text: "Applying: \(text)", applying: true, runHost: targetHost)
             show(t, for: nil, onToast: onToast)
-            apply(o, text: text, id: t.id, on: targetHost)
+            apply(o, text: text, id: t.id, on: targetHost, originTab: originTab)
         }
     }
 
-    private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String) {
+    private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String, originTab: String) {
         guard let c = core else { return }
         let acts = o["actions"] as? [[String: Any]] ?? []
         let recovery = acts.contains { ["park", "unpark", "hold", "release"].contains($0["verb"] as? String ?? "") }
@@ -112,10 +113,11 @@ final class DwimStore: ObservableObject {
             let errs = r["errors"] as? [String] ?? [], done = r["done"] as? [String] ?? [], unchanged = r["unchanged"] as? [String] ?? [], undo = r["undo"] as? String
             let line = (done.isEmpty ? "Nothing changed" : errs.isEmpty && unchanged.isEmpty ? (o["toast"] as? String ?? "Done") : "Changed \(done.joined(separator: ", "))") + (done.isEmpty ? "" : dwimSkipped(o))
             let sameChat = c.chatEpoch == epoch
+            let stillActive = c.isActiveTab(originTab, on: targetHost)
             if sameChat {
                 if !done.isEmpty {
-                    c.msgs.append(Msg(.note, line))
-                    if c.voice.on {
+                    c.appendTabNote(line, tab: originTab, origin: targetHost)
+                    if stillActive && c.voice.on {
                         c.voice.say(line, own: true)
                         if c.run == nil {
                             c.voice.show(["kind": "list", "eyebrow": "done", "title": line, "stat": "",
@@ -123,10 +125,13 @@ final class DwimStore: ObservableObject {
                         }
                     }
                 }
-                if done.isEmpty && errs.isEmpty { c.msgs.append(Msg(.note, line)); if c.voice.on { c.voice.say(line, own: true) } }
+                if done.isEmpty && errs.isEmpty {
+                    c.appendTabNote(line, tab: originTab, origin: targetHost)
+                    if stillActive && c.voice.on { c.voice.say(line, own: true) }
+                }
                 if !errs.isEmpty {
-                    c.msgs.append(Msg(.note, "Didn't finish: " + errs.joined(separator: "; ")))
-                    if c.voice.on { c.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").", own: true) }
+                    c.appendTabNote("Didn't finish: " + errs.joined(separator: "; "), tab: originTab, origin: targetHost)
+                    if stillActive && c.voice.on { c.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").", own: true) }
                 }
             }
             c.log(.greenlight, "dwim", errs.isEmpty ? .action : .failed, "applied in \(r["ms"] ?? "?") ms" + (errs.isEmpty ? "" : ": " + errs.joined(separator: "; ")))
@@ -168,16 +173,17 @@ final class DwimStore: ObservableObject {
         }
         guard let u = t.undo else { if t.applying { t.undoing = true; show(t, for: nil) }; return }  // still applying: undone as soon as it's in
         t.undoing = true; show(t, for: nil)
-        let targetHost = t.runHost, epoch = c.chatEpoch
+        let targetHost = t.runHost, epoch = c.chatEpoch, originTab = c.activeTabID, originHost = c.chatHost
         c.executor.run("\(pyCmd(on: targetHost))/dwim.py undo \(shellQuote(u))", on: targetHost) { [weak self] result in
             guard let self, let c = self.core else { return }
             let sameChat = c.chatEpoch == epoch
+            let stillActive = c.isActiveTab(originTab, on: originHost)
             guard let r = dwimUndoReply(result.stdout, Int(result.exitCode)) else {
                 var retry = t; retry.undoing = false; retry.failed = true
                 self.show(retry, for: nil)
                 if sameChat {
-                    c.msgs.append(Msg(.note, "Undo didn't finish. Try Undo again."))
-                    if c.voice.on { c.voice.say("Undo didn't finish. Try again.", own: true) }
+                    c.appendTabNote("Undo didn't finish. Try Undo again.", tab: originTab, origin: originHost)
+                    if stillActive && c.voice.on { c.voice.say("Undo didn't finish. Try again.", own: true) }
                 }
                 c.log(.greenlight, "dwim", .failed, "undo failed (exit \(result.exitCode))")
                 return
@@ -186,14 +192,14 @@ final class DwimStore: ObservableObject {
             let said = r["error"] as? String ?? (back.isEmpty ? "Nothing to undo" : "Undid \(t.text.prefix(1).lowercased() + t.text.dropFirst())")
                 + (kept.isEmpty ? "" : ". Left \(kept.joined(separator: ", ")): edited since")
             if sameChat {
-                c.msgs.append(Msg(.note, said))
-                if c.voice.on { c.voice.say(back.isEmpty ? said : "Undone.", own: true) }
+                c.appendTabNote(said, tab: originTab, origin: originHost)
+                if stillActive && c.voice.on { c.voice.say(back.isEmpty ? said : "Undone.", own: true) }
             }
             c.log(.greenlight, "dwim", r["error"] == nil ? .action : .failed, said)
             if !kept.isEmpty {
                 var retry = t; retry.undoing = false; retry.failed = true
                 self.show(retry, for: nil)
-                if sameChat { c.msgs.append(Msg(.note, "Undo the newer edit, then try this Undo again.")) }
+                if sameChat { c.appendTabNote("Undo the newer edit, then try this Undo again.", tab: originTab, origin: originHost) }
             } else {
                 self.removeToast(t.id)
                 self.show(DwimToast(text: said, runHost: targetHost), for: 4)
