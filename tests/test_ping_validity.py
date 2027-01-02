@@ -2069,3 +2069,49 @@ def test_ci_retry_verification_regressions_history_host_race_and_partial_scan(
         assert key_a not in greenlight.pinged(), label
         assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_a)), label
         assert wid_a not in greenlight.asked(), label
+
+
+def test_close_stale_releases_already_closed_stuck_keys_without_closing_open_replacements(
+    isolated_home: Path,
+) -> None:
+    """Answered/closed `@stuck:` records still in `pinged.json` must be released via `release_closed_key` when moot or removed."""
+    d = isolated_home
+    wid = "repo::/tmp/ws-closed-stuck"
+    key = "@stuck:ws-closed:rebase@abc123"
+    row = {"id": wid, "name": "ws-closed", "card": "ws-closed", "path": "/tmp/ws-closed-stuck", "next": {"owner": "me", "step": "ci_green"}}
+
+    # 1. Answered/closed `@stuck:` record in pinged.json (even with stale user_reopened=True) is released when moot
+    _reset_ping_state(d)
+    greenlight.pinged({key: 1000})
+    rid = decisions.asked("Rebase stuck?", "ping", key, [wid], "agent-stuck", extra={"worktree_id": wid})
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == rid:
+                r.update(ts=1000, last_ts=1000, answer="Leave it", answered=1005, closed="answered", user_reopened=True)
+    greenlight.close_stale([row], scan_started=1020, scanned_ids={wid})
+    assert key not in greenlight.pinged()
+
+    # 2. If a concurrent open record owns `key` (including via loop_keys), `release_closed_key` refuses to clear `pinged.json`
+    _reset_ping_state(d)
+    greenlight.pinged({key: 1000})
+    rid_closed = decisions.asked("Old rebase?", "ping", key, [wid], "agent-stuck", extra={"worktree_id": wid})
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == rid_closed:
+                r.update(ts=1000, last_ts=1000, answer="Leave it", answered=1005, closed="answered")
+    rid_open = decisions.asked("New loop?", "ping", f"{key}:2", [wid], "agent-stuck", extra={"worktree_id": wid, "loop_keys": [key]})
+    closed_rec = next(r for r in decisions.load() if r["id"] == rid_closed)
+    greenlight.close_moot_stuck(key, closed_rec, row, scan_started=1020)
+    assert key in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_open))
+
+    # 3. Removed workspace also releases an already-closed `@stuck:` key from `pinged.json`
+    _reset_ping_state(d)
+    greenlight.pinged({key: 1000})
+    rid_rm = decisions.asked("Rebase stuck?", "ping", key, [wid], "agent-stuck", extra={"worktree_id": wid})
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == rid_rm:
+                r.update(ts=1000, last_ts=1000, answer="Leave it", answered=1005, closed="answered")
+    greenlight.close_stale([], scan_started=1020, scanned_ids={wid})
+    assert key not in greenlight.pinged()

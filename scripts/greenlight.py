@@ -5151,7 +5151,7 @@ def release_closed_key(key):
     dec = _mod("decisions")
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+        if any("key" in r and dec._owns_key(r, key) and dec.is_open(r) for r in dec.load()):
             return False
         cur = pinged()
         if key in cur:
@@ -5274,12 +5274,19 @@ def stuck_moot(key, rec, row, card):
     return ""
 
 
+def _retire_stuck_key(key, rec, why):
+    """Close an open `@stuck:` record atomically or release an already-closed key from `pinged.json`."""
+    if isinstance(rec, dict) and rec.get("id") and not _mod("decisions").is_open(rec):
+        return release_closed_key(key)
+    return resolve(key, why, only=rec if isinstance(rec, dict) and rec.get("id") else None)
+
+
 def close_moot_stuck(key, rec, row, *, scan_started=None):
     """Close `key` when stuck_moot says it no longer applies, and drop the card's fork verdict that asked it, so the row isn't
     held as the user's (asking_holds) on a question that's gone and the tick judges the step afresh if the agent stops on it
     again. Runs inside keep()/keep_rows(), under their ws_state.lock(): it loads and saves the card without taking it again
     (a second flock on a new fd would wait on this process forever). Fails open: the question stays as it was."""
-    if not isinstance(rec, dict) or rec.get("user_reopened"):
+    if not isinstance(rec, dict) or (rec.get("user_reopened") and _mod("decisions").is_open(rec)):
         return
     pv = _mod("ping_validity")
     if scan_started is not None and pv.scan_predates_ping(rec, scan_started):
@@ -5293,7 +5300,7 @@ def close_moot_stuck(key, rec, row, *, scan_started=None):
     except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
         diag.event("close_stale", op="stuck", err=type(e).__name__)
         return
-    if not resolve(key, why, only=rec if rec.get("id") else None):
+    if not _retire_stuck_key(key, rec, why):
         return
     try:
         if (s := _asked_fork(card, key)[0]) is not None:
@@ -5431,7 +5438,7 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
                     ping_ts = open_pings.get(key)
                     if scan_started is not None and isinstance(ping_ts, (int, float)) and ping_ts >= int(scan_started):
                         continue
-                    resolve(key, "workspace removed", only=rec if isinstance(rec, dict) and rec.get("id") else None)
+                    _retire_stuck_key(key, rec, "workspace removed")
                 elif rec:
                     close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")), scan_started=scan_started)
                 continue
