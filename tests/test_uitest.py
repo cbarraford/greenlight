@@ -247,6 +247,22 @@ def verify_inline_visuals(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     s_mixed = shot_dir / "chat-inline-mixed.png"
     assert ui1.screenshot(s_mixed, window="dashboard")["ok"]
     assert_png(s_mixed)
+    # Single-host untagged puck: expand the table into Canvas and click its workspace link to open the real dashboard page (#1318)
+    assert ui1.action("expandLastVisual", index=0)["ok"]
+    _wait_canvas_dom(
+        ui1,
+        "document.querySelector('#s table.grid a[href^=\"greenlight-ws:\"]')?.textContent || ''",
+        lambda v: isinstance(v, str) and "fix-auth" in v,
+        "fix-auth workspace link in canvas table",
+    )
+    assert ui1.native_click("canvas", "#s table.grid a[href^='greenlight-ws:']")["ok"]
+    ui1.wait_for(
+        "dashboard",
+        "Boolean(ui.page && ui.page.name === 'fix-auth' && document.querySelector('#main .wp') && !/deleted or archived/i.test(document.getElementById('main')?.textContent || ''))",
+        timeout=10,
+    )
+    ui1.eval("dashboard", "closePage()")
+    ui1.wait_for("dashboard", "!ui.page", timeout=5)
     assert ui1.action("expandLastVisual", index=2)["ok"]
     code_dom = _wait_canvas_dom(
         ui1,

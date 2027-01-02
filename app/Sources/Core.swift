@@ -855,10 +855,9 @@ final class Core: ObservableObject {
         switch a {
         case .open:
             var target = [String: Any]()
-            let runHost = (p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? host.flatMap { $0.isEmpty ? nil : $0 }
-                ?? (p["host"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            if let h = runHost { target["host"] = h }
+            if let runHost = (p["_runHost"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
+                target["host"] = runHost
+            }
             if let path = p["path"] as? String, isValidPosixPath(path) { target["path"] = path }
             if !target.isEmpty, let openPageTarget { openPageTarget(name, target) }
             else { openPage(name) }

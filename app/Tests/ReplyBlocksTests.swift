@@ -599,10 +599,29 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         ]
         var openedName: String? = nil
         var openedTarget: [String: Any]? = nil
+        var openedFallbackName: String? = nil
+        core.openPage = { name in openedFallbackName = name }
         core.openPageTarget = { name, target in openedName = name; openedTarget = target }
         core.stageAct(.open, "api", host: "mgmt")
         check("reply-blocks: stageAct(.open, host:) forwards _runHost and path to openPageTarget for identical workspaces across hosts",
               openedName == "api" && (openedTarget?["host"] as? String) == "mgmt" && (openedTarget?["path"] as? String) == "/work/api")
+
+        // Single-host install (untagged pucks without _runHost): stageAct(.open) must omit host so dashboard.html reviewHost(p) matches
+        core.pucks = [
+            ["name": "fix-auth", "host": "mac-mini", "path": "/work/fix-auth"],
+            ["name": "no-path", "host": "mac-mini"],
+        ]
+        openedName = nil; openedTarget = nil; openedFallbackName = nil
+        core.stageAct(.open, "fix-auth", host: host)  // inline table row Open workspace button passes fallbackHost (e.g. "local")
+        let rowBtnNoHost = openedName == "fix-auth" && openedTarget?["host"] == nil && (openedTarget?["path"] as? String) == "/work/fix-auth"
+        openedName = nil; openedTarget = nil
+        core.stageAct(.open, "fix-auth", host: nil)   // Canvas link passes nil host for untagged pucks
+        let canvasNoHost = openedName == "fix-auth" && openedTarget?["host"] == nil && (openedTarget?["path"] as? String) == "/work/fix-auth"
+        openedName = nil; openedTarget = nil; openedFallbackName = nil
+        core.stageAct(.open, "no-path", host: host)   // untagged puck without valid path falls back to openPage(name)
+        let fallbackNoPath = openedName == nil && openedTarget == nil && openedFallbackName == "no-path"
+        check("reply-blocks: stageAct(.open) omits host for untagged single-host pucks from both row button and Canvas link",
+              rowBtnNoHost && canvasNoHost && fallbackNoPath)
 
         // Msg.originHost round-trips through Saved and resolvedBlocks does not fabricate observedAt from start
         let savedMsg = Msg(.greenlight, "| A | B |\n|---|---|\n| 1 | 2 |")
