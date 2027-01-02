@@ -1,0 +1,282 @@
+{
+ "questions": [
+  {
+   "id": "merge",
+   "ws": "session-store",
+   "pr": "#198",
+   "proj": "Overhead",
+   "host": "studio",
+   "src": "Full send",
+   "age": "12m",
+   "kind": "one",
+   "q": "Merge #198 into main?",
+   "short": "Merge #198?",
+   "about": "Sessions move out of cookies and into their own table. Everyone who is signed in stays signed in.",
+   "why": "Merging changes the database, so it waits for your yes.",
+   "rec": "Merge #198",
+   "because": "All eight checks pass, and the change ran cleanly on a copy of the database.",
+   "past": "You merged the last 4 like it.",
+   "tried": "The first version signed people out. The agent rewrote it to copy old sessions over.",
+   "checked": "Ran the change on a copy of the database, forwards and back.",
+   "note": "Sessions now live in their own table, and nobody gets signed out. All eight checks pass and it ran cleanly on a copy of the database. It changes the real one, so I won’t merge it without you.",
+   "opts": [
+    {
+     "label": "Merge #198",
+     "does": "Squashes into main and updates the database.",
+     "risk": true,
+     "rec": true,
+     "time": "Now",
+     "undo": "No",
+     "back": "A new change would have to reverse it"
+    },
+    {
+     "label": "Wait until Monday",
+     "does": "Stays ready. Chief asks again on Monday.",
+     "time": "Two days",
+     "undo": "Yes",
+     "back": "Merge it any time before then"
+    },
+    {
+     "label": "Send it back",
+     "does": "The agent asks what to change, then keeps working.",
+     "time": "A few hours",
+     "undo": "Yes",
+     "back": "The change stays as it is until then"
+    }
+   ]
+  },
+  {
+   "id": "form",
+   "ws": "calendar-sync",
+   "pr": "",
+   "proj": "Overhead",
+   "host": "attic",
+   "src": "Codex",
+   "age": "26m",
+   "kind": "form",
+   "q": "Three choices before calendar sync starts",
+   "short": "Three choices for calendar sync",
+   "about": "Codex has the plan for calendar sync and is waiting to write the first line.",
+   "why": "Each one changes what people see in their own calendar.",
+   "rec": "the first answer to each",
+   "because": "They are the easiest to change later.",
+   "past": "",
+   "tried": "Codex read both calendar services’ rules on deleted events.",
+   "checked": "Nothing is built yet.",
+   "note": "Codex is ready to build calendar sync and needs three choices first. I’d take the first answer to each, since those are the easiest to change later.",
+   "parts": [
+    {
+     "q": "Which way does it sync?",
+     "opts": [
+      "Into Overhead only",
+      "Both ways"
+     ]
+    },
+    {
+     "q": "How often?",
+     "opts": [
+      "Every 5 minutes",
+      "Every hour"
+     ]
+    },
+    {
+     "q": "When an event is deleted?",
+     "opts": [
+      "Mark it deleted",
+      "Delete it here too"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "retry",
+   "ws": "login-retry",
+   "pr": "#214",
+   "proj": "Overhead",
+   "host": "studio",
+   "src": "Full send",
+   "age": "4m",
+   "due": "at 16:30",
+   "at": "16:30",
+   "kind": "one",
+   "q": "Should people be able to change the retry limit?",
+   "short": "Let people change the retry limit?",
+   "about": "Sign-in now tries a failed request again, up to 3 times. The limit is fixed in the code.",
+   "why": "It adds a setting people will see, and settings are your call.",
+   "rec": "Keep it at 3",
+   "because": "Nobody has asked for the setting, and the sign-in tests pass.",
+   "past": "You took the smaller change 6 of the last 7 times.",
+   "tried": "A limit of 5 made a failed sign-in feel stuck, so the agent went back to 3.",
+   "checked": "Ran the sign-in tests 20 times without a failure.",
+   "note": "Sign-in now tries again up to 3 times. We could let people change that number, but nobody has asked. I’ll keep it at 3 at 16:30.",
+   "opts": [
+    {
+     "label": "Keep it at 3",
+     "does": "Ships today. Nothing new on screen.",
+     "rec": true,
+     "time": "Today",
+     "undo": "Yes",
+     "back": "Add the setting later"
+    },
+    {
+     "label": "Add a setting",
+     "does": "Adds a field to the sign-in settings.",
+     "time": "Tomorrow",
+     "undo": "Yes, but people will have used it",
+     "back": "Take the field away"
+    },
+    {
+     "label": "Remove the limit",
+     "does": "Keeps trying for as long as the server is down.",
+     "time": "Today",
+     "undo": "Yes",
+     "back": "Put the limit back"
+    }
+   ],
+   "msgs": [
+    {
+     "you": true,
+     "text": "Is it harder to add the setting later?"
+    },
+    {
+     "chief": true,
+     "text": "No. It’s the same work next month, so keeping it at 3 doesn’t close anything off."
+    }
+   ]
+  },
+  {
+   "id": "export",
+   "ws": "csv-export",
+   "pr": "#221",
+   "proj": "Overhead",
+   "host": "attic",
+   "src": "Claude",
+   "age": "1m",
+   "due": "at 18:00",
+   "at": "18:00",
+   "kind": "multi",
+   "q": "Which columns go in the export?",
+   "short": "Which columns go in the export?",
+   "about": "The export can hold any of five columns. Claude stopped at the one that may hold private notes.",
+   "why": "The file leaves the app, so what’s in it is your call.",
+   "rec": "Date, Project and Hours",
+   "because": "Those three match the report on screen. Notes can hold private text.",
+   "past": "",
+   "recShort": "Date, Project and Hours",
+   "tried": "Claude looked for a list of columns in the issue and found none.",
+   "checked": "All five columns export correctly.",
+   "note": "The export can hold five columns. I’d send Date, Project and Hours, which match the report on screen, and leave Notes out because they can be private. That’s what I’ll do at 18:00.",
+   "opts": [
+    {
+     "label": "Date",
+     "does": "The day the time was logged.",
+     "rec": true
+    },
+    {
+     "label": "Project",
+     "does": "The project’s name.",
+     "rec": true
+    },
+    {
+     "label": "Hours",
+     "does": "Rounded to a quarter hour.",
+     "rec": true
+    },
+    {
+     "label": "Rate",
+     "does": "What each hour is billed at."
+    },
+    {
+     "label": "Notes",
+     "does": "Free text. May be private."
+    }
+   ]
+  },
+  {
+   "id": "next",
+   "ws": "photo-upload",
+   "pr": "#57",
+   "proj": "Fieldnotes",
+   "host": "studio",
+   "src": "Chief",
+   "age": "1h",
+   "due": "tomorrow at 09:00",
+   "at": "Tomorrow, 09:00",
+   "kind": "one",
+   "q": "What should start when photo-upload is done?",
+   "short": "What should start after photo-upload?",
+   "about": "photo-upload is in its last tests, and nothing is lined up in Fieldnotes after it.",
+   "why": "You haven’t said which matters more.",
+   "rec": "Offline maps",
+   "because": "Two people reported it this week.",
+   "past": "",
+   "tried": "Chief looked through the open issues for the ones people mention most.",
+   "checked": "Neither one touches photo-upload’s files.",
+   "note": "photo-upload is nearly done and nothing is lined up after it. I’d start offline maps, since two people reported it this week. I’ll start it tomorrow at 09:00.",
+   "opts": [
+    {
+     "label": "Offline maps",
+     "does": "Starts a workspace for the issue two people reported.",
+     "rec": true,
+     "time": "This week",
+     "undo": "Yes",
+     "back": "Stop the workspace"
+    },
+    {
+     "label": "Faster search",
+     "does": "Starts on the slow search screen.",
+     "time": "This week",
+     "undo": "Yes",
+     "back": "Stop the workspace"
+    },
+    {
+     "label": "Nothing yet",
+     "does": "Fieldnotes stays quiet until you pick something.",
+     "time": "When you say",
+     "undo": "Yes",
+     "back": "Start either one later"
+    }
+   ]
+  }
+ ],
+ "archive": [
+  {
+   "id": "o1",
+   "q": "Which test Mac runs first?",
+   "how": "Chief picked “The one that’s free”. login-retry",
+   "when": "1h",
+   "auto": true,
+   "act": "Undo"
+  },
+  {
+   "id": "o2",
+   "q": "dark-charts conflicts with main",
+   "how": "Cleared itself when the agent merged main in.",
+   "when": "2h",
+   "gone": true,
+   "act": "Reopen"
+  },
+  {
+   "id": "o3",
+   "q": "Rename “Hours” to “Time”?",
+   "how": "You talked it over with Chief and kept “Hours”.",
+   "when": "3h",
+   "mine": true
+  },
+  {
+   "id": "o4",
+   "q": "Use the new date picker?",
+   "how": "You answered in the session: “Yes”. week-view",
+   "when": "Yesterday",
+   "mine": true
+  },
+  {
+   "id": "o5",
+   "q": "Chase the slow invoice test?",
+   "how": "You dismissed it. invoice-totals",
+   "when": "Yesterday",
+   "gone": true,
+   "act": "Reopen"
+  }
+ ]
+}
