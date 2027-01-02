@@ -1,6 +1,6 @@
 # Checklist
 
-What a change to this repo is checked against, one item per line. The backticked paths before the first colon say which changed files bring it up; an item that names no file is for every change. `python3 scripts/checklist.py` prints the ones your diff needs. Add new items at the end.
+What a change to this repo is checked against, one item per line. The backticked paths before the first colon say which changed files bring it up; an item that names no file is for every change. `python3 scripts/checklist.py` prints the ones your diff needs (from this file and `.greenlight/checklist/*.md`). Add new items in a new file `.greenlight/checklist/<branch name with slashes as dashes>.md` rather than appending here.
 
 - For Full send conflict and publication recovery, leave a resolved commit in a temporary checkout while the forge still reports conflicts. Restart the planner and move the target. Check the audited push, an unavailable judge and a scope refusal separately. Keep one valid question through stage changes. Change either commit, the goal or the handoff and verify the old answer grants no permission.
 - Report a quota loss in a scan before updating the card. Try a queued Park or fresh launch and an old Chief reply, both below the loop threshold and after asking under another key. Only the live diagnostic can act. Recording that same quota loss on the card must keep its question valid.
