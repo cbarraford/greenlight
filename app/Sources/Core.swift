@@ -19,6 +19,7 @@ final class Core: ObservableObject {
     let settings: AppSettings
     let telemetry: TelemetryStore
     let dwimStore = DwimStore()
+    let projectsSync = ProjectsSyncState()
     let transcriptFile: URL, questionsURL: URL
     struct ChatScrollSnap: Codable, Equatable {
         var top: Double
@@ -2621,6 +2622,7 @@ final class Core: ObservableObject {
             if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             syncAway(with: h)
+            syncProjects(with: h)
             return
         }
         setSeen(seen(h) + 1, h)

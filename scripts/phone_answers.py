@@ -16,6 +16,7 @@ from typing import Any
 import asks
 import decisions
 import microtick
+import projects
 
 # Not here, so held: merge-held and any merge step, signoff, promotion, demotion, trust, trust-prompt, and a kind nobody listed.
 PHONE_KINDS = frozenset({
@@ -177,7 +178,7 @@ def _projects(rec: dict[str, Any]) -> list[str]:
     """Distinct project names this question belongs to, in order (empty for host-wide or legacy records)."""
     out: list[str] = []
     for item in (rec, *(w for w in (rec.get("workspaces") or ()) if isinstance(w, dict))):
-        p = str(item.get("repo") or item.get("project") or "").strip()
+        p = str(item.get("repo") or item.get("project") or "").strip() or projects.project_for_path(item.get("path"))
         if p and p not in out:
             out.append(p)
     return out

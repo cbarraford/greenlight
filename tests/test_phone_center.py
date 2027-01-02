@@ -628,3 +628,15 @@ def test_the_real_lookup_finds_a_working_agent_by_its_scan_id_and_never_another_
     assert t and (t[1]["agentType"], t[1]["state"], t[2]) == ("claude", "done", "%9")
     row["agents"] = [codex]  # none of its own is left: what's in that terminal may be a shell
     assert phone_center._term(SHOP) is None
+
+
+def test_center_board_includes_desktop_project_groups_and_dir_fallback(home, monkeypatch):  # noqa: F811
+    import projects  # noqa: PLC0415
+
+    monkeypatch.setattr(projects, "_CACHE", (None, []))
+    projects.save([{"id": "p1", "name": "Commerce", "repos": ["shop", "billing"], "dirs": ["/srv/commerce"]}])
+    dir_ws = {**SHOP, "name": "scratch", "path": "/srv/commerce/scratch", "project": "", "repo": ""}
+    monkeypatch.setattr(phone_loft, "board", lambda: {"pucks": [SHOP, dir_ws], "scanned": 5})
+    out = phone_center.board()
+    assert out["projects"] == [{"id": "p1", "name": "Commerce", "repos": ["acme/shop", "billing", "shop"]}]
+    assert {w["name"]: w["project"] for w in out["workspaces"]} == {"cache": "acme/shop", "scratch": "Commerce"}

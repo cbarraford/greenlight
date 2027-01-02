@@ -374,6 +374,8 @@ class Control:
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         sys.modules["phone_loft"]._last = (0, {})  # the last test's board
+        if "projects" in sys.modules:
+            sys.modules["projects"]._CACHE = (None, [])
         self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail_tell = None
         self.somebody_here = True
@@ -480,6 +482,12 @@ class Control:
         """The host's workspaces: "busy", "opened" (one of those now has a PR), "quiet", "asking" (an agent waits, with no question sent) or none;
         "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
+
+    def projects(self, data="[]", **_):
+        """Desktop Projects (Settings › Projects) saved to this host's GREENLIGHT_HOME/projects.json."""
+        import projects  # noqa: PLC0415
+
+        projects.save(json.loads(data))
 
     def snapshot(self):
         if self.pucks == "broken":

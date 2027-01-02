@@ -53,6 +53,13 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// One desktop Project group from Settings › Projects (scripts/projects.py): groups one or more repositories under a display name.
+struct ProjectGroup: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let repos: [String]
+}
+
 /// One host's goals, what shipped and what Chief decided there (scripts/phone_loft.py).
 struct LoftPage: Codable, Hashable, Sendable {
     struct Shipped: Codable, Identifiable, Hashable, Sendable {
@@ -65,6 +72,7 @@ struct LoftPage: Codable, Hashable, Sendable {
         var id: Self { self }
     }
     let goals: [Goal], shipped: [Shipped], decided: [Decided], confidence: String
+    var projects: [ProjectGroup]? = nil
 }
 
 struct Goal: Codable, Identifiable, Hashable, Sendable {
@@ -197,10 +205,14 @@ struct RunwayPage: Codable, Hashable, Sendable {
     let stages: [String]
     let tracks: [Track]
     let merged: [Merged]
+    var projects: [ProjectGroup]? = nil
 }
 
 /// One host's workspaces (scripts/phone_center.py).
-struct BoardPage: Codable, Hashable, Sendable { let workspaces: [Space] }
+struct BoardPage: Codable, Hashable, Sendable {
+    let workspaces: [Space]
+    var projects: [ProjectGroup]? = nil
+}
 
 /// A workspace as a hex shows it.
 struct Space: Codable, Identifiable, Hashable, Sendable {
@@ -465,10 +477,10 @@ enum API {
     }
 
     /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
-    static func questions(_ h: Host, etag: String?, secs: TimeInterval = usual) async throws(Trouble) -> (questions: [Question], etag: String?)? {
-        struct Page: Decodable { let questions: [Question] }
+    static func questions(_ h: Host, etag: String?, secs: TimeInterval = usual) async throws(Trouble) -> (questions: [Question], projects: [ProjectGroup]?, etag: String?)? {
+        struct Page: Decodable { let questions: [Question]; let projects: [ProjectGroup]? }
         var ids = Set<String>()
-        return try await page(Page.self, h, "v1/questions", etag, secs).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
+        return try await page(Page.self, h, "v1/questions", etag, secs).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.0.projects, $0.1) }
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }

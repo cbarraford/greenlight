@@ -77,6 +77,80 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             mac.awayKept(other, sent: sent, on: "local")
             check("away sharing: a host that answers an edit with a later one is believed", mac.settings.awayHoursConfig.endMinutes == 7 && SharedAway.saved() == other)
         }
+        // Desktop projects sync: shareProjects, syncProjects, timestamped --at, and per-host coalescing
+        final class DeferredProjectsExec: RemoteExecutor {
+            var calls: [(remote: String, host: String, stdin: String)] = []
+            var pendingFinish: [() -> Void] = []
+            @discardableResult func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                calls.append((remote, h, stdin))
+                pendingFinish.append { onFinish(RPCResult(stdout: "[]", exitCode: 0)) }
+                return Process()
+            }
+            @discardableResult func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process { Process() }
+            func finishNext() { if !pendingFinish.isEmpty { pendingFinish.removeFirst()() } }
+        }
+        let projExec = DeferredProjectsExec()
+        let projCore = Core(session: -9052, executor: projExec)
+        let p1 = Data(#"[{"id":"p1","name":"Com","repos":["shop"],"dirs":[]}]"#.utf8)
+        let p2 = Data(#"[{"id":"p1","name":"Commerc","repos":["shop"],"dirs":[]}]"#.utf8)
+        let p3 = Data(#"[{"id":"p1","name":"Commerce","repos":["shop","billing"],"dirs":[]}]"#.utf8)
+        projCore.sendProjects(p1, at: 100.0, to: "devbox")
+        projCore.sendProjects(p2, at: 101.0, to: "devbox")  // coalesced while p1 is in flight
+        projCore.sendProjects(p3, at: 102.0, to: "devbox")  // replaces p2
+        projCore.sendProjects(p2, at: 101.5, to: "devbox")  // older delayed reconnect must not overwrite newer pending p3
+        let coalescedWhileInFlight = projExec.calls.count == 1
+        projExec.finishNext()
+        projExec.finishNext()
+        check("projects sharing: sendProjects serializes per host, coalesces intermediate edits, keeps newest pending --at",
+              coalescedWhileInFlight && projExec.calls.count == 2
+              && projExec.calls[0].remote.contains("/projects.py set --at 100.000")
+              && projExec.calls[0].stdin == String(decoding: p1, as: UTF8.self)
+              && projExec.calls[1].remote.contains("/projects.py set --at 102.000")
+              && projExec.calls[1].stdin == String(decoding: p3, as: UTF8.self))
+
+        // shareProjects debounces rapid edits, cancels earlier timers, and bumps --at monotonically
+        let debMock = MockExecutor { _, _, _ in RPCResult(stdout: "[]", exitCode: 0) }
+        let debCore = Core(session: -9054, executor: debMock)
+        debCore.shareProjects(p1, debounce: 0.04, now: 600.0, force: true)
+        debCore.shareProjects(p3, debounce: 0.04, now: 600.0, force: true)
+        let beforeFire = debMock.calls.isEmpty
+        let fired = spin(until: { !debMock.calls.isEmpty })
+        check("projects sharing: shareProjects debounces rapid edits and bumps --at monotonically",
+              beforeFire && fired && !debMock.calls.isEmpty
+              && debMock.calls.allSatisfy {
+                  $0.remote.contains("/projects.py set --at 600.001") && $0.stdin == String(decoding: p3, as: UTF8.self)
+              })
+        try? FileManager.default.removeItem(at: debCore.transcriptFile)
+        try? FileManager.default.removeItem(at: debCore.questionsURL)
+
+        // shareProjects routes to awayHosts with monotonic --at; syncProjects reads projects.json + mtime
+        let syncMock = MockExecutor { _, _, _ in RPCResult(stdout: "[]", exitCode: 0) }
+        let syncCore = Core(session: -9053, executor: syncMock)
+        syncCore.shareProjects(p3, debounce: 0, now: 500.0, force: true)
+        let tmpProj = FileManager.default.temporaryDirectory.appendingPathComponent("gl-proj-\(UUID().uuidString).json")
+        try? p3.write(to: tmpProj)
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 450.0)], ofItemAtPath: tmpProj.path)
+        syncCore.syncProjects(with: "devbox", file: tmpProj, force: true)
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0.0)], ofItemAtPath: tmpProj.path)
+        syncCore.syncProjects(with: "devbox", file: tmpProj, force: true)
+        try? FileManager.default.removeItem(at: tmpProj)
+        check("projects sharing: shareProjects routes to hosts and syncProjects preserves mtime (including epoch 0)",
+              syncMock.calls.count >= 3
+              && syncMock.calls.first?.remote.contains("/projects.py set --at 500.000") == true
+              && syncMock.calls[syncMock.calls.count - 2].host == "devbox"
+              && syncMock.calls[syncMock.calls.count - 2].remote.contains("/projects.py set --at 450.000") == true
+              && syncMock.calls.last?.host == "devbox"
+              && syncMock.calls.last?.remote.contains("/projects.py set --at 0.000") == true
+              && syncMock.calls.last?.stdin == String(decoding: p3, as: UTF8.self))
+        check("projects sharing: missing-script classification suppresses absent projects.py only",
+              Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "command not found", exitCode: 127))
+              && Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "python3: can't open file '/x/projects.py': [Errno 2] No such file or directory", exitCode: 2))
+              && !Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "projects: [Errno 2] No such file or directory: '/bad/path'", exitCode: 2))
+              && !Core.isMissingProjectsScript(RPCResult(stdout: "", stderrTail: "projects.py: No such file", exitCode: 1)))
+        try? FileManager.default.removeItem(at: projCore.transcriptFile)
+        try? FileManager.default.removeItem(at: projCore.questionsURL)
+        try? FileManager.default.removeItem(at: syncCore.transcriptFile)
+        try? FileManager.default.removeItem(at: syncCore.questionsURL)
         for k in keys + [SharedAway.key] { ud.removeObject(forKey: k) }
     }
     let wrap = AwayHours(enabled: true, startMinutes: 23 * 60, endMinutes: 7 * 60, interruptKinds: [])

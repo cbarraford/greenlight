@@ -95,6 +95,7 @@ ALL_SHARDS_EXACT: frozenset[str] = frozenset({
     "scripts/phone_api.py",
     "scripts/phone_answers.py",
     "scripts/phone_origin.py",
+    "scripts/projects.py",
     "tests/ios_fixture.py",
 })
 

@@ -990,7 +990,7 @@ def test_runway_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
     assert call(srv, "GET", "/v1/runway").code == 401
     token = paired(srv)
     r = call(srv, "GET", "/v1/runway", token=token)
-    assert r.code == 200 and r.doc == {"stages": list(phone_api.phone_runway.STAGES), "tracks": [], "merged": []}
+    assert r.code == 200 and r.doc == {"stages": list(phone_api.phone_runway.STAGES), "tracks": [], "merged": [], "projects": []}
     assert call(srv, "GET", "/v1/runway", token=token, headers={"If-None-Match": r.etag}).code == 304
 
 
@@ -1525,3 +1525,53 @@ def test_questions_carry_single_multi_and_absent_project_names():
 
     host_wide = phone_answers.view(base | {"repo": None})
     assert host_wide["project"] is None and "projects" not in host_wide
+
+
+def test_questions_fall_back_to_project_for_path(home):
+    import projects  # noqa: PLC0415
+
+    projects.save([{"id": "p1", "name": "Commerce", "repos": [], "dirs": ["/srv/commerce"]}])
+    base = {"id": "1-2", "ts": 100, "via": "ping", "kind": "agent-stuck", "question": "Retry?", "options": ["Yes"], "shown": ["Yes"], "acts": []}
+    by_rec_path = phone_answers.view(base | {"repo": None, "path": "/srv/commerce/scratch"})
+    assert by_rec_path["project"] == "Commerce" and "projects" not in by_rec_path
+
+    by_ws_path = phone_answers.view(base | {"repo": None, "workspaces": [{"workspace": "s1", "path": "/srv/commerce/sub"}]})
+    assert by_ws_path["project"] == "Commerce" and "projects" not in by_ws_path
+
+
+def test_phone_api_exposes_desktop_projects_without_paths_and_updates_etag(srv, home, monkeypatch):
+    import projects  # noqa: PLC0415
+
+    snap = {
+        "pucks": [
+            {"name": "shop-ws", "path": "/srv/secret/shop-ws", "project": "acme/shop", "repo": "shop-local",
+             "goal": "Speed up checkout", "state": "working", "step": "ci_green", "steps": ["ci_green"], "step_index": 0,
+             "full_send": True, "agent": {"state": "working"}, "mr": {"iid": 1, "ref": "#1", "state": "opened"}, "activity": []},
+        ],
+        "merged": [],
+        "scanned": time.time(),
+    }
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_api.phone_loft, "FRESH_SECS", -1)
+    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: snap)
+    token = paired(srv)
+
+    # Without desktop projects.json, endpoints emit empty `projects: []` so the phone clears deleted projects.
+    q0 = call(srv, "GET", "/v1/questions", token=token)
+    assert q0.code == 200 and q0.doc["projects"] == []
+    assert call(srv, "GET", "/v1/projects", token=token).doc == {"projects": []}
+
+    # Save a multi-repo desktop Project with a host dir.
+    projects.save([{"id": "p1", "name": "Commerce", "repos": ["shop-local", "billing"], "dirs": ["/srv/secret"]}])
+
+    # /v1/questions gets the saved projects quickly (and ETag changes).
+    q1 = call(srv, "GET", "/v1/questions", token=token, headers={"If-None-Match": q0.etag})
+    assert q1.code == 200 and q1.doc["projects"] == [{"id": "p1", "name": "Commerce", "repos": ["billing", "shop-local"]}]
+    assert "/srv/secret" not in json.dumps(q1.doc)
+
+    # Board endpoints (/v1/loft, /v1/runway, /v1/center, /v1/projects) enrich with resolved forge paths without leaking dirs.
+    expected = [{"id": "p1", "name": "Commerce", "repos": ["acme/shop", "billing", "shop-local"]}]
+    for ep in ("/v1/loft", "/v1/runway", "/v1/center", "/v1/projects"):
+        res = call(srv, "GET", ep, token=token)
+        assert res.code == 200 and res.doc["projects"] == expected
+        assert "/srv/secret" not in json.dumps(res.doc)

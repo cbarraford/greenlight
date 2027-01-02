@@ -230,4 +230,97 @@ import XCTest
         }
         XCTAssertEqual(found, [])
     }
+
+    func testDesktopMultiRepoProjectFiltersAcrossMemberReposAndUnassignedRepo() throws {
+        try host("projects", ["data": #"[{"id":"p1","name":"Commerce","repos":["shop","billing"],"dirs":[]}]"#])
+        try host("board", ["name": "projects"])
+        try host("ask", ["name": "job", "id": "a1-1", "workspace": "shop-cart", "repo": "acme/shop", "question": "Retry the shop checkout check?"])
+        try host("ask", ["name": "job", "id": "a2-1", "workspace": "bill-tax", "repo": "acme/billing", "question": "Retry the billing tax job?"])
+        try host2("board", ["name": "projects_b"])
+        try host2("ask", ["name": "job", "id": "b1-1", "workspace": "docs-guide", "repo": "acme/docs", "question": "Publish the docs migration guide?"])
+
+        launch()
+        try pair()
+        try pair(host2)
+        title("Three answers needed")
+
+        // Picker shows the desktop Project "Commerce" (not individual acme/shop & acme/billing) plus unassigned acme/docs.
+        openPicker()
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'Commerce'")).firstMatch)
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'acme/docs'")).firstMatch)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'acme/shop'")).firstMatch.exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'acme/billing'")).firstMatch.exists)
+        tick("Commerce")
+        app.buttons["Done"].tap()
+
+        // Loft shows BOTH member repos (shop + billing), hides unassigned docs, warns about 1 hidden question, and keeps Loft badge unfiltered (3).
+        title("Two answers needed")
+        see(text("1 question hidden"))
+        see(text("Retry the shop checkout check?"))
+        see(text("Retry the billing tax job?"))
+        see(text("Speed up shop checkout"))
+        see(text("Fix billing tax rounding"))
+        XCTAssertFalse(text("Publish the docs migration guide?").exists)
+        XCTAssertFalse(text("Write API migration guide").exists)
+        XCTAssertEqual(app.tabBars.buttons["Loft"].value as? String, "3 items")
+
+        // Runway shows BOTH member repos and hides docs.
+        app.tabBars.buttons["Runway"].tap()
+        title("Two answers needed")
+        see(text("Speed up shop checkout"))
+        see(text("Fix billing tax rounding"))
+        XCTAssertFalse(text("Write API migration guide").exists)
+
+        // Center shows BOTH member repos and hides docs.
+        app.tabBars.buttons["Center"].tap()
+        title("Center")
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'shop-cart, '")).firstMatch)
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'bill-tax, '")).firstMatch)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'docs-guide, '")).firstMatch.exists)
+    }
+
+    func testProjectNameMatchingAnotherProjectsRepoAndLegacyRawSelection() throws {
+        try host("projects", ["data": #"[{"id":"p1","name":"Commerce","repos":["Shop","billing"],"dirs":[]},{"id":"p2","name":"shop","repos":["pos","inventory"],"dirs":[]}]"#])
+        try host("ask", ["name": "job", "id": "a1-1", "workspace": "shop-cart", "repo": "Shop", "question": "Retry the shop checkout check?"])
+        try host("ask", ["name": "job", "id": "a2-1", "workspace": "bill-tax", "repo": "acme/billing", "question": "Retry the billing tax job?"])
+        try host("ask", ["name": "job", "id": "a3-1", "workspace": "pos-term", "repo": "pos", "question": "Approve POS terminal rollout?"])
+        try host("ask", ["name": "job", "id": "a4-1", "workspace": "inv-sync", "repo": "inventory", "question": "Sync inventory stock counts?"])
+
+        launch()
+        try pair()
+        title("Four answers needed")
+
+        // Fresh selection of "shop" (differing case from Commerce's "Shop" repo) shows only pos + inventory, never Commerce's Shop.
+        openPicker()
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'Commerce'")).firstMatch)
+        see(app.buttons.matching(NSPredicate(format: "identifier == 'project-option' AND label CONTAINS 'shop'")).firstMatch)
+        tick("shop")
+        app.buttons["Done"].tap()
+
+        title("Two answers needed")
+        see(text("2 questions hidden"))
+        see(text("Approve POS terminal rollout?"))
+        see(text("Sync inventory stock counts?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Retry the billing tax job?").exists)
+
+        // Pre-upgrade legacy raw selection ("acme/billing") still matches until unticked, then switching to "shop" stays scoped to shop.
+        relaunch(["-legacy-projects", "acme/billing"])
+        title("One answer needed")
+        see(text("3 questions hidden"))
+        see(text("Retry the billing tax job?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Approve POS terminal rollout?").exists)
+
+        openPicker()
+        tick("acme/billing")
+        tick("shop")
+        app.buttons["Done"].tap()
+
+        title("Two answers needed")
+        see(text("Approve POS terminal rollout?"))
+        see(text("Sync inventory stock counts?"))
+        XCTAssertFalse(text("Retry the shop checkout check?").exists)
+        XCTAssertFalse(text("Retry the billing tax job?").exists)
+    }
 }

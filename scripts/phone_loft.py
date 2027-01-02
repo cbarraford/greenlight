@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 
 import fullsend
 import phone_answers
+import projects
 import usage
 from dash_rpc.snapshot import snapshot
 
@@ -141,7 +142,7 @@ def ws_id(p: dict[str, Any]) -> str:
 
 def project_of(p: dict[str, Any]) -> str:
     """The project name this workspace or merged row belongs to, matching phone_center._row."""
-    return str(p.get("project") or p.get("repo") or "").strip()
+    return str(p.get("project") or p.get("repo") or "").strip() or projects.project_for_path(p.get("path"))
 
 
 def part_key(p: dict[str, Any]) -> str:
@@ -312,8 +313,10 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     shipped: dict[str, dict[str, Any]] = {part_key(p): {"id": part_key(p), "title": title(p), "project": project_of(p), "at": int(at)}
                for p in mine if gone(p) and (at := merged_ts(p)) >= now - 7 * 86400}
     decided = [d for p in mine for d in _decided(p, now - 86400)]
+    groups = projects.phone_groups(snap)
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),
-            "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"]}
+            "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"],
+            "projects": groups}
 
 
 _lock = threading.Lock()  # held while a snapshot is built

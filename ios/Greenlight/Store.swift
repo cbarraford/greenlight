@@ -51,6 +51,9 @@ struct Draft {
     struct HostState: Identifiable {
         let host: Host
         var questions: [Question] = []
+        var questionProjects: [ProjectGroup]?
+        var questionProjectsUpdated: Date?
+        var removedQuestionRepos: [String: Set<String>] = [:]
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
@@ -68,14 +71,106 @@ struct Draft {
         /// When all that Runway shows of it (including goals that inform its heading) was last known to be right.
         var runwaySince: Date? { [updated, runwayPage.updated, loftPage.updated].compactMap(\.self).min() }
 
+        var hasFreshBoardProjects: Bool {
+            (!loftPage.failed && loftPage.fresh && loftPage.page?.projects != nil)
+                || (!runwayPage.failed && runwayPage.fresh && runwayPage.page?.projects != nil)
+                || (!boardPage.failed && boardPage.fresh && boardPage.page?.projects != nil)
+        }
+
+        private var bestLiveBoard: (Date, [ProjectGroup])? {
+            var liveBoards: [(Date, [ProjectGroup])] = []
+            if !loftPage.failed, let p = loftPage.page?.projects { liveBoards.append((loftPage.updated ?? .distantPast, p)) }
+            if !runwayPage.failed, let p = runwayPage.page?.projects { liveBoards.append((runwayPage.updated ?? .distantPast, p)) }
+            if !boardPage.failed, let p = boardPage.page?.projects { liveBoards.append((boardPage.updated ?? .distantPast, p)) }
+            return liveBoards.max(by: { $0.0 < $1.0 })
+        }
+
+        func questionsDiffersFromBoard(_ gp: [ProjectGroup]) -> Bool {
+            guard let board = bestLiveBoard?.1 else { return true }
+            let byID = Dictionary(board.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for g in gp {
+                guard let match = byID[g.id], match.name.lowercased() == g.name.lowercased() else { return true }
+                let boardRepos = Set(match.repos.map { $0.lowercased() })
+                if g.repos.contains(where: { !boardRepos.contains($0.lowercased()) }) { return true }
+            }
+            return false
+        }
+
+        private struct QuestionProjectsMeta: Codable {
+            var updated: Date
+            var removed: [String: [String]]
+        }
+
+        mutating func clearRemovedIfBoardCurrent() -> Bool {
+            guard let board = bestLiveBoard,
+                  let qpAt = questionProjectsUpdated,
+                  qpAt > .distantPast,
+                  board.0 >= qpAt else { return false }
+            removedQuestionRepos = [:]
+            questionProjectsUpdated = .distantPast
+            return true
+        }
+
+        /// Desktop Project groups this host most recently reported, or `nil` for a legacy host that never sends `projects`.
+        /// Snapshot-enriched board pages win over unchanged `/v1/questions` polls so dir-derived/checked-in/forge aliases never flap;
+        /// when `/v1/questions` changes more recently (rename/delete/edit), its groups take effect immediately while retaining
+        /// non-removed, non-reassigned board enrichment aliases (including directory-only Projects).
+        var projectGroups: [ProjectGroup]? {
+            let bestBoard = bestLiveBoard
+            if let qp = questionProjects {
+                guard let board = bestBoard else { return qp }
+                let qpAt = questionProjectsUpdated ?? .distantPast
+                if qpAt <= board.0 { return board.1 }
+                let boardByID = Dictionary(board.1.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let boardByName = Dictionary(board.1.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+                var repoOwners: [String: Int] = [:]
+                for p in qp {
+                    for r in Set(p.repos.map { $0.lowercased() }) { repoOwners[r, default: 0] += 1 }
+                }
+                return qp.map { g in
+                    guard let match = boardByID[g.id] ?? boardByName[g.name.lowercased()] else { return g }
+                    let removed = removedQuestionRepos[g.id]
+                    var seen = Set(g.repos.map { $0.lowercased() })
+                    var repos = g.repos
+                    for r in match.repos {
+                        let rLow = r.lowercased()
+                        if seen.contains(rLow) { continue }
+                        let bare = rLow.split(separator: "/").last.map(String.init) ?? rLow
+                        if (repoOwners[rLow] ?? 0) > 0 || (!seen.contains(bare) && (repoOwners[bare] ?? 0) > 0) { continue }
+                        if let removed, removed.contains(rLow) || removed.contains(bare) { continue }
+                        seen.insert(rLow)
+                        repos.append(r)
+                    }
+                    return ProjectGroup(id: g.id, name: g.name, repos: repos)
+                }
+            }
+            if let board = bestBoard { return board.1 }
+            let stale: [(Date, [ProjectGroup])] = [
+                loftPage.page?.projects.map { (loftPage.updated ?? .distantPast, $0) },
+                runwayPage.page?.projects.map { (runwayPage.updated ?? .distantPast, $0) },
+                boardPage.page?.projects.map { (boardPage.updated ?? .distantPast, $0) },
+            ].compactMap(\.self)
+            return stale.max(by: { $0.0 < $1.0 })?.1
+        }
+
         /// As this phone last knew it.
         init(host: Host, known: Known) {
             self.host = host
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
+            if let was = known.last([ProjectGroup].self, "qprojects", host) { (questionProjects, questionProjectsUpdated) = (was.page, was.at) }
+            if let was = known.last(QuestionProjectsMeta.self, "qprojects_meta", host) {
+                questionProjectsUpdated = was.page.updated
+                removedQuestionRepos = was.page.removed.mapValues { Set($0) }
+            }
             if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(RunwayPage.self, "runway", host) { runwayPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, updated: was.at) }
+        }
+
+        func persistQuestionProjectsMeta(to known: Known) {
+            let at = questionProjectsUpdated ?? .distantPast
+            known.keep(QuestionProjectsMeta(updated: at, removed: removedQuestionRepos.mapValues { $0.sorted() }), "qprojects_meta", host, at: at)
         }
     }
 
@@ -134,7 +229,16 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
-    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
+    private(set) var selectedProjects: Set<String> = [] {
+        didSet {
+            if selectedProjects != oldValue {
+                let active = Set(selectedProjects.map { $0.lowercased() })
+                legacyRawProjects = legacyRawProjects.filter { active.contains($0.lowercased()) }
+                known.saveProjectSelection(Known.ProjectSelection(selected: selectedProjects.sorted(), legacy: legacyRawProjects.sorted()))
+            }
+        }
+    }
+    private(set) var legacyRawProjects: Set<String> = []
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
@@ -157,8 +261,12 @@ struct Draft {
                 hosts = loaded.map { HostState(host: $0, known: known) }
                 let waiting = known.held
                 if !waiting.isEmpty { held = waiting }
-                let saved = known.selectedProjects.compactMap(Self.cleanProject)
-                if !saved.isEmpty { selectedProjects = Set(saved) }
+                let loadedSelection = known.loadProjectSelection()
+                let saved = loadedSelection.selected.compactMap(Self.cleanProject)
+                if !saved.isEmpty {
+                    legacyRawProjects = Set(loadedSelection.legacy.compactMap(Self.cleanProject))
+                    selectedProjects = Set(saved)
+                }
             }
             return true
         case .failure(let err):
@@ -215,43 +323,191 @@ struct Draft {
 
     // ---- project filter (shared across Loft, Runway and Center; Chief, notifications and widgets stay unfiltered)
 
-    static func cleanProject(_ raw: String?) -> String? {
+    nonisolated static func cleanProject(_ raw: String?) -> String? {
         guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
         return s
     }
 
     var isProjectFiltered: Bool { !selectedProjects.isEmpty }
 
+    func isProjectSelected(_ project: String) -> Bool {
+        guard let name = Self.cleanProject(project) else { return false }
+        return selectedProjectKeys.contains(name.lowercased())
+    }
+
     func toggleProject(_ project: String) {
         guard let name = Self.cleanProject(project) else { return }
-        if selectedProjects.contains(name) { selectedProjects.remove(name) } else { selectedProjects.insert(name) }
+        let key = name.lowercased()
+        let existing = selectedProjects.filter { $0.lowercased() == key }
+        if !existing.isEmpty {
+            selectedProjects.subtract(existing)
+        } else {
+            selectedProjects.insert(name)
+        }
     }
 
     func clearProjectFilter() { selectedProjects = [] }
 
-    /// Every project one host named (Loft, Runway, Center, questions and answers waiting for it).
-    private func projects(of h: HostState) -> Set<String> {
+    /// Maps raw repository/project names to desktop Project display names, preferring each host's own mapping and online hosts over offline caches.
+    @MainActor struct ProjectResolver {
+        private struct Table {
+            let exactRepo: [String: String]
+            let bareRepo: [String: String]
+            let groupName: [String: String]
+
+            init(_ groups: [ProjectGroup]) {
+                var exact: [String: String] = [:], bare: [String: String] = [:], names: [String: String] = [:]
+                for g in groups {
+                    let name = g.name
+                    let nKey = name.lowercased()
+                    if names[nKey] == nil { names[nKey] = name }
+                    for r in g.repos {
+                        let rKey = r.lowercased()
+                        if exact[rKey] == nil { exact[rKey] = name }
+                        if !rKey.contains("/"), bare[rKey] == nil { bare[rKey] = name }
+                    }
+                }
+                (exactRepo, bareRepo, groupName) = (exact, bare, names)
+            }
+
+            func lookup(_ low: String) -> String? {
+                if let hit = exactRepo[low] { return hit }
+                if let slash = low.lastIndex(of: "/") {
+                    let tail = String(low[low.index(after: slash)...])
+                    if let hit = bareRepo[tail] { return hit }
+                }
+                return groupName[low]
+            }
+        }
+
+        private let merged: Table
+        private let byHost: [URL: Table]
+
+        init(mergedGroups: [ProjectGroup], hostGroups: [(URL, [ProjectGroup])]) {
+            self.merged = Table(mergedGroups)
+            self.byHost = Dictionary(uniqueKeysWithValues: hostGroups.map { ($0.0, Table($0.1)) })
+        }
+
+        func canonicalGroupName(_ name: String) -> String? {
+            guard let clean = Store.cleanProject(name) else { return nil }
+            return merged.groupName[clean.lowercased()] ?? clean
+        }
+
+        func resolve(_ raw: String?, on host: URL? = nil) -> String? {
+            guard let s = Store.cleanProject(raw) else { return nil }
+            let low = s.lowercased()
+            if let host, let hostTable = byHost[host] {
+                if let hit = hostTable.lookup(low) {
+                    return merged.groupName[hit.lowercased()] ?? hit
+                }
+                return s
+            }
+            return merged.lookup(low) ?? s
+        }
+
+        func searchTerms(for rawProjects: [String?], on host: URL? = nil) -> [String] {
+            var seen = Set<String>()
+            var out: [String] = []
+            for raw in rawProjects {
+                guard let clean = Store.cleanProject(raw) else { continue }
+                if seen.insert(clean.lowercased()).inserted { out.append(clean) }
+                if let resolved = resolve(clean, on: host), seen.insert(resolved.lowercased()).inserted { out.append(resolved) }
+            }
+            return out
+        }
+
+        func searchTerms(for copies: [(host: URL, project: String?)]) -> [String] {
+            var seen = Set<String>()
+            var out: [String] = []
+            for copy in copies {
+                guard let clean = Store.cleanProject(copy.project) else { continue }
+                if seen.insert(clean.lowercased()).inserted { out.append(clean) }
+                if let resolved = resolve(clean, on: copy.host), seen.insert(resolved.lowercased()).inserted { out.append(resolved) }
+            }
+            return out
+        }
+    }
+
+    /// Hosts ordered with reachable/online hosts before offline caches so stale offline mappings never override live ones.
+    private var hostsByFreshness: [HostState] {
+        hosts.filter { $0.trouble == nil } + hosts.filter { $0.trouble != nil }
+    }
+
+    private static func cleanedGroups(_ raw: [ProjectGroup]) -> [ProjectGroup] {
+        raw.compactMap { g -> ProjectGroup? in
+            guard let name = cleanProject(g.name) else { return nil }
+            return ProjectGroup(id: g.id, name: name, repos: g.repos.compactMap(cleanProject))
+        }
+    }
+
+    private static func mergeGroups(_ lists: [[ProjectGroup]]) -> [ProjectGroup] {
+        var out: [ProjectGroup] = []
+        var indexByName: [String: Int] = [:]
+        for groups in lists {
+            for g in groups {
+                let key = g.name.lowercased()
+                if let idx = indexByName[key] {
+                    var seen = Set(out[idx].repos.map { $0.lowercased() })
+                    var merged = out[idx].repos
+                    for r in g.repos where seen.insert(r.lowercased()).inserted { merged.append(r) }
+                    out[idx] = ProjectGroup(id: out[idx].id, name: out[idx].name, repos: merged)
+                } else {
+                    indexByName[key] = out.count
+                    out.append(g)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Desktop Project groups merged across all paired hosts by case-insensitive display name (online hosts first).
+    var projectGroups: [ProjectGroup] {
+        Self.mergeGroups(hostsByFreshness.compactMap { $0.projectGroups.map(Self.cleanedGroups) })
+    }
+
+    func makeProjectResolver() -> ProjectResolver {
+        let perHost: [(URL, [ProjectGroup])] = hostsByFreshness.compactMap { h in
+            guard let groups = h.projectGroups else { return nil }
+            return (h.id, Self.cleanedGroups(groups))
+        }
+        return ProjectResolver(mergedGroups: Self.mergeGroups(perHost.map(\.1)), hostGroups: perHost)
+    }
+
+    /// Distinct search terms covering both raw repo names and their resolved desktop Project names.
+    func projectSearchTerms(for rawProjects: [String?], on host: URL? = nil) -> [String] {
+        makeProjectResolver().searchTerms(for: rawProjects, on: host)
+    }
+
+    /// Every project one host named (desktop Project groups plus resolved/unassigned item repos).
+    private func projects(of h: HostState, resolver: ProjectResolver) -> Set<String> {
         var found: Set<String> = []
-        func add(_ raw: String?) { if let name = Self.cleanProject(raw) { found.insert(name) } }
-        for q in h.questions { found.formUnion(q.allProjects) }
-        for g in h.loft?.goals ?? [] { found.formUnion(g.allProjects) }
+        func add(_ raw: String?) { if let name = resolver.resolve(raw, on: h.id) { found.insert(name) } }
+        for g in h.projectGroups ?? [] { if let name = resolver.canonicalGroupName(g.name) { found.insert(name) } }
+        for q in h.questions { for p in q.allProjects { add(p) } }
+        for g in h.loft?.goals ?? [] { for p in g.allProjects { add(p) } }
         for s in h.loft?.shipped ?? [] { add(s.project) }
         for d in h.loft?.decided ?? [] { add(d.project) }
         for t in h.runway?.tracks ?? [] { add(t.project) }
         for m in h.runway?.merged ?? [] { add(m.project) }
         for w in h.boardPage.page?.workspaces ?? [] { add(w.project) }
-        for item in held where item.host == h.id { found.formUnion(item.q.allProjects) }
+        for item in held where item.host == h.id { for p in item.q.allProjects { add(p) } }
         return found
     }
 
-    /// Every project the paired hosts name.
+    /// Every project the paired hosts name (desktop Project groups, plus any unassigned repositories).
     var availableProjects: [String] {
-        hosts.reduce(into: Set<String>()) { $0.formUnion(projects(of: $1)) }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let resolver = makeProjectResolver()
+        return hosts.reduce(into: Set<String>()) { $0.formUnion(projects(of: $1, resolver: resolver)) }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    /// Projects listed in the picker: all known projects plus any remembered selection so it can always be unticked.
+    /// Projects listed in the picker: all known projects plus any remembered selection (case-insensitively deduped) so it can always be unticked.
     var pickerProjects: [String] {
-        Set(availableProjects).union(selectedProjects).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let available = availableProjects
+        var seen = Set(available.map { $0.lowercased() })
+        var out = available
+        for s in selectedProjects where seen.insert(s.lowercased()).inserted { out.append(s) }
+        return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     var showProjectPicker: Bool { !hosts.isEmpty && (availableProjects.count > 1 || isProjectFiltered) }
@@ -270,18 +526,53 @@ struct Draft {
         return selectedProjects.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.joined(separator: ", ")
     }
 
+    private var selectedProjectKeys: Set<String> { Set(selectedProjects.map { $0.lowercased() }) }
+
+    private func availableProjectKeys(using resolver: ProjectResolver) -> Set<String> {
+        hosts.reduce(into: Set<String>()) { acc, h in
+            for name in projects(of: h, resolver: resolver) { acc.insert(name.lowercased()) }
+        }
+    }
+
+    /// Pre-upgrade saved raw repo selections that do not name any currently available project.
+    func legacyRawKeys(using resolver: ProjectResolver) -> Set<String> {
+        guard !legacyRawProjects.isEmpty else { return [] }
+        return Set(legacyRawProjects.map { $0.lowercased() }).subtracting(availableProjectKeys(using: resolver))
+    }
+
+    private func matchesRaw(_ raw: String?, on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
+        guard isProjectFiltered, let clean = Self.cleanProject(raw) else { return true }
+        if let resolved = resolver.resolve(clean, on: host), keys.contains(resolved.lowercased()) { return true }
+        return legacyKeys.contains(clean.lowercased())  // keeps a pre-upgrade saved repo selection working until unticked
+    }
+
+    private func matchesRawList(_ projects: [String], on host: URL? = nil, resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
+        guard isProjectFiltered, !projects.isEmpty else { return true }
+        return projects.contains { matchesRaw($0, on: host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+    }
+
+    private func belongs(_ raw: String?, on host: URL? = nil, to projectKey: String, resolver: ProjectResolver, isLegacy: Bool) -> Bool {
+        guard let clean = Self.cleanProject(raw) else { return false }
+        if resolver.resolve(clean, on: host)?.lowercased() == projectKey { return true }
+        return isLegacy && clean.lowercased() == projectKey
+    }
+
     /// Items carrying no project (e.g. from an older host, or host-wide questions) stay visible while filtered.
     func matchesProject(_ raw: String?) -> Bool {
-        guard isProjectFiltered, let name = Self.cleanProject(raw) else { return true }
-        return selectedProjects.contains(name)
+        let resolver = makeProjectResolver()
+        return matchesRaw(raw, resolver: resolver, keys: selectedProjectKeys, legacyKeys: legacyRawKeys(using: resolver))
     }
 
     func matchesProjects(_ projects: [String]) -> Bool {
-        guard isProjectFiltered, !projects.isEmpty else { return true }
-        return projects.contains { selectedProjects.contains($0) }
+        let resolver = makeProjectResolver()
+        return matchesRawList(projects, resolver: resolver, keys: selectedProjectKeys, legacyKeys: legacyRawKeys(using: resolver))
     }
 
-    var filteredAsked: [Asked] { isProjectFiltered ? asked.filter { matchesProjects($0.q.allProjects) } : asked }
+    var filteredAsked: [Asked] {
+        guard isProjectFiltered else { return asked }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return asked.filter { matchesRawList($0.q.allProjects, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+    }
     /// The questions "Later" goes through from this one. One the filter hides (opened from a notification) is among them all, and so are those after it.
     func queue(for id: String, everyProject: Bool = false) -> (asked: [Asked], every: Bool) {
         if everyProject { return (asked, true) }
@@ -289,22 +580,74 @@ struct Draft {
         return shown.contains { $0.id == id } ? (shown, false) : (asked, true)
     }
     var hiddenAskedCount: Int { asked.count - filteredAsked.count }
-    func askedCount(in project: String) -> Int { asked.count { $0.q.allProjects.contains(project) } }
-    func projectNote(for project: String) -> (text: String, urgent: Bool) {
-        let q = askedCount(in: project)
+    func askedCount(in project: String) -> Int {
+        let resolver = makeProjectResolver(), key = project.lowercased(), isLegacy = legacyRawKeys(using: resolver).contains(key)
+        return asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
+    }
+    func projectNote(for project: String, resolver precomputed: ProjectResolver? = nil, legacyKeys precomputedLegacy: Set<String>? = nil) -> (text: String, urgent: Bool) {
+        let resolver = precomputed ?? makeProjectResolver(), key = project.lowercased()
+        let isLegacy = (precomputedLegacy ?? legacyRawKeys(using: resolver)).contains(key)
+        let q = asked.count { a in a.q.allProjects.contains { belongs($0, on: a.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
         if q > 0 { return (q == 1 ? "1 answer needed" : "\(q) answers needed", true) }
-        let g = goals.count { $0.allProjects.contains(project) }
+        let g = goalsWithCopies.count { entry in
+            entry.copies.contains { c in c.goal.allProjects.contains { belongs($0, on: c.host.id, to: key, resolver: resolver, isLegacy: isLegacy) } }
+        }
         if g > 0 { return (g == 1 ? "1 goal" : "\(g) goals", false) }
-        let w = spots.count { Self.cleanProject($0.space.project) == project }
+        let w = spots.count { belongs($0.space.project, on: $0.host.id, to: key, resolver: resolver, isLegacy: isLegacy) }
         if w > 0 { return (w == 1 ? "1 workspace" : "\(w) workspaces", false) }
         return ("No active items", false)
     }
-    var filteredGoals: [Goal] { isProjectFiltered ? goals.filter { matchesProjects($0.allProjects) } : goals }
-    var filteredShipped: [LoftPage.Shipped] { isProjectFiltered ? shipped.filter { matchesProject($0.project) } : shipped }
-    var filteredDecided: [Decided] { isProjectFiltered ? decided.filter { matchesProject($0.what.project) } : decided }
-    var filteredRunwayTracks: [RunwayItem] { isProjectFiltered ? runwayTracks.filter { matchesProject($0.track.project) } : runwayTracks }
-    var filteredRunwayMerged: [RunwayPage.Merged] { isProjectFiltered ? runwayMerged.filter { matchesProject($0.project) } : runwayMerged }
-    var filteredSpots: [Spot] { isProjectFiltered ? spots.filter { matchesProject($0.space.project) } : spots }
+    var filteredGoals: [Goal] {
+        guard isProjectFiltered else { return goals }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return goalsWithCopies.compactMap { entry in
+            if entry.goal.allProjects.isEmpty { return entry.goal }
+            let hit = entry.copies.contains { c in
+                c.goal.allProjects.contains { matchesRaw($0, on: c.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+            }
+            return hit ? entry.goal : nil
+        }
+    }
+    private func matchesAnyCopy(_ copies: [(host: URL, project: String?)], resolver: ProjectResolver, keys: Set<String>, legacyKeys: Set<String>) -> Bool {
+        guard copies.contains(where: { Self.cleanProject($0.project) != nil }) else { return true }
+        return copies.contains { Self.cleanProject($0.project) != nil && matchesRaw($0.project, on: $0.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+    }
+    var filteredShipped: [LoftPage.Shipped] {
+        guard isProjectFiltered else { return shipped }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return shippedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys, legacyKeys: legacyKeys) ? $0.item : nil }
+    }
+    var filteredDecided: [Decided] {
+        guard isProjectFiltered else { return decided }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return decidedWithCopies.compactMap { entry in
+            guard entry.copies.contains(where: { Self.cleanProject($0.what.project) != nil }) else { return entry.item }
+            if Self.cleanProject(entry.item.what.project) != nil,
+               matchesRaw(entry.item.what.project, on: entry.item.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) {
+                return entry.item
+            }
+            return entry.copies.first { Self.cleanProject($0.what.project) != nil && matchesRaw($0.what.project, on: $0.host, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+        }
+    }
+    var filteredRunwayTracks: [RunwayItem] {
+        guard isProjectFiltered else { return runwayTracks }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return runwayTracks.filter { matchesRaw($0.track.project, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+    }
+    var filteredRunwayMerged: [RunwayPage.Merged] {
+        guard isProjectFiltered else { return runwayMerged }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return runwayMergedWithCopies.compactMap { matchesAnyCopy($0.copies, resolver: resolver, keys: keys, legacyKeys: legacyKeys) ? $0.item : nil }
+    }
+    /// Per-host raw project copies for each merged Runway item, so search resolves project names with exact host provenance.
+    var runwayMergedCopies: [String: [(host: URL, project: String?)]] {
+        Dictionary(uniqueKeysWithValues: runwayMergedWithCopies.map { ($0.item.id, $0.copies) })
+    }
+    var filteredSpots: [Spot] {
+        guard isProjectFiltered else { return spots }
+        let resolver = makeProjectResolver(), keys = selectedProjectKeys, legacyKeys = legacyRawKeys(using: resolver)
+        return spots.filter { matchesRaw($0.space.project, on: $0.host.id, resolver: resolver, keys: keys, legacyKeys: legacyKeys) }
+    }
 
     // ---- the Loft, across hosts
 
@@ -364,9 +707,12 @@ struct Draft {
         return g
     }
 
-    var goals: [Goal] {
-        joined.compactMap { Self.goal($0.copies.map(\.goal)) }.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    private var goalsWithCopies: [(goal: Goal, copies: [(host: Host, goal: Goal)])] {
+        joined.compactMap { j in Self.goal(j.copies.map(\.goal)).map { ($0, j.copies) } }
+            .sorted { ($0.goal.kind.rank, -$0.goal.moved, $0.goal.id) < ($1.goal.kind.rank, -$1.goal.moved, $1.goal.id) }
     }
+
+    var goals: [Goal] { goalsWithCopies.map(\.goal) }
 
     private func copies(_ goal: String) -> [(host: Host, goal: Goal)] { joined.first { $0.copies.contains { $0.goal.id == goal } }?.copies ?? [] }
 
@@ -398,45 +744,49 @@ struct Draft {
         return Place(host: c.host.id, id: id)
     }
 
-    var shipped: [LoftPage.Shipped] {
-        var byID: [String: LoftPage.Shipped] = [:]
+    private var shippedWithCopies: [(item: LoftPage.Shipped, copies: [(host: URL, project: String?)])] {
+        var byID: [String: (item: LoftPage.Shipped, copies: [(host: URL, project: String?)])] = [:]
         for h in hosts {
             for s in h.loft?.shipped ?? [] {
                 if let prev = byID[s.id] {
-                    let newer = s.at >= prev.at ? s : prev
-                    let older = s.at >= prev.at ? prev : s
+                    let newer = s.at >= prev.item.at ? s : prev.item
+                    let older = s.at >= prev.item.at ? prev.item : s
                     var merged = newer
                     if Self.cleanProject(merged.project) == nil { merged.project = Self.cleanProject(older.project) }
-                    byID[s.id] = merged
+                    byID[s.id] = (merged, prev.copies + [(h.id, s.project)])
                 } else {
-                    byID[s.id] = s
+                    byID[s.id] = (s, [(h.id, s.project)])
                 }
             }
         }
-        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
+        return byID.values.sorted { ($0.item.at, $1.item.id) > ($1.item.at, $0.item.id) }
     }
+
+    var shipped: [LoftPage.Shipped] { shippedWithCopies.map(\.item) }
 
     /// What Chief decided, and the host it did that on.
     struct Decided: Identifiable, Hashable {
         let host: URL, what: LoftPage.Decided
         var id: Self { self }
     }
-    var decided: [Decided] {
+    private var decidedWithCopies: [(item: Decided, copies: [Decided])] {
         struct Key: Hashable { let what, why, goal, workspace: String; let at: Double }
-        var byKey: [Key: Decided] = [:]  // the same one from two hosts (even one older without project), or twice from one, is one row
+        var byKey: [Key: (item: Decided, copies: [Decided])] = [:]  // the same one from two hosts (even one older without project), or twice from one, is one row
         for h in hosts {
             for d in h.loft?.decided ?? [] {
                 let item = Decided(host: h.id, what: d)
                 let key = Key(what: d.what, why: d.why, goal: d.goal, workspace: d.workspace, at: d.at)
                 if let prev = byKey[key] {
-                    if Self.cleanProject(prev.what.project) == nil, Self.cleanProject(d.project) != nil { byKey[key] = item }
+                    let chosen = (Self.cleanProject(prev.item.what.project) == nil && Self.cleanProject(d.project) != nil) ? item : prev.item
+                    byKey[key] = (chosen, prev.copies + [item])
                 } else {
-                    byKey[key] = item
+                    byKey[key] = (item, [item])
                 }
             }
         }
-        return byKey.values.sorted { ($0.what.at, $0.what.what, $0.what.workspace, $0.what.goal, $0.what.why) > ($1.what.at, $1.what.what, $1.what.workspace, $1.what.goal, $1.what.why) }
+        return byKey.values.sorted { ($0.item.what.at, $0.item.what.what, $0.item.what.workspace, $0.item.what.goal, $0.item.what.why) > ($1.item.what.at, $1.item.what.what, $1.item.what.workspace, $1.item.what.goal, $1.item.what.why) }
     }
+    var decided: [Decided] { decidedWithCopies.map(\.item) }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
     func lookAtChief(_ host: URL) { askChief(host, "") }
@@ -516,27 +866,29 @@ struct Draft {
         }
     }
 
-    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
-    var runwayMerged: [RunwayPage.Merged] {
+    private var runwayMergedWithCopies: [(item: RunwayPage.Merged, copies: [(host: URL, project: String?)])] {
         func proofRank(_ m: RunwayPage.Merged) -> (Int, Int, Int) { (m.checked, m.part, m.proof?.count ?? 0) }
-        var byID: [String: RunwayPage.Merged] = [:]
+        var byID: [String: (item: RunwayPage.Merged, copies: [(host: URL, project: String?)])] = [:]
         for h in hosts {
             for m in h.runway?.merged ?? [] {
-                guard let prev = byID[m.id] else { byID[m.id] = m; continue }
-                let newer = m.at >= prev.at ? m : prev
-                let older = m.at >= prev.at ? prev : m
+                guard let prev = byID[m.id] else { byID[m.id] = (m, [(h.id, m.project)]); continue }
+                let newer = m.at >= prev.item.at ? m : prev.item
+                let older = m.at >= prev.item.at ? prev.item : m
                 let bestProof = proofRank(newer) >= proofRank(older) ? newer : older
-                byID[m.id] = RunwayPage.Merged(
+                byID[m.id] = (RunwayPage.Merged(
                     id: newer.id, pr: newer.pr ?? older.pr, ref: newer.ref.isEmpty ? older.ref : newer.ref,
-                    title: newer.title, at: max(m.at, prev.at),
+                    title: newer.title, at: max(m.at, prev.item.at),
                     checked: bestProof.checked, part: bestProof.part, of: bestProof.of,
                     summary: bestProof.summary, proof: bestProof.proof,
                     project: Self.cleanProject(newer.project) ?? Self.cleanProject(older.project)
-                )
+                ), prev.copies + [(h.id, m.project)])
             }
         }
-        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
+        return byID.values.sorted { ($0.item.at, $1.item.id) > ($1.item.at, $0.item.id) }
     }
+
+    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
+    var runwayMerged: [RunwayPage.Merged] { runwayMergedWithCopies.map(\.item) }
 
     // ---- the Center, across hosts
 
@@ -599,7 +951,8 @@ struct Draft {
             hostNotices[host] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
             return
         }
-        let named = hosts.first { $0.host == host }.map { projects(of: $0) } ?? []
+        let resolver = makeProjectResolver()
+        let named = hosts.first { $0.host == host }.map { projects(of: $0, resolver: resolver) } ?? []
         hosts = remaining
         dropDrafts(host.id)
         forget(host, named: named)
@@ -621,7 +974,9 @@ struct Draft {
         if hosts.allSatisfy({ $0.trouble == .unpaired }) {
             clearProjectFilter()  // also a chosen project that no page names any more: it was one of theirs
         } else {
-            selectedProjects = selectedProjects.subtracting(named.subtracting(availableProjects))
+            let stillAvailable = Set(availableProjects.map { $0.lowercased() })
+            let dropKeys = Set(named.map { $0.lowercased() }).subtracting(stillAvailable)
+            selectedProjects = selectedProjects.filter { !dropKeys.contains($0.lowercased()) }
         }
     }
 
@@ -723,6 +1078,9 @@ struct Draft {
         case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated, hosts[i][keyPath: at].fresh) = (false, .now, true)
         case .failure: (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].fresh) = (true, false)
         }
+        if hosts[i].clearRemovedIfBoardCurrent() {
+            hosts[i].persistQuestionProjectsMeta(to: known)
+        }
     }
 
     /// Returns true if this refresh was superseded by another refresh, settle, or host change.
@@ -730,7 +1088,7 @@ struct Draft {
         guard let idx = hosts.firstIndex(where: { $0.host == host }) else { return true }
         hosts[idx].fetchSeq += 1
         let was = hosts[idx]
-        let got: Result<(questions: [Question], etag: String?)?, Trouble>
+        let got: Result<(questions: [Question], projects: [ProjectGroup]?, etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await API.questions(was.host, etag: was.etag)) } catch { got = .failure(error) }
         // it may have been unpaired, paired again, answered, revoked or superseded by a newer refresh meanwhile
         guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return true }
@@ -744,6 +1102,39 @@ struct Draft {
         case .success(let new):
             if let new {
                 hosts[i].questions = new.questions
+                if let gp = new.projects, hosts[i].questionProjects != gp {
+                    let prev = hosts[i].questionProjects
+                    hosts[i].questionProjects = gp
+                    if let prev {
+                        let prevByID = Dictionary(prev.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                        let liveIDs = Set(gp.map(\.id))
+                        hosts[i].removedQuestionRepos = hosts[i].removedQuestionRepos.filter { liveIDs.contains($0.key) }
+                        for g in gp {
+                            let cur = Set(g.repos.map { $0.lowercased() })
+                            var drop = hosts[i].removedQuestionRepos[g.id] ?? []
+                            for r in cur {
+                                drop.remove(r)
+                                if let tail = r.split(separator: "/").last { drop.remove(String(tail)) }
+                            }
+                            if let old = prevByID[g.id] {
+                                for r in old.repos {
+                                    let low = r.lowercased()
+                                    if !cur.contains(low) {
+                                        drop.insert(low)
+                                        if let tail = low.split(separator: "/").last { drop.insert(String(tail)) }
+                                    }
+                                }
+                            }
+                            hosts[i].removedQuestionRepos[g.id] = drop.isEmpty ? nil : drop
+                        }
+                    }
+                    if prev != nil || !hosts[i].hasFreshBoardProjects || hosts[i].questionsDiffersFromBoard(gp) {
+                        hosts[i].questionProjectsUpdated = .now
+                    }
+                    let at = hosts[i].questionProjectsUpdated ?? .distantPast
+                    known.keep(gp, "qprojects", was.host, at: at)
+                    hosts[i].persistQuestionProjectsMeta(to: known)
+                }
                 hosts[i].etag = new.etag
             }
             known.keep(new?.questions, "questions", was.host)
@@ -866,9 +1257,13 @@ struct Draft {
 
     private func markUnpaired(_ host: Host) {
         if let i = hosts.firstIndex(where: { $0.host == host }) {
-            let named = projects(of: hosts[i])  // none when it says so again
+            let resolver = makeProjectResolver()
+            let named = projects(of: hosts[i], resolver: resolver)  // none when it says so again
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
+            hosts[i].questionProjects = nil
+            hosts[i].questionProjectsUpdated = nil
+            hosts[i].removedQuestionRepos = [:]
             hosts[i].etag = nil
             (hosts[i].loftPage, hosts[i].runwayPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), Paged(), nil)
             hosts[i].round += 1

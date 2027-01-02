@@ -47,10 +47,14 @@ import SwiftUI
         guard let vault = argument("vault") else { return Store() }
         Push.on = false
         let storeVault = Vault(account: "test-" + vault)
+        let known = Known(name: "test-" + vault)
         #if DEBUG
         if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
+        if let legacy = argument("legacy-projects") {
+            known.saveSelectedProjects(legacy.split(separator: ",").map(String.init))
+        }
         #endif
-        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Double.init) ?? 4))  // never the real pairings
+        return Store(vault: storeVault, known: known, every: .seconds(argument("poll").flatMap(Double.init) ?? 4))  // never the real pairings
     }
 }
 

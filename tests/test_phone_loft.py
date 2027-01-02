@@ -298,3 +298,19 @@ def test_loft_items_carry_project_name_with_repo_fallback():
     assert by_title["Do c"]["project"] == ""
     assert [s["project"] for s in out["shipped"]] == ["acme/docs"]
     assert [d["project"] for d in out["decided"]] == ["acme/billing"]
+
+
+def test_loft_includes_desktop_project_groups_and_dir_fallback(tmp_path, monkeypatch):
+    import projects  # noqa: PLC0415
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setattr(projects, "_CACHE", (None, []))
+    projects.save([{"id": "p1", "name": "Commerce", "repos": ["shop", "billing"], "dirs": ["/srv/commerce"]}])
+    out = loft(
+        puck("a", project="acme/shop", repo="shop"),
+        puck("b", project="", repo="", path="/srv/commerce/scratch"),
+    )
+    assert out["projects"] == [{"id": "p1", "name": "Commerce", "repos": ["acme/shop", "billing", "shop"]}]
+    by_title = {g["title"]: g for g in out["goals"]}
+    assert by_title["Do a"]["project"] == "acme/shop"
+    assert by_title["Do b"]["project"] == "Commerce"
