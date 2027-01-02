@@ -140,12 +140,25 @@ def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
                                                selected=set(ci_mac_route.IPHONE_SHARDS))
     assert routes["swift"] == "xcode-27"
     assert all(v == "xcode-27" for v in routes["native"].values())
+    assert routes["iphone"]["chief"] == ci_mac_route.SELF_HEADLESS
+    assert routes["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
+    assert routes["iphone"]["live"] == "xcode-27"
+    assert routes["iphone"]["board"] == "xcode-27"
+    assert routes["iphone"]["pair-and-answer"] == "xcode-27"
+    assert summary["iphone_self"] == 2
+
+
+def test_plan_routes_chief_shard_first_on_three_headless_macs():
+    runners = [_runner(name, labels=("mac-headless",)) for name in ("mini", "mgmt", "cb-mbp-m2")]
+    routes, summary = ci_mac_route.plan_routes(
+        runners, want_app=False, want_native=False, want_iphone=True,
+        selected=set(ci_mac_route.IPHONE_SHARDS),
+    )
+    assert routes["iphone"]["chief"] == ci_mac_route.SELF_HEADLESS
     assert routes["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
     assert routes["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
     assert routes["iphone"]["board"] == "xcode-27"
-    assert routes["iphone"]["chief"] == "xcode-27"
-    assert routes["iphone"]["pair-and-answer"] == "xcode-27"
-    assert summary["iphone_self"] == 2
+    assert summary["iphone_self"] == 3
 
 
 def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
@@ -199,8 +212,8 @@ def test_queued_demand_subtracts_idle_slots_without_double_booking_dual_macs():
         selected={"remaining", "live", "board", "chief", "pair-and-answer"}, queued_gui=1,
     )
     assert s2["iphone_self"] == 1
-    assert r2["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
-    assert r2["iphone"]["live"] == "xcode-27"
+    assert r2["iphone"]["chief"] == ci_mac_route.SELF_HEADLESS
+    assert r2["iphone"]["remaining"] == "xcode-27"
 
     # Symmetric: 2 queued GUI jobs reserve both idle dual Macs AND suppress dedicated iPhone busy-pool queueing.
     r2b, s2b = ci_mac_route.plan_routes(
@@ -246,8 +259,8 @@ def test_queued_demand_subtracts_idle_slots_without_double_booking_dual_macs():
     )
     assert s4["iphone_self"] == 3
     self_m, hosted_m = ci_mac_route.partition_iphone_matrix(matrix, r4)
-    assert [e["shard"] for e in self_m] == ["remaining", "board", "live"]
-    assert [e["shard"] for e in hosted_m] == ["pair-and-answer", "chief"]
+    assert [e["shard"] for e in self_m] == ["remaining", "chief", "live"]
+    assert [e["shard"] for e in hosted_m] == ["pair-and-answer", "board"]
     # Unknown shards must fail safe to hosted even under default_routes().
     self_u, hosted_u = ci_mac_route.partition_iphone_matrix(
         [{"shard": "unknown-shard"}, {"shard": "remaining"}], ci_mac_route.default_routes(),
@@ -273,8 +286,8 @@ def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
     monkeypatch.setenv("IPHONE_MATRIX", json.dumps([{"shard": s} for s in ("remaining", "pair-and-answer", "board", "chief", "live")]))
     assert ci_mac_route.cmd_route() == 0
     split = _parse_route_outputs(capsys.readouterr().out)
-    assert [e["shard"] for e in split["iphone_self_matrix"]] == ["remaining", "live"]
-    assert [e["shard"] for e in split["iphone_hosted_matrix"]] == ["pair-and-answer", "board", "chief"]
+    assert [e["shard"] for e in split["iphone_self_matrix"]] == ["remaining", "chief"]
+    assert [e["shard"] for e in split["iphone_hosted_matrix"]] == ["pair-and-answer", "board", "live"]
     # All-self, all-hosted (fork/API fallback), empty [], and malformed matrix boundary cases.
     monkeypatch.setenv("IPHONE_MATRIX", json.dumps([{"shard": "remaining"}, {"shard": "live"}]))
     assert ci_mac_route.cmd_route() == 0
@@ -1071,9 +1084,9 @@ def test_plan_routes_three_online_headless_macs_deepens_iphone_queue():
         all_busy, want_app=False, want_native=False, want_iphone=True, selected=selected,
     )
     assert summary_busy["iphone_self"] == 2
+    assert routes_busy["iphone"]["chief"] == ci_mac_route.SELF_HEADLESS
     assert routes_busy["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
-    assert routes_busy["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
-    assert routes_busy["iphone"]["board"] == "xcode-27"
+    assert routes_busy["iphone"]["live"] == "xcode-27"
 
     # A prior local queue consumes the allowance, except for a priority PR.
     for priority, expected in ((False, 0), (True, len(selected))):
@@ -1095,8 +1108,9 @@ def test_plan_routes_three_online_headless_macs_deepens_iphone_queue():
         two_idle, want_app=False, want_native=False, want_iphone=True, selected=selected,
     )
     assert summary_two["iphone_self"] == 3
-    assert routes_two["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
-    assert routes_two["iphone"]["chief"] == "xcode-27"
+    assert routes_two["iphone"]["chief"] == ci_mac_route.SELF_HEADLESS
+    assert routes_two["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
+    assert routes_two["iphone"]["board"] == "xcode-27"
 
 
 def _pr_entry(num: int, *, branch: str = "feat", repo: str = "octo/repo", labels: tuple[str, ...] = ()):

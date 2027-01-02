@@ -348,7 +348,12 @@ def _asleep():
 def _skip_sleep(rec, asleep):
     """The watch record with the time slept since its last observation taken off the stall clock."""
     slept = asleep - rec.get("asleep", asleep) if rec else 0
-    return {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept} if slept > 0 else rec
+    if slept <= 0:
+        return rec
+    out = {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept}
+    if isinstance(out.get("cpu_sample"), dict) and isinstance(out["cpu_sample"].get("ts"), int | float):
+        out["cpu_sample"] = {**out["cpu_sample"], "ts": out["cpu_sample"]["ts"] + slept}
+    return out
 
 
 def _kill(term):
@@ -433,6 +438,18 @@ def _claude_helpers(pid, kids):
     return idle
 
 
+def _cpu_secs(cpu):
+    """Parse `ps -o time=` preserving fractional seconds when present (macOS centiseconds)."""
+    import external  # noqa: PLC0415
+    whole, dot, frac = str(cpu).partition(".")
+    secs = external.etime_secs(whole) or 0
+    if dot and frac.isdigit():
+        extra = float(f"0.{frac}")
+        if extra:
+            return round(secs + extra, 3)
+    return secs
+
+
 def _job_progress(root, agent, kids):
     """Time spent by tools, excluding the launch shell wrapper and the harness itself (redrawing a spinner is work for it)."""
     import external  # noqa: PLC0415
@@ -460,7 +477,7 @@ def _job_progress(root, agent, kids):
                     or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
                     or session_reaper._is_mcp_server({"argv": argv})):
                 continue
-            active[str(pid)] = external.etime_secs(cpu.partition(".")[0]) or 0
+            active[str(pid)] = _cpu_secs(cpu)
     return {"cpu": active, "waits": sorted(waits)}
 
 
@@ -513,6 +530,41 @@ def _job_observation(r, card, term, kids, prior, now):
     return job, advanced
 
 
+MIN_CHILD_CPU_SPAN = 30  # s of zero CPU growth across two readings before a leftover child counts as idle
+
+
+def _busy_children(job, rec):
+    """True when any child tool is new since the prior reading, grew in CPU, or was sampled too recently."""
+    cpu = job.get("cpu") or {}
+    if not cpu:
+        return False
+    sample = rec.get("cpu_sample")
+    if not isinstance(sample, dict) or not isinstance(sample.get("cpu"), dict):
+        return True
+    sampled_at, now = sample.get("ts"), rec.get("sampled")
+    if not isinstance(sampled_at, int | float) or not isinstance(now, int | float):
+        return True
+    if now - sampled_at < MIN_CHILD_CPU_SPAN:
+        return True
+    prev = sample["cpu"]
+    return any(pid not in prev or seconds > prev[pid] for pid, seconds in cpu.items())
+
+
+def _child_cpu_settling(job, rec, now, mins):
+    """True while a stalled job's child CPU is inside a bounded confirmation window before escalating."""
+    if not job or job.get("waits") or not job.get("cpu"):
+        return False
+    if now - rec["changed"] >= mins * 60 + 2 * MIN_CHILD_CPU_SPAN:
+        return False
+    sample = rec.get("cpu_sample")
+    if not isinstance(sample, dict) or not isinstance(sample.get("cpu"), dict):
+        return True
+    if sample["cpu"] != job["cpu"]:
+        return True
+    ts = sample.get("ts")
+    return not isinstance(ts, int | float) or now - ts < MIN_CHILD_CPU_SPAN
+
+
 def _restart(r, rec, term, card):
     """Reserve one recovery before ending the pane. Only a new scan can authorize the replacement."""
     import ade_basement  # noqa: PLC0415
@@ -521,7 +573,7 @@ def _restart(r, rec, term, card):
     import fullsend  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
     job, mr = rec.get("job"), r.get("mr") or {}
-    if (not job or job["waits"] or job["cpu"] or rec.get("root") != job["root"]
+    if (not job or job["waits"] or _busy_children(job, rec) or rec.get("root") != job["root"]
             or rec.get("pinged") or rec.get("answered") or r.get("rebase") or r["agent"].get("asking")):
         return False
     d = card["dispatches"][0]
@@ -716,17 +768,21 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             rec.pop("cpu_base", None)
         rec["job"] = prior["job"] if (was_waiting and not job) else job
         rec["sampled"] = t
-        if job:
-            baseline = rec.get("cpu_base") or {}
-            rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         rec["asleep"] = asleep
         rec.pop("stalled", None)  # _escalate says so again while it lasts
         waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
-            if not waiting_job or t - rec["changed"] >= mins * 120:
+            if (not waiting_job or t - rec["changed"] >= mins * 120) and not _child_cpu_settling(job, rec, t, mins):
                 out += _escalate(r, rec, term, opts, mins, card)
         if job:
             rec["root"] = job["root"]
+            baseline = rec.get("cpu_base") or {}
+            rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
+            sample = rec.get("cpu_sample")
+            if not (isinstance(sample, dict) and sample.get("cpu") == job["cpu"]):
+                rec["cpu_sample"] = {"ts": t, "cpu": dict(job["cpu"])}
+        else:
+            rec.pop("cpu_sample", None)
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
     for wid in [w for w in state if w not in seen and w not in skip_ids and (complete or w in observed)]:

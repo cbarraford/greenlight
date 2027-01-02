@@ -2563,6 +2563,22 @@ def can_restart_stall(r, card, generation):
     return not recovery or (allow_dirty and _is_dirty_hold(recovery))
 
 
+def _handoff_blocks(r, d, s, hpane, *, cur_ci="", now=None):
+    """True while a recorded quota-handoff dispatch for (s, hpane) is pending, actively working, or settling on the same CI run."""
+    if d.get("sig") != s or d.get("handoff_pane") != hpane:
+        return False
+    if d.get("pending"):
+        return True
+    if d.get("judged") or d.get("stalled"):
+        return False
+    if (r.get("agent") or {}).get("state") == "working":
+        return True
+    if cur_ci and d.get("ci") and cur_ci != d.get("ci"):
+        return False
+    now = time.time() if now is None else now
+    return now - d.get("ts", 0) < 120
+
+
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s = sig(r)
@@ -2578,9 +2594,10 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         fork_key, f = fork_entry(r, card, s=s)
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
-    if (hpane := _handoff_pane_key(r)) and any(
-            d.get("sig") == s and d.get("handoff_pane") == hpane for d in card["dispatches"]):
-        return {"do": "skip", "why": "quota handoff already dispatched for this exhausted session"}, False, records
+    if hpane := _handoff_pane_key(r):
+        cur_ci = ci_jobs(r)
+        if any(_handoff_blocks(r, d, s, hpane, cur_ci=cur_ci) for d in card["dispatches"]):
+            return {"do": "skip", "why": "quota handoff already dispatched for this exhausted session"}, False, records
     waiting = generation and parked(r, {r["card"]: card}, records or [])
     pr_sha = (r.get("mr") or {}).get("sha") or ""
     latest = next((d for d in card["dispatches"] if _same_situation(d, s, pr_sha)), None)
@@ -2724,11 +2741,13 @@ def failed_dispatches(r, card):
 
 
 def _dispatch_blocked(r, c, s, hpane):
-    """True when another pending launch, an already-recorded handoff for this pane, or a stale rereview blocks launch."""
+    """True when another pending launch, an active handoff for this pane, or a stale rereview blocks launch."""
     if any(d.get("pending") for d in c["dispatches"]):
         return True
-    if hpane and any(d.get("sig") == s and d.get("handoff_pane") == hpane for d in c["dispatches"]):
-        return True
+    if hpane:
+        cur_ci = ci_jobs(r)
+        if any(_handoff_blocks(r, d, s, hpane, cur_ci=cur_ci) for d in c["dispatches"]):
+            return True
     return s.startswith("rereview@") and not _review_current(r, c)
 
 

@@ -178,6 +178,73 @@ assert tmp[0] == tmp[1], tmp
 assert ci_intel.classify("py", "FAILED tests/test_http.py::test_status[404]")["sig"] != ci_intel.classify("py", "FAILED tests/test_http.py::test_status[500]")["sig"]
 assert ci_intel.classify("js", "FAIL waits 5s")["sig"] != ci_intel.classify("js", "FAIL waits 30s")["sig"]
 
+# XCTest failures and 127.0.0.1 loopback connection resets
+loopback_tb = (
+    "Exception occurred during processing of request from ('127.0.0.1', 51234)\n"
+    "Traceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 317, in _handle_request_noblock\n'
+    "    self.process_request(request, client_address)\n"
+    "ConnectionResetError: [Errno 54] Connection reset by peer\n"
+)
+xc1 = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "iPhone tests failed: -[GreenlightPhoneUITests.ChiefTests testReply] : XCTAssertTrue failed",
+)
+xc2 = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "iPhone tests failed: -[GreenlightPhoneUITests.ChiefTests testScroll] : XCTAssertEqual failed",
+)
+assert xc1["kind"] == "test" and xc1["infra"] is None and xc1["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testReply]"], xc1
+assert xc2["kind"] == "test" and xc2["infra"] is None and xc2["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testScroll]"], xc2
+assert xc1["sig"] != xc2["sig"], (xc1, xc2)
+# Loopback connection reset alone is never network infra evidence (same-line, traceback, chained, or non-traceback);
+# an unrelated 127.0.0.1 health check never suppresses a real remote network failure
+lb_only = ci_intel.classify("iphone-chief", loopback_tb)
+assert lb_only["kind"] == "unknown" and lb_only["infra"] is None, lb_only
+lb_inline = ci_intel.classify("iphone-chief", "ERROR: 127.0.0.1:8080: connection reset by peer")
+assert lb_inline["kind"] == "unknown" and lb_inline["infra"] is None, lb_inline
+lb_direct = ci_intel.classify("iphone-chief", "Connecting to 127.0.0.1:8080\nConnectionResetError: Connection reset by peer")
+assert lb_direct["kind"] == "unknown" and lb_direct["infra"] is None, lb_direct
+lb_conn_err = ci_intel.classify(
+    "iphone-chief",
+    "ConnectionError: HTTPConnectionPool(host='127.0.0.1', port=8080)\nConnectionResetError: Connection reset by peer",
+)
+assert lb_conn_err["kind"] == "unknown" and lb_conn_err["infra"] is None, lb_conn_err
+lb_chained = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "During handling of the above exception, another exception occurred:\nTraceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 320, in close\n    pass\n'
+    "ConnectionResetError: [Errno 54] Connection reset by peer\n",
+)
+assert lb_chained["kind"] == "unknown" and lb_chained["infra"] is None, lb_chained
+real_net = ci_intel.classify("iphone-chief", loopback_tb + "curl: (56) Recv failure: Connection reset by peer")
+assert real_net["kind"] == "infra" and real_net["infra"] == "network", real_net
+lb_then_remote_url = ci_intel.classify(
+    "iphone-chief",
+    "Exception occurred during processing of request from ('127.0.0.1', 54321)\n"
+    "fatal: unable to access 'https://github.com/org/repo.git/': Recv failure: Connection reset by peer\n",
+)
+assert lb_then_remote_url["kind"] == "infra" and lb_then_remote_url["infra"] == "network", lb_then_remote_url
+health_then_remote = ci_intel.classify(
+    "iphone-chief",
+    "GET http://127.0.0.1:8080/health 200 OK\nTraceback (most recent call last):\n"
+    '  File "/w/client.py", line 10, in fetch\n    get("https://api.example.com")\n'
+    "ConnectionResetError: [Errno 104] Connection reset by peer\n",
+)
+assert health_then_remote["kind"] == "infra" and health_then_remote["infra"] == "network", health_then_remote
+last_err_then_ssh = ci_intel.classify(
+    "iphone-chief",
+    "GET http://127.0.0.1/health 200 OK last_error=null\nssh: connect to host github.com port 22: Connection reset by peer\n",
+)
+assert last_err_then_ssh["kind"] == "infra" and last_err_then_ssh["infra"] == "network", last_err_then_ssh
+# XCTest raw Test Case / Swift Testing Test case lines
+xc_raw = ci_intel.classify("iphone-chief", "Test Case '-[GreenlightPhoneUITests.ChiefTests testFoo]' failed (0.123 seconds).")
+assert xc_raw["kind"] == "test" and xc_raw["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testFoo]"], xc_raw
+xc_pass = ci_intel.classify("iphone-chief", "Test Case '-[GreenlightPhoneUITests.ChiefTests testFoo]' passed (0.123 seconds).")
+assert xc_pass["tests"] == [], xc_pass
+xc_swift = ci_intel.classify("iphone-chief", "Test case 'ChiefTests.testBeta()' failed on 'iPhone 16'")
+assert xc_swift["kind"] == "test" and xc_swift["tests"] == ["ChiefTests.testBeta()"], xc_swift
+
 
 # ---- rows
 
@@ -275,13 +342,26 @@ basebr = row("base", branch="main", jobs=[{"name": "unit", "stage": "test", "url
 basebr["_base_branch"] = "main"
 ci_intel.phase([basebr], run=FakeRun({"8": "FAILED tests/test_a.py::test_a"}))
 assert basebr["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
-# a branch targeted by another open MR (e.g. develop -> main while features target develop) also counts as base
+# a release branch targeted by an open MR (not itself the source of an open PR) still counts as base
 reset()
 rel = row("rel", branch="develop", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 15}])
+rel["mr"]["target_branch"] = None
 feat = row("feat", branch="feat-x", pipeline="running", step="ci_green")
 feat["mr"]["target_branch"] = "develop"
 ci_intel.phase([rel, feat], run=FakeRun({"15": "FAILED tests/test_a.py::test_a"}))
 assert rel["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
+# a stacked parent (itself the source of an open PR) is NOT a base branch: one failing test on it is not base_broken
+reset()
+parent = row("parent", branch="parent", sha="11111111111111", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 18}])
+child = row("child", branch="child", sha="22222222222222", pipeline="running", step="ci_green")
+child["mr"]["target_branch"] = "parent"
+ci_intel.phase([parent, child], run=FakeRun({"18": "FAILED tests/test_a.py::test_a"}))
+assert parent["_ci"]["jobs"][0]["outage"] is None, parent["_ci"]
+# once both parent and child fail the same test, the normal 2-branch threshold still flags an outage
+child_red = row("child", branch="child", sha="22222222222222", jobs=[{"name": "unit", "stage": "test", "url": "u2", "id": 19}])
+child_red["mr"]["target_branch"] = "parent"
+ci_intel.phase([parent, child_red], run=FakeRun({"19": "FAILED tests/test_a.py::test_a"}))
+assert parent["_ci"]["jobs"][0]["outage"]["class"] == "base_broken" and child_red["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
 # a signature that names no failing test (job + "Traceback ..." in one suite's file) is never an outage, even on a base branch:
 # two unrelated uitest failures shared it and held every branch while main was green
 reset()

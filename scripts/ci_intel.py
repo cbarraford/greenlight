@@ -101,11 +101,24 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
                 r"Could not resolve host|Temporary failure in name resolution|RPC failed; curl"),
 )
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
+_LOOPBACK_RE = re.compile(r"\b127\.0\.0\.1\b")
+_LOOPBACK_ERR_KW_RE = re.compile(
+    r"(?-i:\b[A-Z]\w*(?:Error|Exception)\b)|\b(?:exception|error|request from|connect(?:ing|ion)?\s+to|reset|refused|closed|failed)\b",
+    re.I,
+)
+_REMOTE_HOST_RE = re.compile(r"https?://(?!127\.0\.0\.1\b|localhost\b|\[::1\])", re.I)
+_TB_CHAIN_RE = re.compile(r"^(?:During handling of the above exception|The above exception was the direct cause)")
+_CONN_RESET_RE = re.compile(r"connection reset by peer", re.I)
 UNITTEST_RE = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
 TAP_FAIL_RE = re.compile(r"^not ok(?:[ \t]+\d+)?(?:[ \t]+-[ \t]+|[ \t]+)(?!-\s|\d+\s*$)(\S.{1,238}?)\s*$")
 TAP_DIRECTIVE_RE = re.compile(r"#\s*(?:TODO|SKIP)\b", re.I)
 CJS_FAIL_RE = re.compile(r"^FAIL (\S.{2,238}?)\s*$")  # this repo's script-style .cjs suites: space (not Go's tab) + case name
-TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest, TAP, script-style .cjs
+XCTEST_FAIL_RE = re.compile(
+    r"iPhone tests failed:\s*([+-]\[[\w.]+ [\w:]+\])"
+    r"|Test Case\s+'([+-]\[[\w.]+ [\w:]+\])'\s+failed\b"
+    r"|Test case\s+'([\w.]+(?:\(\))?)'\s+failed\b"
+)
+TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest, TAP, script-style .cjs, XCTest
     re.compile(r"^FAILED ([\w./-]+\.py(?:::[\w\[\]./-]+)+)"),
     re.compile(r"^\s*--- FAIL: ([\w/.-]+)"),
     re.compile(r"^FAIL\s+([\w.-]+/[\w./-]+)(?:\t|\s+(?:\d+(?:\.\d+)?s\b|\[))"),
@@ -114,6 +127,7 @@ TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest, TAP,
     UNITTEST_RE,
     TAP_FAIL_RE,
     CJS_FAIL_RE,
+    XCTEST_FAIL_RE,
 )
 TB_ANY_FRAME_RE = re.compile(r'File "[^"]+", line \d+')
 TB_FRAME_RE = re.compile(r'File "(?:[^"]*/)?(tests/test_[\w-]+\.py)", line \d+, in (\w+)')  # a script-style test's frame
@@ -278,13 +292,55 @@ def first_error(lines):
     return cands[0]
 
 
+def _infra_lines(lines):
+    """Lines checked against INFRA_RES: strip `Connection reset by peer` when it comes from a 127.0.0.1 loopback server."""
+    out: list[str] = []
+    tb_gap: int | None = None
+    in_loopback_tb = False
+    prev_loopback_err = False
+    last_tb_loopback = False
+    for ln in lines:
+        stripped = ln.strip()
+        if _TB_CHAIN_RE.match(stripped):
+            prev_loopback_err = last_tb_loopback
+            out.append(ln)
+            continue
+        if stripped.startswith("Traceback (most recent call last):"):
+            tb_gap, in_loopback_tb, prev_loopback_err, last_tb_loopback = 0, prev_loopback_err, False, False
+            out.append(ln)
+            continue
+        if TB_ANY_FRAME_RE.search(ln):
+            tb_gap, prev_loopback_err = 0, False
+            out.append(ln)
+            continue
+        has_loopback = bool(_LOOPBACK_RE.search(ln))
+        if has_loopback and tb_gap is not None:
+            in_loopback_tb = True
+        scrub = has_loopback or (tb_gap is None and prev_loopback_err and not _REMOTE_HOST_RE.search(ln))
+        if tb_gap is not None:
+            if TB_END_RE.match(stripped):
+                scrub = scrub or in_loopback_tb
+                last_tb_loopback = in_loopback_tb
+                tb_gap, in_loopback_tb = None, False
+            else:
+                tb_gap += 1
+                if tb_gap > 20 or ln.startswith("##["):
+                    tb_gap, in_loopback_tb, last_tb_loopback = None, False, False
+        else:
+            last_tb_loopback = False
+        prev_loopback_err = has_loopback and bool(_LOOPBACK_ERR_KW_RE.search(ln))
+        out.append(_CONN_RESET_RE.sub("", ln) if scrub and _CONN_RESET_RE.search(ln) else ln)
+    return out
+
+
 def classify(job_name, log):
     """{sig, kind: infra|test|unknown, infra, tests, paths, line}: deterministic for the same failure."""
     raw = ANSI_RE.sub("", str(log or "").replace("\ufeff", "")).splitlines()
     lines = step_output([PREFIX_RE.sub("", ln) for ln in raw if ln.strip()])
     lines = [ln for ln in lines if ln.strip()]
     tests = failing_tests(lines)
-    infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in lines)), None)
+    infra_lines = () if tests else _infra_lines(lines)
+    infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in infra_lines)), None)
     err = first_error(lines)
     kind = "test" if tests else "infra" if infra else "unknown"
     basis = ",".join(sorted(TMP_RE.sub("<tmp>", t) for t in tests)) if tests else infra or normalize(err)
@@ -649,20 +705,25 @@ def _job_info(led, forge, project, job, budget, run, now, prefetched=None, *, ro
 
 
 def _base_branches(rows):
-    """{project: {base/target branch names}} from row metadata and open MRs targeting another branch."""
-    out: dict[str, set[str]] = {}
+    """{project: {base/target branch names}} from row metadata and open MRs targeting another branch,
+    excluding branches that are themselves the source of an open PR (stacked parents)."""
+    defaults: dict[str, set[str]] = {}
+    targets: dict[str, set[str]] = {}
+    pr_sources: dict[str, set[str]] = {}
     for r in rows:
         proj = r.get("project") or ""
         if not proj:
             continue
-        s = out.setdefault(proj, set())
         if b := r.get("_base_branch"):
-            s.add(b)
+            defaults.setdefault(proj, set()).add(b)
         mr = r.get("mr") or {}
         tgt, src = mr.get("target_branch"), mr.get("source_branch") or r.get("branch")
-        if tgt and tgt != src:
-            s.add(tgt)
-    return out
+        if tgt and tgt != src and mr.get("state") not in ("merged", "closed"):
+            targets.setdefault(proj, set()).add(tgt)
+            if src:
+                pr_sources.setdefault(proj, set()).add(src)
+    return {p: defaults.get(p, set()) | (targets.get(p, set()) - pr_sources.get(p, set()))
+            for p in defaults.keys() | targets.keys()}
 
 
 def _observe_row(led, r, budget, o, run, now, base_names=(), prefetched=None):
