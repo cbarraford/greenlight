@@ -3221,11 +3221,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && (mergedSnapSecondaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "Orca unreachable"
           && (mergedSnapBothErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitHub rate limited")
     let halves = (mergedSnapPrimaryErr?["halves"] as? [[String: Any]]) ?? []
+    let secondaryOnlyHalves = (mergeSnapshots(nil, ["ts": 5, "pucks": []], primaryHost: "devbox", secondaryHost: "local")?["halves"] as? [[String: Any]]) ?? []
     check("mergeSnapshots keeps each host's own ts, scan time and scan start beside the max (a frozen half shows; a scan settles its own host's hexes)",
-          halves.count == 2 && halves[0]["host"] as? String == "devbox" && halves[0]["ts"] as? Int == 10 && halves[0]["scan_started"] as? Int == 8
-          && halves[1]["host"] as? String == "local" && halves[1]["label"] as? String == "Mac" && halves[1]["scanned"] as? Int == 12 && halves[1]["scan_started"] == nil
+          halves.count == 2 && halves[0]["host"] as? String == "devbox" && halves[0]["primary"] as? Bool == true && halves[0]["ts"] as? Int == 10 && halves[0]["scan_started"] as? Int == 8
+          && halves[1]["host"] as? String == "local" && halves[1]["primary"] as? Bool == false && halves[1]["label"] as? String == "Mac" && halves[1]["scanned"] as? Int == 12 && halves[1]["scan_started"] == nil
           && mergedSnapPrimaryErr?["ts"] as? Int == 12
-          && (mergeSnapshots(nil, ["ts": 5, "pucks": []], primaryHost: "devbox", secondaryHost: "local")?["halves"] as? [[String: Any]])?.count == 1)
+          && secondaryOnlyHalves.count == 1 && secondaryOnlyHalves[0]["primary"] as? Bool == false)
     let mergedPucks = (mergedSnap?["pucks"] as? [[String: Any]]) ?? []
     let mergedSnapTrees = (mergedSnap?["trees"] as? [[String: Any]]) ?? []
     let mergedTrees = mergeTreesPayload(

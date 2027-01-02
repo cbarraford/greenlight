@@ -215,7 +215,7 @@ This is everything the redesign touches, taken from a full read of the code. Eac
 
 | Region | Today (lines) | Recipe |
 |---|---|---|
-| Top bar | `.bar` 85–107: title, Overview/List segment, search, bell, chat toggle; workspace mode adds breadcrumb, fix buttons, Open in GitLab | §10.11 bar |
+| Top bar | `.bar` 85–107: title, Overview/List segment, search, chat toggle; workspace mode adds breadcrumb, fix buttons, Open in GitLab | §10.11 bar |
 | Footer | `.foot` 110–116: live dot, scan age, rescan, per-state counts | §10.11 |
 | Agents strip and agent card | `section.agents`, `.acard` 120–201 | §10.7 card |
 | Hex field, stack fan, shelf | `.fieldwrap`, `.fan`, `.shelf` 210–378 | §10.9 hex |
@@ -734,7 +734,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Top bar:** 44 tall, `bg.chrome`, a hairline below only when content scrolls under it (the scroll-edge effect). No backdrop blur.
   - **Left:** the title `title-sm`, then the attention count as a needs count badge.
   - **Centre:** the Overview/List segmented control.
-  - **Right:** search (200 wide, 320 when focused), bell, chat toggle.
+  - **Right:** search (200 wide, 320 when focused), chat toggle.
   - **Workspace mode:** back (quiet icon), breadcrumb in `label` (the last crumb `fg.default`), fix buttons (quiet, with a status glyph), and "Open in GitLab" (secondary). It is **not** primary, because the view's primary is Answer when there's a question.
 - **Footer:** 28 tall, `bg.chrome`, `caption` `fg.muted`, tabular figures.
   - Contents: the live dot (working glyph on connecting, crashed glyph on bad), "Scanned 2m ago", the rescan quiet icon, and per-state counts with glyphs.
@@ -791,7 +791,11 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - Beside the pointer and under its bar, over it when there's no room, never past the window's edge. A neighbour's opens at once within 300ms.
   - On the keyboard a lane is one Tab stop: ←/→ along it, ↑/↓ to the next lane, and focus opens the tip. A Runway track's dot is its own Tab stop.
 - **Inbox overlay:** a 400-wide column anchored top-right under the bar, `bg.raised`, elevation 2, radius `lg`, no scrim. Items are rows (§10.8) with the needs glyph, never cards; an open item's answers are secondary buttons (§10.2) one step up, on `element.hover`, since `bg.raised` is `element.rest` in dark. Empty state: "No questions waiting" (the bar may still count workspaces that need you). Escape or clicking outside closes it.
-- **Decision Queue** (⌘⇧U, the bar's bell): the palette recipe (§10.15, 640 wide, no scrim, no open animation) holding every gate that waits on you, in urgency groups (§10.8 section headers): questions and Chief approvals, waiting agents, Steward drift, merge or sign-off, then updates.
+- **Coming back** (`#cback`): the card Center opens with when you've been away 15 minutes or more and something changed. It stays until "Got it", and nothing puts it up while you sit there.
+  - 400 wide beside the board from 960px, above it and at most half the height when narrower. `bg.surface`, `border.default`, radius `md`, padding 16, gaps of 16. Never a scrim or an animation.
+  - In order: how many things need you (`title`) and when you were last here (`body-copy`, muted); the first question with its answers (the Runway's decision card without its frame); "N more waiting…"; a rule; at most 5 changes, newest first, each with its time and your note under it; a `caption` line counting the rest and what was handled without you; "Got it", a secondary button.
+  - No card when nothing changed. Work handled without you never puts one up by itself.
+- **Decision Queue** (⌘⇧U): the palette recipe (§10.15, 640 wide, no scrim, no open animation) holding every gate that waits on you, in urgency groups (§10.8 section headers): questions and Chief approvals, waiting agents, Steward drift, merge or sign-off, then updates.
   - Rows are 32 tall and one line; only the selected row opens (on `element.hover`), showing its text, numbered secondary buttons (a kbd chip each) and a reply field. Glyphs take their status colour only on needs-you items; updates stay `fg.muted`.
   - Keys: j/k or ↑/↓, 1–9, R, Enter, S (skip to a trailing "Skipped" group), Z (snooze an hour), B (Basement), Esc. Resolving one selects the next in its place.
   - Merge and a Bash or destructive approval use the two-step confirm (§10.2): the first press arms the danger button with "Press Enter again to confirm …" and the 5s drain.

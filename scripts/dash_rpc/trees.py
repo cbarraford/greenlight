@@ -2333,6 +2333,30 @@ def tree_tell(path: str, raw: str) -> dict[str, Any]:
     return {"ok": True, "cancelled": False, "asked": asked, "asked_rev": rev}
 
 
+def tree_back(raw: str) -> dict[str, Any]:
+    """Center's "since you were last here": what changed on this host; "seen" makes now the last visit."""
+    import brief  # noqa: PLC0415
+
+    s = raw.strip()
+    if s.startswith("{"):
+        try:
+            o = json.loads(s)
+        except ValueError as exc:
+            raise ValueError("invalid back payload") from exc
+        if not isinstance(o, dict) or o.get("op") != "look":
+            raise ValueError("invalid back payload")
+        return {
+            "ok": True,
+            **brief.coming_back(
+                seen=False,
+                paths=o.get("paths") if isinstance(o.get("paths"), list) else None,
+                repos=o.get("repos") if isinstance(o.get("repos"), list) else None,
+                dirs=o.get("dirs") if isinstance(o.get("dirs"), list) else None,
+            ),
+        }
+    return {"ok": True, **brief.coming_back(seen=s == "seen")}
+
+
 def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:
     out: dict[int, tuple[str, set[int]]] = {}
     pid, cmd = None, ""

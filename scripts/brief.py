@@ -42,6 +42,8 @@ MAX_HEADLINE_CHARS = 180
 MAX_SPOKEN_CHARS = 600
 AUTONOMY_GATES = frozenset({"signoff", "merge-held"})
 LOOP_MAX = 11
+BACK_ITEMS = 20
+BACK_GAP = 900  # the page shows a few of both machines' together
 
 _MERGE_CMD_RE = re.compile(
     r"^(?:ran\s+)?(?:gh\s+pr\s+merge\b|glab\s+mr\s+merge\b|.+?[\s/]audit\.py\s+checked-merge\s+(?:github|gitlab)\b)",
@@ -322,6 +324,7 @@ def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], sinc
             continue
         add({
             "ws": str(row.get("name") or "").strip(),
+            "path": str(row.get("path") or "").strip(),
             "repo": str(row.get("project") or "").strip(),
             "mr": _mr_ref_str(mr, str(row.get("forge") or "")),
             "title": _clean_text(mr.get("title") or row.get("goal") or "", 90),
@@ -1378,6 +1381,165 @@ def show_latest(state: Path | None = None) -> dict[str, Any] | None:
     st = _state_dir(state)
     latest = _read_json_obj(st / "brief.json").get("latest")
     return latest if isinstance(latest, dict) else None
+
+
+def _match_ws_cand(raw_path: str, cands: list[dict[str, Any]]) -> dict[str, Any] | None:
+    norm = raw_path.rstrip("/")
+    has_path = "/" in norm or "\\" in norm
+    if has_path:
+        hit = next((c for c in cands if str(c.get("path") or "").rstrip("/") == norm), None)
+        if hit is not None:
+            return hit
+    if len(cands) == 1 and (not has_path or not str(cands[0].get("path") or "").strip()):
+        return cands[0]
+    return None
+
+
+def _told_since(state: Path, since: int, now: int, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """What you asked to be told and were, each with your note (tasks.told_notice's outbox lines)."""
+    by_path: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for row in rows or ():
+        if rp := str(row.get("path") or "").rstrip("/"):
+            by_path[rp] = row
+        if rn := str(row.get("name") or "").strip():
+            by_name.setdefault(rn, []).append(row)
+    out = []
+    for e in _read_jsonl(state / "outbox.jsonl"):
+        ts = _parse_ts(e.get("ts"))
+        if not e.get("told") or ts is None or not since < ts <= now:
+            continue
+        first = str(e.get("body") or "").split("\n", 1)[0]
+        raw_ws = str((_as_list(e.get("ws")) or [""])[0]).rstrip("/")
+        ws = raw_ws.rsplit("/", 1)[-1]
+        hit = by_path.get(raw_ws) or _match_ws_cand(raw_ws, by_name.get(ws, []))
+        repo = str(hit.get("project") or hit.get("repo") or "").strip() if hit else ""
+        mr = _mr_ref_str(_as_dict(hit.get("mr")), str(hit.get("forge") or "")) if hit else ""
+        text = _clean_text(e.get("title"), 120)
+        if not text:
+            continue
+        key = _merge_key(repo, mr, ws) if ws and text == f"{ws} merged" and (repo or mr) else f"told:{e.get('told') or ''}"
+        out.append({"text": text, "note": first.removeprefix("Your note: ") if first.startswith("Your note: ") else "",
+                    "ws": ws, "path": raw_ws, "repo": repo, "mr": mr, "key": key, "ts": ts, "kind": "told"})
+    return out
+
+
+def _norm_scope_path(path: Any) -> str:
+    s = str(path or "").strip()
+    if len(s) > 1:
+        s = s.rstrip("/")
+    return s
+
+
+def _path_in_scope(path: str, path_set: set[str], dir_prefixes: tuple[str, ...]) -> bool:
+    if not path:
+        return False
+    if path in path_set:
+        return True
+    return any(path == d or d == "/" or path.startswith(d + "/") for d in dir_prefixes)
+
+
+def _row_in_scope(row: dict[str, Any], path_set: set[str], repo_set: set[str], dir_prefixes: tuple[str, ...]) -> bool:
+    if _path_in_scope(_norm_scope_path(row.get("path")), path_set, dir_prefixes):
+        return True
+    for k in ("project", "repo"):
+        val = str(row.get(k) or "").strip()
+        if val and val in repo_set:
+            return True
+    return False
+
+
+def _filter_scoped_items(
+    items: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    paths: list[str] | None,
+    repos: list[str] | None,
+    dirs: list[str] | None,
+) -> list[dict[str, Any]]:
+    path_set = {p for raw in (paths or []) if (p := _norm_scope_path(raw))}
+    repo_set = {r for raw in (repos or []) if (r := str(raw or "").strip())}
+    dir_prefixes = tuple(d for raw in (dirs or []) if (d := _norm_scope_path(raw)))
+    by_path: dict[str, dict[str, Any]] = {}
+    by_ws: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if rp := _norm_scope_path(row.get("path")):
+            by_path[rp] = row
+        if wn := str(row.get("name") or "").strip():
+            by_ws.setdefault(wn, []).append(row)
+
+    def keep(item: dict[str, Any]) -> bool:
+        ip = _norm_scope_path(item.get("path"))
+        ir = str(item.get("repo") or "").strip()
+        if _path_in_scope(ip, path_set, dir_prefixes) or (ir and ir in repo_set):
+            return True
+        if ip and (hit := by_path.get(ip)) is not None:
+            return _row_in_scope(hit, path_set, repo_set, dir_prefixes)
+        if ip or ir:
+            return False
+        ws = str(item.get("ws") or "").strip()
+        return bool(ws) and any(_row_in_scope(r, path_set, repo_set, dir_prefixes) for r in by_ws.get(ws, ()))
+
+    return [x for x in items if keep(x)]
+
+
+def coming_back(
+    state: Path | None = None,
+    *,
+    seen: bool = False,
+    now: int | None = None,
+    paths: list[str] | None = None,
+    repos: list[str] | None = None,
+    dirs: list[str] | None = None,
+) -> dict[str, Any]:
+    """What changed since you were last at Center, for the card it opens with: {since, away, items (newest first), more, handled}.
+
+    The last visit is kept here (visit.json), so every device shares it. seen: you're leaving with nothing left to read, or
+    pressed Got it: this is the last visit now. The first call ever only starts the count."""
+    st = _state_dir(state)
+    scoped = paths is not None or repos is not None or dirs is not None
+    if scoped and seen:
+        raise ValueError("scoped coming_back cannot advance global visit")
+    with state_io.file_lock(st / "visit.lock", mode=0o600):
+        now_ts = int(time.time()) if now is None else int(now)
+        since = _parse_ts(_read_json_obj(st / "visit.json").get("seen"))
+        if seen or since is None:
+            target = max(since or 0, now_ts)
+            state_io.write_json_atomic(st / "visit.json", {"seen": target}, mode=0o600, trailing_newline=True)
+            since = target
+    away = max(0, now_ts - since)
+    if away < BACK_GAP:
+        res: dict[str, Any] = {"since": since, "away": away, "items": [], "more": 0, "handled": 0}
+        if scoped:
+            res["scoped"] = True
+        return res
+    rows, logs = _load_rows(st), _read_jsonl(st / "log.jsonl")
+    told = _told_since(st, since, now_ts, rows)
+    merged = _collect_merged(rows, logs, since + 1, now_ts)
+    changed = [
+        {"text": f"{m['ws'] or m['mr']} merged", "note": m["title"], "ws": m["ws"], "path": m.get("path") or "",
+         "repo": m["repo"], "mr": m["mr"], "key": _merge_key(m["repo"], m["mr"], m["ws"]), "ts": m["ts"], "kind": "merged"}
+        for m in merged
+    ]
+    by_ws: dict[str, list[dict[str, Any]]] = {}
+    for c in changed:
+        if c["ws"]:
+            by_ws.setdefault(c["ws"], []).append(c)
+    for t in told:
+        if t["ws"] and t["text"] == f"{t['ws']} merged" and not (t["repo"] or t["mr"]):
+            hit = _match_ws_cand(t["path"], by_ws.get(t["ws"], []))
+            if hit:
+                t["repo"], t["mr"], t["key"] = hit["repo"], hit["mr"], hit["key"]
+    said = {t["key"] for t in told}  # one you asked about is listed once, with your note
+    items = told + [c for c in changed if c["key"] not in said]
+    items.sort(key=lambda x: -int(x["ts"]))
+    if scoped:
+        items = _filter_scoped_items(items, rows, paths, repos, dirs)
+    auto = _collect_auto_decided(_read_jsonl(st / "autonomy.jsonl"), _read_jsonl(st / "decisions.jsonl"), since + 1, now_ts)
+    more = max(0, len(items) - BACK_ITEMS)
+    out: dict[str, Any] = {"since": since, "away": away, "items": items[:BACK_ITEMS], "more": more, "handled": len(auto)}
+    if scoped:
+        out["scoped"] = True
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

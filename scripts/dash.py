@@ -35,6 +35,7 @@
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off);
                                                     merge: greenlight's own merge (stdin: the MR it was confirmed for, as JSON; refused if that moved)
+    dash.py tree back /center < look|seen           what changed since you were last at Center (brief.coming_back); seen: that is now
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply); --write: a Full
                                                     send workspace that needs you gets Greenlight's question written
@@ -84,7 +85,7 @@ from dash_rpc.source import (  # noqa: E402
 
 _TREE_OPS = frozenset({
     "info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new",
-    "diff", "attempt", "reset-attempts", "preview", "feedback", "hold", "tell",
+    "diff", "attempt", "reset-attempts", "preview", "feedback", "hold", "tell", "back",
 })
 
 _EXPORTS: dict[str, str] = {
@@ -715,6 +716,7 @@ def _cli_tree(a: list[str]) -> None:
         ),
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
         "tell": lambda: tmod.tree_tell(arg, sys.stdin.read(4097)),
+        "back": lambda: tmod.tree_back(sys.stdin.read(20480)),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
     _cli_json(a, dispatch[op], base, cap=300)

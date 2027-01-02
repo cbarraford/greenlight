@@ -1737,6 +1737,72 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false }
               && rawSuggestArgs.count == 1 && rawSuggestArgs[0].count >= 2 && rawSuggestArgs[0][1] as? String == "t-fixci-1")
 
+        // Automatic coming-back tree RPCs must not reset idle check-in activity, while user tree actions still do
+        mock.reset()
+        let oldActive = Date(timeIntervalSinceNow: -3600)
+        app.greenlight.lastActive = oldActive
+        app.dashMessage(["cmd": "tree", "op": "back", "path": "/center", "text": "look", "req": 11, "host": "local"], from: web)
+        app.dashMessage(["cmd": "tree", "op": "back", "path": "/center", "text": "seen", "req": 12, "host": "local"], from: web)
+        let afterBackActive = app.greenlight.lastActive
+        app.dashMessage(["cmd": "tree", "op": "hold", "path": "/mac/repoB/twin", "text": "on", "req": 13, "host": "local"], from: web)
+        let afterHoldActive = app.greenlight.lastActive
+        check("bridge: tree op=back (look/seen) does not reset Core.lastActive, while user tree ops still do",
+              mock.calls.count == 3
+              && afterBackActive == oldActive
+              && afterHoldActive > oldActive)
+
+        // Native Center presence: .ready pushes initial centerKey and syncCenterPresence tracks window + popped-out chatWindow even during waitingDash
+        do {
+            final class FakeKeyWindow: NSWindow {
+                var fakeKey = false
+                override var isKeyWindow: Bool { fakeKey }
+            }
+            let pApp = App()
+            let cWin = FakeKeyWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+            let cChat = FakeKeyWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+            let cWeb = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let cCtrl = CenterWindowController(id: 99, core: Core(session: -9901), only: ["p1"], window: cWin, web: cWeb)
+            cCtrl.chatWindow = cChat
+            pApp.centers[99] = cCtrl
+            defer {
+                let cid = ObjectIdentifier(cWeb)
+                pApp.readyDash.remove(cid); pApp.waitingDash.remove(cid); pApp.paintedWebs.remove(cid)
+                pApp.centers.removeValue(forKey: 99)
+            }
+            var keyCalls: [Bool] = []
+            let prevObs = callJSObserver
+            callJSObserver = { w, fn, json in
+                if w === cWeb, fn.contains("mc.centerKey"),
+                   let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [Bool],
+                   let val = arr.first {
+                    keyCalls.append(val)
+                }
+            }
+            defer { callJSObserver = prevObs }
+
+            cWin.fakeKey = true
+            pApp.treesProc = Process(); pApp.localTreesProc = Process()  // hold trees fetch in flight so cWeb genuinely stays in waitingDash
+            pApp.projectsLoaded = false
+            pApp.dashMessage(["cmd": "ready"], from: cWeb)
+            let inWaiting = pApp.waitingDash.contains(ObjectIdentifier(cWeb)) && !pApp.readyDash.contains(ObjectIdentifier(cWeb))
+            // Key resignation while still in waitingDash must still deliver centerKey(false)
+            cWin.fakeKey = false
+            pApp.syncCenterPresence(for: cWin)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            // Popped-out chatWindow becoming key counts as Center active (true) while still in waitingDash
+            cChat.fakeKey = true
+            pApp.syncCenterPresence(for: cChat)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            let stillWaiting = pApp.waitingDash.contains(ObjectIdentifier(cWeb)) && !pApp.readyDash.contains(ObjectIdentifier(cWeb))
+            // Neither window key after moving to readyDash delivers false
+            pApp.waitingDash.remove(ObjectIdentifier(cWeb)); pApp.readyDash.insert(ObjectIdentifier(cWeb))
+            cChat.fakeKey = false
+            pApp.syncCenterPresence(for: cChat)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            check("bridge: .ready sends initial centerKey and syncCenterPresence tracks window + popped-out chatWindow across waitingDash and readyDash (inWaiting=\(inWaiting) stillWaiting=\(stillWaiting) keyCalls=\(keyCalls))",
+                  inWaiting && stillWaiting && keyCalls == [true, false, true, false])
+        }
+
         // Background page & suggest queues keep dual-host twins independent by (host, path) and skip removed hosts without falling back
         var twinWork = DashboardWork()
         twinWork.replaceRows([

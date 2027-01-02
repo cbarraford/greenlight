@@ -170,10 +170,20 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn.ico.on{color:var(--text);background:var(--ds-element-active)}  /* a toggle that is on: a neutral fill, as a macOS toolbar toggle; the accent stays for the one primary */
 .btn.ico .badge{position:absolute;inset:-6px -6px auto auto;transform:none;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-full);background:var(--fill-active);color:var(--text);
   font-size:var(--fs-1);line-height:16px;font-weight:600;font-style:normal;text-align:center;box-shadow:0 0 0 2px var(--bar)}
-.btn.ico .badge.needs{background:var(--orange);color:var(--on-orange)}
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
+/* Coming back: what needs you and what changed since your last visit, beside the board; a narrow window puts it above */
+#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;flex:0 0 auto;max-height:50%;overflow:hidden;margin:var(--ds-space-16) var(--ds-space-16) 0;border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+body.hasdock #cback{margin-right:calc(var(--dock-w) + var(--ds-space-16))}
+body.haspark #cback{margin-left:calc(var(--park-w) + var(--ds-space-16))}
+#cback .cback-body{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:1 1 auto;min-height:0;overflow:auto;padding:var(--ds-space-16);scroll-padding-block:var(--ds-space-12)}
+#cback .cback-body>*{flex-shrink:0}
+#cback h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track)} #cback :is(h1,h2,p,ul){margin:0} #cback p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)} #cback .rwycard{gap:var(--ds-space-12);margin:0;padding:0;border:0;background:none} #cback .rwyopt{grid-template-columns:minmax(0,1fr)} #cback .rwyopt>span:empty{display:none} #cback-more{align-self:flex-start}
+#cback ul{display:flex;flex-direction:column;gap:var(--ds-space-12);padding:0;list-style:none} #cback li{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:0 var(--ds-space-8);align-items:baseline;font:var(--ds-type-body)} #cback li .ic,#cback li time,#cback li small{color:var(--ds-fg-muted)}
+#cback li time{font:var(--ds-type-caption);font-variant-numeric:tabular-nums} #cback li small{grid-column:2/-1;font:var(--ds-type-caption);overflow-wrap:anywhere} #cback li span{overflow-wrap:anywhere}
+#cback hr{width:100%;margin:0;border:0;border-top:1px solid var(--ds-border-subtle)} #cback .cback-err{flex-shrink:0;padding:var(--ds-space-8) var(--ds-space-16) 0;font:var(--ds-type-caption);color:var(--ds-status-crashed-fg);overflow-wrap:anywhere} #cback footer{flex-shrink:0;padding:var(--ds-space-12) var(--ds-space-16);border-top:1px solid var(--ds-border-subtle);background:var(--ds-bg-surface);display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);color:var(--ds-fg-muted);font:var(--ds-type-caption)} #cback footer .btn:first-of-type{margin-left:auto}
+@media (min-width:960px){body.hascback #cback{position:absolute;z-index:2;top:calc(var(--bar-h) + var(--ds-space-24));left:var(--ds-space-24);width:400px;max-height:calc(100% - var(--bar-h) - var(--foot-h) - 2 * var(--ds-space-24));box-sizing:border-box;margin:0} body.hascback #main{margin-left:424px} body.haspark.hascback #cback{left:calc(var(--park-w) + var(--ds-space-24))} body.haspark.hascback #main{margin-left:calc(var(--park-w) + 424px)}}
 
 /* footer: status only */
 .foot .fst{display:inline-flex;align-items:center;gap:var(--sp-1);white-space:pre} .foot .fst .sh,.foot.tight .fst .lbl{display:none} .foot.tight .fst .sh{display:inline} .foot.tighter .fst:not(.ask),.foot.tightest .scan,.foot.tightest .scanerr .scanfix{display:none}
@@ -1527,6 +1537,7 @@ body:has(>main.ov){background:var(--canvas)}
 </head>
 <body>
 <div class="bar" id="bar"></div>
+<section id="cback" aria-label="Since you were last here"></section>
 <main id="main" class="ov"><div class="empty" role="status"><span class="ehex wait" aria-hidden="true"><i class="spin"></i></span><h2 class="eh sm">Connecting</h2><p class="ep">Loading your workspaces and agent activity.</p><small class="etry"></small></div></main>
 <div id="hexfx" aria-hidden="true"></div>
 <div class="foot" id="foot"></div>
@@ -3441,7 +3452,6 @@ function topBar(fsAll){
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
-  const dqN = dqCount();
   const workingTotal = ui.snap ? [...shown(), ...fsAll].filter(p => p.state === "working").length : 0;  // CI runs too, as the menu bar counts it
   const deskSt = deskStatusModel(workingTotal);
   if (bar._mode !== "board" || !bar._board) {
@@ -3502,7 +3512,7 @@ function topBar(fsAll){
   B.qInp.setAttribute("aria-label", mergedOnly ? "Search merged changes" : onRunway ? "Search Runway" : "Search workspaces");
   if (canSearch) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
-  const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
+  const tailSig = `${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
     const hadTail = B.tailEl.contains(document.activeElement) && document.activeElement.id;
     B.tailSig = tailSig;
@@ -3584,17 +3594,22 @@ function deskStatusNode(st){
     icon(glyph, 12), text);
 }
 function setPathFilter(r, repos, dirs){
+  const prev = backFilterSig();
   ui.paths = r; ui.repos = r && arr(repos);
   ui.dirs = r && arr(dirs).map(normWsPath).filter(Boolean);
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
+  const next = backFilterSig();
+  if (next !== prev && ui.back?.begun && backOwn() && ui.snap) {
+    if (ui.back.reqs.size > 0 || Object.values(ui.back.got).some(g => g.more > 0 || g.scoped)) {
+      clearTimeout(ui.back.saveT); ui.back.saveT = 0; ui.back.saving = false; ui.back.seenErr = ""; ui.back.okFocus = false;
+      ui.back.got = {}; ui.back.ready.clear(); ui.back.asked.clear(); ui.back.reqs.clear(); ui.back.on = false;
+      backAsk("look");
+    }
+  }
 }
-function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
+function barTail(){  // the chat toggle; what waits on you is in the menu bar and the Decision Queue (⌘⇧U); new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: e => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle(false, e.currentTarget) },  // the bell is the Decision Queue: every gate waiting on you
-        title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
-      bellSvg(16, !!n),
-      n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
     ui.only ? null : h("button", {id:"bar-chat", class:"btn ico" + (ui.chat.open ? " on" : ""), "aria-pressed": String(ui.chat.open), onclick: () => post({cmd:"toggleChat"}),
         title: (ui.chat.open ? "Hide" : "Show") + " the chat  ⌘⇧C",
         "aria-label": ui.chat.open ? "Hide the chat" : `Show the chat${ui.chat.n ? `, ${ui.chat.n} new` : ""}`},
@@ -6425,7 +6440,7 @@ function openGoal(id){  // a row opens in place, one at a time (the lanes' ids a
 const RUNWAY_CLICK = {x: 0, y: 0};
 document.addEventListener("click", e => {
   const same = (!e.detail && !rwySearchClick) || (e.detail > 0 && Math.hypot(e.clientX - RUNWAY_CLICK.x, e.clientY - RUNWAY_CLICK.y) < 8);
-  if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy")) { e.preventDefault(); e.stopPropagation() }
+  if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy, #cback")) { e.preventDefault(); e.stopPropagation() }
   else if (e.detail > 0) Object.assign(RUNWAY_CLICK, {x: e.clientX, y: e.clientY});
 }, true);
 // The question on the card changed by itself (answered elsewhere, or a costlier one came): keys pressed for the old one never answer the new one
@@ -6443,9 +6458,9 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
   const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; if (first || ui.rwyAsk === it.id) ui.rwyAsk = null };  // another one answered in an open row: the one you picked for the top stays there
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.id); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
-  const keepAsk = () => { if (first) { ui.rwyAsk = it.id; return } ui.rwyIn = {id: it.id, goal: ui.goal}; if (/^g:/.test(ui.goal || "")) ui.rwyPicked = fsTwin(shownPart(goal)) };  // the one you're answering stays where it is: on top, or in its open row, whose part a scan can't change then
+  const keepAsk = () => { if (!goal) return; if (first) { ui.rwyAsk = it.id; return } ui.rwyIn = {id: it.id, goal: ui.goal}; if (/^g:/.test(ui.goal || "")) ui.rwyPicked = fsTwin(shownPart(goal)) };  // the one you're answering stays where it is: on top, or in its open row, whose part a scan can't change then
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
-  const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; keepAsk(); renderMain() } };
+  const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; keepAsk(); goal ? renderMain() : render() } };
   const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
@@ -6453,16 +6468,16 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
       titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
-      h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
+      h("h2", {tabindex: "-1"}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
       q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
       facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
       it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
       err ? h("p", {class: "rwydue", role: "alert"}, err) : null),
     h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
-          h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
+      : [...safe.map((a, i) => Object.assign(h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
+          h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null)), {_focusKey: JSON.stringify([askSame(it), it.menu || "", a.label])})),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), Object.assign(h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send"), {_focusKey: JSON.stringify([askSame(it), "send"])})) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -7334,9 +7349,282 @@ function sendNotes(){
 }
 const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
+/* ---------- Coming back: Center opens with what needs you and what changed since your last visit ----------
+   Each machine keeps the last visit and works out what changed (brief.coming_back), so your phone and Mac agree. It's asked only when
+   you arrive: at launch, or back after BACK_GAP away. Nothing appears while you sit here. Until Got it, the last visit stays where it was. */
+const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5, BACK_DISMISSED_KEY = "backDismissed", BACK_DISMISSED_MAX = 200, BACK_SCOPES_MAX = 20, BACK_MEM_BYTES = 32768, BACK_LOOK_MAX = 18000;
+ui.back = {on: false, got: {}, asked: new Set(), ready: new Set(), dismissed: new Set(), reqs: new Map(), req: 0, left: 0, told: 0, begun: false, winKey: null, sig: "", askId: "", saving: false, seenErr: "", okFocus: false, saveT: 0};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved; winKey: native Center window key state (null outside the app)
+const backOwn = () => !ui.only && shows("hex");
+const backHere = () => (ui.back.winKey === null ? document.hasFocus() : ui.back.winKey) && document.visibilityState === "visible" && !document.body.classList.contains("paused");
+const backScoped = () => Array.isArray(ui.paths);
+const backSending = () => Object.keys(ui.dqSending).length > 0 || Object.keys(ui.dqReturning).length > 0;
+const backHasDone = () => [...ui.back.reqs.values()].some(r => r.kind === "seen" && r.done);
+const backNorm = xs => [...new Set(arr(xs).map(String).filter(Boolean))].sort();
+const backUtf8Len = s => new TextEncoder().encode(s).length;
+function backFilterSig(){
+  if (!backScoped()) return "";
+  return JSON.stringify({p: backNorm(ui.paths), r: backNorm(ui.repos), d: backNorm(ui.dirs)});
+}
+function backScopeKey(){
+  if (!backScoped()) return "";
+  const r = backNorm(ui.repos), d = backNorm(ui.dirs);
+  if (r.length || d.length) return JSON.stringify({r, d});
+  return JSON.stringify({p: backNorm(ui.paths)});
+}
+function backMem(v){
+  if (v === undefined) try { v = JSON.parse(localGet(BACK_DISMISSED_KEY)) } catch { v = null }
+  const out = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  const entries = Object.entries(v)
+    .filter(([k, e]) => typeof k === "string" && k && e && typeof e === "object" && Array.isArray(e.keys))
+    .map(([k, e]) => [k, {at: num(e.at), keys: [...new Set(e.keys.filter(x => typeof x === "string" && x))].slice(-BACK_DISMISSED_MAX)}])
+    .filter(([, e]) => e.keys.length > 0)
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, BACK_SCOPES_MAX);
+  for (const [k, e] of entries) {
+    out[k] = e;
+    if (backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) {
+      while (out[k].keys.length > 1 && backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) out[k].keys.shift();
+      if (backUtf8Len(JSON.stringify(out)) > BACK_MEM_BYTES) { delete out[k]; break }
+    }
+  }
+  return out;
+}
+function backKeep(m){ localSet(BACK_DISMISSED_KEY, JSON.stringify(backMem(m))); scheduleDashSave() }
+function backMergeMem(base, incoming){
+  const a = backMem(base), b = backMem(incoming), out = {...a};
+  for (const [k, e] of Object.entries(b)) if (!out[k] || e.at >= out[k].at) out[k] = e;
+  return backMem(out);
+}
+function backDismissedSet(){
+  const s = new Set(ui.back.dismissed), mem = backMem(), sk = backScopeKey();
+  if (sk) { for (const k of mem[sk]?.keys || []) s.add(k) }
+  else { for (const e of Object.values(mem)) for (const k of e.keys) s.add(k) }
+  return s;
+}
+function backLookPayload(){
+  if (!backScoped()) return "look";
+  const repos = arr(ui.repos), dirs = arr(ui.dirs), paths = arr(ui.paths);
+  const full = JSON.stringify({op: "look", paths, repos, dirs});
+  if (full.length <= BACK_LOOK_MAX) return full;
+  const extra = dirs.length ? paths.filter(p => !pathInDirs(normWsPath(p), dirs)) : paths;
+  const trimmed = JSON.stringify({op: "look", paths: extra, repos, dirs});
+  if (trimmed.length <= BACK_LOOK_MAX) return trimmed;
+  return "look";
+}
+function backPrune(now = Date.now()){
+  const b = ui.back;
+  let droppedDone = false;
+  for (const [id, r] of b.reqs) if (now - r.at > 60e3) {  // that machine never answered
+    b.reqs.delete(id);
+    if (r.kind === "seen" && r.done) droppedDone = true;
+  }
+  if (droppedDone && !backHasDone()) {
+    clearTimeout(b.saveT); b.saveT = 0;
+    b.saving = false; b.seenErr ||= "No response when saving your last visit.";
+    return true;
+  }
+  return false;
+}
+function backAsk(text, hosts = halves(ui.snap).map(x => x.host || ""), done = false){
+  const now = Date.now(), payload = text === "look" ? backLookPayload() : text;
+  backPrune(now);
+  for (const host of hosts) {
+    const req = ++ui.back.req;
+    if (text === "look") {
+      for (const [id, r] of ui.back.reqs) if (r.kind === "look" && r.host === host) ui.back.reqs.delete(id);  // superseded look won't linger if Swift cancels it
+      ui.back.asked.add(host); ui.back.reqs.set(req, {host, kind: "look", at: now});
+    } else if (text === "seen") {
+      ui.back.reqs.set(req, {host, kind: "seen", done: !!done, at: now});
+    }
+    post({cmd: "tree", op: "back", path: BACK_AT, text: payload, req, ...(host ? {host} : {})});
+  }
+}
+function backSeen(every = 60e3){  // your visit so far has been seen. ponytail: at most once a minute, so what changed in its last minute may be listed again
+  const b = ui.back, now = Date.now();
+  backPrune(now);
+  if (!b.begun || b.on || b.saving || b.reqs.size || !ui.decisions || backSending() || backScoped() || now - b.told < every) return;
+  if (Object.values(b.got).some(g => g.away >= BACK_GAP && g.more > 0)) return;
+  const hosts = halves(ui.snap).map(x => x.host || "").filter(h => b.ready.has(h));
+  if (!hosts.length) return;
+  b.told = now; backAsk("seen", hosts);
+}
+function backLeft(){ if (!ui.back.left) { ui.back.left = Date.now(); if (ui.snap && backOwn()) backSeen() } }
+function backArrived(){
+  const b = ui.back, gone = b.left && Date.now() - b.left;
+  b.left = 0;
+  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) { clearTimeout(b.saveT); b.saveT = 0; b.asked.clear(); b.ready.clear(); b.dismissed.clear(); b.reqs.clear(); b.saving = false; b.seenErr = ""; b.okFocus = false; backAsk("look") }
+}
+function backTick(){  // each snapshot
+  if (!ui.snap || !backOwn()) return;
+  const b = ui.back, cur = halves(ui.snap).map(x => x.host || "");
+  if (!b.begun) { b.begun = true; backAsk("look", cur); return }
+  const late = cur.filter(h => !b.asked.has(h) && !b.ready.has(h));
+  if (late.length) backAsk("look", late);
+  else if (backHere() && !b.left) backSeen(300e3);  // a long visit that ends in a quit was still a visit
+}
+function backTold(o){
+  const b = ui.back, r = b.reqs.get(o.req);
+  if (!r) return;
+  b.reqs.delete(o.req);
+  if (r.kind === "seen") {
+    if (o.error || o.ok !== true) {
+      if (r.done) {
+        b.seenErr = o.error ? `Couldn’t save your last visit: ${short(String(o.error), 160)}` : "Couldn’t save your last visit.";
+        if (!backHasDone()) { clearTimeout(b.saveT); b.saveT = 0; b.saving = false }
+        render();
+      }
+      return;
+    }
+    delete b.got[r.host];
+    b.told = Date.now();
+    if (r.done && !backHasDone()) {
+      clearTimeout(b.saveT); b.saveT = 0; b.saving = false;
+      if (!b.seenErr && !Object.values(b.got).some(g => g.away >= BACK_GAP)) {
+        b.on = false; b.okFocus = false; b.dismissed.clear();
+        if (!b.reqs.size) backKeep({});
+      }
+      render();
+    }
+    return;
+  }
+  if (o.error || o.ok !== true) return;
+  b.ready.add(r.host);
+  if (!b.saving && b.seenErr === "Still checking what changed — try again in a moment.") b.seenErr = "";
+  b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled), scoped: !!o.scoped};
+  render();
+}
+const backItemKey = x => x.key || (x.repo || x.mr ? `${x.repo || ""}\n${x.mr || ""}\n${x.ws || ""}` : `${x.ws || ""}\n${x.text || ""}`);
+const backAskKey = it => `ask:${it.id}\n${it.sig || ""}`;
+const backAsks = (dismissed = backDismissedSet()) => dqRanked(dqLive()).filter(it => it.tier !== "info" && !dismissed.has(backAskKey(it))).map(it => it.staleSession ? {...it, actions: []} : it);
+function backGotFor(it){
+  const b = ui.back, h = it.runHost || it.asker?.host || "";
+  if (h && b.got[h]) return b.got[h];
+  if (b.got[""] && (!h || it.asker?.primary !== false)) return b.got[""];
+  if (!h && it.asker?.primary !== false) {
+    const hs = arr(ui.snap?.halves), p = hs.find(x => x.primary)?.host;
+    if (p) return b.got[p] || null;
+    if (!hs.some(x => x.primary === false) && b.got.local) return b.got.local;
+  }
+  return null;
+}
+function backItemInView(x){
+  if (!backScoped()) return true;
+  if (x.path || x.repo) return inView(x);
+  if (!x.ws) return false;
+  const ps = arr(ui.snap?.pucks).filter(p => p.name === x.ws);
+  if (ps.length) return ps.some(inView);
+  const ts = arr(ui.snap?.trees).filter(t => t && t.name === x.ws);
+  if (ts.length) return ts.some(t => (ui.pathSet && ui.pathSet.has(t.path)) || (ui.repoSet && t.project && ui.repoSet.has(t.project)));
+  return false;
+}
+function backDone(){
+  const b = ui.back;
+  if (b.saving) return;
+  if (backScoped()) {
+    const dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP);
+    const added = [
+      ...backItems(got, dismissed).map(backItemKey),
+      ...backAsks(dismissed).map(backAskKey),
+      ...got.filter(g => g.scoped && g.more > 0).map(g => `more:${g.since}`),
+    ];
+    for (const k of added) b.dismissed.add(k);
+    const sk = backScopeKey();
+    if (sk && added.length) {
+      const m = backMem(), prev = m[sk]?.keys || [];
+      m[sk] = {at: Date.now(), keys: [...new Set([...prev, ...added])].slice(-BACK_DISMISSED_MAX)};
+      backKeep(m);
+    }
+    b.on = false; b.seenErr = ""; b.okFocus = false;
+    render(); return;
+  }
+  const hosts = Object.keys(b.got).filter(h => b.ready.has(h));
+  b.seenErr = "";
+  if (!hosts.length) {
+    const stale = Object.keys(b.got);
+    if (stale.length) {
+      const retryLook = stale.filter(h => ![...b.reqs.values()].some(r => r.kind === "look" && r.host === h));
+      if (retryLook.length) backAsk("look", retryLook);
+      b.seenErr = "Still checking what changed — try again in a moment.";
+      render(); return;
+    }
+    b.on = false; b.okFocus = false; b.dismissed.clear(); render(); return;
+  }
+  b.okFocus = document.activeElement?.id === "cback-ok";
+  b.saving = true;
+  clearTimeout(b.saveT); b.saveT = setTimeout(() => { if (backPrune()) render() }, 61e3);
+  backAsk("seen", hosts, true);
+  render();
+}
+function backItems(got, dismissed = backDismissedSet()){  // newest first; a PR both machines saw merge is one change (a watched note beats a plain merge)
+  const byKey = new Map();
+  for (const g of got) for (const x of g.items) {
+    if (!g.scoped && !backItemInView(x)) continue;
+    const k = backItemKey(x);
+    if (dismissed.has(k)) continue;
+    const prev = byKey.get(k);
+    if (!prev || (x.kind === "told" && prev.kind !== "told") || (x.kind === prev.kind && num(x.ts) > num(prev.ts))) byKey.set(k, x);
+  }
+  return [...byKey.values()].sort((a, b) => num(b.ts) - num(a.ts));
+}
+function renderBack(){
+  backPrune();
+  const b = ui.back, el = document.getElementById("cback"), dismissed = backDismissedSet(), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got, dismissed), asks = got.length ? backAsks(dismissed) : [];
+  const overflow = got.reduce((t, g) => t + (!backScoped() ? g.more : g.scoped && !dismissed.has(`more:${g.since}`) ? g.more : 0), 0);
+  if (!b.on && (items.length || overflow > 0 || asks.some(it => { const g = backGotFor(it); return g && g.away >= BACK_GAP && it.ts > g.since && it.ts <= g.at }))) b.on = true;  // a question you had already seen isn't news
+  else if (b.on && !items.length && !overflow && !asks.length && !backSending() && !b.saving && !b.seenErr) { b.on = false; if (!backScoped()) { b.got = {}; b.dismissed.clear(); b.told = 0 } }  // its one question is answered: nothing left to read
+  const show = b.on && (items.length > 0 || overflow > 0 || asks.length > 0 || b.saving || !!b.seenErr) && !ui.page && ui.view !== "runway" && backOwn();
+  document.body.classList.toggle("hascback", show);
+  if (!show) { b.sig = ""; b.askId = ""; b.okFocus = false; return el.replaceChildren() }
+  const ask = asks[0], card = ask && runwayDecision(ask, null, false), n = asks.length, sinceList = (got.length ? got : Object.values(b.got)).map(g => g.since).filter(x => x > 0), since = sinceList.length ? Math.min(...sinceList) : 0, now = Date.now() / 1000;
+  const more = overflow + Math.max(0, items.length - BACK_SHOWN), handled = got.reduce((t, g) => t + g.handled, 0);
+  const nextAsk = ask ? JSON.stringify([card?.dataset.ask || "", ask.title, ask.text, ask.actions.map(a => [a.label, a.detail || ""])]) : "";
+  const sig = JSON.stringify([n, nextAsk, card?.textContent, ask ? dqDraft(ask) : "", since, items, more, handled, b.saving, b.seenErr]);
+  if (sig === b.sig) return;  // an unchanged card keeps your place, your words and the keys
+  const prevBody = el.querySelector(".cback-body"), prevTop = prevBody ? prevBody.scrollTop : 0;
+  const f = document.activeElement, inBack = !!f && el.contains(f), id = inBack ? f.id : "", inAsk = inBack && !!f.closest(".rwycard"), prevAsk = b.askId, fKey = inBack ? f._focusKey : undefined;
+  const parked = inBack && (id === "cback-h" || (inAsk && f.tagName === "H2"));
+  const caret = id && f.selectionStart != null ? [f.selectionStart, f.selectionEnd] : null;
+  b.sig = sig; b.askId = nextAsk;
+  el.replaceChildren(...[
+    h("div", {class: "cback-body"}, ...[
+      h("div", {}, h("h1", {id: "cback-h", tabindex: "-1"}, n ? `${COUNT[n] || n} thing${n > 1 ? "s need" : " needs"} you` : "Here’s what changed"),
+        since ? h("p", {}, `You were last here ${backWhen(since, now, "at ")}.`) : null),
+      card, n > 1 ? h("button", {type: "button", id: "cback-more", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${n - 1} more waiting…`) : null,
+      card && items.length ? h("hr") : null,
+      items.length ? h("ul", {}, items.slice(0, BACK_SHOWN).map(x => h("li", {}, x.kind === "told" ? icon("bell", 12) : icon("merge", 12), h("span", {}, x.text), h("time", {}, backWhen(num(x.ts), now)),
+        x.note ? h("small", {}, x.kind === "told" ? `Your note: ${x.note}` : x.note) : null))) : null].filter(Boolean)),
+    b.seenErr ? h("p", {class: "cback-err", role: "alert"}, b.seenErr) : null,
+    h("footer", {}, [more && `${more} more change${more > 1 ? "s" : ""}`, handled && `${handled} handled without you`].filter(Boolean).join(" · "),
+      h("button", {type: "button", id: "cback-ok", class: "btn sm", disabled: b.saving, onclick: backDone}, b.saving ? "Saving…" : b.seenErr ? "Retry" : "Got it"))].filter(Boolean));
+  const nextBody = el.querySelector(".cback-body");
+  if (nextBody && nextAsk === prevAsk) nextBody.scrollTop = prevTop;
+  if (!inBack || (!b.saving && !parked && id !== "cback-ok")) b.okFocus = false;
+  if (inBack) {
+    let to = null;
+    if (b.okFocus && b.seenErr && !b.saving && parked) {
+      b.okFocus = false;
+      to = document.getElementById("cback-ok");
+    } else if (inAsk) {
+      if (nextAsk === prevAsk && id) {
+        const cand = document.getElementById(id);
+        if (cand && !cand.disabled && cand._focusKey === fKey) to = cand;
+      }
+      if (!to) to = el.querySelector(".rwycard .rwyask h2") || document.getElementById("cback-h");
+    } else if (id) {
+      const cand = document.getElementById(id);
+      if (cand && !cand.disabled) to = cand;
+      else to = el.querySelector(".rwycard .rwyask h2") || document.getElementById("cback-h");
+    }
+    to?.focus({preventScroll: true});
+    if (to && to.id === id && caret && to.setSelectionRange) to.setSelectionRange(...caret);
+  }
+}
+const backWhen = (t, now, at = "") => { const d = new Date(t * 1000); return (d.toDateString() === new Date(now * 1000).toDateString() ? at : d.toLocaleDateString([], {month: "short", day: "numeric"}) + ", ") + fsClock(t) };
 function pageTree(o){
   const pg = ui.page, p = pg && pagePuck(), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
   if (o.op === "diff") return diffShown(o);
+  if (o.op === "back") return backTold(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
     const batch = sends.get(o.req);
@@ -7453,6 +7741,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
+const agentSession = a => a?.session_id || a?.sid || "";
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
@@ -7463,7 +7752,7 @@ function askState(p){
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
+    ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", session: agentSession(a), agentType: a.type || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[k] || {};
@@ -8883,10 +9172,13 @@ document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("gl-hidden", document.hidden);
   syncTimers();
   if (document.hidden && ui.out) saveOutLooked(ui.out);
-  if (document.hidden) flushDashSave();
-  else if (!document.body.classList.contains("paused")) {
-    if (pausedDirty) flushPausedRender();
-    else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+  if (document.hidden) { flushDashSave(); backLeft() }
+  else {
+    if (ui.back.winKey !== false && !document.body.classList.contains("paused")) backArrived();
+    if (!document.body.classList.contains("paused")) {
+      if (pausedDirty) flushPausedRender();
+      else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+    }
   }
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
@@ -8954,6 +9246,7 @@ function syncScreen(){
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
   keysAway = false;
+  if (ui.back.winKey === null) backArrived();
   afterPress(() => {
     if (keysAway) return;
     const n = ringLater, rk = ringKeyLater, f = focusLater; ringLater = ""; ringKeyLater = null; focusLater = null;
@@ -8961,7 +9254,7 @@ function keysBack(){  // the app says so when CenterWeb takes them back (a non-k
     else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
   });
 }
-addEventListener("blur", keysLeft);
+addEventListener("blur", keysLeft); addEventListener("blur", () => { if (ui.back.winKey === null) backLeft() });
 addEventListener("focusin", e => {
   ringLater = ""; ringKeyLater = null; focusLater = null;
   const rn = navName(e.target);
@@ -9170,6 +9463,7 @@ function dashSnapState(){
     drill: ui.drill || null,
     goal: ui.goal || null,
     runway: rwyMem(),
+    backDismissed: backMem(),
     sel: ringNow() || lastRinged || null,
     page: ui.page ? {name: ui.page.name, key: ui.page.key || null, host: ui.page.host || "", tab: ui.page.tab || "overview", mode: ui.page.diff?.mode || null} : null,
     dq: ui.dq.open ? {open: true, sel: ui.dq.sel || null} : {open: false, sel: null},
@@ -9210,6 +9504,7 @@ function restoreDashState(st){
   ui.drill = typeof st.drill === "string" ? st.drill : null;
   ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = ui.rwyTop = null; ui.floorTop = {}; ui.rwyGoals = /^g:/.test(ui.goal || "");  // a row in the goals' list was open: so was the list
   if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
+  if (st.backDismissed && typeof st.backDismissed === "object") localSet(BACK_DISMISSED_KEY, JSON.stringify(backMergeMem(backMem(), st.backDismissed)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
       if (!r || typeof r !== "object") continue;
@@ -9359,7 +9654,7 @@ function syncToast(){
 }
 function kickSuggest(p){
   const st = p && askOf(p);
-  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name: p.name, suggest: true, ...onHost({_runHost: st.host})}) }
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; st.sugSession = agentSession(p.agent); st.sugType = p.agent?.type || ""; post({cmd: "ask", name: p.name, suggest: true, ...onHost({_runHost: st.host})}) }
 }
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
@@ -9370,7 +9665,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  renderPark(true); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  renderPark(true); renderBack(); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -10542,19 +10837,20 @@ function dqApprovalItem(a){
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
-  const key = "w:" + p.name, id = dqWsId("w", p);
-  if (trustSheet(p)) { const a = p.agent;  // answered in the workspace, never from here: no reply, and the item stays until it's done
-    return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+  const key = "w:" + p.name, id = dqWsId("w", p), a = p.agent, sid = agentSession(a), aType = a.type || "", sig = sid ? [a.since, a.last, aType, sid].join("|") : [a.since, a.last].join("|");
+  if (trustSheet(p)) {  // answered in the workspace, never from here: no reply, and the item stays until it's done
+    return {key, id, sig, tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
       text: String((trustAsking(p) ? a.asking.text : askOf(p).resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
       meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
-  const a = p.agent, on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
-  if (on) kickSuggest(p);  // its suggested replies, now that it's the one shown
-  return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
-    loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
+  const on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
+  const sessionOk = !st.resp || ((st.session ?? sid) === sid && (st.agentType ?? aType) === aType);
+  if (on && sessionOk) kickSuggest(p);  // its suggested replies, now that it's the one shown
+  return {key, id, sig, tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p), staleSession: !sessionOk,
+    text: String((sessionOk ? rs.question : "") || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
+    loading: !!st.loading, actions: (sessionOk || menu ? arr(rs.options) : []).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p), reply: t => sendAnswer(p, t), read: () => askState(p),
-    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
+    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, aType, sid, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, aType, sid, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
 }
 function dqDriftItem(p){
   const key = "d:" + p.name, id = dqWsId("d", p);
@@ -11249,6 +11545,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   if (sameRows && hadSnap) ui.snap = {...snap, pucks: ui.snap.pucks};
   else relift();
   dropGone();
+  backTick();
   for (const [key, live] of liveCI) {
     const p = arr(ui.snap?.pucks).find(x => reviewKey(x) === key);
     if (live.target !== ciTarget(p)) liveCI.delete(key);
@@ -11322,6 +11619,8 @@ window.glSetPaused = paused => {
   const next = !!paused, prev = document.body.classList.contains("paused");
   document.body.classList.toggle("paused", next);
   syncTimers();
+  if (next) backLeft();
+  else if (ui.back.winKey !== false && !document.hidden) backArrived();
   if (!next && (prev || pausedDirty)) {
     if (pausedDirty) flushPausedRender();
     else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
@@ -11330,6 +11629,13 @@ window.glSetPaused = paused => {
 let EDITOR = "editor";  // Settings › Editor's name, from the app
 window.mc = {
   editor(name){ EDITOR = name || "editor" },
+  centerKey(active){
+    const next = !!active, prev = ui.back.winKey;
+    ui.back.winKey = next;
+    if (prev === next) return;
+    if (next) { if (!document.hidden && !document.body.classList.contains("paused")) backArrived() }
+    else backLeft();
+  },
   restoreState(st){ restoreDashState(st) },
   flushState(){ return flushDashSave() },
   paletteAction(id, arg){
@@ -11680,13 +11986,15 @@ window.mc = {
     render();
   },
   asked(r){
-    const targets = askTargets(r, st => st.loading || st.suggesting).map(([, st]) => st);
+    const pairs = askTargets(r, st => st.loading || st.suggesting), targets = pairs.map(([, st]) => st);
     if (!targets.length) return;
     let chatFocus = false;
-    for (const st of targets) {
+    for (const [k, st] of pairs) {
       if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
         st.suggesting = false;
-        if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
+        const live = ui.puckByKey?.get(k);
+        const sameSug = !live?.agent || (agentSession(live.agent) === (st.sugSession ?? st.session ?? "") && (live.agent.type || "") === (st.sugType ?? st.agentType ?? ""));
+        if (!r.error && sameSug && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
         continue;
       }
       if (st.b && !r.error) {  // picks are kept by place: each goes along with its own question, and one whose question is gone goes too
@@ -11694,7 +12002,7 @@ window.mc = {
         const carry = was => Object.fromEntries(from.flatMap((j, i) => was[j] === undefined ? [] : [[i, was[j]]]));
         Object.assign(b, {qs, picks: carry(b.picks), other: carry(b.other), step: fresh < 0 ? b.step : Math.min(b.step, fresh)});  // back at the first new one
       }
-      st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
+      st.loading = false; st.suggesting = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
       st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch
       if (r.kind === "menu" && !r.chat) st.chat = null;  // a permission prompt, not its question asked again: the chat is over
       if (st.chat) chatFocus = true;

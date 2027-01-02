@@ -300,7 +300,8 @@
       "preview",
       "feedback",
       "hold",
-      "tell"
+      "tell",
+      "back"
     ],
     "pageTreeOps": [
       "info",
@@ -309,7 +310,8 @@
       "diff",
       "feedback",
       "hold",
-      "tell"
+      "tell",
+      "back"
     ],
     "actedVerb": {
       "merge": "merge",
@@ -323,7 +325,8 @@
       "reset-attempts": "reset stage attempts",
       "feedback": "send review notes to its agent",
       "hold": "set the merge hold",
-      "tell": "tell me when"
+      "tell": "tell me when",
+      "back": "check what changed"
     }
   }
 }

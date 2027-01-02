@@ -1012,6 +1012,146 @@ def test_handoff_after_midnight_holds_this_mornings_tasks():
                        for d in ("2026-12-17", "2026-12-18")]}
     assert [t["due"] for t in _handoff({"tasks.json": tasks}, now, tokyo)["held_for_morning"]["tasks"]] == ["2026-12-17"]
 
+def test_coming_back_lists_what_changed_since_the_last_visit():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        assert brief.coming_back(home, now=NOW - 7200)["items"] == [], "the first look only starts the count"
+        _write_json(home / "last.json", {"rows": [
+            {"name": "billing", "project": "acme/api", "forge": "github", "mr": {"iid": 7, "state": "merged", "title": "Bill", "merged_at": _iso(NOW - 600)}},
+            {"name": "index", "project": "acme/api", "forge": "github", "mr": {"iid": 8, "state": "merged", "title": "Index", "merged_at": _iso(NOW - 900)}},
+            {"name": "old", "project": "acme/api", "forge": "github", "mr": {"iid": 9, "state": "merged", "title": "Old", "merged_at": _iso(NOW - 9000)}}]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 590, "told": "t1", "title": "billing merged", "body": "Your note: Send the link\nMerged.", "ws": ["/w/billing"]},
+            {"ts": NOW - 580, "text": "a question isn't something you asked to be told"}])
+        got = brief.coming_back(home, now=NOW)
+        assert [(i["text"], i["kind"], i["note"]) for i in got["items"]] == [("billing merged", "told", "Send the link"), ("index merged", "merged", "Index")]
+        assert (got["away"], got["more"]) == (7200, 0)
+        assert brief.coming_back(home, now=NOW + 5)["items"] == got["items"], "looking doesn't move the last visit"
+        assert brief.coming_back(home, seen=True, now=NOW + 9)["items"] == []
+        assert brief.coming_back(home, now=NOW + 99)["items"] == [], "Got it does"
+        assert brief.coming_back(home, seen=True, now=NOW - 500)["since"] == NOW + 9, "seen advances monotonically"
+
+
+def test_coming_back_preserves_repo_identity_and_skips_short_gap():
+    with tempfile.TemporaryDirectory(prefix="gl-back-id-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        _write_json(home / "last.json", {"ts": NOW - 10, "rows": [
+            {"name": "fix-auth", "path": "/a/fix-auth", "project": "acme/api", "forge": "github",
+             "mr": {"iid": 11, "state": "merged", "title": "API auth", "merged_at": _iso(NOW - 500)}},
+            {"name": "fix-auth", "path": "/b/fix-auth", "project": "acme/web", "forge": "github",
+             "mr": {"iid": 22, "state": "merged", "title": "Web auth", "merged_at": _iso(NOW - 400)}},
+        ]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 490, "told": "t-api", "title": "fix-auth merged", "body": "Your note: Ping ops\nMerged.", "ws": ["/a/fix-auth"]},
+        ])
+        got = brief.coming_back(home, now=NOW)
+        assert len(got["items"]) == 2, f"two repos with same ws name must both survive: {got['items']}"
+        by_repo = {i["repo"]: i for i in got["items"]}
+        assert by_repo["acme/api"]["kind"] == "told" and by_repo["acme/api"]["note"] == "Ping ops"
+        assert by_repo["acme/api"]["key"] == "mr:acme/api#11" and by_repo["acme/api"]["path"] == "/a/fix-auth"
+        assert by_repo["acme/web"]["kind"] == "merged" and by_repo["acme/web"]["key"] == "mr:acme/web#22"
+        # Deleted workspace /a/fix-auth must not hijack surviving /b/fix-auth's repo/MR or suppress its merge
+        _write_json(home / "last.json", {"ts": NOW - 10, "rows": [
+            {"name": "fix-auth", "path": "/b/fix-auth", "project": "other/web", "forge": "github",
+             "mr": {"iid": 22, "state": "merged", "title": "Web auth", "merged_at": _iso(NOW - 400)}},
+        ]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 490, "told": "t-deleted", "title": "fix-auth merged", "body": "Your note: Private A\nMerged.", "ws": ["/a/fix-auth"]},
+        ])
+        cleaned = brief.coming_back(home, now=NOW)
+        assert len(cleaned["items"]) == 2, f"deleted ws note must not suppress surviving repo merge: {cleaned['items']}"
+        told_item = next(i for i in cleaned["items"] if i["kind"] == "told")
+        merged_item = next(i for i in cleaned["items"] if i["kind"] == "merged")
+        assert told_item["path"] == "/a/fix-auth" and told_item["repo"] == "" and told_item["key"] == "told:t-deleted"
+        assert merged_item["repo"] == "other/web" and merged_item["key"] == "mr:other/web#22"
+        # Short visit (< BACK_GAP) returns early without reading journals
+        _write_json(home / "visit.json", {"seen": NOW - 300})
+        short = brief.coming_back(home, now=NOW)
+        assert short["away"] == 300 and short["items"] == [] and short["handled"] == 0
+
+
+def test_coming_back_caps_items_counts_handled_and_skips_blank_told():
+    with tempfile.TemporaryDirectory(prefix="gl-back-cap-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        rows = [
+            {"name": "billing", "path": f"/w/repo{i}/billing", "project": f"org/repo{i}", "forge": "github",
+             "mr": {"iid": 100 + i, "state": "merged", "title": f"PR {i}", "merged_at": _iso(NOW - 300 - i)}}
+            for i in range(brief.BACK_ITEMS + 3)
+        ]
+        _write_json(home / "last.json", {"rows": rows})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 250, "told": "t-blank", "title": "", "body": "Ignored blank title", "ws": ["/w/repo0/billing"]},
+        ])
+        _write_jsonl(home / "autonomy.jsonl", [
+            {"ts": NOW - 200, "ws": "auto-1", "kind": "agent", "act": "auto", "choice": "Proceed", "text": "Continue?"},
+        ])
+        got = brief.coming_back(home, now=NOW)
+        assert len(got["items"]) == brief.BACK_ITEMS and got["more"] == 3 and got["handled"] == 1
+        assert all(i["text"] for i in got["items"])
+
+
+def test_coming_back_filters_scope_before_cap():
+    with tempfile.TemporaryDirectory(prefix="gl-back-scope-") as td:
+        home = Path(td)
+        _write_json(home / "visit.json", {"seen": NOW - 7200})
+        rows = [
+            {"name": f"other-{i}", "path": f"/w/other/ws-{i}", "project": "org/other", "repo": "other", "forge": "github",
+             "mr": {"iid": 200 + i, "state": "merged", "title": f"Other PR {i}", "merged_at": _iso(NOW - 60 - i)}}
+            for i in range(brief.BACK_ITEMS + 1)
+        ]
+        rows.append({
+            "name": "billing", "path": "/w/billing/fix-1", "project": "acme/billing", "repo": "billing", "forge": "github",
+            "mr": {"iid": 7, "state": "merged", "title": "Fix invoice rounding", "merged_at": _iso(NOW - 600)},
+        })
+        _write_json(home / "last.json", {"rows": rows})
+
+        # Unscoped truncates at BACK_ITEMS, pushing the older billing merge past the cap
+        unscoped = brief.coming_back(home, now=NOW)
+        assert len(unscoped["items"]) == brief.BACK_ITEMS and unscoped["more"] == 2
+        assert not any(x["ws"] == "billing" for x in unscoped["items"])
+
+        # Scoped by repo, path, or dir filters before the cap and surfaces the billing merge
+        by_repo = brief.coming_back(home, now=NOW, repos=["acme/billing"])
+        assert [x["ws"] for x in by_repo["items"]] == ["billing"]
+        assert by_repo["more"] == 0 and by_repo.get("scoped") is True
+
+        by_ade_repo = brief.coming_back(home, now=NOW, repos=["billing"])
+        assert [x["ws"] for x in by_ade_repo["items"]] == ["billing"]
+
+        by_dir = brief.coming_back(home, now=NOW, dirs=["/w/billing"])
+        assert [x["ws"] for x in by_dir["items"]] == ["billing"]
+
+        by_path = brief.coming_back(home, now=NOW, paths=["/w/billing/fix-1"])
+        assert [x["ws"] for x in by_path["items"]] == ["billing"]
+
+        # Verify dash_rpc.trees.tree_back parses the scoped JSON payload end-to-end and rejects JSON seen/invalid ops
+        import dash_rpc.trees as trees_rpc
+        old_home = os.environ.get("GREENLIGHT_HOME")
+        os.environ["GREENLIGHT_HOME"] = str(home)
+        try:
+            res = trees_rpc.tree_back(json.dumps({"op": "look", "repos": ["acme/billing"], "paths": [], "dirs": []}))
+            for bad in (
+                json.dumps({"op": "seen", "repos": ["acme/billing"]}),
+                json.dumps({"op": "other"}),
+                "{not-json",
+            ):
+                try:
+                    trees_rpc.tree_back(bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"expected ValueError for {bad!r}")
+        finally:
+            if old_home is None:
+                os.environ.pop("GREENLIGHT_HOME", None)
+            else:
+                os.environ["GREENLIGHT_HOME"] = old_home
+        assert res["ok"] is True and res.get("scoped") is True
+        assert [x["ws"] for x in res["items"]] == ["billing"]
+        assert json.loads((home / "visit.json").read_text())["seen"] == NOW - 7200, "rejected JSON seen must not advance visit.json"
+
 
 def test_brief_uses_the_timezone_the_app_saved():
     # 2026-12-16 16:00 UTC is 2026-12-17 01:00 in Asia/Tokyo: a task due 2026-12-17 is due today in Tokyo, not in UTC.

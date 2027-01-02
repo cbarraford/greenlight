@@ -227,12 +227,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in
-                ($0.object as? NSWindow).map {
-                    self?.noteFocus($0)
+                ($0.object as? NSWindow).map { w in
+                    self?.noteFocus(w)
                     if n == NSWindow.didBecomeKeyNotification {
-                        self?.keepGuestKey($0)
-                        self?.noteKeyWindow($0)
+                        self?.keepGuestKey(w)
+                        self?.noteKeyWindow(w)
                     }
+                    self?.syncCenterPresence(for: w)
                 }
             }
         }
@@ -751,6 +752,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return #"{"only":"\#(v)"}"# }
         return #"{"away":[\#(viewWindows.keys.map { "\"\($0)\"" }.joined(separator: ","))]}"#
     }
+    /// Tells a Center dashboard whether its window (or popped-out chat) is key, coalescing cross-window transitions on the next runloop turn.
+    func syncCenterPresence(for w: NSWindow) {
+        guard let c = allCenters.first(where: { ($0.windowLoaded && $0.window === w) || $0.chatWindow === w }) else { return }
+        DispatchQueue.main.async { [weak self, weak c] in
+            guard let self, let c, c.webLoaded else { return }
+            let id = ObjectIdentifier(c.web)
+            guard self.readyDash.contains(id) || self.waitingDash.contains(id) else { return }
+            c.web.dashboardJS.centerKey(c.isKey)
+        }
+    }
+
     /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
     /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
     func noteFocus(_ w: NSWindow) {

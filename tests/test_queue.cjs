@@ -4,7 +4,9 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const path = require("path"), assert = require("assert");
-const { launchBrowser } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE } = require("./js_harness.cjs");
+const TAB_KEY = ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+const SHIFT_TAB_KEY = ENGINE === "webkit" && process.platform === "darwin" ? "Shift+Alt+Tab" : "Shift+Tab";
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 const puck = (name, goal, state, agent = "idle") => ({name, path: "/w/" + name, project: "acme/widgets", goal, state, why: "", progress: 0, steps: [], step_index: 0,
@@ -36,6 +38,7 @@ async function boot(browser){
     window.webkit = {messageHandlers: {mc: {postMessage: m => {
       window.__posts.push(JSON.parse(JSON.stringify(m)));
       if (m.cmd === "answerPing" && !m.dismiss && window.__ack) queueMicrotask(() => window.mc.answerState({id: m.id, ws: [], q: "", text: m.text, state: "sent"}));
+      if (m.cmd === "tree" && m.op === "back" && m.text === "seen" && window.__ack) queueMicrotask(() => window.mc.tree({op: "back", path: m.path, req: m.req, ok: true, since: Math.floor(Date.now() / 1000), away: 0, items: [], more: 0, handled: 0}));
     }}}};
   });
   const errs = []; page.on("pageerror", e => errs.push(e.message)); page._errs = errs;
@@ -48,8 +51,8 @@ const rows = page => page.$$eval("#dq .dqrow", es => es.map(e => ({key: e.datase
 const sel = async page => (await rows(page)).find(r => r.sel);
 const open = async page => { await page.keyboard.press("Meta+Shift+U"); await page.waitForSelector("#dq") };
 
-test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell's badge counts what's actionable", async page => {
-  assert.equal(await page.textContent(".dqbtn .badge"), "5", "info pings don't count: 1 question, 1 approval, 1 agent, 1 drift, 1 merge");
+test("⌘⇧U opens one queue with all five gates, grouped by urgency; its count is what's actionable", async page => {
+  assert.equal(await page.evaluate(() => dqCount()), 5, "info pings don't count: 1 question, 1 approval, 1 agent, 1 drift, 1 merge");
   assert.equal(await page.$("#dq"), null);
   await open(page);
   assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
@@ -59,12 +62,12 @@ test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell'
     ["Questions and approvals", "Agents waiting", "Steward paused", "Your move", "For your information"]);
   assert.equal(await page.locator("#dq .dqb").count(), 1, "only the selected item is expanded");
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555");
-  assert.equal(await page.getAttribute(".dqbtn", "aria-pressed"), "true");
+  assert.equal(await page.evaluate(() => ui.dq.open), true); assert.equal(await page.$("#bar .dqbtn, #bar-dq"), null, "no bell in the top bar");
   assert.equal(await page.$eval("#dq .dqrow[data-key='q:p-i'] .dqg", e => e.style.color), "", "an informational ping stays neutral");
   assert.match(await page.$eval("#dq .dqrow[data-key='m:land-ws'] .dqg", e => e.style.color), /yellow/);
 });
 
-test("j/k and the arrows step through; Esc closes and the badge button opens it too", async page => {
+test("j/k and the arrows step through; Esc closes and ⌘⇧U opens it again", async page => {
   await open(page);
   await page.keyboard.press("j"); assert.equal((await sel(page)).key, "q:p-q");
   await page.keyboard.press("ArrowDown"); assert.equal((await sel(page)).key, "w:ask-ws");
@@ -72,8 +75,8 @@ test("j/k and the arrows step through; Esc closes and the badge button opens it 
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555", "clamped at the top");
   await page.keyboard.press("Escape");
   assert.equal(await page.$("#dq"), null);
-  await page.click(".dqbtn");
-  assert.ok(await page.$("#dq"), "the bell opens the queue");
+  await open(page);
+  assert.ok(await page.$("#dq"), "the shortcut opens the queue again");
   await page.click(".dqbg", {position: {x: 5, y: 5}});
   assert.equal(await page.$("#dq"), null, "a click outside closes it");
 });
@@ -130,7 +133,7 @@ test("S skips to the end for the session; Z snoozes into localStorage; B goes do
   assert.equal((await sel(page)).key, "w:ask-ws");
   await page.reload();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [SNAP, DEC]);
-  assert.equal(await page.textContent(".dqbtn .badge"), "4", "a reload keeps the snooze");
+  assert.equal(await page.evaluate(() => dqCount()), 4, "a reload keeps the snooze");
   await open(page);
   assert.equal(await page.$("#dq .dqrow[data-key='q:p-q']"), null);
   await page.keyboard.press("j");  // the waiting agent
@@ -399,7 +402,7 @@ test("the queue opened before any board came says it's loading, then why it coul
 
 test("Inbox zero: a calm empty state once everything is resolved", async page => {
   await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 2, pucks: []}) });
-  assert.equal(await page.$(".dqbtn .badge"), null);
+  assert.equal(await page.evaluate(() => dqCount()), 0);
   await open(page);
   assert.match(await page.textContent("#dq .dqzero"), /Inbox zero/);
   assert.equal(await page.textContent("#dq .dqhd .dqm"), "All clear");
@@ -426,7 +429,7 @@ test("workspaces without an agent still show Steward drift and ready MRs; parked
     ui.parking[parkKey(ui.snap.pucks[2])] = true;
     render();
   }, SNAP);
-  assert.equal(await page.textContent(".dqbtn .badge"), "2");
+  assert.equal(await page.evaluate(() => dqCount()), 2);
   await open(page);
   assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
     ["drift", "d:drift-no-agent"], ["land", "m:land-no-agent"],
@@ -606,7 +609,7 @@ test("delivery policy: Decision Queue lists banner and desk pings and drops boar
       {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], ping: true, delivery: "board"},
     ]});
   });
-  assert.equal(await page.textContent(".dqbtn .badge"), "3", "badge counts banner, desk, and legacy pings — never board");
+  assert.equal(await page.evaluate(() => dqCount()), 3, "badge counts banner, desk, and legacy pings — never board");
   await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk", "q:p-legacy"],
     "Decision Queue lists banner, desk, and omitted-delivery pings and drops board");
@@ -627,8 +630,8 @@ test("delivery policy: Decision Queue lists banner and desk pings and drops boar
       {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], delivery: "board"},
     ]);
   });
-  assert.equal(await page.textContent(".dqbtn .badge"), "2", "fallback badge counts banner + desk and excludes board");
-  await page.click(".dqbtn");
+  assert.equal(await page.evaluate(() => dqCount()), 2, "fallback badge counts banner + desk and excludes board");
+  await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk-2"], "fallback Decision Queue keeps desk and drops board");
   await page.keyboard.press("Escape");
 
@@ -1439,8 +1442,7 @@ test("Issue #664: Decision Queue and bell count scope pings and board items to t
   // Window 1 scoped to Auth: only Auth ping, project-less ping, and Auth waiting agent
   await page.evaluate(() => window.mc.paths(["/wt/auth/fix-auth"], ["auth"]));
   assert.equal(await page.evaluate(() => dqCount()), 3);
-  await page.click("button.dqbtn");
-  await page.waitForSelector("#dq");
+  await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-auth", "q:p-global", "w:fix-auth"]);
   await page.keyboard.press("Escape");
 
@@ -2087,6 +2089,840 @@ test("Issue #1126: Decision Queue selection uses a single canonical sel field an
   await page.evaluate(([st, s]) => { window.mc.restoreState(st); window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}); window.mc.update(s) }, [legacyState, {ts: 6301, scanned: 6301, pucks: board}]);
   await page.waitForSelector("#dq");
   assert.deepEqual(await titles(page), ["Ship 31", "Ship 32 *"], "legacy selId restores the second twin");
+});
+
+// Coming back: the card Center opens with. HOST answers dash.py tree back as one machine would.
+const SINCE = 1799990000, GONE = 7200, BACK = {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, more: 0, handled: 11, items: [
+  {text: "billing merged", note: "Send Priya the new export link", ws: "billing", ts: SINCE + 6000, kind: "told"},
+  {text: "search-index merged", note: "Index the archive", ws: "search-index", ts: SINCE + 4000, kind: "merged"}]};
+const ASK = {pings: [{id: "p-new", text: "Drop the old orders table?", options: ["Keep it 7 days", "Drop it now"], ts: SINCE + 500, ws: [], ping: true}], approvals: [], busy: false};
+const QUIET = {pings: [], approvals: [], busy: false}, EMPTY = {ts: 2, scanned: 2, pucks: [puck("idle-ws", "Nothing to do", "working", "working")]};
+const isBackLookText = t => t === "look" || (typeof t === "string" && t.startsWith("{") && (() => { try { return JSON.parse(t).op === "look" } catch { return false } })());
+const asked = async (page, text) => (await posts(page, "tree")).filter(m => m.op === "back" && (text === "look" ? isBackLookText(m.text) : m.text === text));
+async function arrive(page, dec, answer, snap = EMPTY){  // a fresh launch, answered by each machine it asks
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [snap, dec]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), {...(answer[m.host || ""] || answer), req: m.req});
+}
+const card = page => page.evaluate(() => document.body.classList.contains("hascback") ? document.getElementById("cback").innerText : null);
+
+test("coming back: the question first, then what changed with your note, until Got it", async page => {
+  await arrive(page, ASK, BACK);
+  const said = await card(page);
+  assert.match(said, /^One thing needs you\s+You were last here /);
+  const at = t => { const i = said.indexOf(t); assert.ok(i >= 0, `${t} is missing: ${said}`); return i };
+  assert.ok(at("Drop the old orders table?") < at("billing merged") && at("billing merged") < at("search-index merged"), said);
+  assert.ok(at("Your note: Send Priya the new export link") && at("11 handled without you"));
+  assert.equal((await asked(page, "seen")).length, 0, "the last visit stays put while the card is up");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "seen")).length, 0, "leaving without Got it keeps it too"); assert.ok(await card(page));
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null); assert.equal((await asked(page, "seen")).length, 1);
+  assert.equal(await page.evaluate(() => dqCount()), 1, "the question still waits in the queue");
+  await page.evaluate(s => window.mc.update({...s, ts: 3}), EMPTY);
+  assert.equal(await card(page), null, "it stays gone");
+});
+
+test("coming back: its question can be answered on the card", async page => {
+  await arrive(page, ASK, {...BACK, items: []});
+  await page.click("#cback .rwyopt:has-text('Keep it 7 days')");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["p-new", "Keep it 7 days"]]);
+  await page.evaluate(d => window.mc.decisions(d), QUIET);
+  assert.equal(await card(page), null, "nothing left to read: the card goes by itself");
+});
+
+test("coming back: no card when nothing changed, for a question you had already seen, or after a few minutes", async page => {
+  const none = {...BACK, items: []};
+  await arrive(page, QUIET, none); assert.equal(await card(page), null, "work handled without you is no news by itself");
+  await arrive(page, {...ASK, pings: [{...ASK.pings[0], ts: SINCE - 60}]}, none); assert.equal(await card(page), null, "an old question");
+  await arrive(page, ASK, {...BACK, away: 600}); assert.equal(await card(page), null, "ten minutes isn't a visit apart");
+  await arrive(page, QUIET, {op: "back", path: "/center", error: "no answer"}); assert.equal(await card(page), null, "a machine that didn't answer");
+});
+
+test("coming back: a question that arrives while you sit in Center opens no card", async page => {
+  await arrive(page, QUIET, {...BACK, items: []});
+  await page.evaluate(d => window.mc.decisions(d), {...ASK, pings: [{...ASK.pings[0], ts: SINCE + GONE + 30}]});
+  assert.equal(await page.evaluate(() => dqCount()), 1); assert.equal(await card(page), null);
+  const n = (await asked(page, "look")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "look")).length, n, "a glance away isn't a new visit");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); ui.back.left -= 3600e3; dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "look")).length, n + 1, "an hour away is");
+});
+
+test("coming back: each machine is asked, and a PR both saw merge is listed once", async page => {
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {local: {...BACK, items: [BACK.items[1]]}, studio: BACK}, two);
+  assert.deepEqual((await asked(page, "look")).map(m => m.host), ["local", "studio"]);
+  assert.equal((await page.$$("#cback li")).length, 2); assert.match(await card(page), /^Here’s what changed/);
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"]);
+});
+
+test("coming back: words typed on the card survive a refresh", async page => {
+  await arrive(page, ASK, BACK);
+  await page.click("#cback .rwyreply input"); await page.keyboard.type("Ask Priya fi");
+  await page.evaluate(([s, d]) => { window.mc.update({...s, ts: 9}); window.mc.decisions(d) }, [EMPTY, {...ASK, pings: [...ASK.pings, {...ASK.pings[0], id: "p-2", text: "Another?", ts: SINCE + 900}]}]);
+  await page.keyboard.type("rst");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Ask Priya first"); assert.match(await card(page), /^Two things need you/);
+});
+
+test("coming back: pending, late, and failed hosts are never prematurely marked seen", async page => {
+  await page.reload();
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  // Only local answers before Got it: studio's look stays alive and is NOT marked seen
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, QUIET]);
+  const looks = await asked(page, "look");
+  assert.deepEqual(looks.map(m => m.host), ["local", "studio"]);
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [looks[0].req, {...BACK, items: [BACK.items[1]]}]);
+  assert.ok(await card(page));
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local"], "only the received host is marked seen");
+  // Studio answers later: its unread changes still appear
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [looks[1].req, {...BACK, items: [BACK.items[0]]}]);
+  assert.match(await card(page) || "", /billing merged/, "pending host's late reply still shows");
+  // A failed host is never marked seen
+  const three = {...EMPTY, halves: [{host: "local", ts: 1800000001}, {host: "studio", ts: 1800000001}, {host: "mini", ts: 1800000001}]};
+  await page.evaluate(s => window.mc.update(s), three);
+  const lateLook = (await asked(page, "look")).find(m => m.host === "mini");
+  assert.ok(lateLook, "late-arriving host gets its own look");
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "offline"}), lateLook.req);
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"], "failed host is never marked seen");
+});
+
+test("coming back: single-host production pings and named-primary multi-host approvals resolve the primary visit window", async page => {
+  for (const host of ["local", "devbox"]) {
+    const prodAsk = {pings: [{...ASK.pings[0], host, primary: true}], approvals: [], busy: false};
+    await arrive(page, prodAsk, {...BACK, items: []});
+    assert.match(await card(page) || "", /Drop the old orders table\?/, `single-host ping (${host}) must open card`);
+  }
+  // Multi-host with remote primary (devbox) + secondary (local): hostless Chief approval uses devbox's window, not local's
+  const two = {...EMPTY, halves: [{host: "devbox", label: "devbox", primary: true, ts: 1, scanned: 1}, {host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}]};
+  const approval = {pings: [], approvals: [{id: "ap-1", ts: SINCE + 300, calls: [{tool: "Bash", what: "deploy staging", kind: "exec"}]}], busy: false};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
+  const looks = await asked(page, "look");
+  const localLook = looks.find(m => m.host === "local"), devboxLook = looks.find(m => m.host === "devbox");
+  assert.ok(localLook && devboxLook, "both halves requested back look");
+  // Deliver secondary (local) away BEFORE primary answers so local fallback would trigger if unguarded
+  await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: localLook.req});
+  assert.equal(await card(page), null, "secondary host away before primary answers must not open card for hostless primary approval");
+  await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: 120, items: [], more: 0, handled: 0, req: devboxLook.req});
+  assert.equal(await card(page), null, "secondary host away must not open card for hostless primary approval");
+  // Secondary-only snapshot (primary absent) must also not fall back to local for a hostless primary approval
+  const secondaryOnly = {...EMPTY, halves: [{host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}]};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [secondaryOnly, approval]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.equal(await card(page), null, "secondary-only snapshot must not fall back to local for hostless primary approval");
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, approval]);
+  for (const m of await asked(page, "look")) {
+    const away = m.host === "devbox" ? GONE : 120;
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.match(await card(page) || "", /deploy staging/, "remote primary host away opens card for hostless primary approval");
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "Got it closes card for hostless primary approval");
+});
+
+test("coming back: project-scoped window hides other projects, isolates same-named workspaces, and does not reopen on new questions", async page => {
+  const mixed = {...BACK, items: [
+    {...BACK.items[0], path: "/a/billing", repo: "acme/api", mr: "#7", key: "mr:acme/api#7"},
+    {text: "secret-ws merged", note: "Private note", ws: "secret-ws", path: "/b/secret-ws", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 500, kind: "told"},
+  ]};
+  await page.reload();
+  await page.evaluate(() => setPathFilter(["/a/billing"], ["acme/api"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), {...mixed, req: m.req});
+  const txt = await card(page) || "";
+  assert.match(txt, /billing merged/);
+  assert.ok(!txt.includes("secret-ws") && !txt.includes("Private note"), "other project's change and note must stay hidden");
+  // Switching to an empty project hides the card without discarding unread changes
+  await page.evaluate(() => { setPathFilter(["/c/empty"], ["other/empty"], []); render() });
+  assert.equal(await card(page), null, "empty project view hides the card");
+  await page.evaluate(() => { setPathFilter(["/a/billing"], ["acme/api"], []); render() });
+  assert.match(await card(page) || "", /billing merged/, "switching back restores unread changes");
+  // Pressing Got it while scoped dismisses only this project's items and does not advance host-wide visit
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it hides this project's card");
+  assert.equal((await asked(page, "seen")).length, 0, "scoped window must not advance host-wide visit");
+  // A brand-new question arriving while sitting in Center after scoped Got it must not reopen the card
+  await page.evaluate(d => window.mc.decisions(d), {pings: [{...ASK.pings[0], id: "p-later", ts: SINCE + GONE + 30}], approvals: [], busy: false});
+  assert.equal(await card(page), null, "new question after scoped Got it must not reopen the card");
+  // Switching back to All projects still reveals the other project's unread change and keeps seen blocked until Got it
+  await page.evaluate(() => { setPathFilter(null, null, null); render() });
+  const allTxt = await card(page) || "";
+  assert.match(allTxt, /secret-ws merged/, "other project's unread change appears when switching to All projects");
+  assert.ok(!allTxt.includes("billing merged"), "already-dismissed project item stays dismissed");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, 0, "unacknowledged other-project change blocks seen on blur");
+  await page.click("#cback-ok");
+  assert.equal((await asked(page, "seen")).length, 1, "Got it in All projects advances host-wide visit");
+
+  // Two same-named workspaces in different projects/hosts: dismissing /a/fix must not dismiss /b/fix's waiting question
+  const sameName = {
+    ...EMPTY,
+    halves: [{host: "devbox", label: "devbox", primary: true, ts: 1, scanned: 1}, {host: "local", label: "Mac", primary: false, ts: 1, scanned: 1}],
+    pucks: [
+      {...puck("fix", "Goal A", "needs", "waiting"), path: "/a/fix", project: "acme/a", _runHost: "devbox", agent: {...puck("fix", "Goal A", "needs", "waiting").agent, since: (SINCE + 300) * 1000, last: "Need API key for A?"}},
+      {...puck("fix", "Goal B", "needs", "waiting"), path: "/b/fix", project: "acme/b", _runHost: "local", agent: {...puck("fix", "Goal B", "needs", "waiting").agent, since: (SINCE + 350) * 1000, last: "Need DB port for B?"}},
+    ],
+  };
+  await page.reload();
+  await page.evaluate(() => setPathFilter(["/a/fix"], ["acme/a"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [sameName, QUIET]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, items: [], more: 0, handled: 0, req: m.req});
+  }
+  assert.match(await card(page) || "", /Need API key for A\?/, "project A shows /a/fix question");
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it hides project A question");
+  await page.evaluate(() => { setPathFilter(["/b/fix"], ["acme/b"], []); render() });
+  assert.match(await card(page) || "", /Need DB port for B\?/, "dismissing /a/fix must not hide /b/fix in project B");
+});
+
+test("coming back: grouped Runway goal does not break typing and shared draft syncs with Decision Queue", async page => {
+  await arrive(page, ASK, BACK);
+  await page.evaluate(() => { ui.goal = "g:grouped-goal" });
+  await page.click("#cback .rwyreply input");
+  await page.keyboard.type("Ship it");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Ship it");
+  // Edit the same draft in Decision Queue, then close it: #cback input must sync
+  await page.click("#cback .rwyacts button:has-text('Details')");
+  await page.keyboard.press("r");
+  await page.fill("#dq-reply", "Updated in queue");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Updated in queue");
+  await page.click("#cback .rwyreply button[type=submit]");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["p-new", "Updated in queue"]]);
+});
+
+test("coming back: dedup keeps distinct repos, prefers told note, scopes questions per host, guards double-click, and restores failed answers", async page => {
+  // 1. Distinct repos with same ws name + told note beats newer plain merged with same key
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {
+    local: {...BACK, items: [
+      {text: "fix merged", note: "Ask ops", ws: "fix", repo: "acme/api", mr: "#1", key: "mr:acme/api#1", ts: SINCE + 300, kind: "told"},
+      {text: "fix merged", note: "Web fix", ws: "fix", repo: "acme/web", mr: "#2", key: "mr:acme/web#2", ts: SINCE + 350, kind: "merged"},
+    ]},
+    studio: {...BACK, items: [
+      {text: "fix merged", note: "Plain merge", ws: "fix", repo: "acme/api", mr: "#1", key: "mr:acme/api#1", ts: SINCE + 400, kind: "merged"},
+    ]},
+  }, two);
+  const txt = await card(page) || "";
+  assert.equal((await page.$$("#cback li")).length, 2, "two distinct repos with same ws name both appear");
+  assert.match(txt, /Your note: Ask ops/, "watched told note beats newer plain merge");
+  await page.click("#cback-ok");
+
+  // 2. Per-host visit window for questions: local visited 2m ago, studio visited 2h ago -> local ping does NOT reopen card
+  const localPing = {busy: false, pings: [{id: "p-loc", text: "Local old?", options: ["Yes"], ts: SINCE + 500, host: "local"}], approvals: []};
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; dispatchEvent(new Event("focus")) });
+  const looks = (await asked(page, "look")).slice(-2);
+  await page.evaluate(([ls, d, s]) => {
+    window.mc.decisions(d);
+    window.mc.tree({op: "back", path: "/center", ok: true, req: ls[0].req, since: s + 7080, away: 120, items: [], more: 0, handled: 0});
+    window.mc.tree({op: "back", path: "/center", ok: true, req: ls[1].req, since: s, away: 7200, items: [], more: 0, handled: 0});
+  }, [looks, localPing, SINCE]);
+  assert.equal(await card(page), null, "recently-visited host's question does not reopen card via another host's long gap");
+});
+
+test("coming back: double-click guard, failed inline answer restore, and visibility-only return", async page => {
+  const twoAsks = {busy: false, pings: [
+    {id: "p-1", text: "First?", options: ["Yes", "No"], ts: SINCE + 100},
+    {id: "p-2", text: "Second?", options: ["Yes", "No"], ts: SINCE + 200},
+  ], approvals: []};
+  await arrive(page, twoAsks, {...BACK, items: []});
+  // Rapid double-click at same coordinates must only answer the first question
+  const box = await page.locator("#cback .rwyopt").first().boundingBox();
+  await page.mouse.click(box.x + 10, box.y + 10);
+  await page.mouse.click(box.x + 10, box.y + 10);
+  assert.deepEqual((await posts(page, "answerPing")).map(m => m.id), ["p-1"], "second rapid click must not answer p-2");
+
+  // Answer p-2 after guard window with delivery held in flight, then fail delivery: card must stay backed and restore with error
+  await page.waitForTimeout(450);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback .rwyopt:has-text('Yes')");
+  assert.equal(await card(page), null, "card hides visually while answer is in-flight");
+  const seenBefore = (await asked(page, "seen")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, seenBefore, "in-flight answer must not save seen on blur");
+  await page.evaluate(() => { window.mc.answerState({id: "p-2", ws: [], q: "", text: "Yes", state: "failed", why: "offline"}) });
+  assert.match(await card(page) || "", /Second\?/, "failed inline answer restores the card");
+
+  // Dismiss, then simulate visibility-only return (no DOM focus event) and keysBack() return after >15m
+  await page.click("#cback-ok");
+  const lookBefore = (await asked(page, "look")).length;
+  await page.evaluate(() => {
+    const prev = Object.getOwnPropertyDescriptor(document, "hidden");
+    try {
+      ui.back.left = Date.now() - 3600e3;
+      Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (prev) Object.defineProperty(document, "hidden", prev); else delete document.hidden;
+    }
+  });
+  assert.equal((await asked(page, "look")).length, lookBefore + 1, "visibility-only return triggers look");
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; keysBack() });
+  assert.equal((await asked(page, "look")).length, lookBefore + 2, "keysBack() return triggers look without DOM focus");
+});
+
+test("coming back: parked rail clearance, 960px top-bar sync, #cback-more, stale req expiry, and native centerKey/glSetPaused", async page => {
+  const parkedSnap = {ts: 2, scanned: 2, pucks: [
+    puck("idle-ws", "Nothing to do", "working", "working"),
+    {...puck("parked-ws", "Later", "working", "working"), parked: true},
+  ]};
+  // 1. Wide and narrow #park clearance + #cback-more opens #dq
+  await page.setViewportSize({width: 1280, height: 800});
+  const twoAsks = {...ASK, pings: [...ASK.pings, {...ASK.pings[0], id: "p-2", text: "Another?", ts: SINCE + 900}]};
+  await arrive(page, twoAsks, BACK, parkedSnap);
+  await page.evaluate(() => { ui.parking[parkKey(ui.snap.pucks[1])] = true; render() });
+  const wide = await page.evaluate(() => ({
+    park: document.getElementById("park").getBoundingClientRect().right,
+    cback: document.getElementById("cback").getBoundingClientRect().left,
+    cbackR: document.getElementById("cback").getBoundingClientRect().right,
+    mainL: document.getElementById("main").getBoundingClientRect().left,
+  }));
+  assert.ok(wide.cback >= wide.park, `wide #cback (${wide.cback}) must clear #park (${wide.park})`);
+  assert.ok(wide.mainL >= wide.cbackR - 1, `wide #main (${wide.mainL}) must clear #cback (${wide.cbackR})`);
+  await page.click("#cback-more");
+  await page.waitForSelector("#dq");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+
+  await page.setViewportSize({width: 800, height: 800});
+  const narrow = await page.evaluate(() => ({
+    park: document.getElementById("park").getBoundingClientRect().right,
+    cback: document.getElementById("cback").getBoundingClientRect().left,
+  }));
+  assert.ok(narrow.cback >= narrow.park, `narrow #cback (${narrow.cback}) must clear #park (${narrow.park})`);
+
+  // 2. At 970px (960–983px), toggling #cback crosses narrowBoard() (560px): topBar seg stays in sync with #main
+  await page.setViewportSize({width: 970, height: 800});
+  await arrive(page, QUIET, BACK, EMPTY);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").disabled), true);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='list']").getAttribute("aria-pressed")), "true");
+  await page.click("#cback-ok");
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").disabled), false);
+  assert.equal(await page.evaluate(() => document.querySelector("#bar .seg button[data-view='overview']").getAttribute("aria-pressed")), "true");
+  await page.setViewportSize({width: 1280, height: 800});
+
+  // 3. Expired (>60s) in-flight look is pruned inside backSeen so healthy hosts still save without marking hung host seen
+  const two = {...EMPTY, halves: [{host: "local", primary: true, ts: 1800000000}, {host: "studio", primary: false, ts: 1800000000}]};
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [two, QUIET]);
+  const reqs = await asked(page, "look");
+  await page.evaluate(o => window.mc.tree(o), {...BACK, items: [], req: reqs[0].req});
+  await page.evaluate(id => { ui.back.reqs.get(id).at -= 70e3; dispatchEvent(new Event("blur")) }, reqs[1].req);
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local"], "expired studio look unblocks local seen without marking studio seen");
+  assert.equal(await page.evaluate(() => ui.back.reqs.size), 0, "stale request pruned");
+
+  // 4. Native centerKey ignores chat-pane DOM blur/focus; glSetPaused handles display sleep/wake without clobbering visit
+  await arrive(page, QUIET, {...BACK, items: []});
+  await page.evaluate(() => window.mc.centerKey(true));
+  const n0 = (await asked(page, "look")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); ui.back.left = ui.back.left ? ui.back.left - 3600e3 : 0; keysBack() });
+  assert.equal((await asked(page, "look")).length, n0, "chat-pane blur/keysBack while Center window stays key never triggers look");
+  await page.evaluate(() => { window.glSetPaused(true); ui.back.left -= 3600e3; ui.back.told = 0 });
+  const s0 = (await asked(page, "seen")).length;
+  await page.evaluate(s => window.mc.update({...s, ts: 99}), EMPTY);
+  assert.equal((await asked(page, "seen")).length, s0, "snapshot while paused/left must not clobber visit with seen");
+  await page.evaluate(() => window.glSetPaused(false));
+  assert.equal((await asked(page, "look")).length, n0 + 1, "unpausing after >=15m triggers coming-back look");
+
+  // visibilitychange while paused (even with winKey true) must not trigger look or clear ui.back.left
+  const n1 = (await asked(page, "look")).length;
+  await page.evaluate(() => { window.glSetPaused(true); ui.back.left -= 3600e3 });
+  await page.evaluate(() => {
+    const prev = Object.getOwnPropertyDescriptor(document, "hidden");
+    try {
+      Object.defineProperty(document, "hidden", {configurable: true, get: () => false});
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (prev) Object.defineProperty(document, "hidden", prev); else delete document.hidden;
+    }
+  });
+  assert.equal((await asked(page, "look")).length, n1, "visibilitychange while paused must not trigger look");
+  assert.ok(await page.evaluate(() => ui.back.left > 0), "ui.back.left stays preserved while paused");
+  // Unpausing while non-key (centerKey false) must not trigger look until centerKey(true)
+  await page.evaluate(() => { window.mc.centerKey(false); window.glSetPaused(false) });
+  assert.equal((await asked(page, "look")).length, n1, "unpausing while Center is non-key must not trigger look");
+  assert.ok(await page.evaluate(() => ui.back.left > 0), "ui.back.left stays preserved while non-key");
+  await page.evaluate(() => window.mc.centerKey(true));
+  assert.equal((await asked(page, "look")).length, n1 + 1, "returning key to Center triggers look");
+});
+
+test("coming back: question replacement moves focus to safe text so Enter never answers the replacement", async page => {
+  // 1. Waiting agent menu changes from Run tests? to Delete the data? with identical Yes/No option IDs
+  const agentSnap = (question, menuH) => ({
+    ts: 10, scanned: 10,
+    pucks: [{
+      ...puck("api-ws", "Ship API", "needs", "waiting"),
+      path: "/w/api-ws", project: "acme/api",
+      agent: {...puck("api-ws", "Ship API", "needs", "waiting").agent, since: (SINCE + 300) * 1000, last: question, menu_h: menuH},
+    }],
+  });
+  await arrive(page, QUIET, {...BACK, items: []}, agentSnap("Run tests?", "menu-1"));
+  await page.evaluate(() => {
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "api-ws", path: "/w/api-ws", kind: "menu", question: "Run tests?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]});
+  });
+  const yesBtn = page.locator("#cback .rwyopt:has-text('Yes')");
+  await yesBtn.focus();
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Yes");
+  // Refresh the menu to a dangerous replacement question with the exact same button IDs
+  await page.evaluate(s => {
+    window.mc.update(s);
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "api-ws", path: "/w/api-ws", kind: "menu", question: "Delete the data?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]});
+  }, agentSnap("Delete the data?", "menu-2"));
+  const activeTag = await page.evaluate(() => ({tag: document.activeElement?.tagName, text: document.activeElement?.textContent}));
+  assert.equal(activeTag.tag, "H2", "focus must move to safe question heading on replacement");
+  assert.match(activeTag.text, /Delete the data\?/);
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answer")).length, 0, "Enter on replaced question must not send pick 1");
+
+  // 2. Steward head change while focus is on Confirm and keep watching
+  const driftSnap = sha => ({
+    ts: 11, scanned: 11,
+    pucks: [{
+      ...puck("steward-ws", "Auto merge", "needs", "working"),
+      path: "/w/steward-ws", project: "acme/api",
+      steward_drift: {kind: "head_changed", sha, ts: SINCE + 400},
+    }],
+  });
+  await arrive(page, QUIET, {...BACK, items: []}, driftSnap("aaaa1111"));
+  await page.locator("#cback .rwyopt:has-text('Confirm and keep watching')").focus();
+  await page.evaluate(s => window.mc.update(s), driftSnap("bbbb2222"));
+  const driftFocus = await page.evaluate(() => document.activeElement?.tagName);
+  assert.equal(driftFocus, "H2", "focus must move to safe heading when Steward head changes");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "steward")).length, 0, "Enter after Steward head change must not confirm");
+});
+
+test("coming back: dense board at 900x800 reserves readable card height above sticky Got it footer", async page => {
+  await page.setViewportSize({width: 900, height: 800});
+  const dense = {
+    ts: 20, scanned: 20,
+    pucks: Array.from({length: 100}, (_, i) => puck(`ws-${i}`, `Task ${i}`, "working", "working")),
+  };
+  await arrive(page, ASK, BACK, dense);
+  const metrics = await page.evaluate(() => {
+    const cback = document.getElementById("cback").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const h2 = document.querySelector("#cback .rwycard h2").getBoundingClientRect();
+    const opt = document.querySelector("#cback .rwyopt").getBoundingClientRect();
+    return {cbackH: cback.height, footH: foot.height, usableH: foot.top - cback.top, h2Vis: h2.bottom <= foot.top, optVis: opt.bottom <= foot.top};
+  });
+  assert.ok(metrics.cbackH >= 200, `dense board must not collapse #cback (got ${metrics.cbackH}px)`);
+  assert.ok(metrics.usableH >= 150, `usable height above sticky footer must stay readable (got ${metrics.usableH}px)`);
+  assert.ok(metrics.h2Vis && metrics.optVis, "question heading and first option must be readable above sticky footer");
+  await page.setViewportSize({width: 1280, height: 800});
+});
+
+test("coming back: scoped Got it persists across reopen without advancing other projects, and scope refetches when truncated", async page => {
+  const billingItem = {text: "billing merged", note: "Invoice fix", ws: "billing", path: "/a/billing", repo: "acme/billing", mr: "#7", key: "mr:acme/billing#7", ts: SINCE + 600, kind: "merged"};
+  const secretItem = {text: "secret merged", note: "Other project", ws: "secret", path: "/b/secret", repo: "other/secret", mr: "#9", key: "mr:other/secret#9", ts: SINCE + 700, kind: "merged"};
+  const reply = (req, items, more = 0, scoped = true) => ({op: "back", path: "/center", ok: true, since: SINCE, away: GONE, more, handled: 0, ...(scoped ? {scoped: true} : {}), items, req});
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  const looks = await asked(page, "look");
+  assert.equal(looks.length, 1);
+  assert.deepEqual(JSON.parse(looks[0].text), {op: "look", paths: ["/a/billing"], repos: ["acme/billing"], dirs: []});
+  await page.evaluate(o => window.mc.tree(o), reply(looks[0].req, [billingItem]));
+  assert.match(await card(page) || "", /billing merged/);
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null);
+  assert.equal((await asked(page, "seen")).length, 0, "scoped Got it must not advance global seen");
+
+  // Reopen with the same billing filter: dismissed billing merge stays gone
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem]));
+  assert.equal(await card(page), null, "scoped Got it must persist across close and reopen");
+
+  // Open another project filter: its changes still show
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/b/secret"], ["other/secret"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [secretItem]));
+  assert.match(await card(page) || "", /secret merged/, "other project must remain unacknowledged");
+
+  // Unscoped truncated response (more > 0) refetches with scope when mc.paths narrows the window
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  const firstLooks = await asked(page, "look");
+  assert.equal(firstLooks[0].text, "look");
+  await page.evaluate(o => window.mc.tree(o), reply(firstLooks[0].req, [secretItem], 2, false));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  const allLooks = await asked(page, "look");
+  assert.equal(allLooks.length, 2, "narrowing after a truncated look must trigger a scoped look");
+  assert.deepEqual(JSON.parse(allLooks[1].text), {op: "look", paths: ["/a/billing"], repos: ["acme/billing"], dirs: []});
+  await page.evaluate(o => window.mc.tree(o), reply(allLooks[1].req, [billingItem], 0, true));
+  assert.match(await card(page) || "", /billing merged/, "scoped refetch surfaces in-scope item hidden past the 20-item cap");
+
+  // Switching from scoped to All projects (including via #none-clear) invalidates stale scoped got immediately so no premature seen fires
+  await page.click("#none-clear");
+  assert.equal(await card(page), null, "widening scope clears stale scoped card until All-projects look returns");
+  const afterClearLooks = await asked(page, "look");
+  assert.equal(afterClearLooks.length, 3, "Clear filters triggers a fresh All-projects look");
+  assert.equal(afterClearLooks[2].text, "look");
+  assert.equal((await asked(page, "seen")).length, 0, "Clear filters must not advance global seen before All-projects look lands");
+  await page.evaluate(o => window.mc.tree(o), reply(afterClearLooks[2].req, [billingItem, secretItem], 0, false));
+  assert.match(await card(page) || "", /secret merged/, "All-projects look reveals other project's unread change");
+
+  // Persisted scoped dismissal stays dismissed when reloading into All projects, while other projects still show
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 0, true));
+  await page.click("#cback-ok");
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem, secretItem], 0, false));
+  const reopenedAll = await card(page) || "";
+  assert.match(reopenedAll, /secret merged/, "other project still shows in All projects");
+  assert.ok(!reopenedAll.includes("billing merged"), "persisted scoped dismissal stays dismissed in All projects after reload");
+
+  // Backend-scoped item matched by ADE repo name survives frontend rendering even when item.repo is the forge name and path is absent
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/w/billing/other-ws"], ["billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) {
+    await page.evaluate(o => window.mc.tree(o), reply(m.req, [{...billingItem, path: "/w/billing/deleted-ws", repo: "acme/billing"}], 0, true));
+  }
+  assert.match(await card(page) || "", /billing merged/, "backend-scoped ADE repo match is not dropped by frontend inView");
+
+  // restoreDashState merges persisted backDismissed by timestamp when localStorage is empty or stale
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  const scopeBilling = JSON.stringify({r: ["acme/billing"], d: []});
+  await page.evaluate(([sk, k1, k2]) => {
+    window.mc.restoreState({v: 1, view: "overview", backDismissed: {[sk]: {at: 2000, keys: [k1]}}});
+    // Older incoming state must not overwrite newer entry
+    window.mc.restoreState({v: 1, view: "overview", backDismissed: {[sk]: {at: 1000, keys: [k2]}}});
+  }, [scopeBilling, billingItem.key, secretItem.key]);
+  const restored = await page.evaluate(() => backMem());
+  assert.deepEqual(restored[scopeBilling].keys, [billingItem.key], "restoreDashState restores and preserves newer backDismissed");
+
+  // Boundary checks: huge path list stays under Swift's 20,000-char bridge limit; huge UTF-8 dismissal cache stays under 32 KiB
+  const bounds = await page.evaluate(() => {
+    const hugePaths = [
+      ...Array.from({length: 600}, (_, i) => `/w/worktrees/acme-billing/very-long-workspace-branch-name-${i}`),
+      "/w/extra/outside-dir-ws",
+    ];
+    setPathFilter(hugePaths, ["acme/billing"], ["/w/worktrees/acme-billing"]);
+    const lookText = backLookPayload(), lookObj = JSON.parse(lookText);
+    const hugeMem = {};
+    for (let s = 0; s < 30; s++) {
+      hugeMem[`scope-${s}`] = {at: 1000 + s, keys: Array.from({length: 300}, (_, k) => `mr:acme/ünicode-repo-${s}#${10000 + k}`)};
+    }
+    const memBytes = new TextEncoder().encode(JSON.stringify(backMem(hugeMem))).length;
+    return {lookLen: lookText.length, keptExtra: lookObj.paths.includes("/w/extra/outside-dir-ws"), memBytes};
+  });
+  assert.ok(bounds.lookLen <= 18000, `scoped look payload (${bounds.lookLen}) must stay under Swift 20,000-char bridge cap`);
+  assert.equal(bounds.keptExtra, true, "extra path outside dirs must be preserved when trimming dir-covered paths");
+  assert.ok(bounds.memBytes <= 32768, `backDismissed cache (${bounds.memBytes} UTF-8 bytes) must stay bounded under 32 KiB`);
+
+  // Scoped Got it with overflow (more > 0) closes the card and keeps it closed across reload, without hiding All-projects overflow
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 2, true));
+  assert.match(await card(page) || "", /2 more changes/);
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null, "scoped Got it with overflow closes card without reopening");
+  await page.reload();
+  await page.evaluate(() => window.mc.paths(["/a/billing"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 2, true));
+  assert.equal(await card(page), null, "scoped overflow dismissal persists across reload");
+
+  // All 20 returned items dismissed + more > 0 in All projects: card stays visible and blur must not post seen
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  await page.evaluate(([sk, k]) => localStorage.setItem("backDismissed", JSON.stringify({[sk]: {at: Date.now(), keys: [k]}})), [scopeBilling, billingItem.key]);
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [EMPTY, QUIET]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), reply(m.req, [billingItem], 1, false));
+  assert.match(await card(page) || "", /1 more change/, "overflow past cap keeps card open even when all returned items were dismissed");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, 0, "overflow past cap blocks premature seen on blur");
+
+  // Changing only paths (same repos/dirs) invalidates pending requests from absent hosts and refetches
+  await page.reload();
+  await page.evaluate(() => localStorage.removeItem("backDismissed"));
+  const twoHosts = {...EMPTY, halves: [{host: "local", primary: true, ts: 1}, {host: "studio", primary: false, ts: 1}]};
+  await page.evaluate(() => window.mc.paths(["/a/one"], ["acme/billing"], []));
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [twoHosts, QUIET]);
+  const oldLooks = await asked(page, "look");
+  assert.equal(oldLooks.length, 2);
+  // Drop studio from snapshot, then change only paths: old studio req must be cleared and ignored if it answers late
+  await page.evaluate(s => window.mc.update(s), {...EMPTY, halves: [{host: "local", primary: true, ts: 2}]});
+  await page.evaluate(() => window.mc.paths(["/a/two"], ["acme/billing"], []));
+  const studioOldReq = oldLooks.find(m => m.host === "studio").req;
+  await page.evaluate(o => window.mc.tree(o), reply(studioOldReq, [secretItem], 0, true));
+  assert.equal(await card(page), null, "late old-scope response from absent host must be ignored");
+});
+
+test("coming back: dense narrow board reserves usable height and Tab scrolls focused option clear of footer", async page => {
+  await page.setViewportSize({width: 900, height: 800});
+  const manyPucks = [
+    {...puck("parked-ws", "Later", "working", "working"), parked: true},
+    ...Array.from({length: 99}, (_, i) => puck(`work-${i}`, `Task ${i}`, "working", "working")),
+  ];
+  const denseSnap = {ts: 10, scanned: 10, pucks: manyPucks};
+  const twoChoice = {busy: false, pings: [{id: "p-dense", text: "Deploy release now?", options: ["Wait", "Deploy now"], ts: SINCE + 500, ws: [], ping: true}], approvals: []};
+  const fiveChanges = {...BACK, items: Array.from({length: 5}, (_, i) => ({
+    text: `ws-${i} merged`, note: `Change note ${i} with enough detail to fill height`, ws: `ws-${i}`,
+    repo: `acme/repo-${i}`, mr: `#${i + 1}`, key: `mr:acme/repo-${i}#${i + 1}`, ts: SINCE + 400 + i * 20, kind: i === 0 ? "told" : "merged",
+  }))};
+  await arrive(page, twoChoice, fiveChanges, denseSnap);
+  await page.evaluate(() => { ui.parking[parkKey(ui.snap.pucks[0])] = true; render() });
+
+  const geom = await page.evaluate(() => {
+    const cback = document.getElementById("cback").getBoundingClientRect();
+    const body = document.querySelector("#cback .cback-body").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const park = document.getElementById("park").getBoundingClientRect();
+    return {cbackH: cback.height, bodyH: body.height, bodyBot: body.bottom, footTop: foot.top, cbackL: cback.left, parkR: park.right};
+  });
+  assert.ok(geom.bodyH >= 200, `narrow dense board must reserve usable height inside #cback (got ${geom.bodyH}px)`);
+  assert.ok(geom.cbackL >= geom.parkR, `#cback (${geom.cbackL}) must clear #park (${geom.parkR})`);
+  assert.ok(geom.bodyBot <= geom.footTop + 1, `scroll body (${geom.bodyBot}) must end above footer (${geom.footTop})`);
+
+  // Wheel down 145px inside the card body, verify scrollTop actually moved and stays scrolled before Tab reaches Wait
+  const box = await page.locator("#cback .cback-body").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 145);
+  await page.waitForFunction(() => document.querySelector("#cback .cback-body").scrollTop > 0);
+  const scrolledBeforeFocus = await page.evaluate(() => document.querySelector("#cback .cback-body").scrollTop);
+  await page.evaluate(() => document.getElementById("cback-h").focus({preventScroll: true}));
+  assert.equal(await page.evaluate(() => document.querySelector("#cback .cback-body").scrollTop), scrolledBeforeFocus, "preventScroll keeps wheel offset intact before Tab");
+  let hitWait = false;
+  for (let i = 0; i < 10; i++) {
+    await page.keyboard.press(TAB_KEY);
+    const cur = await page.evaluate(() => ({
+      isOpt: !!document.activeElement?.matches?.("#cback .rwyopt"),
+      text: document.activeElement?.textContent || "",
+      rect: document.activeElement?.getBoundingClientRect().toJSON(),
+      body: document.querySelector("#cback .cback-body").getBoundingClientRect().toJSON(),
+      foot: document.querySelector("#cback footer").getBoundingClientRect().toJSON(),
+    }));
+    if (cur.isOpt && cur.text.includes("Wait")) {
+      hitWait = true;
+      assert.ok(cur.rect.top >= cur.body.top - 1, `focused Wait top (${cur.rect.top}) must be inside scroll body (${cur.body.top})`);
+      assert.ok(cur.rect.bottom <= cur.body.bottom + 1, `focused Wait bottom (${cur.rect.bottom}) must be inside scroll body (${cur.body.bottom})`);
+      assert.ok(cur.rect.bottom <= cur.foot.top + 1, `focused Wait bottom (${cur.rect.bottom}) must sit clear above footer (${cur.foot.top})`);
+      break;
+    }
+  }
+  assert.ok(hitWait, "Tab must reach the Wait option");
+
+  // Also check 480x760 narrow width keeps footer visible and focused control clear of footer
+  await page.setViewportSize({width: 480, height: 760});
+  await page.evaluate(() => { const b = document.querySelector("#cback .cback-body"); b.scrollTop = 145; document.getElementById("cback-h").focus({preventScroll: true}) });
+  await page.keyboard.press(TAB_KEY);
+  const narrow = await page.evaluate(() => {
+    const body = document.querySelector("#cback .cback-body").getBoundingClientRect();
+    const foot = document.querySelector("#cback footer").getBoundingClientRect();
+    const active = document.activeElement?.getBoundingClientRect();
+    return {isOpt: !!document.activeElement?.matches?.("#cback .rwyopt"), bodyH: body.height, bodyTop: body.top, bodyBot: body.bottom, footTop: foot.top, activeTop: active?.top || 0, activeBot: active?.bottom || 0};
+  });
+  assert.ok(narrow.isOpt, "480px Tab must land on the Wait option");
+  assert.ok(narrow.bodyH >= 150, `480px narrow #cback body must stay usable (got ${narrow.bodyH}px)`);
+  assert.ok(narrow.bodyBot <= narrow.footTop + 1, `480px body (${narrow.bodyBot}) must end above footer (${narrow.footTop})`);
+  assert.ok(narrow.activeTop >= narrow.bodyTop - 1 && narrow.activeBot <= narrow.footTop + 1, `480px focused option (${narrow.activeTop}..${narrow.activeBot}) must sit clear of footer (${narrow.footTop})`);
+  await page.setViewportSize({width: 1300, height: 900});
+});
+
+test("coming back: updating only agent.session_id invalidates choices and drafts, lands focus on question text, and Enter sends nothing", async page => {
+  const waitBase = puck("ask-ws", "Pick a DB", "needs", "waiting");
+  const snap1 = {ts: 10, scanned: 10, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-1", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await arrive(page, QUIET, {...BACK, items: []}, snap1);
+  await page.evaluate(() => {
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "Postgres"}, {label: "SQLite"}]});
+  });
+  assert.ok(await page.$("#cback .rwyopt:has-text('Postgres')"), "sess-1 suggested option is rendered");
+
+  // Type a draft, then Shift+Tab from reply input to Postgres
+  await page.click("#cback .rwyreply input");
+  await page.keyboard.type("Use Postgres 16");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Use Postgres 16");
+  await page.keyboard.press(SHIFT_TAB_KEY);
+  await page.keyboard.press(SHIFT_TAB_KEY);
+  const focusedBefore = await page.evaluate(() => document.activeElement?.textContent || "");
+  assert.ok(focusedBefore.includes("Postgres"), `expected focus on Postgres before session swap, got: ${focusedBefore}`);
+
+  // Update ONLY agent.session_id (same workspace, words, and since)
+  const snap2 = {ts: 11, scanned: 11, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-2", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap2);
+
+  assert.equal(await page.$("#cback .rwyopt:has-text('Postgres')"), null, "sess-1 suggested option must be invalidated");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "", "sess-1 draft must be invalidated");
+  const activeAfter = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    text: document.activeElement?.textContent || "",
+    inCard: !!document.activeElement?.closest("#cback .rwycard"),
+  }));
+  assert.equal(activeAfter.tag, "H2", `focus must land on question text H2, got ${activeAfter.tag}`);
+  assert.ok(activeAfter.inCard && activeAfter.text.includes("Which database should I use?"), "focused element must be the question text");
+
+  // Pressing Enter must emit NO cmd: "answer"
+  const answersBefore = (await posts(page, "answer")).length;
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answer")).length, answersBefore, "Enter on question text after session swap must not emit answer");
+
+  // Even when sess-2 also gets its own Postgres suggestion, replacing sess-2 -> sess-3 while focused on Postgres still lands on H2
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "Postgres"}]});
+  });
+  await page.locator("#cback .rwyopt:has-text('Postgres')").focus();
+  const snap3 = {ts: 12, scanned: 12, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-3", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap3);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "H2");
+  assert.equal((await posts(page, "answer")).length, answersBefore, "second session swap must also emit no answer");
+
+  // Session swap while a suggestion request is in flight: late suggestion from old session must never populate new session's choices
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [], suggest: true});
+    kickSuggest(ui.snap.pucks[0]);
+  });
+  const snap4 = {ts: 13, scanned: 13, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-4", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap4);
+  await page.evaluate(() => window.mc.asked({name: "ask-ws", kind: "prompt", question: "Which database should I use?", options: [{label: "OldDB"}]}));
+  assert.equal(await page.$("#cback .rwyopt:has-text('OldDB')"), null, "late suggestion from sess-3 must not leak into #cback");
+  await open(page);
+  assert.equal(await page.$("#dq .dqsel .dqa .btn:has-text('OldDB')"), null, "late suggestion from sess-3 must never populate sess-4 choices");
+  await page.keyboard.press("Escape");
+
+  // Stale menu choice on session swap is also invalidated in #cback
+  await page.evaluate(() => {
+    delete ui.ask[wsKey(ui.snap.pucks[0])];
+    askState(ui.snap.pucks[0]);
+    window.mc.asked({name: "ask-ws", kind: "menu", question: "Which database should I use?", options: [{key: "1", label: "Postgres"}]});
+  });
+  assert.ok(await page.$("#cback .rwyopt:has-text('Postgres')"), "sess-4 menu option is rendered");
+  const snap5 = {ts: 14, scanned: 14, pucks: [
+    {...waitBase, agent: {...waitBase.agent, session_id: "sess-5", since: (SINCE + 300) * 1000, last: "Which database should I use?"}},
+  ]};
+  await page.evaluate(s => window.mc.update(s), snap5);
+  assert.equal(await page.$("#cback .rwyopt:has-text('Postgres')"), null, "sess-4 menu option must be invalidated in #cback after session swap");
+});
+
+test("coming back: failed seen write keeps card open with alert and Retry until receipt confirms", async page => {
+  await arrive(page, QUIET, BACK);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback-ok");
+
+  assert.ok(await card(page), "card must stay visible until seen receipt arrives");
+  assert.equal(await page.textContent("#cback-ok"), "Saving…");
+  assert.equal(await page.isDisabled("#cback-ok"), true);
+  const firstSeen = (await asked(page, "seen")).at(-1);
+  assert.ok(firstSeen, "Got it sent seen RPC");
+
+  // Deliver ENOSPC error from real dash.py tree back /center seen write
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "[Errno 28] No space left on device"}), firstSeen.req);
+  assert.ok(await card(page), "card must stay visible after failed seen write");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /No space left on device/, "error alert must explain failure");
+  assert.equal(await page.textContent("#cback-ok"), "Retry");
+  assert.equal(await page.isDisabled("#cback-ok"), false);
+
+  const seenCount = (await asked(page, "seen")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")) });
+  assert.equal((await asked(page, "seen")).length, seenCount, "blur must not fire background seen while card is still open");
+
+  // Retry succeeds -> card closes and stays gone
+  await page.click("#cback-ok");
+  const retrySeen = (await asked(page, "seen")).at(-1);
+  assert.notEqual(retrySeen.req, firstSeen.req, "Retry sends a new seen request");
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [retrySeen.req, SINCE + GONE]);
+  assert.equal(await card(page), null, "card closes once seen receipt confirms ok");
+
+  // Multi-host partial failure: local succeeds, studio fails -> only studio remains and is retried
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {local: {...BACK, items: [BACK.items[1]]}, studio: {...BACK, items: [BACK.items[0]]}}, two);
+  await page.evaluate(() => { window.__ack = false });
+  await page.click("#cback-ok");
+  const seenBoth = (await asked(page, "seen")).slice(-2);
+  assert.deepEqual(seenBoth.map(m => m.host), ["local", "studio"]);
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [seenBoth[0].req, SINCE + GONE]);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "disk full"}), seenBoth[1].req);
+  const partialTxt = await card(page) || "";
+  assert.ok(partialTxt.includes("billing merged") && !partialTxt.includes("search-index merged"), "only failed host's items remain");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /disk full/);
+  await page.click("#cback-ok");
+  const retryOnly = (await asked(page, "seen")).at(-1);
+  assert.equal(retryOnly.host, "studio", "Retry only resends seen to failed host");
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [retryOnly.req, SINCE + GONE]);
+  assert.equal(await card(page), null, "card closes after studio retry succeeds");
+
+  // Regression checks: malformed ok:"false", timeout expiry + ignored late receipt, keyboard Retry focus with question card, failed return look recovery, and background seen throttle preservation
+  await arrive(page, ASK, BACK);
+  await page.evaluate(() => { window.__ack = false });
+  await page.locator("#cback-ok").focus();
+  await page.keyboard.press("Enter");
+  const malformedSeen = (await asked(page, "seen")).at(-1);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, ok: "false"}), malformedSeen.req);
+  assert.ok(await card(page), "truthy string ok:'false' must not dismiss the card");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "cback-ok", "keyboard Got it with a question card restores focus to Retry on failure");
+
+  await page.keyboard.press("Enter");
+  const hungSeen = (await asked(page, "seen")).at(-1);
+  assert.equal(await page.textContent("#cback-ok"), "Saving…");
+  await page.evaluate(req => { ui.back.reqs.get(req).at -= 65e3; render() }, hungSeen.req);
+  assert.match(await page.textContent("#cback [role='alert']") || "", /No response when saving your last visit/);
+  assert.equal(await page.textContent("#cback-ok"), "Retry");
+  assert.equal(await page.isDisabled("#cback-ok"), false);
+  await page.evaluate(([req, now]) => window.mc.tree({op: "back", path: "/center", req, ok: true, since: now, away: 0, items: [], more: 0, handled: 0}), [hungSeen.req, SINCE + GONE]);
+  assert.ok(await card(page), "late receipt from expired seen request must not close card");
+
+  await page.evaluate(() => { ui.back.left = Date.now() - 3600e3; backArrived() });
+  const failedLook = (await asked(page, "look")).at(-1);
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "offline"}), failedLook.req);
+  const looksBeforeRetry = (await asked(page, "look")).length;
+  await page.click("#cback-ok");
+  assert.ok(await card(page), "Got it with no ready hosts must keep card open until look completes");
+  assert.match(await page.textContent("#cback [role='alert']") || "", /Still checking what changed/);
+  assert.equal((await asked(page, "look")).length, looksBeforeRetry + 1, "Retry after failed return look re-issues look");
+
+  const freshLook = (await asked(page, "look")).at(-1);
+  await page.evaluate(([req, b]) => window.mc.tree({...b, req}), [freshLook.req, {...BACK, items: []}]);
+  assert.equal(await page.$("#cback [role='alert']"), null, "successful retried look clears the temporary checking alert");
+  await page.evaluate(() => { window.__ack = true });
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null);
+  await page.evaluate(() => { window.__ack = false; ui.back.told = 0; dispatchEvent(new Event("blur")) });
+  const bgSeen = (await asked(page, "seen")).at(-1);
+  const bgCountBefore = (await asked(page, "seen")).length;
+  await page.evaluate(req => window.mc.tree({op: "back", path: "/center", req, error: "disk full"}), bgSeen.req);
+  await page.evaluate(s => { ui.back.left = 0; window.mc.update({...s, ts: 77}) }, EMPTY);
+  assert.equal((await asked(page, "seen")).length, bgCountBefore, "failed background seen must preserve throttle and not spam on next snapshot");
 });
 
 (async () => {
