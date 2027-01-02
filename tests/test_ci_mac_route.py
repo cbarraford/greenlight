@@ -47,7 +47,10 @@ def _runner(
 
 
 def _parse_route_outputs(out: str):
-    kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    lines = out.splitlines()
+    kv = dict(line.split("=", 1) for line in lines)
+    assert len(kv) == len(lines), "duplicate workflow output"
+    assert set(kv) in ({"mac_routes"}, {"mac_routes", "iphone_self_matrix", "iphone_hosted_matrix"})
     res = {"mac_routes": json.loads(kv["mac_routes"])}
     if "iphone_self_matrix" in kv:
         res["iphone_self_matrix"] = json.loads(kv["iphone_self_matrix"])
@@ -176,6 +179,9 @@ def test_busy_desktop_pools_queue_one_native_shard_when_queue_empty():
     assert r_busy["native"] == {"multi": ci_mac_route.SELF_GUI, "floors": "xcode-27", "settings": "xcode-27"}
     assert r_busy["swift"] == "xcode-27"
     assert s_busy["native_self"] == 1
+    expected = ci_mac_route.default_routes()
+    expected["native"]["multi"] = ci_mac_route.SELF_GUI
+    assert r_busy == expected
 
 
 def test_queued_demand_subtracts_idle_slots_without_double_booking_dual_macs():
