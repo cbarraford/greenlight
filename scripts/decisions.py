@@ -396,8 +396,17 @@ def is_publish_key(key):
     return ":publish@" in str(key or "")
 
 
-def situation_fingerprint(rec, ws=()):
-    """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
+_MISSING = object()
+
+
+def _ci_retry_key(rec):
+    vw = rec.get("valid_while") if isinstance(rec.get("valid_while"), dict) else None
+    import ping_validity  # noqa: PLC0415
+    return ping_validity.ci_target_key(vw, rec)
+
+
+def situation_fingerprint(rec, ws=(), *, _ci_key=_MISSING):
+    """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, normalised options, and any CI retry target.
     Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
     kind = slug(rec.get("kind") or "") or "other"
     if rec.get("workspaces"):
@@ -421,13 +430,28 @@ def situation_fingerprint(rec, ws=()):
         target = ("publish", key, *(rec.get(f) for f in ("worktree_id", "forge", "repo", "branch", "mr", "goal", "target_branch", "sha", "fs_generation")))
         step = ""
     opts = norm_options(rec.get("options"))
-    raw = json.dumps([kind, target, step, opts], separators=(",", ":"))
+    ci_key = _ci_retry_key(rec) if _ci_key is _MISSING else _ci_key
+    parts: list = [kind, target, step, opts]
+    if ci_key is not None:
+        parts.append(ci_key)
+    raw = json.dumps(parts, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _matching_pings(recs, fp):
-    return [r for r in recs if r.get("via") == "ping" and (
-        situation_fingerprint(r) if PUBLISH_KEY.search(str(r.get("key") or "")) else (r.get("situation") or situation_fingerprint(r))) == fp]
+    out = []
+    for r in recs:
+        if r.get("via") != "ping":
+            continue
+        if PUBLISH_KEY.search(str(r.get("key") or "")):
+            rfp = situation_fingerprint(r)
+        elif (ci_key := _ci_retry_key(r)) is not None:
+            rfp = situation_fingerprint(r, _ci_key=ci_key)
+        else:
+            rfp = r.get("situation") or situation_fingerprint(r, _ci_key=None)
+        if rfp == fp:
+            out.append(r)
+    return out
 
 
 def _user_answered_streak(matching):
@@ -453,8 +477,25 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
+def _normalize_agent_waiting_valid_while(valid_while, *, kind):
+    """Never stamp a lagging mismatched `(head_sha, local_head_sha)` pair on an `agent-waiting` predicate."""
+    if kind != "agent-waiting" or not isinstance(valid_while, dict):
+        return valid_while
+    head = str(valid_while.get("head_sha") or "")
+    local = str(valid_while.get("local_head_sha") or "")
+    if not head or not local or head == local:
+        return valid_while
+    import ping_validity  # noqa: PLC0415
+    ws_id = str(valid_while.get("ws_id") or "")
+    ws_path = ws_id.split("::")[-1] if ws_id else ""
+    if ping_validity.local_lags_remote(ws_path, local, head):
+        return valid_while | {"head_sha": local}
+    return valid_while
+
+
 def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
     """Refresh or attach `valid_while` on a matched ping without unmasking stale composed `acts`."""
+    valid_while = _normalize_agent_waiting_valid_while(valid_while, kind=latest.get("kind"))
     if reopened:
         if not isinstance(valid_while, dict) or not valid_while:
             latest.pop("valid_while", None)  # never keep stale pre-reopen predicates
@@ -498,6 +539,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
     so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
     Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
     cand = record(text, "ping", key, ws, kind, infer_ws=infer_ws)
+    if isinstance(valid_while, dict) and valid_while:
+        cand["valid_while"] = valid_while
     fp = situation_fingerprint(cand, ws=ws)
     now_ts = time.time() if now is None else now
     cut = now_ts - window
@@ -527,7 +570,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                     latest["key"] = key
             _update_matched_valid_while(latest, valid_while, still_open=still_open, reopened=reopened)
             if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
-                latest["sha"] = cand["sha"]
+                lw = latest.get("valid_while") if isinstance(latest.get("valid_while"), dict) else {}
+                latest["sha"] = lw["head_sha"] if latest.get("kind") == "agent-waiting" and lw.get("head_sha") else cand["sha"]
             return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
                     "open": still_open or reopened, "reopened": reopened,
                     "old_key": old_key, "key": latest.get("key"), "fp": fp,
@@ -2146,17 +2190,32 @@ def format_calibrate(cal):
     return lines
 
 
-def resolve(key, why, withdraw=None):
+def resolve(key, why, withdraw=None, *, only=None):
     """Close a shared question under the answer lock. A failed withdrawal leaves its keys open for retry."""
     keys = {key}
+    ask = ("id", "ts", "asked", "last_ts", "user_reopened")
     with book() as recs:
+        if only and not any(
+            "key" in r and "answer" in r and "closed" in r and is_open(r)
+            and _owns_key(r, key) and all(r.get(k) == only.get(k) for k in ask)
+            for r in recs
+        ):
+            return set()
         for r in recs:
             if "key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, key):
+                if only and not all(r.get(k) == only.get(k) for k in ask):
+                    continue
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
                 keys.update(r.get("loop_keys", ()))
                 if r["key"]:
                     keys.add(r["key"])
+        if only:
+            still_open = {
+                k for k in keys
+                if any("key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, k) for r in recs)
+            }
+            keys -= still_open
         if withdraw:
             for delivered in keys:
                 withdraw(delivered)

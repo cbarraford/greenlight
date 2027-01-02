@@ -3454,6 +3454,20 @@ def phase_me(rows, cards):
         question_text = _me_question_text(r)
         step = r["next"]["step"]
         kind, text = _me_prompt(r, question_text)
+        if kind == "agent-waiting":
+            pv = greenlight._mod("ping_validity")
+            stale_why, _ = pv.stale_agent_waiting_reason(r, question_text)
+            if stale_why:
+                if r["id"] in open_keys:
+                    decs = load_decisions()
+                    cur = next((d for d in reversed(decs) if d.get("key") == r["id"] and greenlight.decisions.is_open(d)), None)
+                    if cur is not None and cur.get("kind") == "agent-waiting" and not cur.get("user_reopened"):
+                        if cur_why := pv.stale_agent_waiting_reason(r, rec=cur)[0]:
+                            greenlight.resolve(r["id"], cur_why, only=cur)
+                            all_decisions = None
+                            marker_file.unlink(missing_ok=True)
+                            generated_file.unlink(missing_ok=True)
+                continue
         if r["id"] in open_keys:
             decs = load_decisions()
             if _open_question_matches(r, question_text, generated_file, decs):
@@ -4185,7 +4199,11 @@ def _ask_local_hold(r, a):
 def _ask_unasked(r):
     """A skip that waits on your answer needs an open question to wait on: a rebase left halfway, or the question an agent
     asked before its session ended. Asked once; again only when an agent sent since your answer left it as it was."""
-    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), open_question(r)
+    saved = greenlight.asked().get(r["id"])
+    raw_q = q_val if isinstance(saved, dict) and isinstance(q_val := saved.get("q"), str) else ""
+    saved_ts = saved.get("ts") if isinstance(saved, dict) else None
+    stripped_q = raw_q.strip()
+    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), "" if not stripped_q or greenlight.push_only(stripped_q) else stripped_q
     if (r.get("agent") or {}).get("state") == "working" or not (rebase or q and not _agent_waits(r)):
         return  # at work, or at its own prompt: phase_me asks that one
     if rebase:
@@ -4193,7 +4211,9 @@ def _ask_unasked(r):
         tip = (local_gates._git(r["path"], "rev-parse", f"refs/heads/{rebase['branch']}") or "").strip()  # stays put until the rebase ends
         key, text = f"{stuck}rebase@{tip}", fullsend.hold_question(r, "rebase", tip)
     else:
-        key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
+        if saved_ts is None:
+            return
+        key = f"{stuck}asked@{saved_ts}"
         text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{q}"
     recs = greenlight.decisions.load()
     if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):
@@ -4203,6 +4223,9 @@ def _ask_unasked(r):
     if rec and not str(rec.get("closed") or "").startswith(("resolved:", "superseded")) and (
             sent <= (rec.get("answered") or rec["ts"]) or time.time() - sent < 120):
         return  # you answered or dismissed it, or the agent sent for your answer is only starting
+    if not rebase and greenlight._mod("ping_validity").stale_agent_waiting_reason(r, rec={"kind": "agent-waiting", "question": raw_q})[0]:
+        greenlight.forget_stale_ask(r["id"], expected_ts=saved_ts, expected_q=raw_q)
+        return
     greenlight.ping(text, key=key, ws=[r["id"]], kind="agent-stuck" if rebase else "agent-waiting", ask=True, verbatim=bool(rebase))
     diag.event("guard", guard="recovery", did="ask")
 

@@ -2419,6 +2419,28 @@ def remember_ask(ws_id, text, created=None, *, kind=None, finished=False):
         os.replace(tmp, STATE / "asked.json")
 
 
+def forget_stale_ask(ws_id, *, expected_ts=None, expected_q=None):
+    """Atomically retire a stale saved question from asked.json only if it still matches expected_ts/expected_q."""
+    if not ws_id:
+        return False
+    _ensure_state_dir()
+    with (STATE / "asked.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cur = asked()
+        rec = cur.get(ws_id)
+        if not isinstance(rec, dict):
+            return False
+        if expected_ts is not None and rec.get("ts") != expected_ts:
+            return False
+        if expected_q is not None and str(rec.get("q") or "").strip() != expected_q[:600].strip():
+            return False
+        cur.pop(ws_id, None)
+        tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(json.dumps(cur, indent=1))
+        os.replace(tmp, STATE / "asked.json")
+        return True
+
+
 def _later(rec, created):
     """A session started after the question was saved (ms against s, with a second of slack)."""
     return isinstance(created, (int, float)) and created > (int(rec.get("ts") or 0) + 1) * 1000
@@ -4960,7 +4982,8 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
         try:
             row = _mod("autonomy").resolve_row(decision_ws, text)
-            if pred := _mod("ping_validity").build_for_row(row, kind=eff_kind):
+            pred_text = f"{text}\n{q['text']}" if q and isinstance(q.get("text"), str) else text
+            if pred := _mod("ping_validity").build_for_row(row, kind=eff_kind, text=pred_text):
                 auto_valid_while = {"valid_while": pred}
         except Exception as e:  # noqa: BLE001 - predicate capture never blocks a ping
             diag.event("ping_validity", op="build", err=type(e).__name__)
@@ -5114,12 +5137,12 @@ def resolve(key, why, only=None, *, keep_pinged=False):
     _ensure_state_dir()
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        ask = ("id", "asked", "last_ts", "user_reopened")
-        if only and not any(_mod("decisions").is_open(r) and all(r.get(k) == only.get(k) for k in ask) for r in _mod("decisions").load()):
-            return
-        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
+        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}), only=only)
+        if not keys:
+            return False
         if not keep_pinged:
             pinged({k: t for k, t in pinged().items() if k not in keys})
+        return key in keys
 
 
 def release_closed_key(key):
@@ -5128,7 +5151,7 @@ def release_closed_key(key):
     dec = _mod("decisions")
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+        if any("key" in r and dec._owns_key(r, key) and dec.is_open(r) for r in dec.load()):
             return False
         cur = pinged()
         if key in cur:
@@ -5219,7 +5242,11 @@ def stuck_moot(key, rec, row, card):
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:
         saved = asked().get(row.get("id")) or {}
-        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
+        if not key.endswith(f"@{saved.get('ts')}"):
+            return "its agent's question was answered"
+        if working:
+            return working
+        return _mod("ping_validity").stale_agent_waiting_reason(row, rec=rec)[0]
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -5242,27 +5269,53 @@ def stuck_moot(key, rec, row, card):
         return working
     if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
+    if ci_why := _mod("ping_validity").stale_ci_retry_reason(row, rec=rec if rec.get("key") else {**rec, "key": key})[0]:
+        return ci_why
     return ""
 
 
-def close_moot_stuck(key, rec, row):
+def _retire_stuck_key(key, rec, why):
+    """Close an open `@stuck:` record atomically or release an already-closed key from `pinged.json`."""
+    if isinstance(rec, dict) and rec.get("id") and not _mod("decisions").is_open(rec):
+        return release_closed_key(key)
+    return resolve(key, why, only=rec if isinstance(rec, dict) and rec.get("id") else None)
+
+
+def close_moot_stuck(key, rec, row, *, scan_started=None):
     """Close `key` when stuck_moot says it no longer applies, and drop the card's fork verdict that asked it, so the row isn't
     held as the user's (asking_holds) on a question that's gone and the tick judges the step afresh if the agent stops on it
     again. Runs inside keep()/keep_rows(), under their ws_state.lock(): it loads and saves the card without taking it again
     (a second flock on a new fd would wait on this process forever). Fails open: the question stays as it was."""
+    if not isinstance(rec, dict) or (rec.get("user_reopened") and _mod("decisions").is_open(rec)):
+        return
+    pv = _mod("ping_validity")
+    if scan_started is not None and pv.scan_predates_ping(rec, scan_started):
+        return
     try:
         import ws_state  # noqa: PLC0415
         card = ws_state.load(row["card"]) if row and row.get("card") and ws_state.path(row["card"]).exists() else {}
         why = stuck_moot(key, rec, row, card)
         if not why:
             return
+    except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
+        diag.event("close_stale", op="stuck", err=type(e).__name__)
+        return
+    if not _retire_stuck_key(key, rec, why):
+        return
+    try:
         if (s := _asked_fork(card, key)[0]) is not None:
             card["forks"] = {k: v for k, v in card["forks"].items() if k != s}
             ws_state.save(card)
     except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
         diag.event("close_stale", op="stuck", err=type(e).__name__)
-        return
-    resolve(key, why)
+    if ":asked@" in key and row and row.get("id") and why not in ("its agent's question was answered", "an agent is working on it again"):
+        ts_s = key.rsplit(":asked@", 1)[1]
+        if ts_s.isdigit():
+            saved = asked().get(row["id"])
+            if isinstance(saved, dict) and saved.get("ts") == int(ts_s):
+                saved_q = str(saved.get("q") or "")
+                if pv.stale_agent_waiting_reason(row, rec={"kind": "agent-waiting", "question": saved_q})[0]:
+                    forget_stale_ask(row["id"], expected_ts=int(ts_s), expected_q=saved_q)
 
 
 def _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids):
@@ -5301,6 +5354,7 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
         stuck_ids = {r.get("key"): [t.get("worktree_id") for t in [r] + (r.get("workspaces") or []) if t.get("worktree_id")]
                      for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
         stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}
+        stuck_recs.update({r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:") and _mod("decisions").is_open(r)})
     return undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs
 
 
@@ -5342,15 +5396,13 @@ def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned
                 continue
             row = by_key.get(wid) if wid else None
             why, token = pv.evaluate_prefix_row(key, rec, row, scan_started=scan_started, scanned_ids=scanned_ids)
-            if why:
-                resolve(key, why)
+            if why and resolve(key, why, only=rec if isinstance(rec, dict) and rec.get("id") else None):
                 diag.event("ping_clear", ping_kind=pv.ping_kind_token((rec or {}).get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(wid) if wid else None)
                 continue
         if rec and isinstance(rec.get("valid_while"), dict):
             why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started, scanned_ids=scanned_ids)
-            if why:
-                resolve(key, why)
+            if why and resolve(key, why, only=rec if rec.get("id") else None):
                 ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
                 diag.event("ping_clear", ping_kind=pv.ping_kind_token(rec.get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(ws_id) if ws_id else None)
@@ -5377,10 +5429,18 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
                 continue
             if key.startswith(ws_prefixes):
                 names = stuck_ids.get(key) or stuck_ws.get(key, [])
+                rec = stuck_recs.get(key)
+                if scanned_ids is not None:
+                    target_ids = [rec["worktree_id"]] if rec and rec.get("worktree_id") else names
+                    if not target_ids or not any(n in scanned_ids for n in target_ids):
+                        continue
                 if names and not any(name in by_key for name in names):
-                    resolve(key, "workspace removed")
-                elif rec := stuck_recs.get(key):
-                    close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")))
+                    ping_ts = open_pings.get(key)
+                    if scan_started is not None and isinstance(ping_ts, (int, float)) and ping_ts >= int(scan_started):
+                        continue
+                    _retire_stuck_key(key, rec, "workspace removed")
+                elif rec:
+                    close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")), scan_started=scan_started)
                 continue
             if key.startswith("@undo:"):
                 names = undo_ws.get(key, [])
