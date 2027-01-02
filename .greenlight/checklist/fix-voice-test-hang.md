@@ -1,0 +1,1 @@
+- `app/Tests/*.swift` (waiting on a Foundation Process launched on another queue or thread): Never call `waitUntilExit()` across threads because the waiting thread can miss the exit wake-up and hang; poll `!(proc?.isRunning ?? false)` with bounded `spin(...)`, loop the test concurrently under load to verify no hang, and confirm a still-running child still fails the check.
