@@ -442,19 +442,25 @@ def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit(m
         assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (1, 0)
         assert not any("/runs/203/jobs" in p for p in seen_paths)
 
-        # 429 on status=queued stops immediately without querying any /jobs endpoint.
-        seen_paths.clear()
-        mode["queued_status"] = 429
-        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (0, 0)
-        assert not any("/jobs" in p for p in seen_paths)
+        # 401/403/429 on status=queued stops immediately without querying any /jobs endpoint.
+        for code in (401, 403, 429):
+            seen_paths.clear()
+            mode["queued_status"] = code
+            assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (0, 0)
+            assert not any("/jobs" in p for p in seen_paths)
 
-        # Exhausted total_timeout stops before querying any /jobs endpoint.
+        # Reaching max_runs stops discovery early (no status=queued call) and still counts queued demand.
         seen_paths.clear()
         mode["queued_status"] = 500
-        ticks = iter([0.0, 0.1, 0.2, 5.0])
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok", max_runs=1) == (1, 0)
+        assert not any("status=queued" in p for p in seen_paths)
+
+        # Exhausted total_timeout during discovery stops before status=queued and skips /jobs.
+        seen_paths.clear()
+        ticks = iter([0.0, 0.1, 5.0])
         monkeypatch.setattr(ci_mac_route.time, "monotonic", lambda: next(ticks, 5.0))
         assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok", total_timeout=1.0) == (0, 0)
-        assert not any("/jobs" in p for p in seen_paths)
+        assert not any("status=queued" in p or "/jobs" in p for p in seen_paths)
     finally:
         srv.shutdown()
         srv.server_close()
