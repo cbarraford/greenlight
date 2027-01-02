@@ -492,7 +492,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .segs i.done{width:100%}
 .segs i.cur{width:50%;background:var(--blue)} .acard.wait .segs i.cur{background:var(--orange)} .acard.crashed .segs i.cur{background:var(--red)}
 .acard .askrow{display:flex;flex-direction:column;align-items:flex-start;gap:var(--ds-space-2)}
-.acard .ask{width:100%;min-width:0;font:var(--ds-type-body-copy);color:var(--text);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.acard .ask{width:100%;min-width:0;font:var(--ds-type-body-copy);color:var(--text);overflow-wrap:anywhere}
 .acard .el{min-width:36px;text-align:right}
 .acard .ask.full{display:block;white-space:pre-wrap;max-height:40vh;overflow:auto}
 .acard .fullq{height:24px;flex-shrink:0;padding:0 var(--ds-space-8);margin-left:calc(-1 * var(--ds-space-8));border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--text2);font:var(--ds-type-label)} .acard .fullq:hover{background:var(--ds-element-rest);color:var(--text)}
@@ -778,7 +778,10 @@ main.rwymode{background:var(--ds-bg-canvas);overflow-anchor:none}
 .rwycard{display:flex;flex-wrap:wrap;gap:var(--ds-space-16) var(--ds-space-32);margin-top:var(--ds-space-24);padding:var(--ds-space-24);border:1px solid var(--ds-status-needs-border);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)} .rwycard.land{border-color:var(--ds-border-default)}
 .rwyask{flex:1.2 1 400px;display:flex;flex-direction:column;gap:var(--ds-space-8);min-width:0} .rwyans{flex:1 1 320px;display:flex;flex-direction:column;gap:var(--ds-space-8);min-width:0}
 .rwycard h2{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .rwycard p,.rwycard dd{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .rwycard .rwydue{color:var(--ds-fg-default)}
-.rwycard dl{display:grid;grid-template-columns:minmax(72px,max-content) minmax(0,1fr);gap:var(--ds-space-8) var(--ds-space-16);margin:var(--ds-space-4) 0 0} .rwycard dt{max-width:120px;font:var(--ds-type-label);color:var(--ds-fg-muted)} .rwycard dd{margin:0;color:var(--ds-fg-default)}
+.rwycard dl{display:grid;grid-template-columns:minmax(72px,max-content) minmax(0,1fr);gap:var(--ds-space-8) var(--ds-space-16);margin:var(--ds-space-4) 0 0} .rwycard dt{max-width:120px;font:var(--ds-type-label);color:var(--ds-fg-muted)} .rwycard dd{margin:0;color:var(--ds-fg-default);white-space:pre-wrap}
+.rwybody{white-space:pre-wrap}
+.rwyexp{display:inline-flex;align-items:center;align-self:flex-start;min-height:24px;padding:0 var(--ds-space-8);margin-left:calc(-1 * var(--ds-space-8));border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .rwyexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .rwyexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.rwycard dd .rwyexp{display:block;margin-top:var(--ds-space-2)}
 .rwyopt{display:grid;grid-template-columns:20px minmax(0,1fr);gap:var(--ds-space-8);width:100%;padding:var(--ds-space-8) var(--ds-space-12);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-body-copy);text-align:left;overflow-wrap:anywhere}  /* an answer can be a sentence, with what it does under it: read whole before it's picked */
 .rwyopt:hover{background:var(--ds-element-hover)} .rwyopt:focus-visible{outline:none;box-shadow:var(--ds-ring)} .rwyopt b{display:block;font:var(--ds-type-strong)} .rwyopt span span{display:block;color:var(--ds-fg-muted)} .rwyopt kbd{align-self:start;justify-self:start}
 .rwyopt.pri{border-color:transparent;background:var(--ds-accent-solid);color:var(--ds-accent-on-solid)} .rwyopt.pri:hover{background:var(--ds-accent-hover)} .rwyopt.pri span span{color:inherit} .rwyopt.pri kbd{border-color:currentColor;color:inherit}
@@ -1273,6 +1276,9 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .abox .shd small{font-size:var(--fs-2);font-weight:400;color:var(--text2)} .abox .shd small .el{color:var(--text3)}
 .abox .shd .afull,.achat .afull{display:flex;align-items:center;gap:var(--sp-1);padding:0;border:0;background:none;font:inherit;font-size:var(--fs-2);color:var(--text2)} .abox .shd .afull[aria-expanded=true] .ic{transform:rotate(90deg)}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
+.aqhead{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
+.actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default);overflow-wrap:anywhere} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
+.sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
 .afull summary{display:flex;align-items:center;gap:var(--sp-1);list-style:none;font-size:var(--fs-2);color:var(--text2)}.afull summary::-webkit-details-marker{display:none}.afull[open] summary .ic{transform:rotate(90deg)} .afull .aq{margin-top:var(--sp-2);font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .sheet:has(.askwhy){width:min(720px,100%)} .sheet .abox:has(.askwhy){min-height:0} .sheet .abox:has(.askwhy)>*{flex-shrink:0} .sheet .abox>.askwhy{flex-shrink:1;min-height:120px;max-height:none;max-width:none}  /* what led to it scrolls; the answers stay in view */
@@ -1366,8 +1372,10 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .dqt{flex-grow:1;min-width:0;font:var(--ds-type-body);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dqh .dqm{flex-shrink:0;max-width:40%}
 .dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
-.dqx{margin:0;max-height:10lh;overflow:auto;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
-pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
+.dqx{margin:0;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.dqask{margin:0;font:var(--ds-type-strong);letter-spacing:var(--ds-type-strong-track);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere}
+pre.dqx{max-height:10lh;overflow:auto;font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
+pre.dqx.full{max-height:none}
 .dqn{margin:0;font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
 .dqa{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
 .dqa .btn{max-width:100%;height:auto;min-height:var(--ds-layout-control-height-sm);background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
@@ -3231,7 +3239,7 @@ function agentCardSig(p){
   const base = JSON.stringify([
     p.name, p._runHost || "", p.path || "", p.project || "", onGithub(p), p.goal || "", p.branch || "",
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null,
-    wait, trustAsking(p), wait ? agentAsk(p) : "", !!ui.fullAsk[p.name], askLabel(p),
+    wait, trustAsking(p), wait ? agentFullAsk(p) : "", !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", rawAgentSince(p),
     mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
@@ -3270,7 +3278,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
   const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
-  const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
+  const q = agentFullAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 110 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
   const curName = curKey ? forgeSay(p, curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
@@ -3300,7 +3308,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
       h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k < i ? "done" : k === i ? "cur" : null})))),
       h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || forgeSay(p, STEP_NAMES[s] || s)))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
-    wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : short(q || "Waiting on you", 240)),  // two lines of the question, or all of it
+    wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : clipProse(q || "Waiting on you", 110).text),  // clean boundary preview, or all of it
         long ? h("button", {class:"fullq", id: "ac-fullq-" + cssId(hexKey(p)), "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
       : crash ? (said ? outLine(p, said, "err", icon("crashed", 12, "alic"), h("span", {class:"mono", title: said}, said)) : null)  // its last words, if any
       : outLine(p, act, "", icon("terminal", 12, "alic"),
@@ -4529,7 +4537,7 @@ function workspaceList(){
 }
 // Keep every workspace in the keyboard order. Expensive contents (signals, icons and clocks)
 // are built once, when a long list brings the row near the viewport or the user focuses it.
-const listWhyText = p => p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p);
+const listWhyText = p => p.agent.state === "waiting" && agentAsk(p) ? agentBriefAsk(p, 200) : p.state === "quiet" ? null : sayOf(p);
 const listRowAria = p => [STATE[faceOf(p)].label, mrTitle(p), p.name, p.mr?.ref, p.project, stepTag(p)].filter(Boolean).join(", ");
 function listParts(p){
   const mr = p.mr || {}, a = p.agent, {n, i} = stepsOf(p), steps = p.steps || [];
@@ -5140,7 +5148,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
 const fsChecking = p => p.step === "no_conflicts" && p.owner === "ci";
 function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
   if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
-  if (asksYou(p)) return short(agentAsk(p) || p.why, 200);
+  if (asksYou(p)) return (asking(p) ? agentBriefAsk(p, 200) : "") || short(p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
   if (fsChecking(p)) return "Checking conflicts";
@@ -5656,7 +5664,7 @@ function fsTipStage(bar, c){
   const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
   const ci = s.step === "ci_green" ? ["ci_queued", "ci_running"].map(k => c.spans.filter(x => x.state === k).map(fsHost).reduce((n, [a, b]) => n + Math.max(0, Math.min(b, s.t1) - Math.max(a, s.t0)), 0)) : [0, 0];
   const n = fsTries(sp.stages).get(s);
-  return {title: fsTipStep(s.step, p), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentAsk(p) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
+  return {title: fsTipStep(s.step, p), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentBriefAsk(p, 200) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
     ["This part", bar.turn && s.step !== "done" ? `${{agents: "Agents' turn", tests: "Tests running", you: "Your turn", wait: "Waiting"}[bar.turn]}, ${dur(bar.t1 - bar.t0)}` : ""],
     ["Try", n > 1 ? `${n}${({2: "nd", 3: "rd"})[n] || "th"} time in this step` : ""],
     ["From", s.from && s.from !== "?" && s.from !== s.step ? fsTipStep(s.from, p) : ""],
@@ -5728,7 +5736,7 @@ function fsTipMark(e, c){  // one moment: a decision, or Chief taking or giving 
 }
 function fsTipAsk(c){  // your turn, now
   const {p, acts, sp, now} = c, wait = fsAskSecs(p, sp, acts, now);
-  return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentAsk(p) || p.why : p.why, rows: [
+  return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentBriefAsk(p, 200) || p.why : p.why, rows: [
     ["Asked by", asking(p) ? fsWho(p.agent.asking?.agent || p.agent.type || "agent") : "Chief"], ["Step", p.step ? fsTipStep(p.step, p) : ""]]};
 }
 const fsTipOff = (o, c) => ({title: o.title, status: ["alert", "needs", "Looks off"], ...(o.span ? fsWhen(o.span, c.now) : {when: fsStamp(o.at, c.now)}), text: o.ev});
@@ -6191,7 +6199,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
-    ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
+    ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${(asking(ask) ? agentBriefAsk(ask, 200) || short(ask.why, 200) : short(ask.why || ask.full_send_status, 200)) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
       asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
       h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: e => fsAnswer(ask, e.currentTarget)}, "Answer…")) : null,
@@ -6233,7 +6241,7 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
-    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, (asking(p) ? agentBriefAsk(p, 400) : "") || short(p.why, 400)),
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }
@@ -6453,6 +6461,230 @@ addEventListener("keydown", e => {
 }, true);
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
+const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
+const ABBREV_END_RE = /(?:^|[\s(,])(?:(?:[a-z]\.){2,}|[a-z]\.|(?:jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|inc|ltd|corp|co|st|ave|dr|mr|mrs|ms|jr|sr|prof|rev|no|fig|eq|vol|ref|sec|ch|pt|est|approx|incl|etc|vs|cf|al)\.)$/i;
+const LIST_LINE_RE = /(?:^|\n)[ \t]*\d+\.$/;
+const LIST_INLINE_RE = /[ \t(\[](\d+)\.$/;
+const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
+const maskCode = x => String(x || "").replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
+const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"|“[^“”\n]*”|‘[^‘’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])/g, m => "X".repeat(m.length));
+function isListMarkerAt(masked, idx, tailSlice){
+  if (LIST_LINE_RE.test(tailSlice)) return true;
+  const m = LIST_INLINE_RE.exec(tailSlice);
+  if (!m) return false;
+  const n = Number(m[1]);
+  if (n === 1) return /\s2\.\s/.test(masked.slice(idx + 1, idx + 1001));
+  if (n > 1) return new RegExp(`(?:^|[\\s(\\[])(?:${n - 1})\\.\\s`).test(masked.slice(Math.max(0, idx - 1000), idx));
+  return false;
+}
+function stripDanglingListMarker(cut, full){
+  let out = cut.replace(/(?:\r?\n[ \t]*(?:\d+[.)]?|[-*•]))+$/g, "");
+  const m = /[ \t]+(\d+)([.)])$/.exec(out);
+  if (m) {
+    const n = Number(m[1]), sep = m[2], idx = m.index;
+    const isList = n === 1
+      ? new RegExp(`\\s2\\${sep}\\s`).test(full.slice(idx, idx + 1000))
+      : n > 1 && new RegExp(`(?:^|[\\s(\\[])(?:${n - 1})\\${sep}\\s`).test(out.slice(Math.max(0, idx - 1000), idx));
+    if (isList) out = out.slice(0, idx);
+  }
+  return out;
+}
+function splitAskSentences(b){
+  const s = String(b || "").trim();
+  if (!s) return [];
+  const masked = maskForSplit(s), sents = [];
+  let start = 0;
+  for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
+    const idx = m.index, punct = m[1], afterIdx = idx + m[0].length, nextCh = masked[afterIdx] || "";
+    const lo = Math.max(start, idx - 24);
+    const tailSlice = (lo > start ? "X" : "") + masked.slice(lo, idx + 1);
+    const startsSent = /[A-Z"'“‘(\[]/.test(nextCh) || /^\d+[.)]\s/.test(masked.slice(afterIdx, afterIdx + 6));
+    if (punct === "." && (masked[idx - 1] === "." || ABBREV_END_RE.test(tailSlice) || isListMarkerAt(masked, idx, tailSlice) || !startsSent)) continue;
+    const part = s.slice(start, idx + 1).trim();
+    if (part) sents.push({text: part, start});
+    start = afterIdx;
+  }
+  const tail = s.slice(start).trim();
+  if (tail) sents.push({text: tail, start});
+  return sents;
+}
+function clipProse(text, limit){
+  const s = String(text || "").trim();
+  if (s.length <= limit) return {text: s, cut: false};
+  const head = s.slice(0, limit - 1);
+  const para = head.lastIndexOf("\n\n");
+  if (para >= limit * 0.45) {
+    const chunk = head.slice(0, para).trimEnd();
+    const stripped = stripDanglingListMarker(chunk, s);
+    if (stripped !== chunk) return {text: (stripped.replace(/[,;:\s]+$/, "") || chunk) + "…", cut: true};
+    return {text: chunk, cut: true};
+  }
+  // Use safe sentence boundaries on a bounded window so abbreviations ("5 p.m.") and list numbers ("4.") never end a preview without "…" and long text stays O(limit).
+  const sents = splitAskSentences(s.slice(0, Math.min(s.length, limit + 400)));
+  let sentEnd = -1;
+  for (const seg of sents) {
+    const end = seg.start + seg.text.length;
+    if (end <= limit - 1 && end >= limit * 0.45 && /[.!?？]$/.test(seg.text)) sentEnd = end;
+  }
+  if (sentEnd >= limit * 0.45) return {text: s.slice(0, sentEnd).trimEnd(), cut: true};
+  const ws = head.search(/\s+\S*$/);
+  const cut = ws >= limit * 0.5 ? head.slice(0, ws) : head;
+  const clean = stripDanglingListMarker(cut.trimEnd(), s).replace(/[,;:\s]+$/, "");
+  return {text: (clean || cut.replace(/[,;:\s]+$/, "")) + "…", cut: true};
+}
+function prStateLine(p){
+  if (p?.pr_state) return String(p.pr_state);  // single backend source (asks.pr_state); fallback below supports older hosts & synthetic fixtures
+  const mr = p?.mr;
+  if (!mr || !(mr.ref || mr.iid || mr.web_url || mr.state)) return "";
+  const ref = mr.ref || (mr.iid ? mrRef(mr) : ""), st = mr.state || "";
+  const lead = st === "merged" || st === "closed" ? (ref ? `${ref} (${st})` : st)
+    : mr.draft === true ? (ref ? `${ref} (draft)` : "draft")
+    : mr.draft === false ? (ref ? `${ref} (ready)` : "ready") : ref;
+  const bits = lead ? [lead] : [];
+  if (mr.pipeline) bits.push(`CI ${mr.pipeline === "success" ? "passed" : mr.pipeline}`);
+  if (mr.conflicts === true) bits.push("has conflicts");
+  else if (mr.conflicts === false) bits.push("no conflicts");
+  if (num(mr.threads) > 0) bits.push(`${mr.threads} unresolved thread${mr.threads === 1 ? "" : "s"}`);
+  if (num(mr.approvals_required) > 0) bits.push(`${mr.approvals || 0}/${mr.approvals_required} approved`);
+  else if (num(mr.approvals) > 0) bits.push(`${mr.approvals} approved`);
+  const v = mr.verify;
+  if (v && v.verdict) bits.push(`verify ${v.verdict}${v.round ? ` (round ${v.round}/${v.max_rounds || 3})` : ""}${v.stale ? ", stale" : ""}`);
+  const summary = bits.join(" · ");
+  return summary && mr.target_branch ? `${summary} → ${mr.target_branch}` : summary;
+}
+function stageLine(p){
+  if (!p || !p.step || p.step === "freeform") return "";
+  const steps = arr(p.steps), i = p.step_index != null ? p.step_index : steps.indexOf(p.step);
+  const label = p.step === "ci_green" && showFixCI(p) ? "CI failed" : forgeSay(p, STEP_NAMES[p.step] || cap(String(p.step).replace(/_/g, " ")));
+  return steps.length && i >= 0 && i < steps.length ? `${label} (stage ${i + 1} of ${steps.length})` : label;
+}
+const SHORT_TITLE_MAX = 24;  // only skip repeating Goal when a short title is guaranteed to fit whole on one line
+function wsContextFacts(p, {skipGoal = false, title = ""} = {}){
+  if (!p) return [];
+  const out = [], goal = String(p.goal || "").trim(), stg = stageLine(p), pr = prStateLine(p);
+  const sameShort = goal.length <= SHORT_TITLE_MAX && goal.toLowerCase() === String(title || "").trim().toLowerCase();
+  if (!skipGoal && goal && !sameShort) out.push(["Goal", goal]);
+  if (stg) out.push(["Stage", stg]);
+  if (pr) out.push(["PR", pr]);
+  return out;
+}
+const ctxNodes = items => items.map(([k, v]) => h("span", {}, h("span", {class: "ctxl"}, `${k}: `), h("span", {class: "ctxv"}, v)));
+function parseAskSections(parts, skipTitle = ""){
+  const facts = [], rest = [], normTitle = String(skipTitle || "").trim().toLowerCase();
+  const AGENT_KEYS = new Set(["Its agent says", "Its agent's last message"]);
+  const blocks = arr(parts).map(b => String(b || "").trim()).filter(Boolean);
+  const tailDiag = ASK_DIAG.test(blocks.at(-1) || "") ? blocks.pop() : null;  // decisions.py's suffix on a repeat: not the agent's words, and the PR link sits before it
+  let inAgent = false;
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const trimmed = blocks[bi], isLast = bi === blocks.length - 1;
+    if (safeHttpUrl(trimmed) && !/\s/.test(trimmed) && (!inAgent || isLast)) { inAgent = false; rest.push(trimmed); continue }
+    if (inAgent) {
+      const mLast = /^Its agent's last message:\s*/.exec(trimmed);
+      if (mLast && facts.length && facts.at(-1)[0] === "Its agent says") {
+        const val = trimmed.slice(mLast[0].length).trim();
+        if (val) facts.push(["Its agent's last message", val]);
+      } else if (facts.length) {
+        facts.at(-1)[1] = `${facts.at(-1)[1]}\n\n${trimmed}`;
+      }
+      continue;
+    }
+    const lines = trimmed.split("\n"), first = ASK_PART.exec(lines[0]);
+    if (!first) { rest.push(trimmed); continue }
+    let curKey = null, curLines = [];
+    const flush = () => {
+      if (!curKey) return;
+      const val = curLines.join("\n").trim();
+      if (normTitle && curKey === "Goal" && val.length <= SHORT_TITLE_MAX && val.toLowerCase() === normTitle) return;
+      if (val) facts.push([curKey, val]);
+    };
+    for (const l of lines) {
+      const m = !inAgent && ASK_PART.exec(l);
+      if (m) {
+        flush();
+        curKey = m[1];
+        curLines = [l.slice(m[0].length).trim()];
+        if (AGENT_KEYS.has(curKey)) inAgent = true;
+      } else if (curKey) {
+        curLines.push(l);
+      }
+    }
+    flush();
+  }
+  if (tailDiag) rest.push(tailDiag);
+  return {facts, rest};
+}
+function closingAskOf(text, p, maxWhole = 420){
+  const s = String(text || "").trim();
+  if (!s) return "";
+  const clipMax = Math.min(360, maxWhole);
+  const isAsk = x => {
+    const clean = maskCode(x).replace(/\?\./g, "").trim();
+    return !!clean && (/[?？]/.test(clean) || ASK_DIRECTIVE_RE.test(clean));
+  };
+  const normWs = x => plainAsk(x).replace(/\s+/g, " ").trim();
+  // Show the whole asking paragraph when <= maxWhole chars; only split/shorten when a single paragraph exceeds maxWhole chars.
+  const pickFromBlock = block => {
+    const b = String(block || "").trim();
+    if (!b || !isAsk(b)) return "";
+    const plainB = plainAsk(b);
+    if (plainB.length <= maxWhole) return plainB;
+    const sents = splitAskSentences(b);
+    for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
+      if (isAsk(sents[i].text)) {
+        const raw = sents[i].text, picked = plainAsk(raw);
+        return picked.length <= maxWhole ? picked : plainAsk(clipProse(raw, clipMax).text);
+      }
+    }
+    const lastAsk = [...sents].reverse().find(seg => isAsk(seg.text));
+    if (lastAsk) {
+      const picked = plainAsk(lastAsk.text);
+      return picked.length <= maxWhole ? picked : plainAsk(clipProse(lastAsk.text, clipMax).text);
+    }
+    return "";
+  };
+  const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  // When a question is followed by a blank-line-separated list (and optional short non-ask sign-off), promote the introducing ask
+  // even if a list item contains "?" and backend asking.text pointed to that item.
+  const isListPara = x => /^(?:\d+[.)]|[-*•])\s/.test(x);
+  let li = paras.length - 1;
+  if (li >= 2 && !isListPara(paras[li]) && !isAsk(paras[li]) && paras[li].length <= 160 && isListPara(paras[li - 1])) li--;
+  if (li >= 1 && isListPara(paras[li])) {
+    while (li >= 0 && isListPara(paras[li])) li--;
+    if (li >= 0) {
+      const found = pickFromBlock(paras[li]);
+      if (found) return found;
+    }
+  }
+  const kt = String(p?.agent?.asking?.text || "").trim();
+  if (kt && isAsk(kt)) {
+    const nkt = normWs(kt);
+    if (nkt && normWs(s).includes(nkt)) {
+      // Backend folds newlines in asking.text; recover the matching paragraph's original line breaks when present.
+      const matchedPara = [...paras].reverse().find(par => normWs(par) === nkt);
+      const fromKt = pickFromBlock(matchedPara || kt);
+      if (fromKt) return fromKt;
+    }
+  }
+  for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
+    const found = pickFromBlock(paras[i]);
+    if (found) return found;
+  }
+  return "";
+}
+function agentHeadline(text, fallback, p){
+  const s = String(text || "").trim();
+  if (!s) return fallback;
+  if (s.length <= 200 && !s.includes("\n")) return plainAsk(s);
+  return closingAskOf(s, p) || fallback;
+}
+function collapsibleNodes(text, key, limit, onToggle, cls = "rwybody"){
+  const full = !!ui.fullAsk[key], clipped = clipProse(text, limit);
+  const shown = full || !clipped.cut ? text : clipped.text;
+  const kids = [h("span", {class: cls}, shown)];
+  if (clipped.cut) kids.push(" ", h("button", {type: "button", class: "rwyexp", id: "exp-" + h32(key), "aria-expanded": String(full),
+    onclick: () => { ui.fullAsk[key] = !full; onToggle() }}, full ? "Show less" : "Show more"));
+  return kids;
+}
 function runwayDecision(it, goal, first, titled = false){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt). titled: the row above already names the change
   const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
@@ -6463,22 +6695,45 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
   const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; keepAsk(); renderMain() } };
   const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
-  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
-  const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
-  const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle(p) : it.meta;
+  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0] || arr(ui.snap?.pucks).find(x => askOn(it, x)), plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
+  const name = p ? goalTitle(p) : it.meta, expScope = `${it.id}:${h32(String(it.sig || ""))}`;
+  const parsed = q ? parseAskSections(q.parts, name) : {facts: [], rest: []};
+  const facts = [...parsed.facts], rest = parsed.rest;
+  const haveKeys = new Set(facts.map(([k]) => k.toLowerCase()));
+  const fallbackCtx = p ? wsContextFacts(p, {title: name}) : arr(it.context);
+  for (const [k, v] of fallbackCtx) if (!haveKeys.has(k.toLowerCase())) { facts.push([k, v]); haveKeys.add(k.toLowerCase()) }
+  const agentRaw = it.tier === "agent" ? plain(it.text) : "", agentLong = it.tier === "agent" && (agentRaw.length > 200 || agentRaw.includes("\n"));
+  const headText = (land || it.tier === "drift") && p ? name : q ? plain(q.head) : it.tier === "agent" ? agentHeadline(it.text, name, p) : plain(it.title);
+  const bodyBlocks = [];
+  if (q) {
+    const restKey = `rwy-rest:${expScope}`, showAllRest = !!ui.fullAsk[restKey];
+    const shownRest = showAllRest ? rest : rest.slice(0, 4), hiddenRest = rest.length - shownRest.length;
+    for (let i = 0; i < shownRest.length; i++) {
+      const l = shownRest[i];
+      bodyBlocks.push(safeHttpUrl(l) && !/\s/.test(l) ? askPara(l) : h("p", {}, ...collapsibleNodes(plain(l), `rwy-p:${expScope}:${i}`, 600, renderMain)));
+    }
+    if (hiddenRest > 0 || (showAllRest && rest.length > 4)) bodyBlocks.push(h("button", {type: "button", class: "rwyexp", id: `rwy-rest-${cssId(it.id)}`, "aria-expanded": String(showAllRest),
+      onclick: () => { ui.fullAsk[restKey] = !showAllRest; renderMain() }}, showAllRest ? "Show less" : `Show ${hiddenRest} more detail${hiddenRest === 1 ? "" : "s"}`));
+  } else if (agentLong) {
+    bodyBlocks.push(h("p", {}, ...collapsibleNodes(agentRaw, `rwy-ag:${expScope}`, 600, renderMain)));
+  } else {
+    const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
+    if (why) bodyBlocks.push(h("p", {}, ...collapsibleNodes(plain(why), `rwy-why:${expScope}`, 600, renderMain)));
+  }
+  const allFacts = [...facts, ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])];
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
       titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
-      h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
-      q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
-      facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
+      h("h2", {}, headText),
+      ...bodyBlocks,
+      allFacts.length ? h("dl", {}, allFacts.flatMap(([k, v], i) => [h("dt", {}, k), h("dd", {}, ...collapsibleNodes(plain(v), `rwy-f:${expScope}:${i}`, 500, renderMain))])) : null,
       it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
       err ? h("p", {class: "rwydue", role: "alert"}, err) : null),
     h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
       : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
           h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: dqDraft(it), oninput: e => { if (e.target.value.trim()) keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -6616,12 +6871,12 @@ function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and
   const join = (x, y) => !y ? x : /[.?!…]$/.test(x) ? `${x} ${y}` : `${x}. ${y}`;
   const colour = RWY_DOT_META[dot]?.colour(parked) || (wait ? "Grey dot: waiting calmly. No colour means nothing needs you." : "Grey dot: on track with Chief. No colour means nothing needs you.");
   const when = !at ? `In ${stage}` : asks.length ? `Asked ${fsDayClock(at, now)}` : `Last moved ${fsDayClock(at, now)}`;  // the question it quotes, not the oldest one the row counts from. A stage holds several steps, and only the last one's start is known
-  const askLine = it => !it ? "" : ["agent", "drift", "land"].includes(it.tier) ? dqLine(it.text || "") : dqLine(it.title || it.text || "");
+  const askLine = it => !it ? "" : it.tier === "agent" ? it.brief?.(240) || clipProse(plainAsk(it.text), 240).text : ["drift", "land"].includes(it.tier) ? dqLine(it.text || "") : dqLine(it.title || it.text || "");
   let text = say;
   if (dot === "needs" && !parked) {
     const same = c => c === p || mrKey(p) && mrKey(c) === mrKey(p) || part === g && gone(c);
     const qItem = asks[0], snoozed = !qItem && dqAll().find(it => !["land", "info"].includes(it.tier) && g.every.some(c => same(c) && askHits(it, c)));
-    const qText = qItem ? askLine(qItem) : snoozed ? askLine(snoozed) : asking(p) ? agentAsk(p) || p.why : p.asked ? p.why : "";
+    const qText = qItem ? askLine(qItem) : snoozed ? askLine(snoozed) : asking(p) ? agentBriefAsk(p, 240) || p.why : p.asked ? p.why : "";
     if (qText) text = `${snoozed ? "Waiting on your answer (snoozed)" : "Waiting on your answer"}: ${short(qText, 240)}`;
   } else if (dot === "move") {
     const lText = askLine(rwyAsks(p, g, part, true)[0]);
@@ -6726,11 +6981,13 @@ const rwyHostKey = p => [fsTwin(p), p._runHost || "", p.path || ""];
 const rwyToggle = (id, flip) => () => { ui.rwyTop = null; flip(); renderMain(); keysHere(() => document.getElementById(id)?.focus({preventScroll: true})) };
 function rwyAskSig(it, goal, now){
   if (!it) return null;
-  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0];
-  return [it.id, it.key, it.tier, it.title, it.text || "", it.note || "", it.meta || "", it.menu || "", it.runHost || "",
+  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0] || arr(ui.snap?.pucks).find(x => askOn(it, x));  // the same workspace as runwayDecision's
+  return [it.id, it.key, it.sig || "", it.tier, it.title, it.asker?.text || "", it.text || "", it.note || "", it.meta || "", it.menu || "", it.runHost || "",
     it.deadline ? dqDeadlineNote(it.deadline, now) : "", !!it.sending, !!it.reply, dqDraft(it),
     ui.dq.told[it.id] || null, askSame(it),
     it.actions.map(a => [a.label, a.detail || "", !!a.suggested, !!a.danger, !!a.disabled, !!a.keep]),
+    p ? wsContextFacts(p, {title: goalTitle(p)}) : arr(it.context),  // its goal, stage and PR lines
+    Object.keys(ui.fullAsk).filter(k => ui.fullAsk[k] && k.startsWith("rwy-")),  // what Show more opened on Runway
     goal?.id || "", p ? [goalTitle(p), p._runHost || "", p.path || "", p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", p.agent?.session_id || p.agent?.sid || ""] : null];
 }
 function runwaySig(s){
@@ -6752,7 +7009,7 @@ function runwaySig(s){
       open.ps.map(q => [rwyHostKey(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
       openP ? [openP.name, openP._runHost || "", openP.path || "", openP.resume || null, basementTip(openP)] : null,
       openOf ? [openOf._runHost || "", openOf.full_send_status || "", openOf.asked || null, openOf.why || "",
-        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", openOf.agent?.state || "", openOf.agent?.type || "", num(openOf.full_send_since), fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
+        asksYou(openOf), asking(openOf) ? [agentAsk(openOf), agentFullAsk(openOf)] : "", openOf.agent?.state || "", openOf.agent?.type || "", num(openOf.full_send_since), fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
       openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
       fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
     backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
@@ -7357,7 +7614,21 @@ function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.st
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(askOf(p)) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
-function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
+function agentAsk(p){
+  const k = p.agent.asking, last = String(p.agent.last || "").trim(), kt = String((k && k.text) || "").trim();
+  return kt || last;
+}  // concise prompt for one-line badges/rows (closing question when known, else last words)
+function agentFullAsk(p){
+  const k = p.agent.asking, last = String(p.agent.last || "").trim(), kt = String((k && k.text) || "").trim();
+  if (k && k.kind === "reply" && last && p.agent.last_truncated !== true
+      && (last.length > kt.length || (last.length === kt.length && last.replace(/\s+/g, " ") === kt.replace(/\s+/g, " ")))) return last;
+  return kt || last;
+}  // full agent message for multi-line question cards, sheets, and queue rows
+function agentBriefAsk(p, limit = 200){
+  const raw = agentFullAsk(p) || agentAsk(p);
+  if (!raw) return "";
+  return closingAskOf(raw, p, limit) || clipProse(plainAsk(raw), limit).text;
+}  // concise closing question for single-line rows and Full send banners, never cutting mid-word
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const agentAsker = r => { const a = r?.agent; return a && (a.state ?? "none") !== "none" ? JSON.stringify([a.type || "", a.session_id || a.sid || "", a.pane_key || "", a.created ?? ""]) : "" };
 function staleAsk(st, asker){
@@ -7578,13 +7849,9 @@ function chatThread(st, more){  // the chat so far, newest at the bottom (column
   return t.length ? h("div", {class:"athread", role:"log", "aria-label":"Your chat about this question"},
     t.slice().reverse().map(e => h("p", {class: e.who === "you" ? "you" : "ag"}, (x => x.length > 2000 ? x.slice(0, 1999) + "…" : x)(String(e.text || "").trim())))) : null;  // its line breaks kept
 }
-/* a message over 1600 chars cut to its last paragraphs within 800 (one longer paragraph: its end), never its head: a reply asks
-   at its end, and 800 fits the box's 40vh, so the question shows without a scroll; Full message has the rest */
+/* a long reply over 1600 chars keeps its opening collapsed cleanly on a paragraph/sentence/word boundary while Full message reveals it all in place */
 function askTail(t){
-  if (t.length <= 1600) return t;
-  const ps = t.split(/\n\s*\n/); let out = ps.pop();
-  while (ps.length && out.length + ps.at(-1).length + 2 <= 800) out = ps.pop() + "\n\n" + out;
-  return out.length > 800 ? "…" + out.slice(-799) : out;
+  return t.length > 1600 ? clipProse(t, 800).text : t;
 }
 function answerBox(p, onPage){
   const st = askState(p), a = p.agent, rs = st.resp || {}, open = asking(p), sent = st.sent && open;
@@ -7593,7 +7860,7 @@ function answerBox(p, onPage){
       : h("div", {class:"ast"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), st.sending ? "Sending…" : "The agent is replying…"));
   if (!open) return h("div", {class:"ast"}, st.sent ? "Sent. The agent is back to work." : p.state === "needs" && (p.action || p.why)  // a request with no question: say what it is
     ? `Nothing to answer: ${short(p.action || p.why, 200).replace(/\.$/, "")}. Open the workspace to act on it.` : "The agent isn't waiting on you any more.");
-  const q = String(rs.question || agentAsk(p)).trim(), ag = agentMeta(a.type);
+  const q = String(rs.question || agentFullAsk(p)).trim(), ag = agentMeta(a.type);
   const trust = trustAsking(p) || rs.kind === "trust";
   const mins = waitMins(p);
   if (trust) return h("div", {class:"abox"},
@@ -7609,10 +7876,14 @@ function answerBox(p, onPage){
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
-  const whole = q ? q.split(/\n\s*\n/).slice(-3).join("\n\n") : "Waiting on you.", full = menu ? (whole.length > 1600 ? whole.slice(0, 1599) + "…" : whole) : askTail(whole);  // a picker asks at its top (its options are buttons), a reply at its end
+  const whole = q || "Waiting on you.", full = menu ? (whole.length > 1600 ? clipProse(whole, 1600).text : whole) : askTail(whole);  // a picker asks at its top (its options are buttons); a long reply keeps its opening cleanly collapsed under a distinct closing-question heading and reveals all paragraphs in Full message
+  const ctx = !onPage ? wsContextFacts(p, {title: mrTitle(p)}) : [];
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
+  const collapsedText = (lean || full).replace(/\n{2,}/g, "\n").trim();
+  const rawAskHead = folds && !ui.afull && !menu ? closingAskOf(whole, p) : "";
+  const askHead = rawAskHead && !plainAsk(collapsedText).includes(rawAskHead) ? rawAskHead : "";
   const reply = () => sendAnswer(p, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   const askSig = `${st.key || askKey(p)}\0${q}`, asker = JSON.stringify(askerOf(p)), ak = h32(askSig + asker), seenOpt = new Set();
   return Object.assign(h("div", {class:"abox"},
@@ -7623,7 +7894,9 @@ function answerBox(p, onPage){
         disabled: st.sending, onclick: () => endChat(st)}, "End chat") : null,
       folds ? h("button", {type:"button", id:"afull", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
-    h("p", {class: folds && ui.afull ? "aq afq" : "aq", id:"aq", tabindex:"-1"}, folds && ui.afull ? whole : (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
+    ctx.length ? h("div", {class: "actx"}, ...ctxNodes(ctx)) : null,
+    askHead ? h("p", {class: "aqhead"}, askHead) : null,
+    h("p", {class: folds && (ui.afull || askHead) ? "aq afq" : "aq", id:"aq", tabindex:"-1"}, folds && ui.afull ? whole : collapsedText),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o), ok = `${askSig}\0${val(o)}\0${o.label}`;
@@ -7648,13 +7921,34 @@ function answerBox(p, onPage){
 }
 /* greenlight's question about a workspace (a bell ping that names it): the question, what led to it, its answers with what each does
    (asks.py's "If you pick:" section), and a reply field; answering = answering in the bell. On its page and in the answer sheet */
-const ASK_PART = /^(Goal|Stage|Tried|Why you|Checks|Its agent says|Its agent's last message|The verifier's list|Recommended):\s*/;
+const ASK_DIAG = /^Diagnostic [0-9a-f]+-[0-9a-f]+$/;
+const ASK_PART = /^(Goal|Stage|PR|Tried|Why you|Checks|Its agent says|Its agent's last message|The verifier's list|Recommended):\s*/;
 function askParts(q){
-  const t = String(q.text || "").trim(), [head, ...more] = (t.length > 9000 ? t.slice(0, 8999) + "…" : t).split("\n");  // not short(): it folds the lines away
-  const parts = more.join("\n").split(/\n{2,}/).map(x => x.trim()).filter(Boolean), does = {}, at = parts.findIndex(x => x.startsWith("If you pick:\n"));
-  if (at >= 0) for (const l of parts.splice(at, 1)[0].split("\n").slice(1)) { const o = arr(q.options).find(o => l.startsWith(`- ${o}: `)); if (o) does[o] = l.slice(o.length + 4) }
-  const b = at < 0 ? -1 : parts.findIndex(x => x.startsWith("Recommended: ")), best = b < 0 ? "" : parts.splice(b, 1)[0].slice(13);  // said on its button, where it's in view
-  return {head, parts, does, best};
+  const t = String(q.text || "").trim(), [head, ...more] = t.split("\n");  // never cut the question text
+  const parts = more.join("\n").split(/\n{2,}/).map(x => x.trim()).filter(Boolean), does = {};
+  const tailDiag = parts.length && ASK_DIAG.test(parts.at(-1)) ? parts.pop() : null;
+  const tailUrl = parts.length && safeHttpUrl(parts.at(-1)) && !/\s/.test(parts.at(-1)) ? parts.pop() : null;
+  const hasAgentPrefix = () => parts.some(x => /^(?:Its agent says|Its agent's last message):/.test(x));
+  let best = "", hasPick = false;
+  const takePick = () => {
+    if (!parts.length || !parts.at(-1).startsWith("If you pick:\n")) return false;
+    const block = parts.pop();
+    for (const l of block.split("\n").slice(1)) { const o = arr(q.options).find(o => l.startsWith(`- ${o}: `)); if (o) does[o] = l.slice(o.length + 4) }
+    return true;
+  };
+  const takeBest = () => {
+    if (!parts.length || !parts.at(-1).startsWith("Recommended: ")) return false;
+    best = parts.pop().slice(13);
+    return true;
+  };
+  if (parts.length > 1 && parts.at(-1).startsWith("Recommended: ") && parts.at(-2).startsWith("If you pick:\n")) {
+    takeBest(); hasPick = takePick();
+  } else if ((hasPick = takePick())) {
+    if (!hasAgentPrefix()) takeBest();  // legacy order (Recommended before If you pick): never pull Recommended: out of agent prose
+  }
+  if (tailUrl) parts.push(tailUrl);
+  if (tailDiag) parts.push(tailDiag);
+  return {head, parts, does, best: hasPick ? best : ""};
 }
 const askPara = (x, linkId, focusKey) => safeHttpUrl(x) && !/\s/.test(x) ? h("p", {}, Object.assign(h("a", {id: linkId || null, href: x}, x), focusKey ? {_focusKey: focusKey} : {})) : h("p", {}, x.split("\n").flatMap((l, i) => { const m = ASK_PART.exec(l), nl = i ? "\n" : ""; return m ? [nl, h("b", {}, m[1] + ":"), l.slice(m[0].trimEnd().length)] : [nl + l] }));
 function pingBox(q, name){
@@ -7711,7 +8005,7 @@ function fsForget(name, always){  // Answer again asks again; a question that ca
 function fsNeedsBox(p){
   if (!isFS(p)) return h("div", {class:"abox"},  // the copy outside full send: greenlight writes questions only for the one in it
     h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open")),
-    h("p", {class:"aq"}, short(sayOf(p) || "It needs you", 400)),
+    h("p", {class:"aq"}, ...collapsibleNodes(sayOf(p) || "It needs you", `fsn:${p.name}`, 500, render)),
     h("div", {class:"ast"}, "Open its workspace to act on it, or jump to its terminal."));
   const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
   if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false, seq: ++fsSeq}),
@@ -7719,16 +8013,27 @@ function fsNeedsBox(p){
   const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
-    what ? h("p", {class:"aq"}, short(what, 400)) : null,
+    what ? h("p", {class:"aq"}, ...collapsibleNodes(what, `fsn:${p.name}`, 500, render)) : null,
     st.err ? h("div", {class:"ast err"}, `The question couldn't be written: ${short(st.err, 200)}. Jump to its terminal to see what it needs.`)
       : st.late ? h("div", {class:"ast err"}, "The question hasn't shown up here. Jump to its terminal to see what it needs.")
       : h("div", {class:"ast", role:"status"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}),
           done ? "Written: it shows here in a moment." : "Writing the question with what it needs from you…"));
 }
-// a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
-// asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
+// A fresh, actionable agent-related ping on a reply wait supersedes the raw waiting-agent item in Runway and Decision Queue;
+// interactive terminal prompts (question, plan, command, edit, permission, approval, trust, etc.) stay with the terminal.
+// A Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
+// asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's.
+const AGENT_PING_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled", "asked"]);
+const isReplyWait = p => { const k = String(p?.agent?.asking?.kind || "").toLowerCase(); return !k || k === "reply" };
+const pingAboutAgent = q => !!q && q.ping !== false && AGENT_PING_KINDS.has(String(q.kind || "").toLowerCase());
+const pingFreshForAgent = (q, p) => {
+  const agTs = p?.agent?.since ? since(p.agent.since) / 1000 : 0, qTs = num(q?.ts);
+  return !agTs || !qTs || qTs >= agTs - 5;
+};
+const pingCoversAgent = (q, p) => !!q && !!p && !trustSheet(p) && q.ping !== false && arr(q.ws).length === 1 && q.ws[0] === p.name && askedHere(q, p)
+  && arr(q.options).length > 0 && pingAboutAgent(q) && isReplyWait(p) && pingFreshForAgent(q, p);
 const askedIn = p => NEXT.k === wsKey(p) ? pingsOf(p).find(x => !x.out && x.tok === NEXT.tok)?.q || null : p.asked;  // a send's sheet shows the question that send waits for
-const pingAsks = p => { const q = askedIn(p); return !!q && !trustSheet(p) && (NEXT.k === wsKey(p) || !asking(p) || fsOn(p) && arr(q.ws).length < 2) };
+const pingAsks = p => { const q = askedIn(p); return !!q && !trustSheet(p) && (NEXT.k === wsKey(p) || !asking(p) || (fsOn(p) && arr(q.ws).length < 2) || pingCoversAgent(q, p)) };
 function answerSheet(){
   const p = answeringPuck();
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
@@ -9449,12 +9754,24 @@ function hoverCard(p, tab = "overview"){
     verifyThumbsEl(verifyForCard(p)),
     ...body,
   ];
+  const hoverSay = () => {
+    const q = askedIn(p);
+    const raw = pingAsks(p) ? (q.text || sayOf(p)) : asking(p) ? (agentFullAsk(p) || sayOf(p)) : p.asked ? (p.asked.text || sayOf(p)) : sayOf(p);
+    if (!raw) return null;
+    const clip = clipProse(raw, 180);
+    return h("div", {class: "say", style: `color:${ink(st.color)}`},
+      clip.text,
+      clip.cut ? " " : null,
+      clip.cut ? h("button", {type: "button", class: "sayexp", onclick: e => {
+        e.stopPropagation(); hideCard(); if ((asking(p) && !trustAsking(p)) || p.asked) openAnswer(p); else openPuck(p);
+      }}, "Read full…") : null);
+  };
   const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-path": p.path || "", "data-host": p._runHost || "", "data-tab": tab},
     h("div", {class: "row"}, statusPill(st.color.slice(2), st.label),
       h("span", {class: "hm"}, !sa ? "not scanned yet" : sa === "now" ? "scanned just now" : `scanned ${sa} ago`)),
     h("div", {class: "hhd"}, mr ? h("div", {class: "id"}, h("b", {}, mrRef(mr)), h("span", {class: "hm"}, [p.project, mr.author].filter(Boolean).join(" · "))) : h("span", {class: "hm"}, p.project),
       h("div", {class: "tt"}, mr ? mr.title : p.name),
-      sayOf(p) ? h("div", {class: "say", style: `color:${ink(st.color)}`}, short(sayOf(p), 140)) : null,  // what it's waiting on, in a line
+      hoverSay(),  // what it's waiting on, with in-place expand when long
       arr(p.steps).length ? null : lifeLine(p),  // where it is in its life, and who holds it (on the step line when there is one)
       branch ? h("div", {class: "br"}, branch, mr && mr.target_branch ? h("span", {class: "hm"}, ` → ${mr.target_branch}`) : null) : null),
     ...panel,
@@ -10815,8 +11132,10 @@ function dqAgentItem(p){
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
   const a = p.agent, on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p);  // its suggested replies, now that it's the one shown
+  const agText = String(rs.question || agentFullAsk(p) || "Waiting on you.");
   return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
+    text: agText, askHead: closingAskOf(agText, p), brief: n => closingAskOf(agText, p, n), context: wsContextFacts(p, {title: mrTitle(p)}),
+    meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p), reply: t => sendAnswer(p, t), read: () => askState(p),
     same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
@@ -10844,10 +11163,15 @@ function dqLandItem(p){
     meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, runHost: p._runHost || "", actions: acts};
 }
 function dqAll(){  // every item, in queue order, before skips and snoozes
-  const out = [...dqPings().map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
+  const pings = dqPings(), out = [...pings.map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
   for (const p of ui.snap ? ui.snap.pucks : []) {
     if (!inView(p) || isParked(p) || isActing(p)) continue;  // one outside this window's projects or in flight is skipped, as its hex is
-    if (p.agent && p.agent.state === "waiting" && !deciding(p)) out.push(dqAgentItem(p));
+    if (p.agent && p.agent.state === "waiting" && !deciding(p)) {
+      const agItem = dqAgentItem(p);
+      // When a single-workspace composed ping already covers this waiting agent, replace the raw agent item so Runway and
+      // Decision Queue immediately switch to the full composed card (unless the user is mid-typing a draft in the raw card).
+      if (!pings.some(q => pingCoversAgent(q, p)) || dqDraft(agItem).trim()) out.push(agItem);
+    }
     if (p.steward_drift) out.push(dqDriftItem(p));
     if ((p.answering ? p.was : p.state) === "raised") out.push(dqLandItem(p));  // a question answered on it leaves its merge or sign-off waiting
   }
@@ -10929,7 +11253,14 @@ function dqCur(items){  // the selected item: its canonical id, else its key (mc
 const askSame = it => it.same ?? String(it.sig);
 const isAsk = (was, it) => was != null && (was === askSame(it) || was === it.early);
 const dqDraft = it => isAsk(ui.dq.draftOf[it.id], it) ? String(ui.dq.drafts[it.id] || "") : "";  // words typed for one question are never in the next one's box
-function dqDrafted(it, text){ ui.dq.drafts[it.id] = text; ui.dq.draftOf[it.id] = askSame(it) }
+function dqDrafted(it, text){
+  const was = String(ui.dq.drafts[it.id] || "").trim(), now = String(text || "").trim();
+  ui.dq.drafts[it.id] = text; ui.dq.draftOf[it.id] = askSame(it);
+  if (was && !now && it.tier === "agent") {
+    if (ui.dq.open) { syncQueue(); topBar(ui.page ? [] : fsPucks()); }
+    else if (ui.view === "runway") { if (ui.rwyAsk === it.id) ui.rwyAsk = null; if (ui.rwyIn?.id === it.id) ui.rwyIn = null; render(); }
+  }
+}
 const dqTold = (it, label) => { ui.dq.told[it.id] = {ask: askSame(it), label} };  // once it's on its way: one refused leaves the last one's record
 function dqWent(id, bad, why, ask, label){  // where an answer went: one that didn't isn't "Sent" on Runway, and its question says why there. ask, label: a ping's, which the app sends back
   if (!bad) { delete ui.dq.told[id]; return }
@@ -11104,9 +11435,21 @@ function dqRow(it, on, inRound){
   const dlLine = it.deadline ? h("p", {class: "dqn dl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice},
     dqDeadlineNote(it.deadline)) : null;
   const brLine = it.bannerReason ? h("p", {class: "dqn", "data-banner-reason": "true"}, it.bannerReason) : null;
+  const dqExpKey = `dq:${it.id}:${h32(String(it.sig || ""))}`, dqFull = !!ui.fullAsk[dqExpKey];
+  const dqClip = it.text ? (it.code ? (it.text.length > 1600 ? {text: it.text.slice(0, 1599) + "…", cut: true} : {text: it.text, cut: false}) : clipProse(it.text, 550)) : {text: "", cut: false};
+  const dqAsk = !dqFull && dqClip.cut && !it.code && it.askHead && !plainAsk(dqClip.text).includes(it.askHead) ? it.askHead : "";
+  const dqClipLines = !it.context?.length && !dqFull && dqClip.cut && it.asker ? new Set(dqClip.text.split("\n").map(l => l.trim())) : null;
+  const pingCtx = dqClipLines
+    ? parseAskSections(askParts(it.asker).parts).facts.filter(([k, v]) => (k === "Stage" || k === "PR") && !dqClipLines.has(`${k}: ${v}`))
+    : [];
+  const rowCtx = it.context?.length ? it.context : pingCtx;
   return h("div", attrs, head,
     h("div", {class: "dqb"},
-      it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
+      rowCtx.length ? h("div", {class: "dqctx"}, ...ctxNodes(rowCtx)) : null,
+      dqAsk ? h("p", {class: "dqask"}, dqAsk) : null,
+      it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx" + (dqFull ? " full" : "")}, dqFull || !dqClip.cut ? it.text : dqClip.text) : null,
+      it.text && it.text !== it.title && dqClip.cut ? h("button", {type: "button", class: "rwyexp", id: "dq-more-" + h32(it.id), "aria-expanded": String(dqFull),
+        onclick: () => { ui.fullAsk[dqExpKey] = !dqFull; syncQueue() }}, dqFull ? "Show less" : "Show more") : null,
       brLine,
       dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
@@ -11187,6 +11530,7 @@ function syncQueue(){
   if (!ui.dq.open) { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null; if (old) old.remove(); return }
   dqRoundSettle();
   const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
+  const keepId = ae && ae.id && ae.id.startsWith("dq-more-") && old && old.contains(ae) ? ae.id : "";
   const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
   const fresh = queueEl();
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
@@ -11200,6 +11544,7 @@ function syncQueue(){
     if (!ui.dqSeen.has(pid)) { ui.dqSeen.add(pid); post({cmd: "pingOpen", id: pid, via: "queue"}) }
   }
   if (typing) keysHere(() => { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } });
+  else if (keepId) keysHere(() => { const b = document.getElementById(keepId); if (b) b.focus(); else dqFocus() });
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
 function dqKeys(e){

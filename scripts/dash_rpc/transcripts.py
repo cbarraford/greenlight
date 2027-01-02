@@ -303,6 +303,10 @@ def transcript_files(path: str, kind: str | None = None) -> list[tuple[Path, str
     return [(f, k) for _, f, k in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
 
+_ORIG_TRANSCRIPT_FILES = transcript_files
+TRANSCRIPT_KINDS = frozenset({"claude", "codex", "agy"})
+
+
 _STAMP = re.compile(rb'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[\d.]*(?:Z|\+00:00)"')
 
 
@@ -330,14 +334,64 @@ def busy_string(path: str, t0: float, t1: float) -> str:
     return "" if sum(bins) < 10 else "".join(str(math.ceil(9 * n / max(bins))) for n in bins)
 
 
-def last_said(path: str, limit: int = 700, *, source: DashDataSource | None = None) -> str:
-    """The end of the last reply of the newest agent session in ``path``, as plain text: whole paragraphs where they fit."""
+def _transcript_id(f: Path, kind: str) -> str | None:
+    if kind == "codex":
+        with contextlib.suppress(OSError):
+            st = f.stat()
+            return _codex_rollout_head(f, st.st_ino, st.st_size)[2]
+        return None
+    return _transcript_stem(f, kind)
+
+
+def last_said(
+    path: str,
+    limit: int | None = 700,
+    *,
+    kind: str | None = None,
+    sid: str | None = None,
+    source: DashDataSource | None = None,
+) -> str:
+    """The last reply of the newest matching agent session in ``path``, as plain text.
+
+    When ``kind`` or ``sid`` is given, only matching harness/session transcripts are read.
+    When ``limit`` is ``None`` or ``<= 0``, returns the whole reply (all paragraphs) without slicing.
+    Otherwise keeps whole trailing paragraphs within ``limit`` characters.
+    """
+    if kind and kind not in TRANSCRIPT_KINDS:
+        return ""
     files_fn = resolve("transcript_files", transcript_files, source=source)
-    for f, kind in files_fn(path)[:1]:
-        said = next((t for role, t, _ in reversed(_entries_with_ts(f, kind, source=source)) if role == "assistant"), "")
+    fs: list[tuple[Path, str]] = []
+    if kind in ("claude", "codex") and sid and files_fn is _ORIG_TRANSCRIPT_FILES:
+        fs = _direct_session_files(path, kind, sid)
+    elif kind == "agy" and sid and files_fn is _ORIG_TRANSCRIPT_FILES:
+        cutoff = time.time() - 30 * 86400
+        fs = [
+            (f, k)
+            for _, f, k in sorted(_agy_transcript_files(path, cutoff), key=lambda x: x[0], reverse=True)
+            if _transcript_id(f, k) == sid
+        ]
+    else:
+        if files_fn is _ORIG_TRANSCRIPT_FILES:
+            raw_files = transcript_files(path, kind=kind)
+        else:
+            try:
+                raw_files = files_fn(path, kind=kind)
+            except TypeError:
+                raw_files = files_fn(path)
+        fs = [
+            (f, k)
+            for f, k in raw_files
+            if (not kind or k == kind) and (not sid or _transcript_id(f, k) == sid)
+        ]
+    for f, k in fs[:1]:
+        said = next((t for role, t, _ in reversed(_entries_with_ts(f, k, source=source)) if role == "assistant"), "")
         said = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", re.sub(r"```\w*|\*\*|`", "", said))
         paras = [p.strip() for p in re.split(r"\n\s*\n", re.sub(r"\s*\bNext: none\.?\s*$", "", said, flags=re.I)) if p.strip()]
-        out = paras.pop() if paras else ""
+        if not paras:
+            return ""
+        if limit is None or limit <= 0:
+            return "\n\n".join(paras)
+        out = paras.pop()
         while paras and len(out) + len(paras[-1]) + 2 <= limit:
             out = paras.pop() + "\n\n" + out
         return out if len(out) <= limit else "…" + out[-(limit - 1):]

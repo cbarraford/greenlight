@@ -1250,7 +1250,7 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
             if kind in ("claude", "codex") and s in ("waiting", "done"):
                 login = _claude_home(p.get("session")) if kind == "claude" else _agent_home(p.get("session"), kind)
                 if said := ade_common.agent_said(kind, path, since_ms=ag["createdAt"], login=login):
-                    ag["said"] = said[-4000:]
+                    ag["said"] = said
             ags.append(ag)
             seen_runs.setdefault(key, ("settling" if settling else s, at_ms, []))[2].append(ag)
             if s == "working":
@@ -1685,7 +1685,7 @@ def _attach_agy_said(row):
         else:
             said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), exclude_sids=all_sids)
         if said:
-            ag["said"] = said[-4000:]
+            ag["said"] = said
 
 
 def _attach_own_said(row):
@@ -1699,7 +1699,7 @@ def _attach_own_said(row):
         ag.pop("said", None)
         login = _agent_home(ag.get("session"), kind)
         if said := ade_common.agent_said(kind, row["path"], since_ms=ag.get("createdAt"), login=login, session_id=sid):
-            ag["said"] = said[-4000:]
+            ag["said"] = said
 
 
 def worktrees():

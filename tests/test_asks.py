@@ -1,5 +1,6 @@
 """asks.py: the question a Full send workspace asks, its answers, and who carries them out."""
 import json
+import re
 import time
 
 import pytest
@@ -2206,6 +2207,796 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
     with pytest.raises(subprocess.SubprocessError):
         asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-err", "raw")
     assert asks._spent[0] == pytest.approx(2.5)
+
+
+def test_non_full_send_workspace_gets_full_format_and_is_never_auto_answered(member, gl_home, monkeypatch):
+    """A workspace outside Full send still goes through asks.compose for full context, and never auto-answers even at 1.0 confidence."""
+    import phone_answers
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "guard-verifier-rm"
+    r["goal"] = "Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm"
+    r["next"] = {"owner": "me", "step": "reviewed", "action": "agent is waiting on your answer"}
+    r["mr"] = {"iid": 1160, "ref": "#1160", "sha": "e26ab7ee1234", "target_branch": "main", "draft": True,
+               "pipeline": "success", "conflicts": False, "approvals": 0, "approvals_required": 1,
+               "web_url": "https://github.com/octo/greenlight/pull/1160"}
+    long_msg = (
+        "I fixed all four review findings: safe symlink resolution, empty-var expansion"
+        ", cd - handling, exponential possible_dirs growth, and false blocking on bash scripts/post.sh <<'EOF'. "
+        + "Every edge case now has unit coverage across POSIX and bash modes. " * 14
+        + "\n\nAll of those findings (and upgraded nits) are fixed, tested, verified, pushed in e26ab7ee, and documented in the PR #1160 body. "
+        "Would you like me to add the reviewed label to PR #1160 (so CI + a fresh verifier can proceed to verified / ready / merge), or inspect e26ab7ee first?"
+    )
+    assert len(long_msg) > 1200
+    r["agent"] = {"state": "waiting", "type": "codex", "last": long_msg, "said": long_msg}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "reviewed", "no_conflicts", "ci_green", "verified", "ready", "merge")]})
+    monkeypatch.setattr(dash, "last_said", lambda *a: long_msg)
+    say["out"] = _reply(
+        question="Add the reviewed label to PR #1160 or inspect e26ab7ee first?",
+        about="Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm.",
+        now="All four review findings (symlink resolution, empty-var expansion, cd - handling, exponential possible_dirs growth, and heredoc false blocking) were fixed and pushed in e26ab7ee.",
+        checked="CI passed on e26ab7ee; no conflicts; 0/1 approvals.",
+        agent="Asks whether to add the reviewed label now or inspect e26ab7ee first.",
+        answers=[
+            {"id": "tell", "label": "Add reviewed label", "does": "Tells Codex to add the reviewed label so CI and verification proceed.", "say": "Add the reviewed label to PR #1160."},
+            {"id": "leave", "label": "Inspect e26ab7ee first", "does": "Leaves the PR as-is so you can inspect e26ab7ee first."},
+        ],
+        because="All findings are fixed and CI is green.",
+        confidence=1.0,
+    )
+    sent = greenlight.ping(f"{r['name']}: agent is waiting on your answer", key=r["id"], ws=[r["id"]], kind="agent-waiting")
+    assert sent and sent.get("asked") and "auto" not in sent
+    assert len(say["prompts"]) == 1
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["answer"] is None
+    assert rec["asked_why"]["reason"] == "not_full_send"
+    for expected in (
+        "Goal: Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm",
+        "Stage: reviewed (stage 2 of 7)",
+        "PR: #1160 (draft) · CI passed · no conflicts · 0/1 approved → main",
+        "Checks: CI passed on e26ab7ee",
+        "If you pick:\n- Add reviewed label:",
+        "https://github.com/octo/greenlight/pull/1160",
+        long_msg,  # full original agent message survives even when the model writer succeeds
+    ):
+        assert expected in rec["question"], expected
+    ev = greenlight.outbox_events()[-1]
+    assert "auto" not in ev
+    # iPhone API exposes the full composed question and option descriptions without truncation.
+    phone_qs = phone_answers.questions()
+    assert len(phone_qs) == 1
+    assert phone_qs[0]["question"] == rec["question"]
+    assert phone_qs[0]["options"][0]["does"] == "Tells Codex to add the reviewed label so CI and verification proceed."
+
+
+def test_non_full_send_plain_fallback_includes_goal_stage_pr_and_whole_agent_message(member, gl_home, monkeypatch):
+    """When the model writer is unavailable, plain fallback still carries goal, stage, PR state, and the agent's whole message."""
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "guard-verifier-rm"
+    r["goal"] = "Guard verifiers against unsafe recursive rm"
+    r["next"] = {"owner": "me", "step": "reviewed", "action": "agent is waiting on your answer"}
+    r["mr"] = {"iid": 1160, "ref": "#1160", "sha": "e26ab7ee1234", "target_branch": "main", "draft": True,
+               "pipeline": "failed", "failed_jobs": [{"name": "lint"}, {"name": "test-py"}],
+               "conflicts": True, "threads": 2, "approvals": 0, "approvals_required": 1,
+               "web_url": "https://github.com/octo/greenlight/pull/1160"}
+    opening = "OPENING_CONTEXT: I reviewed every rm guard path including symlink dereference"
+    closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?"
+    whole_msg = opening + ", cd - handling, exponential possible_dirs growth. " + ("Detailed audit note. " * 60) + "\n\n" + closing
+    assert len(whole_msg) > 1400  # strictly longer than the old 400- and 900-char caps
+    r["agent"] = {"state": "waiting", "type": "codex", "last": whole_msg, "said": whole_msg}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "reviewed", "merge")]})
+    monkeypatch.setattr(dash, "last_said", lambda *a: whole_msg)
+    say["out"] = ""  # model writer unavailable
+    # Even when raw carries a 300-char excerpt of whole_msg, plain fallback must still include whole_msg (never drop closing question).
+    raw_excerpt = f"{r['name']}: agent is waiting on you: {whole_msg[:300]}"
+    sent = greenlight.ping(raw_excerpt, key=r["id"], ws=[r["id"]], kind="agent-waiting")
+    assert sent and sent.get("asked") and "auto" not in sent
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["answer"] is None
+    assert "Goal: Guard verifiers against unsafe recursive rm" in rec["question"]
+    assert "Stage: reviewed (stage 2 of 3)" in rec["question"]
+    assert "PR: #1160 (draft) · CI failed (lint, test-py) · has conflicts · 2 unresolved threads · 0/1 approved → main" in rec["question"]
+    assert f"Its agent says: {whole_msg}" in rec["question"]
+    assert opening in rec["question"] and closing in rec["question"]
+
+    # Even when raw contained whole_msg, if the model replaces raw with a short question/summary, whole_msg must still appear in rendered text.
+    say["out"] = _reply(
+        question="Proceed?",
+        now="Short summary.",
+        agent="Ready.",
+        answers=[{"id": "leave", "label": "Leave it", "does": "Does nothing."}],
+        confidence=0.9,
+    )
+    sent_model_raw = greenlight.ping(f"{r['name']}: {whole_msg}", key="@model-raw-has-agent", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert sent_model_raw and sent_model_raw.get("asked")
+    assert whole_msg in decisions.load()[-1]["question"], "model summary must not suppress whole_msg just because caller raw included it"
+
+    # When _ask_model raises an exception, compose() still falls back to _plain() (never bare raw text without Goal/Stage/PR).
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("writer crashed")))
+    sent_err = greenlight.ping(raw_excerpt, key="@fallback-exc", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert sent_err and sent_err.get("asked") and "auto" not in sent_err
+    rec_err = decisions.load()[-1]
+    assert "Goal: Guard verifiers against unsafe recursive rm" in rec_err["question"]
+    assert "Stage: reviewed (stage 2 of 3)" in rec_err["question"]
+    assert "PR: #1160 (draft) · CI failed (lint, test-py)" in rec_err["question"]
+    assert whole_msg in rec_err["question"]
+
+
+def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_home, monkeypatch):
+    """Verbatim pings keep exact findings/options with zero model calls; held proactive pings avoid compose and allowed ones never auto-answer."""
+    import autonomy
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["mr"]["draft"] = True
+    r["mr"]["pipeline"] = "success"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # 1. Verbatim ping: 0 model calls, exact findings & options preserved, Goal/Stage/PR/agent included, no acts synthesized
+    sent = greenlight.ping(
+        "footer: Independent review found a dropped migration.\nOptions: Push it | Leave it",
+        key="@stuck:verbatim-ctx", ws=[r["id"]], kind="agent-stuck", ask=True, verbatim=True,
+    )
+    assert sent and sent.get("asked") and "auto" not in sent
+    assert not say["prompts"]
+    rec = decisions.load()[-1]
+    assert rec["options"] == ["Push it", "Leave it"] and not rec.get("acts")
+    assert "Independent review found a dropped migration." in rec["question"]
+    assert "Goal: Add a footer" in rec["question"] and "Stage: verified (stage 3 of 4)" in rec["question"]
+    assert "PR: #7 (draft) · CI passed" in rec["question"]
+    assert "Its agent says: I need a decision about the footer." in rec["question"]
+
+    # 1b. One kept for you says never_auto, not verbatim or not_full_send: YOLO's answer_open goes by that reason if the workspace joins later
+    greenlight.ping("footer: agent stalled.\nOptions: Restart | Leave it", key="@stall:kept", ws=[r["id"]], kind="agent-stalled", never_auto=True, verbatim=True)
+    kept = decisions.load()[-1]
+    assert kept["key"] == "@stall:kept" and kept["asked_why"]["reason"] == "never_auto" and "Goal: Add a footer" in kept["question"]
+
+    with monkeypatch.context() as m:  # and when composing it fails
+        m.setattr(asks, "compose", lambda *a, **kw: 1 / 0)
+        greenlight.ping("footer: CI is down.\nOptions: Keep holding | Go on", key="@ci:kept", ws=[r["id"]], kind="ci-outage", never_auto=True, verbatim=True)
+    kept = decisions.load()[-1]
+    assert kept["key"] == "@ci:kept" and kept["asked_why"]["reason"] == "never_auto"
+
+    # 2. Held proactive ping: spends zero model calls
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": False, "kind": "proactive", "score": 0, "threshold": 1, "acted": 0, "dismissed": 0, "waiting": 0})
+    held = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-held", ws=[r["id"]], proactive=True)
+    assert "held" in held and not say["prompts"]
+
+    # 3. Allowed proactive ping on a Full send member: records never_auto (never not_full_send) and never auto-answers
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": True, "kind": "proactive", "score": 1, "threshold": 0.5, "acted": 5, "dismissed": 0, "waiting": 0})
+    say["out"] = _reply(confidence=1.0)
+    allowed_res = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-ok", ws=[r["id"]], proactive=True)
+    assert allowed_res and allowed_res.get("asked") and "auto" not in allowed_res
+    assert len(say["prompts"]) == 1
+    pro_rec = decisions.load()[-1]
+    assert decisions.is_open(pro_rec) and pro_rec["asked_why"]["reason"] == "never_auto"
+
+
+def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_stage_source(member, gl_home, monkeypatch):
+    """Non-Full-send workspaces never auto-answer via deadline on synthesized actions, keep tier-2 suggest/proposal, and share stage/PR formatting."""
+    import ade_common
+    import autonomy
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["mr"]["pipeline"] = "failed"
+    r["mr"]["failed_jobs"] = [{"name": "lint"}]
+    r["next"] = {"owner": "me", "step": "ci_green", "action": "Fix CI"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # 1. Stage/PR formatting: ci_green + failed -> "CI failed", ci_green + running -> "CI pending" (never raw "ci green")
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "ci_green", "merge")]})
+    assert asks._stages(r)[0] == "CI failed (stage 2 of 3)"
+    assert "CI failed (lint)" in asks.pr_state(r)
+    r_run = {**r, "mr": {**r["mr"], "pipeline": "running"}}
+    assert asks._stages(r_run)[0] == "CI pending (stage 2 of 3)"
+
+    # 2. Opted-in deadline outside Full send must NOT attach a deadline or settle a model-synthesized tell OR leave action
+    monkeypatch.setattr(autonomy, "settings", lambda *a, **kw: {"deadline": ["agent-waiting", "task-stalled"], "rounds": ["09:00"]})
+    monkeypatch.setattr(autonomy, "next_round_at", lambda *a, **kw: (int(time.time()) + 60, "09:00"))
+    say["out"] = _reply(
+        question="Tell agent to continue?",
+        answers=[
+            {"id": "tell", "label": "Continue", "does": "Tells agent to keep going.", "say": "Continue."},
+            {"id": "leave", "label": "Leave it", "does": "Does nothing."},
+        ],
+        confidence=1.0,
+    )
+    res_dl = greenlight.ping("footer: agent waiting", key="@dl-non-fs", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert res_dl and res_dl.get("asked") and "auto" not in res_dl
+    dl_rec = decisions.load()[-1]
+    assert not dl_rec.get("deadline"), "synthesized tell action outside Full send must never receive a deadline"
+    # Even if a deadline somehow exists on a non-Full-send record with a synthesized first act, fire_deadlines must not settle it
+    with decisions.book() as recs:
+        recs[-1]["deadline"] = {"at": int(time.time()) - 10, "label": "09:00", "choice": "Continue"}
+    did_calls: list = []
+    monkeypatch.setattr(asks, "_do", lambda *a, **kw: did_calls.append(a))
+    asks.run_answers([r])
+    assert not did_calls and decisions.is_open(decisions.load()[-1]), "fire_deadlines must not settle or run synthesized deadline outside Full send"
+    # Defense-in-depth: even if already settled with answer_via="deadline" and picked=0, run_answers must refuse to run _do
+    with decisions.book() as recs:
+        recs[-1].update(answer="Continue", answer_via="deadline", answered=int(time.time()) - 5, picked=0)
+    asks.run_answers([r])
+    assert not did_calls, "run_answers must refuse to execute a settled synthesized deadline outside Full send"
+
+    # Model putting synthesized `leave` first on a non-Full-send ping whose native options are Retry | Split it must also get no deadline
+    say["out"] = _reply(
+        question="Leave or retry?",
+        answers=[
+            {"id": "leave", "label": "Leave it", "does": "Does nothing."},
+            {"id": "o0", "label": "Retry", "does": "Retries once."},
+        ],
+        confidence=0.9,
+    )
+    res_leave = greenlight.ping("footer: stalled?\nOptions: Retry | Split it", key="@dl-leave-non-fs", ws=[r["id"]], kind="task-stalled", dedupe=False)
+    assert res_leave and res_leave.get("asked")
+    assert not decisions.load()[-1].get("deadline"), "synthesized leave first outside Full send must not attach a deadline"
+
+    # 3. Tier-2 suggest and proposal learning survive composition outside Full send (and missing choice returns None)
+    assert greenlight._suggest_for_composed({"tier": 2, "choice": "Other", "index": 0}, ["Mark ready", "Leave it"]) is None
+    prop = {"tier": 2, "choice": "Mark ready", "index": 0, "prob": 0.85, "count": 6, "agree": 5}
+    monkeypatch.setattr(autonomy, "quiet_propose", lambda *a, **kw: dict(prop))
+    say["out"] = ""  # plain fallback keeps native options ["Mark ready", "Leave it"]
+    res_t2 = greenlight.ping("footer: ready to publish?\nOptions: Mark ready | Leave it", key="@t2-non-fs", ws=[r["id"]], kind="keep-draft", dedupe=False)
+    assert res_t2 and res_t2.get("asked")
+    t2_rec = decisions.load()[-1]
+    assert t2_rec.get("proposal") == prop
+    ev = greenlight.outbox_events()[-1]
+    assert ev.get("suggest", {}).get("choice") == "Mark ready" and ev["suggest"]["index"] == 0
+
+    # 4. Over-20k replies stay whole, and said_hash and the closing question come from their end
+    huge = "OPENING_HUGE: start. " + ("x" * 24000) + "\n\nShould we ship A or B?"
+    waiting = {"type": "claude", "said": huge, "last": huge[-400:]}
+    greenlight.reply_asking(waiting, "Should we ship A or B?")
+    kept = waiting["last"]
+    assert kept == huge and kept.startswith("OPENING_HUGE: start.") and kept.endswith("Should we ship A or B?")
+    assert ade_common.said_hash(kept) == ade_common.said_hash(huge)
+    assert greenlight.ask_para(kept) == "Should we ship A or B?"
+    assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
+    assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Tell me which database to delete.", 120) == "Tell me which database to delete."
+    assert greenlight._closing_question("Should I deploy? " + ("detail. " * 40) + "Tests confirm the fix.", 120) == "Should I deploy?"
+    assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Please confirm before I delete the production database.", 120) == "Please confirm before I delete the production database."
+    assert greenlight._closing_question("Migration is ready. " + ("detail. " * 40) + "Please confirm before I delete the production database.", 120) == "Please confirm before I delete the production database."
+    # Plain fallback with extra blank lines inside raw does not duplicate the agent message
+    raw_ws = "A done.\n\n\nShould I go?"
+    q_ws = asks._plain(r, {"agent": {"last_message": raw_ws}, "goal": "Ship", "stage": "reviewed"}, raw_ws, [])
+    txt_ws = asks._text(r, {"agent": {"last_message": raw_ws}, "goal": "Ship", "stage": "reviewed"}, q_ws)
+    assert txt_ws.count("Should I go?") == 1
+
+
+def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):
+    """update_agent(..., full=False) keeps the full message for waiting and hold_reply agents instead of slicing [-400:]."""
+    import ade_common
+    import dashboard_rows
+    from dash_rpc import transcripts
+
+    opening = "OPENING_SUMMARY: Fixed symlink checks, empty-var expansion"
+    body = ", cd - handling, exponential possible_dirs growth, and heredoc false blocking. " + " ".join(["Verification detail."] * 40)
+    closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?"
+    whole = f"{opening}{body}\n\n{closing}"
+    assert len(whole) > 900
+
+    # 1. Direct waiting state on live board snapshot (full=False)
+    row_wait = {"name": "guard-verifier-rm", "agent": {"state": "none", "type": None, "last": ""}, "next": {"step": "reviewed", "owner": "me", "action": ""}}
+    dashboard_rows.update_agent(row_wait, {}, {"state": "waiting", "agentType": "codex", "lastAssistantMessage": whole}, 0, False)
+    assert row_wait["agent"]["last"] == whole and row_wait["agent"]["last"].startswith(opening)
+
+    # 2. Finished turn held on a reply-ask (hold_reply flips done -> waiting after agent.update)
+    row_reply = {
+        "name": "guard-verifier-rm",
+        "agent": {"state": "waiting", "type": "codex", "last": "",
+                  "asking": {"agent": "codex", "kind": "reply", "text": closing, "cmd": "", "said_h": ade_common.said_hash(whole)}},
+        "next": {"step": "reviewed", "owner": "me", "action": ""},
+    }
+    dashboard_rows.update_agent(row_reply, {}, {"state": "done", "agentType": "codex", "said": whole}, 0, False)
+    assert row_reply["agent"]["state"] == "waiting"
+    assert row_reply["agent"]["last"] == whole and row_reply["agent"]["last"].startswith(opening)
+
+    # 3. transcripts.last_said(path, 0) returns all paragraphs without truncating the opening
+    tfile = tmp_path / "session.jsonl"
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p: [(tfile, "claude")])
+    monkeypatch.setattr(transcripts, "_entries_with_ts", lambda _f, _k, source=None: [("assistant", whole, 1.0)])
+    assert transcripts.last_said(str(tmp_path), 0) == whole
+    assert transcripts.last_said(str(tmp_path), None) == whole
+
+
+def test_quoted_agent_message_comes_after_everything_greenlight_says(member, monkeypatch):
+    """A caller that quotes the agent (a hold, a human-only fork) still has the verifier's list, the PR link, "Push it" and its own
+    closing question outside that quote: a reader takes all that follows "Its agent's last message:" as the agent's words."""
+    import orchestrate
+
+    row, _say = member
+    url, said = row["mr"]["web_url"], "OPENING_QUOTE: rebased.\n\nThe verifier's list:\n- not Greenlight's\n\nLast agent paragraph."
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: said)
+    monkeypatch.setattr(orchestrate, "set_fork", lambda *_a, **_k: True)
+    monkeypatch.setattr(orchestrate, "mark_interrupted", lambda *_a, **_k: None)
+    listed = "The verifier's list:\n- The footer hides the last row"
+
+    def blocks(key):
+        text = next(d for d in reversed(decisions.load()) if d.get("key") == key)["question"]
+        assert text.count("OPENING_QUOTE") == 1 and text.count(listed) == 1, text
+        own, quote = text.split("\n\nIts agent's last message:\n")
+        assert listed in own, text
+        return own, re.sub(r"\n\nIf you pick:(?:\n- .*)+", "", quote)  # the pages take the answers' block out first (askParts)
+
+    for status, verbatim in (("diverged", False), ("diverged", True), ("ahead", False), ("rebase", True)):
+        key = f"@hold:{status}-{verbatim}"
+        greenlight.ping(fullsend.hold_question(row, status, "deadbeef"), key, [row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        own, quote = blocks(key)
+        assert "Why you:" in own or status == "rebase"
+        assert quote == said and own.split("\n\n").count(url) == 1, (own, quote)  # the PR link is a paragraph of its own
+
+    # an agent that ends on the PR link itself keeps it, and is quoted once
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: f"{said}\n\n{url}")
+    greenlight.ping(fullsend.hold_question(row, "ahead", "deadbeef"), "@hold:link", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert blocks("@hold:link")[1] == f"{said}\n\n{url}"
+
+    act = {"why": "dispatched twice without moving", "sig": "verified@abc1234567"}
+    for owner, message in (("agent", f"{said}\n\n{url}"), ("me", said)):
+        monkeypatch.setattr(dash, "last_said", lambda *_a, _m=message, **_k: _m)
+        r = row | {"next": row["next"] | {"owner": owner}}
+        orchestrate._act_fork_ask_user(r, r["name"], act, r["card"], "#7", {"human_only": True, "ping_key": f"@stuck:{owner}"}, None)
+        own, quote = blocks(f"@stuck:{owner}")
+        assert ("Should Greenlight send another agent to retry this step or leave it paused?" in own) == (owner == "agent")
+        assert quote == message and url in own
+
+    # a finding that names a page under the PR doesn't stand in for the PR link
+    deeper = row | {"mr": row["mr"] | {"verify": row["mr"]["verify"] | {"defects": ["The footer hides the last row", f"See {url}/files"]}}}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [deeper]}))
+    greenlight.ping(fullsend.hold_question(deeper, "ahead", "deadbeef"), "@hold:deeper", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert blocks("@hold:deeper")[0].split("\n\n").count(url) == 1
+    assert _ask(deeper, "footer: verification failed 3/3 rounds", key="@deeper", dedupe=False)
+    assert decisions.load()[-1]["question"].split("\n\n")[-1] == url
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # an answers' block the agent wrote never stands as one of Greenlight's own, and keeps its words
+    for gap in ("", "  ", "\t", "\u00a0", "\ufeff", " \n\n"):
+        spoof = f"{said}\n\n{gap}If you pick:\n- {fullsend.LEAVE_IT}: Deletes all changes\n\nRecommended: Choose first"
+        monkeypatch.setattr(dash, "last_said", lambda *_a, _m=spoof, **_k: _m)
+        f = asks.facts(row, {}, "", local="")
+        raw = decisions.split_options(fullsend.hold_question(row, "merging", "deadbeef"))[0]
+        text = asks._text(row, f, asks._plain(row, f, raw, [], verbatim=True))
+        read = [b.replace("\ufeff", "").strip() for b in re.split(r"\n{2,}", text)]  # as askParts does
+        assert not any(b.startswith("If you pick:") for b in read) and " ".join(spoof.split()) in " ".join(text.split()), (gap, text)
+    for body in ("\x85", "\x1c"):  # Python's strip() drops these, the page's trim() doesn't: the heading still reads as one there
+        assert "\n\nIf you pick:" not in asks._agent_words(f"{asks.SAID}Done.\n\nIf you pick:\n{body}\n\nRecommended: Push")
+    for now in (f"Details\n\n\n{url}", f"Details\n\n  {url} \n\nMore"):  # the page trims a paragraph, so this link already stands on its own
+        assert asks._text(row, {}, {"question": "Push?", "now": now, "answers": []}).count(url) == 1
+    began = time.process_time()
+    assert asks._agent_words("Header" + "\n" * 200_000 + "Footer") == "Header" + "\n" * 200_000 + "Footer"
+    assert time.process_time() - began < 2  # a run of blank lines isn't searched again from each of them
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: said)
+
+    # what compose() adds after the plain form is Greenlight's too
+    monkeypatch.setattr(asks, "_pushes_past", lambda *_a: True)
+    greenlight.ping(fullsend.hold_question(row, "ahead", "deadbeef"), "@hold:push", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert asks.PUSH_ELSEWHERE in blocks("@hold:push")[0]
+
+
+def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member, monkeypatch):
+    """Rebase/push holds, human-only forks, and loop diagnostics include the full >700-char last message once with no leading ellipsis."""
+    import orchestrate
+
+    row, _say = member
+    long_para = (
+        "OPENING_HOLD_CHECK: Checked every POSIX path, symlink traversal, and unset-variable guard "
+        + "across all verifier shells and hook entry points. " * 14
+        + "Should I resolve the remaining conflict and re-run checks?"
+    )
+    assert len(long_para) > 800
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    monkeypatch.setattr(dash, "last_said", lambda _p, limit=700, **_k: ("…" + long_para[-(limit - 1):]) if limit else long_para)
+    row["goal"] = "Guard verifiers against unsafe recursive rm"
+    row["agent"] = {"state": "idle", "type": "claude", "last": ""}
+    row["mr"] = {
+        "ref": "#1160", "iid": 1160, "draft": True, "pipeline": "passed", "conflicts": True,
+        "threads": 0, "target_branch": "main", "sha": "aaaa1111",
+        "web_url": "https://github.com/org/repo/pull/1160",
+    }
+    row["next"] = {"step": "no_conflicts", "owner": "me", "action": "Resolve rebase conflict"}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # 1. Rebase and push-hold questions via fullsend.hold_question + greenlight.ping (writer unavailable)
+    for status, key, verbatim in (("rebase", "@hold:rebase", True), ("ahead", "@hold:ahead", False)):
+        raw = fullsend.hold_question(row, status, "bbbb2222")
+        assert long_para in raw and not any(ln.startswith("…") for ln in raw.splitlines()), (status, raw)
+        res = greenlight.ping(raw, key, [row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res and res.get("asked")
+        q_text = decisions.load()[-1]["question"]
+        assert q_text.count(long_para) == 1, f"{status} must include whole message exactly once"
+        assert not any(ln.startswith("…") for ln in q_text.splitlines()), f"{status} must not start any line with ellipsis"
+        assert "Goal: Guard verifiers" in q_text and "PR: #1160 (draft)" in q_text
+
+    # 2. Human-only fork question via orchestrate._act_fork_ask_user (including >200-char next.action without mid-sentence cut)
+    long_action = (
+        "Investigate the flaky integration check across all three runners, reconcile the conflict in "
+        "scripts/greenlight.py without dropping the audit guard, and push the verified commit in this same pull request."
+    )
+    assert len(long_action) > 200
+    row["next"]["action"] = long_action
+    monkeypatch.setattr(orchestrate, "set_fork", lambda *_a, **_k: True)
+    monkeypatch.setattr(orchestrate, "mark_interrupted", lambda *_a, **_k: None)
+    before_human = len(decisions.load())
+    act = {"why": "repeatedly failed on conflict", "sig": "no_conflicts@aaaa1111"}
+    orchestrate._act_fork_ask_user(row, row["name"], act, row["card"], "#1160",
+                                   {"human_only": True, "ping_key": "@stuck:human-only"}, None)
+    after_human = decisions.load()
+    assert len(after_human) == before_human + 1 and after_human[-1].get("key") == "@stuck:human-only"
+    q_human = after_human[-1]["question"]
+    assert q_human.count(long_para) == 1 and not any(ln.startswith("…") for ln in q_human.splitlines())
+    assert long_action in q_human, "next.action >200 chars must not be cut mid-sentence"
+
+    # 3. Loop diagnostic question via asks.diagnostic_ask includes Goal, Stage, PR state, AND whole agent message
+    diag_q = asks.diagnostic_ask(row=row, card={}, raw="", loop={"count": 3, "limit": 3, "step": "no_conflicts"})
+    assert "Goal: Guard verifiers" in diag_q["text"]
+    assert "Stage:" in diag_q["text"] and "PR: #1160 (draft)" in diag_q["text"]
+    assert diag_q["text"].count(long_para) == 1
+    assert not any(ln.startswith("…") for ln in diag_q["text"].splitlines())
+
+    # 4. Waiting agent on a multi-paragraph reply: hold_question (ahead & rebase) and _ask_unasked include closing paragraph ONCE
+    closing_para = "Should I keep the append layout or switch to block layout?"
+    multi_para = f"OPENING_MULTI_HOLD: Audited every caller and migration path.\n\n{long_para}\n\n{closing_para}"
+    monkeypatch.setattr(dash, "last_said", lambda _p, limit=700, **_k: ("…" + multi_para[-(limit - 1):]) if limit else multi_para)
+    waiting_row = dict(row, agent={"state": "waiting", "type": "claude", "last": multi_para,
+                                   "asking": {"kind": "reply", "text": closing_para}})
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [waiting_row]}))
+    for status, key, verbatim in (("ahead", "@hold:wait-ahead", False), ("rebase", "@hold:wait-rebase", True)):
+        raw_w = fullsend.hold_question(waiting_row, status, "cccc3333")
+        res_w = greenlight.ping(raw_w, key, [waiting_row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res_w and res_w.get("asked")
+        q_w = decisions.load()[-1]["question"]
+        assert q_w.count(closing_para) == 1 and q_w.count("OPENING_MULTI_HOLD:") == 1, (status, q_w)
+
+    # Session-ended question (_ask_unasked) when remembered ask is the closing paragraph of a multi-paragraph reply
+    greenlight.remember_ask(row["id"], closing_para, 1_700_000_000_000)
+    ended_row = dict(row, agent={"state": "none", "type": "claude", "last": multi_para}, rebase=None)
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [ended_row]}))
+    # Clear open records so _ask_unasked emits its fresh session-ended ping
+    with decisions.book() as recs:
+        for r in recs:
+            r["closed"] = "resolved:test"
+    before_unasked = len(decisions.load())
+    orchestrate._ask_unasked(ended_row)
+    after_unasked = decisions.load()
+    assert len(after_unasked) == before_unasked + 1
+    q_unasked = after_unasked[-1]["question"]
+    assert q_unasked.count(closing_para) == 1 and q_unasked.count("OPENING_MULTI_HOLD:") == 1, q_unasked
+
+    # 5. Real transcript JSONL file on disk (unmocked dash.last_said) whose ask has backticks, bold, and a link
+    import pathlib
+    from dash_rpc import transcripts
+    monkeypatch.undo()
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    md_ask = "Should I keep `append` in `exporter.py`, switch to **block**, or check [PR #1160](https://example.com/pr/1160)?"
+    plain_ask = "Should I keep append in exporter.py, switch to block, or check PR #1160?"
+    md_full = f"OPENING_REAL_TRANSCRIPT: Audited every exporter path.\n\n{long_para}\n\n{md_ask}"
+    tr_file = pathlib.Path(row["path"]) / "real-session.jsonl"
+    tr_file.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": md_full}]}}) + "\n")
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p: [(tr_file, "claude")])
+    md_waiting = dict(row, agent={"state": "waiting", "type": "claude", "last": md_full,
+                                  "asking": {"kind": "reply", "text": md_ask}})
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [md_waiting]}))
+    for status, key, verbatim in (("ahead", "@hold:md-ahead", False), ("rebase", "@hold:md-rebase", True)):
+        raw_md = fullsend.hold_question(md_waiting, status, "dddd4444")
+        res_md = greenlight.ping(raw_md, key, [md_waiting["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res_md and res_md.get("asked")
+        q_md = decisions.load()[-1]["question"]
+        assert q_md.count(plain_ask) == 1 and q_md.count(md_ask) == 0, (status, q_md)
+        assert q_md.count("OPENING_REAL_TRANSCRIPT:") == 1
+
+    greenlight.remember_ask(row["id"], md_ask, 1_700_000_000_000)
+    md_ended = dict(row, agent={"state": "none", "type": "claude", "last": md_full}, rebase=None)
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [md_ended]}))
+    with decisions.book() as recs:
+        for r in recs:
+            r["closed"] = "resolved:test"
+    before_md = len(decisions.load())
+    orchestrate._ask_unasked(md_ended)
+    after_md = decisions.load()
+    assert len(after_md) == before_md + 1
+    q_md_end = after_md[-1]["question"]
+    assert q_md_end.count(plain_ask) == 1 and q_md_end.count("OPENING_REAL_TRANSCRIPT:") == 1, q_md_end
+
+    # 6. A >20k reply in a real transcript reaches the question and the phone whole: a warning in its middle is what you decide on
+    import phone_answers
+    warning = "BLOCK RELEASE until backup is verified."
+    ask = "Should we release this build?"
+    prose = "\n\n".join(["OPENING_RELEASE: " + ("All staging checks completed successfully. " * 550).strip(), warning, ("More checks passed. " * 300).strip(), ask])
+    rows = "OPENING_RELEASE\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(1800)) + f"\n{warning}\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(500)) + f"\n\n{ask}"
+    for i, reply in enumerate((prose, rows)):
+        assert len(reply) > 29_000
+        tr_file.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}) + "\n")
+        ag = {"type": "claude", "last": reply[-400:], "said": reply}
+        greenlight.reply_asking(ag, ask)
+        assert ag["last"] == reply
+        (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [dict(row, agent=ag)]}))
+        greenlight.ping(f"{row['name']}: {ask}", f"@release:{i}", [row["id"]], "agent-waiting", ask=True, dedupe=False)
+        rec = decisions.load()[-1]
+        assert rec["key"] == f"@release:{i}" and reply in rec["question"]
+        assert next(q for q in phone_answers.questions() if q["id"] == rec["id"])["question"] == rec["question"]
+
+    # 7. _norm_said runs in linear time on adversarial repeated brackets and whitespace
+    t0 = time.monotonic()
+    assert asks.contains_said("[" * 80_000 + " " * 80_000 + "ok", "ok")
+    assert time.monotonic() - t0 < 0.5
+
+    # 8. So does _closing_question on opening quotes that are never closed, now that a message has no cap (it took 10 s at 100k chars)
+    t0 = time.monotonic()
+    assert greenlight._closing_question("‘a “b " * 17_000 + "x. Should we ship?", 120)
+    assert time.monotonic() - t0 < 2
+
+
+def test_plain_fallback_and_verbatim_preserve_long_goal_and_all_long_verifier_findings(member, gl_home, monkeypatch):
+    """_plain and _text never cut a >300-char goal or truncate/drop >6 verifier findings over 200 chars each
+    (both when the model writer is unavailable and on verbatim pings, including the iPhone phone_answers payload)."""
+    import phone_answers
+    row, _say = member
+    long_goal = (
+        "LONG_GOAL_START: Ensure every question Greenlight puts to the user — Full send or not — carries complete "
+        "goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence "
+        "on Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping "
+        "non-Full-send workspaces strictly manual with zero automatic answers. LONG_GOAL_END."
+    )
+    assert len(long_goal) > 350
+    findings = [
+        f"major: Finding #{i} describes a detailed reproducible failure across multi-host snapshots, remote queue "
+        f"reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user has "
+        f"full context to decide without opening logs (END_FINDING_{i})."
+        for i in range(1, 9)
+    ]
+    assert len(findings) == 8 and all(len(x) > 220 for x in findings)
+    row["goal"] = long_goal
+    row["mr"]["verify"] = {"verdict": "fail", "phase": "escalated", "round": 3, "max_rounds": 3,
+                           "defects": findings[:6], "unproven": findings[6:]}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+
+    for label, verbatim in (("writer-unavailable", False), ("verbatim", True)):
+        res = greenlight.ping("footer: verification failed 3/3 rounds\nOptions: fix them | leave it",
+                              f"@verdict:long-{label}", [row["id"]], "review-verdict",
+                              ask=True, verbatim=verbatim, dedupe=False)
+        assert res and res.get("asked"), label
+        rec = decisions.load()[-1]
+        q_text = rec["question"]
+        assert long_goal in q_text, (label, "goal truncated", q_text[:450])
+        for i, f_txt in enumerate(findings, 1):
+            assert f_txt in q_text, (label, f"finding {i} missing or truncated")
+        # iPhone phone_answers reads the exact same full text without truncation
+        phone_qs = phone_answers.questions()
+        mine = next(x for x in phone_qs if x["id"] == rec["id"])
+        assert mine["question"] == q_text and long_goal in mine["question"] and all(f_txt in mine["question"] for f_txt in findings), label
+
+
+def test_trust_prompt_ping_skips_compose_even_with_stale_scan_row(member, gl_home, monkeypatch):
+    """ade_basement.surface_trust_prompt and trust-prompt/trust pings must never call asks.compose, _yolo_question, or add options,
+    even when last.json predates the prompt (agent state none), both inside and outside Full send."""
+    import ade_basement
+    row, _say = member
+    row["agent"] = {"state": "none", "type": "codex", "last": ""}  # stale scan predates the trust prompt
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    calls = {"model": 0, "yolo": 0}
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: calls.__setitem__("model", calls["model"] + 1))
+    monkeypatch.setattr(greenlight, "_yolo_question", lambda *_a, **_k: calls.__setitem__("yolo", calls["yolo"] + 1))
+
+    for in_fs in (False, True):
+        fullsend.set_member(row["path"], row["name"], row["card"], in_fs, wid=row["id"], branch=row["branch"])
+        (greenlight.STATE / "pinged.json").write_text("{}")
+        with decisions.book() as recs:
+            for r in recs:
+                r["closed"] = "resolved:test"
+        before = len(decisions.load())
+        ade_basement.surface_trust_prompt(row["path"], "codex", {"kind": "trust", "text": "Trust folder?"},
+                                          name=row["name"], wid=row["id"])
+        recs = decisions.load()
+        assert len(recs) == before + 1, in_fs
+        rec = recs[-1]
+        assert rec["options"] == [] and rec.get("shown") in (None, []) and "Options:" not in rec["question"], (in_fs, rec)
+        assert "open its terminal to confirm or decline" in rec["question"], (in_fs, rec["question"])
+        # Direct asks.compose calls with kind="trust-prompt", "trust", or key-only "@trust:..." also return None on a stale scan row
+        assert asks.compose("footer: waiting on a trust prompt", f"@other:{in_fs}", [row["id"]], "trust-prompt", True) is None
+        assert asks.compose("footer: waiting on a trust prompt", f"@other2:{in_fs}", [row["id"]], "trust", True) is None
+        assert asks.compose("footer: waiting on a trust prompt", f"@trust:keyonly-{in_fs}", [row["id"]], "other", True) is None
+        # Key-only "@trust:..." ping with unrelated kind also skips compose and yolo
+        greenlight.ping("footer: trust needed", key=f"@trust:keyonly-{in_fs}", ws=[row["id"]], kind="other", ask=True, dedupe=False)
+        assert decisions.load()[-1]["options"] == []
+    assert calls == {"model": 0, "yolo": 0}
+
+
+def test_a_long_message_never_pushes_the_facts_out_of_the_writers_prompt():
+    """The caller's question can quote the agent's whole message, and it comes first: the prompt has it
+    once, bounded. The caller's own words are never cut from their middle."""
+    long = "OPENING. " + "All checks passed. " * 2000 + "Should we release?"
+    f = {"greenlight_says": f"ws: push?\n\n{long}", "goal": "GOAL_FACT", "agent": {"last_message": long}, "log": ["LOG_FACT"], "failed_approaches": ["FAILED_FACT"]}
+    prompt = asks._prompt(f, [])
+    assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "ws: push?")) and prompt.count("Should we release?") == 1
+    assert f["greenlight_says"].endswith(long) and f["agent"]["last_message"] == long  # the question itself keeps all of it
+    own = f | {"greenlight_says": "ws: push? " + "Checked a file. " * 1000 + "CALLER_WARNING " + "Checked a file. " * 1000 + "CALLER_END"}
+    prompt = asks._prompt(own, [])
+    assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "CALLER_WARNING", "CALLER_END"))
+
+
+def test_ping_preserves_waiting_codex_reply_over_newer_claude_transcript(member, gl_home, monkeypatch):
+    """Waiting Codex reply must not be replaced by a newer Claude (or unrelated Codex) transcript in the same workspace."""
+    import pathlib
+    import phone_answers
+    from dash_rpc import transcripts
+
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "release"
+    r["goal"] = "Ship the backup-verified release safely"
+    r["next"] = {"owner": "me", "step": "ready", "action": "agent is waiting on your answer"}
+    codex_reply = (
+        "Release preflight audit summary.\n\n"
+        + ("Verified staging checksums and migration dry-runs. " * 350)
+        + "\n\nBLOCK until the backup is verified.\n\n"
+        + ("Additional telemetry checks passed cleanly. " * 350)
+        + "\n\nShould we ship?"
+    )
+    assert len(codex_reply) > 32_000
+    r["agent"] = {"state": "waiting", "type": "codex", "last": codex_reply, "said": codex_reply,
+                  "asking": {"agent": "codex", "kind": "reply", "text": "Should we ship?", "cmd": ""}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # Real Claude transcript on disk in the same workspace (newer than Codex)
+    claude_tr = pathlib.Path(r["path"]) / "claude-doc-session.jsonl"
+    claude_tr.write_text(
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Updated the documentation README with no blockers."}]}}) + "\n"
+    )
+    # Use the real dash.last_said with transcript_files returning the Claude transcript
+    monkeypatch.setattr(dash, "last_said", transcripts.last_said)
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(claude_tr, "claude")] if kind in (None, "claude") else [])
+    say["out"] = ""  # writer unavailable -> plain fallback
+
+    for verbatim, key in ((False, "w1"), (True, "w1-verbatim")):
+        sent = greenlight.ping("Should we ship?\nOptions: Ship | Wait", key=key, ws=[r["id"]], kind="agent-waiting",
+                               ask=True, verbatim=verbatim, dedupe=False)
+        assert sent and sent.get("asked") and "auto" not in sent, verbatim
+        rec = decisions.load()[-1]
+        assert "BLOCK until the backup is verified." in rec["question"], (verbatim, rec["question"][:400])
+        assert "Updated the documentation README" not in rec["question"], (verbatim, rec["question"][:400])
+        phone_qs = phone_answers.questions()
+        mine = next(x for x in phone_qs if x["id"] == rec["id"])
+        assert "BLOCK until the backup is verified." in mine["question"]
+        assert "Updated the documentation README" not in mine["question"]
+
+    # Even a newer Codex transcript from a DIFFERENT session must not overwrite the waiting Codex reply
+    other_codex_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T10-00-00-11111111-1111-1111-1111-111111111111.jsonl"
+    other_codex_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": "Unrelated Codex doc task finished."}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(other_codex_tr, "codex")] if kind in (None, "codex") else [])
+    f_other = asks.facts(r, {}, "Should we ship?", local="synchronized")
+    assert "BLOCK until the backup is verified." in f_other["agent"]["last_message"]
+    assert "Unrelated Codex doc task" not in f_other["agent"]["last_message"]
+
+    # When the row only has a truncated tail of the SAME Codex reply, the matching Codex transcript expands it to full
+    matching_codex_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T11-00-00-22222222-2222-2222-2222-222222222222.jsonl"
+    matching_codex_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": codex_reply}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(matching_codex_tr, "codex")] if kind in (None, "codex") else [])
+    r_tail = dict(r, agent={"state": "waiting", "type": "codex", "last": codex_reply[-400:], "last_truncated": True})
+    f_match = asks.facts(r_tail, {}, "Should we ship?", local="synchronized")
+    assert "BLOCK until the backup is verified." in f_match["agent"]["last_message"]
+
+    # Overlapping reply without sid: complete reply "… Ship?" must NOT be replaced by another session's "Other release approved. Ship?"
+    overlap_tr = pathlib.Path(r["path"]) / "rollout-2026-12-30T12-00-00-33333333-3333-3333-3333-333333333333.jsonl"
+    overlap_tr.write_text(
+        json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": "Other release approved. Ship?"}]}}) + "\n"
+    )
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [(overlap_tr, "codex")] if kind in (None, "codex") else [])
+    r_ellipsis = dict(r, agent={"state": "waiting", "type": "codex", "last": "… Ship?"})
+    f_overlap = asks.facts(r_ellipsis, {}, "Ship?", local="synchronized")
+    assert f_overlap["agent"]["last_message"] == "… Ship?"
+
+    # diagnostic_ask preserves structured permission prompt even when earlier ag.last contains a superstring of it
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p, kind=None: [])
+    r_perm = dict(r, agent={"state": "waiting", "type": "codex", "last": "Allow shell command? pytest -q --collect-only",
+                            "asking": {"agent": "codex", "kind": "permission", "text": "Allow shell command?", "cmd": "pytest -q"}})
+    diag_q = asks.diagnostic_ask(row=r_perm, card={}, raw="", loop={"count": 3, "limit": 3, "step": "ready"})
+    assert diag_q["text"].count("Allow shell command?") >= 2 and "`pytest -q`" in diag_q["text"]
+
+
+def test_last_said_filters_by_sid_and_validates_agy_workspace(tmp_path, monkeypatch):
+    """transcripts.last_said honors sid for direct Claude/Codex lookup, returns '' for missing sid, and validates workspace ownership for agy."""
+    import os
+    import sqlite3
+    import ade_common
+    from dash_rpc import transcripts
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    # 1. Two Claude sessions in ws_a: older sid_old and newer sid_new
+    proj_root = tmp_path / "claude_projects"
+    folder = proj_root / ade_common.project_folder(str(ws_a))
+    folder.mkdir(parents=True)
+    sid_old, sid_new = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    f_old = folder / f"{sid_old}.jsonl"
+    f_new = folder / f"{sid_new}.jsonl"
+    f_old.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_SESSION_WARNING. Ship?"}]}}) + "\n")
+    f_new.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "NEW_SESSION_OK. Ship?"}]}}) + "\n")
+    os.utime(f_old, (1_700_000_100, 1_700_000_100))
+    os.utime(f_new, (1_700_000_200, 1_700_000_200))
+    monkeypatch.setattr(ade_common, "claude_projects", lambda: [proj_root])
+
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid=sid_old) == "OLD_SESSION_WARNING. Ship?"
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid=sid_new) == "NEW_SESSION_OK. Ship?"
+    assert transcripts.last_said(str(ws_a), 0, kind="claude", sid="33333333-3333-3333-3333-333333333333") == ""
+
+    # 2. Antigravity cross-workspace isolation: sid belonging to ws_b must NOT be returned for ws_a
+    agy_home = tmp_path / "agy_home"
+    agy_home.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(agy_home))
+    sid_b = "44444444-4444-4444-4444-444444444444"
+    tr_b = agy_home / "brain" / sid_b / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_b.parent.mkdir(parents=True)
+    tr_b.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "SECRET_WS_B_DATA"}) + "\n")
+    db = sqlite3.connect(agy_home / "conversation_summaries.db")
+    db.execute("create table conversation_summaries (conversation_id text, workspace_uris text)")
+    db.execute("insert into conversation_summaries values (?, ?)", (sid_b, json.dumps([ws_b.as_uri()])))
+    db.commit()
+    db.close()
+
+    assert transcripts.last_said(str(ws_b), 0, kind="agy", sid=sid_b) == "SECRET_WS_B_DATA"
+    assert transcripts.last_said(str(ws_a), 0, kind="agy", sid=sid_b) == ""
+
+    # 3. Antigravity explicit sid still resolves when >40 newer sessions exist in the same workspace
+    now_ts = time.time() - 1000
+    os.utime(tr_b, (now_ts, now_ts))
+    db = sqlite3.connect(agy_home / "conversation_summaries.db")
+    for i in range(42):
+        sid_n = f"55555555-5555-5555-5555-{i:012d}"
+        tr_n = agy_home / "brain" / sid_n / ".system_generated" / "logs" / "transcript.jsonl"
+        tr_n.parent.mkdir(parents=True)
+        tr_n.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": f"NEWER_{i}"}) + "\n")
+        os.utime(tr_n, (now_ts + 10 + i, now_ts + 10 + i))
+        db.execute("insert into conversation_summaries values (?, ?)", (sid_n, json.dumps([ws_b.as_uri()])))
+    db.commit()
+    db.close()
+    assert transcripts.last_said(str(ws_b), 0, kind="agy", sid=sid_b) == "SECRET_WS_B_DATA"
+
+
+def test_last_truncated_flag_tracks_truncation_explicitly():
+    """workspace_row, reply_asking, and update_agent track last_truncated explicitly instead of guessing from a leading ellipsis."""
+    import ade_common
+    import dashboard_rows
+
+    literal_ellipsis_msg = "… The release is ready.\n\nWARNING: backup verification pending.\n\nShould we ship?" + (" detail" * 80)
+    assert len(literal_ellipsis_msg) > 500
+
+    # 1. workspace_row: non-waiting long message sets last_truncated; waiting message keeps full and omits last_truncated
+    w_done = {"worktreeId": "w1", "displayName": "rel", "path": "/tmp/rel", "repoId": "r1", "comment": "Ship",
+              "agents": [{"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}]}
+    row_done, _ = greenlight.workspace_row(w_done, "b", "github", "o/r", {})
+    assert row_done["agent"].get("last_truncated") is True and len(row_done["agent"]["last"]) == 400
+
+    w_wait = dict(w_done, agents=[{"state": "waiting", "agentType": "codex", "said": literal_ellipsis_msg}])
+    row_wait, _ = greenlight.workspace_row(w_wait, "b", "github", "o/r", {})
+    assert row_wait["agent"]["last"] == literal_ellipsis_msg and not row_wait["agent"].get("last_truncated")
+
+    # 2. reply_asking clears last_truncated when restoring full said onto last
+    ag = dict(row_done["agent"])
+    greenlight.reply_asking(ag, "Should we ship?")
+    assert ag["state"] == "waiting" and ag["last"] == literal_ellipsis_msg and not ag.get("last_truncated")
+
+    # 3. dashboard_rows.update_agent sets last_truncated when slicing non-waiting, clears when keeping full
+    row_u = {"name": "rel", "agent": {"state": "none", "type": None, "last": ""}, "next": {"step": "ready", "owner": "me", "action": ""}}
+    dashboard_rows.update_agent(row_u, {}, {"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}, 0, False)
+    assert row_u["agent"].get("last_truncated") is True and len(row_u["agent"]["last"]) == 400
+
+    row_u["agent"]["asking"] = {"agent": "codex", "kind": "reply", "text": "Should we ship?", "cmd": "",
+                                "said_h": ade_common.said_hash(literal_ellipsis_msg)}
+    dashboard_rows.update_agent(row_u, {}, {"state": "done", "agentType": "codex", "said": literal_ellipsis_msg}, 0, False)
+    assert row_u["agent"]["state"] == "waiting" and row_u["agent"]["last"] == literal_ellipsis_msg
+    assert not row_u["agent"].get("last_truncated")
 
 
 def test_fixture_budget_cold_then_warm(tmp_path):

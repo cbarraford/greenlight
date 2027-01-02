@@ -830,7 +830,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     """The question about local work Full send can't send out: what happened, why it's yours, what its agent said, and
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
-    import dash  # noqa: PLC0415
+    import asks  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
@@ -864,10 +864,14 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     else:
         parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
+    ag = row.get("agent") if isinstance(row.get("agent"), dict) else {}
+    pt = greenlight.prompt_text(ag)
+    whole = ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = said or dash.last_said(row["path"])
-    parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
+        whole = asks._read_whole_said(row["path"], ag)
+    whole = whole or str(ag.get("said") or ag.get("last") or "").strip()
+    said = (whole if whole and (not pt or asks.contains_said(whole, pt)) else pt) or (row.get("rebase") or {}).get("question") or ""
+    parts += [mr.get("web_url") or "", asks.SAID + said if said.strip() else ""]  # the quote last: whatever follows it reads as the agent's words
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
 

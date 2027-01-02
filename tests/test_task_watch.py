@@ -1977,7 +1977,14 @@ def test_answer_keeps_the_host_after_workspace_cleanup(gl_home, forge, ref, path
         rows = [reused, other] if grouped else [reused]
         (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
         greenlight.ping(f"Proceed on {answer}?\nOptions: Yes | No", key=f"@probe-{answer}", ws=[r["name"] for r in rows], kind="custom")
-        decisions.deliver(f'(Replying to your question: "Proceed on {answer}?")\n{answer}')
+        # Single-workspace pings append structured Goal/Stage/PR context; grouped pings keep the raw headline verbatim.
+        asked_q = decisions.load()[-1]["question"]
+        if grouped:
+            assert asked_q == f"Proceed on {answer}?"
+        else:
+            assert asked_q.splitlines()[0] == f"reused: Proceed on {answer}?"
+            assert f"PR: {ref}" in asked_q and url in asked_q
+        decisions.deliver(f'(Replying to your question: "{asked_q}")\n{answer}')
         (gl_home / "last.json").unlink()
         _check([], decisions.load()[-1]["ts"] + 5)
         if grouped and answer == "Yes":

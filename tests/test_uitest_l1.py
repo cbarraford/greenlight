@@ -23,6 +23,7 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
 """
 import contextlib
 import json
+import re
 import os
 import subprocess
 import sys
@@ -1177,7 +1178,17 @@ def main():
 def project_notifications(ui):
     """Issue #664: Two Center windows with different project selections (Main=Auth, L1=Metrics) scope banners,
     banner clicks, Decision Queue items, inbox counts, and menu bar counts; project-less pings show everywhere."""
-    env = {**os.environ, "GREENLIGHT_HOME": str(ui.home)}
+    _drop_keys = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                  "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
+    env = {
+        **{k: v for k, v in os.environ.items() if k not in _drop_keys},
+        "GREENLIGHT_HOME": str(ui.home),
+        "HOME": str(ui.home),
+        "PATH": "/usr/bin:/bin",
+        "CODEX_HOME": str(ui.home / "codex"),
+        "CLAUDE_CONFIG_DIR": str(ui.home / "claude"),
+        "AGY_HOME": str(ui.home / "agy"),
+    }
     keys = ["uitest-p664-auth", "uitest-p664-metrics", "uitest-p664-global", "uitest-p664-closed"]
 
     def cli(*args):
@@ -1204,6 +1215,9 @@ def project_notifications(ui):
             rec = next(e["record"] for e in new if e.get("key") == key)
             with open(box, "a") as f:
                 f.write(json.dumps({"ts": time.time(), "interrupt": rec, "why": "blocking", "stuck": 2}) + "\n")
+        raw_out = str(next(e for e in new if e.get("key") == key).get("text") or "")
+        # Core.swift strips the trailing "Options: ..." line before setting UNNotification body / lastBanner.text.
+        return re.sub(r"\nOptions:[^\n]*\Z", "", raw_out)
 
     # Close leftover standalone terminal windows from earlier sections so only Main (Auth) and L1 (Metrics) are open,
     # and widen Main back from the narrow relaunch-frame test so hex cells render normally.
@@ -1219,8 +1233,10 @@ def project_notifications(ui):
     try:
         # 1. Auth ping: banners, shows in Main (Auth) DQ only, NOT L1 (Metrics) DQ; banner click opens Main inbox
         ui.action("lastBanner", clear=True)
-        send_ping(keys[0], "Auth p664: ship fix-auth?", ws="fix-auth")
-        b_auth = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == "Auth p664: ship fix-auth?" and b,
+        sent_auth = send_ping(keys[0], "Auth p664: ship fix-auth?", ws="fix-auth")
+        assert sent_auth.splitlines()[0] == "fix-auth: Auth p664: ship fix-auth?", sent_auth
+        assert "Goal: Fix OAuth token refresh and merge !42" in sent_auth and "Stage:" in sent_auth, sent_auth
+        b_auth = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == sent_auth and b,
                       what="Auth ping banner")
         ui.wait_for("dashboard", "JSON.stringify(dqItems()).includes('Auth p664: ship fix-auth?')", timeout=15)
         assert not ui.eval(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Auth p664: ship fix-auth?')")["result"]
@@ -1230,8 +1246,10 @@ def project_notifications(ui):
 
         # 2. Metrics ping: banners, shows in L1 (Metrics) DQ only, NOT Main (Auth) DQ; banner click opens L1's DQ on that ping
         ui.action("lastBanner", clear=True)
-        send_ping(keys[1], "Metrics p664: deploy add-metrics?", ws="add-metrics")
-        b_met = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == "Metrics p664: deploy add-metrics?" and b,
+        sent_met = send_ping(keys[1], "Metrics p664: deploy add-metrics?", ws="add-metrics")
+        assert sent_met.splitlines()[0] == "add-metrics: Metrics p664: deploy add-metrics?", sent_met
+        assert "Goal: Add Prometheus counters for queue latency" in sent_met and "Stage:" in sent_met, sent_met
+        b_met = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == sent_met and b,
                      what="Metrics ping banner")
         ui.wait_for(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Metrics p664: deploy add-metrics?')", timeout=15)
         assert not ui.eval("dashboard", "JSON.stringify(dqItems()).includes('Metrics p664: deploy add-metrics?')")["result"]

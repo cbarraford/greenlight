@@ -2001,6 +2001,278 @@ test("Runway: with same-named cards, an answer never moves the focus onto the ot
   assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
+test("Decision Queue: a message over 20,000 characters opens whole, as the agent's own row and as a written question", async page => {
+  const releaseSaid = ["RELEASE_OPENING: " + "All staging checks completed successfully. ".repeat(550).trim(), "BLOCK RELEASE until backup is verified.",
+    "More checks passed. ".repeat(300).trim(), "Should we release this build?"].join("\n\n");
+  assert.ok(releaseSaid.length > 29000);
+  const p = {name: "release-ws", path: "/w/release-ws", project: "acme/widgets", goal: "Ship the build", state: "needs", owner: "me", step: "reviewed",
+    steps: ["mr_open", "reviewed", "merge"], step_index: 1, why: "agent is waiting on your answer",
+    agent: {state: "waiting", type: "codex", last: releaseSaid, since: 1798411740000, asking: {agent: "codex", kind: "reply", text: "Should we release this build?", cmd: ""}}};
+  const squash = s => s.replace(/\s+/g, " ").trim();
+  await page.evaluate(p => { mc.update({ts: 1798411740, scanned: 1798411740, pucks: [p]}); mc.decisions({pings: [], approvals: []}); mc.queue(true) }, p);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal(squash(await page.textContent("#dq .dqsel .dqx")), squash(releaseSaid), "the agent's row shows every word");
+  await page.evaluate(q => mc.decisions({pings: [q], approvals: []}), {id: "q-release", kind: "agent-waiting", ws: ["release-ws"], ts: 1798411800,
+    text: `Release the build?\n\nGoal: Ship the build\nStage: reviewed (stage 2 of 3)\n\n${releaseSaid}`, options: ["Release it", "Wait"]});
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-release"]);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.ok(squash(await page.textContent("#dq .dqsel .dqx")).includes(squash(releaseSaid)), "the written question shows every word");
+});
+
+test("Decision Queue: shows workspace context, switches to composed ping when it arrives, and expands long text in place", async page => {
+  const closingQ = "QUEUE_TAIL_MARKER: Should we add the reviewed label now?";
+  const longBody = "OPENING_QUEUE_CONTEXT: Reviewed every rm guard path carefully. " + "Detailed finding notes and test coverage. ".repeat(45) + "\n\n" + closingQ;
+  assert.ok(longBody.length > 1800);
+  const t0 = 1798411740;
+  const guardPuck = {
+    name: "guard-verifier-rm", path: "/w/guard-verifier-rm", project: "octo/greenlight", full_send: true,
+    goal: "Guard verifiers against unsafe recursive rm", state: "needs", step: "reviewed",
+    steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 1, owner: "me", why: "agent is waiting on your answer",
+    mr: {iid: 1160, ref: "#1160", forge: "github", state: "opened", draft: true, pipeline: "success", conflicts: false, target_branch: "main", title: "Guard verifiers"},
+    agent: {state: "waiting", type: "codex", last: longBody, asking: {kind: "reply", text: closingQ}, since: t0 * 1000},
+  };
+  const longPing = {
+    id: "q-long", kind: "agent-waiting",
+    text: `Add reviewed label to PR #1160?\n\nGoal: Guard verifiers\nStage: reviewed (stage 2 of 4)\nPR: #1160 (draft) · CI passed\n\n${longBody}`,
+    options: ["Add reviewed label", "Inspect first"],
+    ws: ["guard-verifier-rm"],
+    ts: t0 + 60,  // arrives a minute after the agent started waiting
+  };
+
+  // 1. Before composed ping arrives: waiting-agent row carries workspace context (.dqctx), shows closing question heading (.dqask), and expands long message in place
+  await page.evaluate(([p, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [], approvals: []});
+    window.mc.queue(true);
+  }, [guardPuck, t0]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["w:guard-verifier-rm"]);
+  assert.match(await page.textContent("#dq .dqsel .dqctx"), /Stage:.*Reviewed \(stage 2 of 4\).*PR:.*#1160 \(draft\).*CI passed/);
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), closingQ, "collapsed waiting-agent row shows closing question before Show more");
+  const agBefore = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(agBefore.startsWith("OPENING_QUEUE_CONTEXT") && !agBefore.startsWith(","));
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate closing-question heading");
+  assert.ok((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), "waiting-agent item expands whole in place");
+
+  // 2. Half-typed draft keeps raw waiting-agent row visible beside arriving composed ping; clearing the draft lets composed ping supersede immediately
+  await page.fill("#dq-reply", "half-typed answer");
+  await page.evaluate(q => window.mc.decisions({pings: [q], approvals: []}), longPing);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-long", "w:guard-verifier-rm"], "half-typed draft keeps raw agent row visible");
+  assert.equal(await page.textContent(".dqbtn .badge"), "2", "bell badge counts both while queue draft holds raw row");
+  await page.fill("#dq-reply", "");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "clearing draft lets composed ping replace raw agent row immediately");
+  assert.equal(await page.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when queue draft is cleared");
+  const before = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(before.startsWith("Goal: Guard verifiers") && !before.includes("QUEUE_TAIL_MARKER"));
+  const beforeClipped = await page.evaluate(() => {
+    const el = document.querySelector("#dq .dqsel .dqx");
+    return el.scrollHeight > el.clientHeight + 1;
+  });
+  assert.equal(beforeClipped, false, "collapsed Decision Queue prose must not hide lines in an internal scroller above Show more");
+  await page.click("#dq .dqsel .rwyexp");
+  const after = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(after.includes("OPENING_QUEUE_CONTEXT") && after.includes("QUEUE_TAIL_MARKER"), "Show more reveals full ping text past 1600 chars");
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), false, "Show less collapses again");
+
+  // 3. Unrelated pings, optionless info pings, stale pings, and real interactive prompts (command, question, plan, edit)
+  // never hide the waiting agent in EITHER Full send or board mode; fresh agent-waiting ping replaces a reply wait.
+  const boardPuck = {...guardPuck, name: "board-ws", path: "/w/board-ws", full_send: false,
+    agent: {state: "waiting", type: "codex", last: "Approve rm?", since: t0 * 1000, asking: {agent: "codex", kind: "reply", text: "Should we continue?"}}};
+  const ciPing = {...longPing, id: "q-ci", kind: "ci", ws: ["board-ws"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [boardPuck, ciPing, t0 + 70]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-ci", "w:board-ws"], "unrelated non-agent ping does not hide waiting agent on board");
+
+  const fsCiPing = {...longPing, id: "q-fsci", kind: "ci", ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, fsCiPing, t0 + 72]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-fsci", "w:guard-verifier-rm"], "unrelated CI ping does not hide waiting agent in Full send");
+
+  const infoPing = {...longPing, id: "q-info", kind: "agent-waiting", options: [], ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, infoPing, t0 + 74]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-info", "w:guard-verifier-rm"], "optionless info ping does not hide waiting agent");
+
+  const stalePing = {...longPing, id: "q-stale", kind: "agent-waiting", ts: t0 - 120, ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, stalePing, t0 + 76]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-stale", "w:guard-verifier-rm"], "stale older ping does not hide newer agent wait");
+
+  const kindlessPing = {...longPing, id: "q-kindless", kind: undefined, ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, kindlessPing, t0 + 78]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-kindless", "w:guard-verifier-rm"], "kindless multi-paragraph ping does not hide waiting agent");
+
+  for (const [kind, agentType] of [["command", "codex"], ["question", "claude"], ["plan", "claude"], ["edit", "claude"], ["permission", "codex"]]) {
+    const interPuck = {...boardPuck, full_send: kind === "question", agent: {...boardPuck.agent, type: agentType, asking: {agent: agentType, kind, text: "Approve?"}}};
+    const agPing = {...longPing, id: `q-ag-${kind}`, kind: "agent-waiting", ws: ["board-ws"]};
+    await page.evaluate(([p, q, t]) => {
+      window.mc.update({ts: t, scanned: t, pucks: [p]});
+      window.mc.decisions({pings: [q], approvals: []});
+    }, [interPuck, agPing, t0 + 80]);
+    assert.deepEqual((await rows(page)).map(r => r.key).sort(), [`q:q-ag-${kind}`, "w:board-ws"], `interactive ${kind} prompt is not hidden by ping`);
+  }
+
+  const replyPing = {...longPing, id: "q-ag-reply", kind: "agent-waiting", ws: ["board-ws"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [boardPuck, replyPing, t0 + 90]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-ag-reply"], "agent-waiting ping replaces raw reply wait on board");
+
+  // 5. One-paragraph replies (>550 chars) ending in a question or "Please confirm…" directive keep their ask visible in collapsed Decision Queue
+  for (const [label, ending] of [["question", "Which layout should I keep, append or block?"], ["directive", "Please confirm which layout you want."]]) {
+    const onePara = "ONE_PARA_QUEUE: " + "Checked all multi-host edge cases and snapshot serialization rules. ".repeat(10) + ending;
+    assert.ok(onePara.length > 550 && !onePara.includes("\n"));
+    const pOne = {...guardPuck, name: `one-para-${label}`, path: `/w/one-para-${label}`, agent: {state: "waiting", type: "codex", last: onePara, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pOne, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), ending, `collapsed Decision Queue keeps 1-paragraph ${label} ask visible`);
+    const dqAskWeight = await page.locator("#dq .dqsel .dqask").evaluate(el => Number(getComputedStyle(el).fontWeight));
+    assert.ok(dqAskWeight >= 600, `.dqask must render with semibold weight, got ${dqAskWeight}`);
+    assert.ok((await page.textContent("#dq .dqsel .dqx")).startsWith("ONE_PARA_QUEUE:"));
+    await page.click("#dq .dqsel .rwyexp");
+    assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate 1-paragraph ask heading");
+    assert.equal(await page.textContent("#dq .dqsel .dqx"), onePara);
+  }
+  // Short intro + 1,600-char closing paragraph keeps only the asking sentence in .dqask
+  const longClose = "Short intro.\n\n" + "Detailed explanation of every edge case checked in the patch. ".repeat(26) + "Should I switch?";
+  const pLongClose = {...guardPuck, name: "long-close-q", path: "/w/long-close-q", agent: {state: "waiting", type: "codex", last: longClose, since: t0 * 1000}};
+  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pLongClose, t0]);
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Should I switch?", "Long closing paragraph promotes only its asking sentence in Decision Queue");
+
+  // Inline code, unquoted commands, "e.g.", dates ("Jan. 5"), initials, "Inc.", sentence before numbered list (with folded asking.text
+  // matching greenlight.reply_asking), multi-questions, curly/single quotes, bold, and full-width ？ keep whole ask in .dqask.
+  for (const [tag, askMd, expected, foldedAskMeta] of [
+    ["code", "Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?", false],
+    ["unquoted", "Should I run git add . && git commit before pushing?", "Should I run git add . && git commit before pushing?", false],
+    ["abbrev", "Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?", false],
+    ["date", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", true],
+    ["initials", "Ask J. Smith at Acme Inc. Legal before merging?", "Ask J. Smith at Acme Inc. Legal before merging?", false],
+    ["list", "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.",
+     "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", true],
+    ["multiq", "Should we keep append? Should we drop the old index? Or wait for benchmarks?",
+     "Should we keep append? Should we drop the old index? Or wait for benchmarks?", false],
+    ["pm", "Checks done. Deploy at 5 p.m. UTC or wait?", "Checks done. Deploy at 5 p.m. UTC or wait?", false],
+    ["quoted", "Checks done. Should I rename “Are you sure? Yes” to “OK”?", "Checks done. Should I rename “Are you sure? Yes” to “OK”?", false],
+    ["squote", "Checks done. Should I rename 'Are you sure? Yes' to 'OK'?", "Checks done. Should I rename 'Are you sure? Yes' to 'OK'?", false],
+    ["boldfw", "**Should we switch to block layout？**", "Should we switch to block layout？", false],
+  ]) {
+    const body = "DQ_EDGE_OPEN: " + "Checked every branch and verified test logs carefully. ".repeat(14) + "\n\n" + askMd;
+    const folded = askMd.replace(/\s+/g, " ").trim();
+    const pEdge = {...guardPuck, name: `dq-edge-${tag}`, path: `/w/dq-edge-${tag}`, agent: {state: "waiting", type: "codex", last: body, ...(foldedAskMeta ? {asking: {kind: "reply", text: folded}} : {}), since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pEdge, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), expected, `Decision Queue keeps whole ask for ${tag}`);
+  }
+  const fenceBody = "DQ_FENCE_OPEN: " + "Checked every branch and verified test logs carefully. ".repeat(14) + "\n\n```js\nconst v = ok ? 1 : 2;\n```";
+  const pFenceQ = {...guardPuck, name: "dq-fence", path: "/w/dq-fence", agent: {state: "waiting", type: "codex", last: fenceBody, since: t0 * 1000}};
+  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFenceQ, t0]);
+  assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Fenced code block containing ? must not become .dqask heading");
+
+  // Numbered-list questions over 420 chars (plain, inline-code, bold): Decision Queue never clips .dqx on a bare number,
+  // and promotes only the introducing question in .dqask when a long intro hides the list below the fold.
+  const longIntro = "DQ_LIST_INTRO: " + "Audited every migration path and verified remote host snapshots carefully. ".repeat(9);
+  for (const [style, mk] of [
+    ["plain", i => `${i}. Keep compatibility layer item ${i} across every remote host so we stop paying for it`],
+    ["code", i => `${i}. Run \`migrate --step=${i}\` across every remote host so we stop paying for it`],
+    ["bold", i => `${i}. **Keep item ${i}** across every remote host so we stop paying for it`],
+  ]) {
+    const listQ = "Which of these should I do first?\n" + Array.from({length: 12}, (_, k) => mk(k + 1)).join("\n");
+    assert.ok(listQ.length > 600);
+    const pListQ = {...guardPuck, name: `dq-list-${style}`, path: `/w/dq-list-${style}`, agent: {state: "waiting", type: "codex", last: listQ, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pListQ, t0]);
+    const dqx = await page.textContent("#dq .dqsel .dqx");
+    assert.ok(dqx.startsWith("Which of these should I do first?") && !/(?:^|\s)\d+[.)]…?\s*$/.test(dqx) && dqx.endsWith("…"), `Queue .dqx must not end on bare number for ${style}, got: ${dqx}`);
+    const pFoldedList = {...guardPuck, name: `dq-flist-${style}`, path: `/w/dq-flist-${style}`, agent: {state: "waiting", type: "codex", last: `${longIntro}\n\n${listQ}`, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFoldedList, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Queue .dqask promotes introducing ask for >420-char ${style} list`);
+  }
+  // Blank-line-separated list shows introducing bold question in Decision Queue when hidden below fold,
+  // even when the last list item contains "?" and asking.text comes from real greenlight.reply_asking() or points to that last item.
+  const blankListQ = `${longIntro}\n\nWhich of these should I do first?\n\n`
+    + Array.from({length: 5}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host and worker`).join("\n\n")
+    + "\n\n6. Drop the legacy hook right now (or defer it?)";
+  const { execFileSync } = require("child_process");
+  const realBlankAsk = execFileSync("python3", [
+    "-c",
+    "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+    blankListQ,
+  ], {encoding: "utf8"});
+  for (const [tag, askObj] of [
+    ["none", undefined],
+    ["real", {kind: "reply", text: realBlankAsk}],
+    ["legacy-last-item", {kind: "reply", text: "6. Drop the legacy hook right now (or defer it?)"}],
+  ]) {
+    const pBlankQ = {...guardPuck, name: `dq-blank-${tag}`, path: `/w/dq-blank-${tag}`, agent: {state: "waiting", type: "codex", last: blankListQ, ...(askObj ? {asking: askObj} : {}), since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pBlankQ, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Blank-line list (${tag}) with ? in last item shows introducing .dqask in Queue`);
+  }
+
+  // Decision Queue expands a >300-char goal and all 8 >200-char verifier findings whole in place
+  const longGoalQ = "LONG_GOAL_QUEUE_OPEN: Ensure every question Greenlight puts to the user — Full send or not — carries complete goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence on Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping non-Full-send workspaces manual. LONG_GOAL_QUEUE_END.";
+  const findingsQ = Array.from({length: 8}, (_, k) => `- major: Finding #${k + 1} describes a detailed reproducible failure across multi-host snapshots, remote queue reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user can decide cleanly (DQ_END_FINDING_${k + 1}).`);
+  assert.ok(longGoalQ.length > 350 && findingsQ.every(f => f.length > 220));
+  const vPingQ = {
+    id: "q-dq-v8", key: "@verdict:dq-v8", kind: "review-verdict", ws: ["guard-verifier-rm"], ts: t0 + 120,
+    text: `guard-verifier-rm: verification failed 3/3 rounds\n\nGoal: ${longGoalQ}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed · no conflicts → main\n\nThe verifier's list:\n${findingsQ.join("\n")}`,
+    options: ["Fix them", "Leave it"],
+  };
+  await page.evaluate(([p, q, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [q], approvals: []}); window.mc.queue(true) }, [{...guardPuck, agent: {state: "done", type: "codex", last: ""}}, vPingQ, t0 + 120]);
+  // Keyboard focus stays on Decision Queue Show more / Show less button across Enter toggles
+  const expBtn = page.locator("#dq .dqsel .rwyexp");
+  const expId = await expBtn.getAttribute("id");
+  await expBtn.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), expId, "Enter on Show more keeps keyboard focus on the button");
+  assert.equal(await expBtn.getAttribute("aria-expanded"), "true");
+  const dqxFull = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(dqxFull.includes(longGoalQ), "Decision Queue expanded ping carries entire >300-char goal");
+  for (const f of findingsQ) assert.ok(dqxFull.includes(f), `Decision Queue expanded ping carries full finding: ${f.slice(0, 40)}`);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), expId, "Second Enter on Show less collapses and keeps keyboard focus on the button");
+  assert.equal(await expBtn.getAttribute("aria-expanded"), "false");
+
+  // Workspace with NO PR and a 180-char goal keeps the entire goal in Decision Queue .dqctx at 900 and 1280 px
+  const noPrGoalQ = "DQ_NO_PR_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. DQ_NO_PR_END.";
+  assert.ok(noPrGoalQ.length > 170);
+  const noPrPuckQ = {...guardPuck, name: "dq-nopr", path: "/w/dq-nopr", mr: null, pr_state: "", goal: noPrGoalQ,
+    agent: {state: "waiting", type: "codex", last: "Should I migrate worker A first?", since: (t0 + 130) * 1000}};
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 900});
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [noPrPuckQ, t0 + 130]);
+    assert.ok((await page.textContent("#dq .dqsel .dqctx")).includes(noPrGoalQ), `Decision Queue without PR shows whole 180-char Goal at ${width}px`);
+  }
+  await page.setViewportSize({width: 1280, height: 900});
+
+  // Collapsed Decision Queue ping with a >600-char Goal still shows Stage and PR in .dqctx before Show more, without duplicating them after Show more
+  const hugeGoalQ = "HUGE_GOAL_PING: " + "Ensure every question carries complete context across every host and surface cleanly. ".repeat(8);
+  assert.ok(hugeGoalQ.length > 600);
+  const hugeGoalPing = {
+    id: "q-huge-goal", key: "@ask:huge-goal", kind: "agent-waiting", ws: ["guard-verifier-rm"], ts: t0 + 140,
+    text: `guard-verifier-rm: Choose a layout?\n\nGoal: ${hugeGoalQ}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed → main\n\nIts agent says: Should I keep append or block?`,
+    options: ["Keep append", "Use block"],
+  };
+  await page.evaluate(([p, q, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [q], approvals: []}); window.mc.queue(true) }, [{...guardPuck, agent: {state: "done", type: "codex", last: ""}}, hugeGoalPing, t0 + 140]);
+  const collapsedCtx = await page.textContent("#dq .dqsel .dqctx");
+  assert.ok(collapsedCtx.includes("Stage: Verified (stage 4 of 5)") && collapsedCtx.includes("PR: #1160 (ready) · CI passed → main"), `Collapsed long-goal ping shows Stage and PR in .dqctx, got: ${collapsedCtx}`);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal(await page.locator("#dq .dqsel .dqctx").count(), 0, "Expanded ping drops .dqctx to avoid duplicating Stage and PR");
+  const expandedHuge = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(expandedHuge.includes("Stage: Verified (stage 4 of 5)") && expandedHuge.includes("PR: #1160 (ready) · CI passed → main"));
+  await page.click("#dq .dqsel .rwyexp");
+  assert.ok((await page.textContent("#dq .dqsel .dqctx")).includes("Stage: Verified (stage 4 of 5)"), "Collapsing again restores Stage and PR in .dqctx");
+});
+
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {
   for (const order of [["fail-first"], ["ok-first"]]) {
     const board = [lands("mac"), lands("box")];

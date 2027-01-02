@@ -2378,12 +2378,101 @@ def prompt_text(ag):
     return ade_common.format_prompt_text(ag.get("asking") if isinstance(ag, dict) else None)
 
 
+def _clip_words(text, limit):
+    """Trim prose from the end on a word boundary so short action lines never cut mid-word or leave a dangling list number."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit - 1].rsplit(" ", 1)[0]
+    base = (cut if len(cut) >= limit // 2 else s[:limit - 1]).rstrip()
+    m = re.search(r"[ \t]+(\d+)([.)])\Z", base)
+    if m:
+        n, sep, idx = int(m.group(1)), m.group(2), m.start()
+        is_list = (
+            bool(re.search(rf"\s2\{sep}\s", s[idx:idx + 1000]))
+            if n == 1
+            else n > 1 and bool(re.search(rf"(?:^|[\s(\[])(?:{n - 1})\{sep}\s", base[max(0, idx - 1000):idx]))
+        )
+        if is_list:
+            base = base[:idx]
+    clean = base.rstrip(" ,;:")
+    return (clean or s[:limit - 1].rstrip(" ,;:")) + "…"
+
+
+_ASK_ABBREV_RE = re.compile(
+    r"(?:^|[\s(,])(?:(?:[A-Za-z]\.){2,}|[A-Za-z]\.|(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|"
+    r"Inc|Ltd|Corp|Co|St|Ave|Dr|Mr|Mrs|Ms|Jr|Sr|Prof|Rev|No|Fig|Eq|Vol|Ref|Sec|Ch|Pt|Est|Approx|Incl|Etc|Vs|Cf|Al)\.)\Z",
+    re.I,
+)
+_ASK_LIST_LINE_RE = re.compile(r"(?:^|\n)[ \t]*\d+\.\Z")
+_ASK_LIST_INLINE_RE = re.compile(r"[ \t(\[](\d+)\.\Z")
+_ASK_LIST_NEXT_RE = re.compile(r"\d+[.)]\s")
+_MASK_ASK_RE = re.compile(
+    r"```[\s\S]*?```|`[^`\n]*`|https?://\S+|\"[^\"\n]*\"|“[^“”\n]*”|‘[^‘’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def _is_list_marker_at(masked, idx, tail_slice):
+    """True when the period at idx ends a numbered list marker (line-start, or inline with a sequential neighbor)."""
+    if _ASK_LIST_LINE_RE.search(tail_slice):
+        return True
+    m = _ASK_LIST_INLINE_RE.search(tail_slice)
+    if not m:
+        return False
+    n = int(m.group(1))
+    if n == 1:
+        return bool(re.search(r"\s2\.\s", masked[idx + 1:idx + 1001]))
+    if n > 1:
+        return bool(re.search(rf"(?:^|[\s(\[])(?:{n - 1})\.\s", masked[max(0, idx - 1000):idx]))
+    return False
+
+
+def _split_ask_sentences(s):
+    """Split a long paragraph into sentences without breaking inside code, URLs, quotes, initialisms, dates, list numbers, or abbreviations."""
+    masked = _MASK_ASK_RE.sub(lambda m: "X" * len(m.group(0)), s)
+    sents, start = [], 0
+    for m in re.finditer(r"([.!?？])(\s+)", masked):
+        idx, punct = m.start(), m.group(1)
+        nxt = masked[m.end():m.end() + 1]
+        lo = max(start, idx - 24)
+        tail_slice = ("X" if lo > start else "") + masked[lo:idx + 1]
+        starts_sent = (bool(nxt) and ("A" <= nxt <= "Z" or nxt in "\"'“‘([")) or bool(_ASK_LIST_NEXT_RE.match(masked[m.end():m.end() + 6]))
+        if punct == "." and (
+            (idx > 0 and masked[idx - 1] == ".")
+            or _ASK_ABBREV_RE.search(tail_slice)
+            or _is_list_marker_at(masked, idx, tail_slice)
+            or not starts_sent
+        ):
+            continue
+        part = s[start:idx + 1].strip()
+        if part:
+            sents.append(part)
+        start = m.end()
+    tail = s[start:].strip()
+    if tail:
+        sents.append(tail)
+    return sents
+
+
+def _closing_question(text, limit):
+    """One-line summary for waiting actions: keep the whole paragraph within limit, else the closing request/question without mid-sentence cuts."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    sents = _split_ask_sentences(s)
+    if sents and (LEAD_ASKS_RE.search(sents[-1]) or DIRECTIVE_RE.search(sents[-1])):
+        return _clip_words(sents[-1], limit)
+    last_q = next((x for x in reversed(sents) if x.endswith(("?", "？"))), "")
+    return _clip_words(last_q or s, limit)
+
+
 def waiting_action(ag, where=""):
     """The "waiting on you" action for an agent stopped on a prompt, naming what it asks when that's known."""
     is_trust = isinstance(ag, dict) and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
     lead = f"agent is waiting on a trust prompt{where}" if is_trust else f"agent is waiting on you{where}"
     what = prompt_text(ag)
-    return f"{lead}: {what[:300]}" if what else lead
+    return f"{lead}: {_closing_question(what, 300)}" if what else lead
 
 
 def asked():
@@ -2413,7 +2502,7 @@ def remember_ask(ws_id, text, created=None, *, kind=None, finished=False):
         # asked no earlier than its session started (clocks: the pane's start can lead this host's by a moment)
         born = created if isinstance(created, (int, float)) else None
         ts = max(int(time.time()), -(-int(born) // 1000) if born else 0)
-        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text[:600], "ts": ts, **({"by": born} if born else {})}})
+        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text, "ts": ts, **({"by": born} if born else {})}})
         tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(cur, indent=1))
         os.replace(tmp, STATE / "asked.json")
@@ -2443,7 +2532,7 @@ def _keeps(rec, text, created, kind):
     """The saved question stays: the same question again (from a later session it's that one's now), or a session's own
     prompt (trust, a tool approval, an update) from a session started after it: the question it was handed stays the one
     to answer, and the prompt is on its screen anyway."""
-    if rec.get("q") == text[:600]:
+    if rec.get("q") == text:
         return not _later(rec, created)
     return bool(kind) and _later(rec, created)
 
@@ -2530,17 +2619,35 @@ def reply_ask(ag):
     return ask_para(said)
 
 
+_LIST_PARA_RE = re.compile(r"^(?:\d+[.)]|[-*•])\s")
+
+
 def ask_para(said):
-    """The paragraph of a reply that asks, not a sign-off after it (else its last); its end, where the question is."""
-    paras = [x.strip() for x in str(said or "").split("\n\n") if x.strip()]
-    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")[-300:]
+    """The paragraph of a reply that asks, not a sign-off after it (else its last); kept whole so its opening isn't cut."""
+    paras = [x.strip() for x in re.split(r"\r?\n[ \t]*\r?\n", str(said or "")) if x.strip()]
+    if not paras:
+        return ""
+    li = len(paras) - 1
+    if (li >= 2 and not _LIST_PARA_RE.match(paras[li]) and not REPLY_ASKS_RE.search(paras[li])
+            and len(paras[li]) <= 160 and _LIST_PARA_RE.match(paras[li - 1])):
+        li -= 1
+    if li >= 1 and _LIST_PARA_RE.match(paras[li]):
+        while li >= 0 and _LIST_PARA_RE.match(paras[li]):
+            li -= 1
+        if li >= 0 and REPLY_ASKS_RE.search(paras[li]):
+            return paras[li]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1])
 
 
 def reply_asking(ag, q):
     """An agent that stopped on a reply asking q waits as a prompt would: its ask, tied to that reply (said_h) so the
     dashboard holds it until the agent says more."""
     t = ade_common.clean_prompt_str(q)
-    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": "…" + t[-199:] if len(t) > 200 else t,  # its end: the question
+    said = str(ag.get("said") or "")
+    if said and len(said) >= len(str(ag.get("last") or "")):
+        ag["last"] = said
+        ag.pop("last_truncated", None)
+    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": t,
                                        "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
 
 
@@ -2763,7 +2870,8 @@ def agent_overlay(ws, terminals):
             and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
         # Inventory can call the same Codex reply waiting or done. Recover it so a
         # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
-        ag.update(state="done", said=seen["reply"], last=seen["reply"][-400:])
+        ag.update(state="done", said=seen["reply"], last=seen["reply"])
+        ag.pop("last_truncated", None)
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -3554,6 +3662,7 @@ def _scan_inputs(only=None):
 def workspace_row(w, branch, forge, project, backfills):
     """One worktree's row before any forge call: its goal (with any backfill), agent and identity. -> (row, superseded)."""
     ag = primary_agent(w.get("agents"))
+    raw_l = ag.get("lastAssistantMessage") or ag.get("said") or ""
     comment = (w.get("comment") or "").strip()
     linked = linked_number(w.get("linkedPR" if forge == "github" else "linkedGitLabMR"))
     goal, superseded = goal_with_backfill(comment, w["worktreeId"], backfills, branch, linked, forge, project)
@@ -3575,8 +3684,9 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"sid": sid} if (sid := ade_common.own_session(ag, w.get("agents") or [])) else {}),
                   **({"state_since": ag["stateStartedAt"]} if isinstance(ag.get("stateStartedAt"), int) else {}),
                   **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
-                  "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],
-                  **({"said": ag["said"][-3000:]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask
+                  "last": raw_l if ag.get("state") == "waiting" else raw_l[-400:],
+                  **({"last_truncated": True} if ag.get("state") != "waiting" and len(raw_l) > 400 else {}),
+                  **({"said": ag["said"]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask and full context
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
@@ -4500,14 +4610,28 @@ def _which_repo(key, ws):
     return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
-def _never_given(q):
+def _never_given(q, reason="never_auto"):
     """The question with no answer Greenlight may give for you, and a reason why it was asked."""
     raw_why = q.get("asked_why")
     why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-    return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+    # one kept for you says so even when compose had a milder reason: yolo.answer_open leaves only never_auto questions alone
+    replaces = ("", None, "verbatim", "not_full_send") if reason == "never_auto" else ("", None)
+    return q | {"auto": None, "asked_why": why | ({"reason": reason} if why.get("reason") in replaces else {})}
 
 
-def _compose_ping_q(text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta):
+def _proactive_held_early(proactive, kind, text):
+    """Check autonomy.gate() read-only before calling asks.compose so a held proactive ping spends no model call."""
+    autonomy_mod, decisions_mod = _mod("autonomy"), _mod("decisions")
+    slug = decisions_mod.slug(kind) if kind else ("proactive" if proactive else None)
+    if not (proactive or slug in autonomy_mod.PROACTIVE):
+        return False
+    try:
+        return not autonomy_mod.gate(slug or "proactive", text)["ok"]
+    except Exception:  # noqa: BLE001 - a broken gate never blocks a question
+        return False
+
+
+def _compose_ping_q(text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta, *, is_trust_ping=False):
     """Build a composed or reused question before acquiring `ping.lock`, returning `(q, key, ws, publication, meta)`."""
     if reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
@@ -4521,23 +4645,28 @@ def _compose_ping_q(text, key, ws, kind, proactive, ask, auto_ok, reuse, never_a
             key, ws = reuse["key"], [reuse["worktree_id"]]
             publication = {f: reuse.get(f) for f in (*_mod("decisions").FIELDS, "fs_generation")} | {"undo_of": reuse["id"]}
         return q, key, ws, publication, meta
-    if not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
-        try:  # before the lock: a model writes it
-            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
-            if q is None and not (meta or {}).get("asked_why"):
+    if not is_trust_ping and not (key or "").startswith("@undo:") and not _proactive_held_early(proactive, kind, text):
+        ws_targets = [*([key] if key and not key.startswith("@") else []), *ws]
+        is_fs = bool(_full_send_of(ws_targets))
+        try:  # before the lock: compose full context (model writer for non-verbatim, plain structured context for verbatim/fallback)
+            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok if is_fs and not proactive else False,
+                                     never_auto=never_auto or proactive or verbatim,
+                                     verbatim=verbatim, full_send=is_fs)
+            if q is None and is_fs and not verbatim and not proactive and not (meta or {}).get("asked_why"):
                 meta = {**(meta or {}), "asked_why": {"reason": "uncomposed", "bar": None, "tree": ""}}
             return q, key, ws, publication, meta
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
-            meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
+            meta = {**(meta or {}), "asked_why": {"reason": "never_auto" if never_auto else "compose_error", "bar": None, "tree": ""}}
     return None, key, ws, publication, meta
 
 
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True, quiet=False, guard=None):
-    """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
-    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
+    """Serialize the decision, audit and outbox path across concurrent scans. Every single-workspace question (Full send or not)
+    goes through asks.compose so it carries full context; only Full send workspaces may ever be auto-answered there.
+    auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
-    verbatim: ask the original question directly so a model cannot paraphrase or omit findings.
+    verbatim: keep the original question and options verbatim (no model paraphrase), still adding plain workspace context.
     dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record;
     when "open", dedupe only into open or auto-resolved records (never mute against dismissed/cleared records).
     quiet: no banner, for new words on a question you already have."""
@@ -4547,16 +4676,21 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind in ("asked", "agent-stalled", "ci-outage")))
+    is_trust_ping = _mod("asks").is_trust_ping(kind, key)
+    q = None if (proactive or is_trust_ping) else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind in ("asked", "agent-stalled", "ci-outage")))
     if q == "later":
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
         reuse, ask, never_auto, verbatim = None, False, False, False
     else:
-        q, key, ws, publication, meta = _compose_ping_q(text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta)
+        q, key, ws, publication, meta = _compose_ping_q(
+            text, key, ws, kind, proactive, ask, auto_ok, reuse, never_auto, verbatim, publication, meta,
+            is_trust_ping=is_trust_ping,
+        )
     if q:
         q["text"] = named(q["text"])
-        q = _never_given(q) if never_auto else q
+        block_auto = never_auto or proactive or verbatim or q.get("full_send") is False
+        q = _never_given(q, "never_auto" if never_auto else "not_full_send" if q.get("full_send") is False else "verbatim" if verbatim else "never_auto") if block_auto else q
     elif never_auto and not (meta or {}).get("asked_why"):
         meta = {**(meta or {}), "asked_why": {"reason": "never_auto", "bar": None, "tree": ""}}
     with (STATE / "ping.lock").open("w") as lock:
@@ -4673,26 +4807,67 @@ def _composed_matches(q, saved, decisions_mod):
     return not ("workspace" in q and saved.get("workspace") != q["workspace"])
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
+def _suggest_for_composed(prop, shown):
+    """Map an autonomy tier-2 proposal onto composed `shown` options so suggestions survive composition outside Full send."""
+    if not isinstance(prop, dict) or prop.get("tier") != 2:
+        return None
+    choice = str(prop.get("choice") or "").strip()
+    if not choice or not shown:
+        return None
+    idx = next((i for i, label in enumerate(shown) if str(label).strip().lower() == choice.lower()), None)
+    if idx is None:
+        return None
+    return {"choice": shown[idx], "index": idx, **{f: prop[f] for f in ("prob", "count", "agree") if f in prop}}
+
+
+def _apply_late_auto_block(q, rid, saved, decisions_mod):
+    """Recheck late auto-answer guards after recording rid. Returns (updated_q, aborted_yolo)."""
+    if q["auto"] is None:
+        return q, False
+    if q.get("full_send") is False:
+        late = "not_full_send"
+    elif not _composed_matches(q, saved, decisions_mod):
+        late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return q, True
+    elif not q.get("yolo") and _outcome_held(rid, decisions_mod):
+        late = "outcome_held"
+    else:
+        return q, False
+    with decisions_mod.book() as recs:
+        for r in recs:
+            if r["id"] == rid:
+                r["asked_why"] = (r["asked_why"] if isinstance(r.get("asked_why"), dict) else {"bar": None, "tree": ""}) | {"reason": late}
+    return q | {"auto": None}, False
+
+
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None, prop=None, ask=False):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind its
     record holds back (_outcome_held): that's asked."""
     decisions_mod = _mod("decisions")
+    sug = _suggest_for_composed(prop, q.get("shown") or []) if q.get("auto") is None else None
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
+          | ({"suggest": sug} if sug else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
     asked_why = q.get("asked_why") if isinstance(q.get("asked_why"), dict) else None
     if q["auto"] is None and not (asked_why and asked_why.get("reason")):
         asked_why = (asked_why or {"bar": None, "tree": ""}) | {"reason": "manual"}
-    extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")} | q.get("binding", {})
+    composed_fields = ("options", "raw") if q.get("verbatim") else ("options", "shown", "acts", "raw")
+    extra = ({f: q[f] for f in composed_fields} | q.get("binding", {})
+             | ({"full_send": False} if q.get("full_send") is False else {})
              | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
              | ({"asked_why": asked_why} if asked_why else {})
+             | ({"loop_snapshot": q["loop_snapshot"]} if "loop_snapshot" in q else {})
              | (meta or {}))
-    if "loop_snapshot" in q:
-        extra["loop_snapshot"] = q["loop_snapshot"]
-    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
-                              | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, proposal=prop if q.get("full_send") is False else None,
+                              extra=extra | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
     saved = next((r for r in decisions_mod.load() if r["id"] == rid), None)
     if extra.get("loop_breaker") and saved:
         ev["text"] = saved["question"] + "\nOptions: " + " | ".join(saved["shown"])
@@ -4700,23 +4875,9 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         if any(e.get("record") == rid for e in outbox_events()):
             return {"asked": rid}
         _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
-    late = ""
-    if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
-        late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
-            with decisions_mod.book() as recs:
-                for r in recs:
-                    if r["id"] == rid:
-                        r["closed"] = "superseded"
-            return None
-    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
-        late = "outcome_held"
-    if late:
-        q = q | {"auto": None}
-        with decisions_mod.book() as recs:
-            for r in recs:
-                if r["id"] == rid:
-                    r["asked_why"] = (r["asked_why"] if isinstance(r.get("asked_why"), dict) else {"bar": None, "tree": ""}) | {"reason": late}
+    q, aborted = _apply_late_auto_block(q, rid, saved, decisions_mod)
+    if aborted:
+        return None
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
         resolved_kind = (saved.get("kind") if saved else None) or q.get("kind") or kind
@@ -4726,7 +4887,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, resolved_kind, a["id"])
         if act["id"].startswith("o"):
             return {"auto": act["label"], "id": a["id"]}
-    else:
+    elif q.get("full_send") is not False or not _already_sent(rid, ev, ask):  # outside Full send: as _deliver sends it
         outbox({"record": rid} | ev)
     if key:
         pinged(pinged() | {key: int(time.time())})
@@ -4824,6 +4985,15 @@ def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
     return {"auto": prop["choice"], "id": a["id"]}
 
 
+def _already_sent(rid, ev, ask):
+    """Whether the app was just sent this record as it stands (a crash after that left only its key missing, or it's asked again
+    unchanged). Under another kind or deadline the app has to hear it."""
+    key = ev.get("key")
+    last: dict = {} if ask or not key or key.startswith("@") else next(
+        (e for e in reversed(outbox_events()) if e.get("record") == rid and e.get("key") == key and ("text" in e or "reopen" in e)), {})
+    return last.get("ts", 0) > time.time() - FLAP and all(last.get(f) == ev.get(f) for f in ("text", "kind", "ping_kind", "deadline"))
+
+
 def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True, guard=None):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
@@ -4831,11 +5001,7 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True, guar
     rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta, guard=guard)
     if guard is not None and rid is None:
         return {"stale": True}
-    # a crash after this exact decision was already delivered: only its key is missing. Under another kind or deadline the app has to hear it
-    last: dict = {} if ask or not key or key.startswith("@") else next(
-        (e for e in reversed(outbox_events()) if e.get("record") == rid and e.get("key") == key and ("text" in e or "reopen" in e)), {})
-    sent = (last.get("ts", 0) > time.time() - FLAP and all(last.get(f) == ev.get(f) for f in ("text", "kind", "ping_kind", "deadline")))
-    if not sent:
+    if not _already_sent(rid, ev, ask):
         outbox({"record": rid} | ev)
     if key:
         pinged(pinged() | {key: int(time.time())})
@@ -4916,6 +5082,8 @@ def _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reus
         if not acts or not shown:
             return None
         first_label, first_act = shown[0], acts[0]
+        if q.get("full_send") is False and (not q.get("options") or first_act.get("id") != "o0"):
+            return None  # non-Full-send workspaces never gain a deadline from model-synthesized options/actions (incl. leave)
         native0 = (q.get("options") or [None])[0]
         question = decisions_mod.split_options(q["text"])[0]
         if not autonomy_mod.deadline_option_allowed(first_label, question, first_act=first_act, raw=q.get("raw") or text, native_option=native0):
@@ -4980,7 +5148,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
-        res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
+        res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta, prop=prop, ask=ask)
     else:
         if prop and prop["tier"] == 2:
             ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}

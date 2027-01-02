@@ -2560,6 +2560,7 @@ final class Core: ObservableObject {
     /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
     /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read ends this, to try
     /// again: tail would print all of it once it could.
+    /// awk on stdin finds that last line: a long message's is over what Linux takes as an argument (128 KB) and macOS's grep as a pattern.
     /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
     /// The backlog's end in #start is wc's: that line only comes with its newline.
     func tailOutbox(on h: String = host, home: String? = nil) {
@@ -2585,7 +2586,7 @@ final class Core: ObservableObject {
             // a folder above it that's there but shut would pass for no file
             #"d=$(dirname "$f"); while [ ! -d "$d" ]; do d=$(dirname "$d"); done; [ -x "$d" ] || exit 1"#,
             #"if [ -e "$f" ]; then [ -r "$f" ] && t=$(LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null) && [ -n "$t" ] || exit 1; fi; n=${n:-$t}"#,
-            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1 | grep -x '[0-9]*'); n=${n:-0}; fi"#,
+            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(printf '%s\n' "$last" | LC_ALL=C awk 'NR==1{l=$0;next} $0""==l""{n=FNR} END{print n+0}' - "$f" 2>/dev/null); n=${n:-0}; fi"#,
             ##"c=$(wc -l 2>/dev/null < "$f" | tr -d ' '); echo "#start $n ${c:-0}"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
         ].joined(separator: "; ")
         let p = executor.stream(tail,

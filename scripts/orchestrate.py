@@ -3800,13 +3800,12 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     nonagent = r["next"]["owner"] != "agent"
     said = ""
     if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
-        import dash  # noqa: PLC0415
         with contextlib.suppress(Exception):
-            said = dash.last_said(r["path"])
+            said = asks._read_whole_said(r["path"], r.get("agent"))
     sent_ping = greenlight.ping(
-        f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
-        + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
-        + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
+        f"{name}: {a['why']}. Next step: {str(r['next'].get('action') or '').strip()} {url}"
+        + ("" if nonagent else ("\n\n" if said else "\n") + "Should Greenlight send another agent to retry this step or leave it paused?")
+        + (f"\n\n{asks.SAID}{said}" if said else "")  # last: whatever follows it reads as the agent's words
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
         key=ping_key, ws=[r["id"]], kind="agent-stuck", dedupe="open", **({"ask": True} if v.get("human_only") else {}),
     )
@@ -4194,7 +4193,11 @@ def _ask_unasked(r):
         key, text = f"{stuck}rebase@{tip}", fullsend.hold_question(r, "rebase", tip)
     else:
         key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
-        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{q}"
+        import asks  # noqa: PLC0415
+        ag = r.get("agent") if isinstance(r.get("agent"), dict) else {}
+        whole = asks._read_whole_said(r.get("path"), ag)
+        shown_q = whole if whole and asks.contains_said(whole, q) else q
+        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{shown_q}"
     recs = greenlight.decisions.load()
     if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):
         return

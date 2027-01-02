@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+import asks
 import attention
 import autonomy
 import away
@@ -25,6 +26,11 @@ def row(n, owner="me", *, on=None, goal="", **more):
     return {"id": f"w{n}", "name": f"ws{n}", "path": f"/w/{n}", "project": "acme/app", "forge": "github", "branch": f"b{n}", "goal": goal,
             "next": {"owner": owner, "step": "threads", "action": ""},
             "mr": {"iid": n, "ref": f"#{n}", "state": "opened", "target_branch": f"b{on}" if on else "main"}} | more
+
+
+@pytest.fixture(autouse=True)
+def no_model(monkeypatch):
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)  # a question goes out in its plain form: never a real model
 
 
 @pytest.fixture

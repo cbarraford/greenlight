@@ -195,7 +195,7 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     several = raw.get("questions") or []
     lead = _lead(tail)
     offer = None
-    if lead and not several and question == _message(ag)[-4000:] and " ".join(lead.split()) not in " ".join(question.split()):
+    if lead and not several and question == _message(ag) and " ".join(lead.split()) not in " ".join(question.split()):
         # pane_ask found no question above the menu, and gave what the agent said before it. "Choose one:" may still answer that.
         offer, question = phone_answers.words_held(question, waiting=False), lead
     # words answer the whole menu, so what any of its choices does counts, but not a "don't ask again": words can't pick that one

@@ -317,6 +317,8 @@ def design(
     *,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
+    if isinstance(ag := (f.get("puck") or {}).get("agent"), dict):  # a long message mustn't push the MR, git and history out of the prompt
+        f = {**f, "puck": {**f["puck"], "agent": {**ag, "last": (ag.get("last") or "")[-6000:]}}}
     pick = lambda ks: "\n".join(f"- {k} {CATALOG[k][0]}: {CATALOG[k][1].removeprefix('P ')}" for k in ks)
     prompt = (
         "You pick the Insights for one workspace's page in a developer's Mac app. The page already shows, as fixed parts: "

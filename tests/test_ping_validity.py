@@ -25,6 +25,10 @@ import trust  # noqa: E402
 
 @pytest.fixture()
 def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Single-workspace pings now enter asks.compose(); isolate agent session dirs so the sweep stays offline and fast.
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / "claude"))
+    monkeypatch.setenv("AGY_HOME", str(gl_home / "agy"))
     monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
     decisions.clear_cache()
     return gl_home
@@ -1032,20 +1036,26 @@ def test_ping_survives_damaged_last_json_field_by_type_sweep(isolated_home: Path
 
 def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isolated_home: Path) -> None:
     last_file = isolated_home / "last.json"
+    expected_context = (
+        "\n\nGoal: ship it\nStage: threads (stage 5 of 7)\n"
+        "PR: #1 · 1 unresolved thread · verify fail → main\n\n"
+        "If you pick:\n- Leave it: Nothing happens until you or an agent changes something.\n\n"
+        "https://github.com/acme/widgets/pull/1"
+    )
     for bad_project in (["acme/widgets"], {"repo": "widgets"}, 123):
         _reset_ping_state(isolated_home)
         last_file.write_text(json.dumps({"rows": [{**_damaged_row_fixture("widgets"), "project": bad_project}, _damaged_row_fixture("gadgets")]}))
         res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
         assert res and res.get("asked")
         rec = decisions.load()[-1]
-        assert rec["question"] == "dark-mode: reply?"
+        assert rec["question"] == "dark-mode: reply?" + expected_context
         assert rec["repo"] is None
 
     _reset_ping_state(isolated_home)
     last_file.write_text(json.dumps({"rows": [_damaged_row_fixture("widgets"), _damaged_row_fixture("gadgets"), None, {"id": ["bad"], "name": 99}]}))
     res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
     assert res and res.get("asked")
-    assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?"
+    assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?" + expected_context
 
 
 @pytest.mark.usefixtures("signed_in_agents")
@@ -1221,9 +1231,10 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
     names = greenlight.scanned_names()
     assert "widgets-id" in names and not names["widgets-id"]
 
-    # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged
+    # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged.
+    # Isolate HOME/PATH so non-Full-send asks.compose() falls back to plain context without invoking a live model CLI.
     cli_script = str(Path(__file__).resolve().parent.parent / "scripts" / "greenlight.py")
-    env = os.environ | {"GREENLIGHT_HOME": str(isolated_home)}
+    env = os.environ | {"GREENLIGHT_HOME": str(isolated_home), "HOME": str(isolated_home), "PATH": "/usr/bin:/bin"}
     cli_cases = [
         (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": None})),
         (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": [_damaged_row_fixture("widgets"), None]})),

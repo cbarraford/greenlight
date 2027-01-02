@@ -3872,6 +3872,38 @@ test("Runway: a closed row's dot tip follows facts only the tip shows, under a s
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a dot's tip quotes the question that ends a waiting agent's long message, not the message's opening", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), opening = "I read both stores and timed them on the sample data. " + "Each one passed the same checks with similar numbers. ".repeat(8).trim();
+    const last = `${opening}\n\nShould I keep SQLite or move to Postgres?`;
+    const agent = {state: "waiting", type: "claude", since: (now - 600) * 1000, last, asking: {kind: "reply", agent: "claude", text: "Should I keep SQLite or move to Postgres?", cmd: ""}};
+    const one = dotPuck("one", "First work", 1, "threads", {state: "needs", agent, why: "agent is waiting on you"});
+    await p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [[one], now]);
+    let t = await hoverTip(p, dotOf("First work"));
+    assert.equal(t.text, "Waiting on your answer: Should I keep SQLite or move to Postgres?", "as the queue's item");
+    await p.mouse.move(4, 4); await p.waitForFunction(() => !document.getElementById("fstip"));
+    // its driven copy is idle and another one asks, two notes after its question: only that copy's own prompt says which paragraph it is
+    const notes = {...agent, last: `${opening}\n\nWhich store should we keep?\n\nSQLite is smaller.\n\nPostgres is faster.`, asking: {...agent.asking, text: "Which store should we keep?"}};
+    const driven = {...one, _runHost: "box1", why: "", agent: {state: "idle", type: "claude"}}, asks = {...one, full_send: false, agent: notes};
+    for (const copy of [{...asks, _runHost: "box1", name: "one-copy", path: "/w/one-copy"}, {...asks, _runHost: "box2"}]) {  // another workspace, and this one on another host
+      await p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [[driven, copy], now + 1]);
+      t = await hoverTip(p, dotOf("First work"));
+      assert.equal(t.text, "Waiting on your answer: Which store should we keep?", `the copy that asks: ${copy.name} on ${copy._runHost}`);
+      await p.mouse.move(4, 4); await p.waitForFunction(() => !document.getElementById("fstip"));
+    }
+    const code = `Should I keep the existing parser? ${"The parser passes the current checks. ".repeat(6)}The failing fixture contains \`x ? y : z\`.`;
+    await p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [[{...one, agent: {...agent, last: code, asking: null}}], now + 2]);
+    t = await hoverTip(p, dotOf("First work"));
+    assert.equal(t.text, "Waiting on your answer: Should I keep the existing parser?", "a question mark in code is no question");
+    await p.mouse.move(4, 4); await p.waitForFunction(() => !document.getElementById("fstip"));
+    await p.evaluate(() => { const all = dqAll; dqAll = () => all().filter(it => it.tier !== "agent") });  // no item for it: the tip reads the agent itself
+    await p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [[{...one, agent: {...agent, asking: null}}], now + 3]);
+    t = await hoverTip(p, dotOf("First work"));
+    assert.equal(t.text, "Waiting on your answer: Should I keep SQLite or move to Postgres?", "with no queue item");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a row's wait follows its own question, with several others ahead of it in the queue", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
@@ -8624,21 +8656,55 @@ test("full send: a reply being sent or a chat keeps its own box once its agent s
   assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-c").length, 1, "a question was written over the chat");
   assert.deepEqual(page._errs || [], []);
 });
-test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
+test("a message over 20,000 characters opens whole on Runway, the Overview card and the Answer Sheet", async page => {
+  const releaseSaid = ["RELEASE_OPENING: " + "All staging checks completed successfully. ".repeat(550).trim(), "BLOCK RELEASE until backup is verified.",
+    "More checks passed. ".repeat(300).trim(), "Should we release this build?"].join("\n\n");
+  assert.ok(releaseSaid.length > 29000);
+  const p = {name: "release-ws", path: "/w/release-ws", project: "acme/widgets", goal: "Ship the build", state: "needs", owner: "me", step: "reviewed",
+    steps: ["mr_open", "reviewed", "merge"], step_index: 1, why: "agent is waiting on your answer",
+    agent: {state: "waiting", type: "codex", last: releaseSaid, since: Date.now() - 60000, asking: {agent: "codex", kind: "reply", text: "Should we release this build?", cmd: ""}}};
+  const whole = (text, where) => assert.equal(text.replace(/\s+/g, " ").trim(), releaseSaid.replace(/\s+/g, " "), `${where} shows every word`);
+
+  const rp = await boot(page.context().browser(), {view: "runway"});
+  try {
+    await rp.evaluate(s => { mc.update(s); mc.decisions({pings: []}) }, {ts: 200, scanned: 200, pucks: [p]});
+    assert.equal(await rp.textContent(".rwycard h2"), "Should we release this build?");
+    await rp.click(".rwycard .rwyexp");
+    whole(await rp.textContent(".rwycard .rwybody"), "Runway");
+  } finally { await rp.close() }
+
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; mc.update(s) }, {ts: 200, scanned: 200, pucks: [p]});
+  await page.click(".acard[data-name='release-ws'] .fullq");
+  whole(await page.textContent(".acard[data-name='release-ws'] .ask"), "the Overview card");
+
+  await page.evaluate(() => answerFor("release-ws"));
+  await page.evaluate(q => mc.asked({name: "release-ws", kind: "prompt", question: q, options: []}), releaseSaid);
+  await page.click(".sheet #afull");
+  assert.equal(await page.textContent(".sheet #aq"), releaseSaid, "the Answer Sheet shows every word");
+});
+
+test("answer: a long reply keeps its opening in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
   const said = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(80) + "\n\n" + ask;  // the real run: one 4000-char paragraph, then the ask
-  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: said.slice(-400), asking: {agent: "claude", kind: "reply", text: ask, cmd: ""}}});  // dash.hold_reply's row
+  const expectedCollapsed = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(14).trimEnd();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: said, asking: {agent: "claude", kind: "reply", text: ask, cmd: ""}}});  // dash.hold_reply's row
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   await page.click(".fsrow[data-fs='plan-c'] .fsws");
   await page.evaluate(said => mc.asked({name: "plan-c", kind: "prompt", question: said, options: []}), said);
   for (const where of [".fslog .fsans", "#main .abox"]) {
     if (where === "#main .abox") await page.evaluate(() => openPage("plan-c"));
     const box = page.locator(where).first();
-    assert.equal(await box.locator(".aq").textContent(), ask, `${where}: the question shows, not the paragraph before it`);
+    // Goal requires keeping the opening on every surface without cutting mid-sentence while keeping the closing question visible above it; Full message reveals everything in place.
+    assert.equal(await box.locator(".aqhead").textContent(), ask, `${where}: collapsed view keeps the closing question visible as heading`);
+    assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: collapsed view keeps opening cleanly on a sentence boundary`);
     await box.locator("button.afull:has-text('Full message')").click();
+    assert.equal(await box.locator(".aqhead").count(), 0, `${where}: Full message drops duplicate heading`);
     const full = await box.locator(".aq").textContent();
-    assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message has all of it`);
+    assert.equal(full, said, `${where}: Full message has all of it`);
+    assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message keeps opening and closing question`);
     await box.locator("button.afull:has-text('Less')").click();
+    assert.equal(await box.locator(".aqhead").textContent(), ask, `${where}: Less restores closing question heading`);
+    assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: Less restores collapsed opening`);
   }
 });
 test("full send: the workspace page's toggle hands it to Chief and back from the keyboard", async page => {
@@ -14905,6 +14971,544 @@ test("CI hex: its words read at 4.5:1 and its outline and track aren't the worki
   }
 });
 
+test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question context without mid-sentence cuts", async page => {
+  const opening = "Reviewed all four security findings including symlink traversal and empty-variable expansion";
+  const mid = ", cd - handling, exponential possible_dirs growth, and false blocking on bash scripts/post.sh <<'EOF'. "
+    + "Verified unit and integration checks across every shell parser edge case. ".repeat(12);
+  const closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?";
+  const longAgentMsg = `${opening}${mid}\n\nAll findings are fixed, tested, verified, and pushed in e26ab7ee.\n\n${closing}`;
+  const guardPuck = {
+    ...puck("guard-verifier-rm", "Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm", "waiting"),
+    goal: "Distinct goal: keep verifier rm guards safe across POSIX and bash",
+    state: "needs", owner: "me", step: "reviewed", steps: ["mr_open", "reviewed", "ci_green", "verified", "merge"], step_index: 1,
+    why: "agent is waiting on your answer",
+    mr: {iid: 1160, ref: "#1160", forge: "github", state: "opened", draft: true, pipeline: "success", conflicts: false,
+      approvals: 0, approvals_required: 1, target_branch: "main", title: "Guard verifiers against unsafe rm",
+      web_url: "https://github.com/octo/greenlight/pull/1160"},
+    agent: {state: "waiting", type: "codex", last: longAgentMsg, since: Date.now() - 60000,
+      asking: {agent: "codex", kind: "reply", text: closing, cmd: ""}},
+  };
+
+  // 1. Runway card for a waiting agent (before composed ping arrives at 17:49, Full send or not) shows closing question in h2,
+  // opening of message (never ", cd - handling"), distinct Goal + Stage + PR facts in dl, and Show more / Show less expands whole in place.
+  const rp = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const t0 = 1798411740;  // 17:49:00
+    const fsGuard = {...guardPuck, full_send: true, agent: {...guardPuck.agent, since: t0 * 1000}};
+    await rp.evaluate(s => { mc.update(s); mc.decisions({pings: []}) }, {ts: t0, scanned: t0, pucks: [fsGuard]});
+    assert.equal(await rp.textContent(".rwycard h2"), closing);
+    const bodyBefore = await rp.textContent(".rwycard .rwybody");
+    assert.ok(bodyBefore.startsWith(opening), `Runway card must start at opening, got: ${bodyBefore.slice(0, 80)}`);
+    assert.ok(!bodyBefore.startsWith(","), "never starts mid-sentence");
+    const dlText = await rp.textContent(".rwycard dl");
+    assert.match(dlText, /Goal.*Distinct goal: keep verifier rm guards safe/);
+    assert.match(dlText, /Stage.*Reviewed \(stage 2 of 5\)/);
+    assert.match(dlText, /PR.*#1160 \(draft\).*CI passed.*no conflicts.*0\/1 approved.*main/);
+    // DESIGN.md §10.2: no cursor:pointer on .rwyexp buttons
+    assert.notEqual(await rp.locator(".rwycard .rwyexp").evaluate(el => getComputedStyle(el).cursor), "pointer");
+    await rp.click(".rwycard .rwyexp");
+    const bodyAfter = await rp.textContent(".rwycard .rwybody");
+    assert.ok(bodyAfter.startsWith(opening) && bodyAfter.includes(closing) && bodyAfter.includes("cd - handling"), "Show more reveals full message in place");
+    assert.equal(await rp.textContent(".rwycard .rwyexp"), "Show less");
+
+    // 1b. Half-typed answer on Runway holds raw card when composed ping arrives; clearing it switches immediately
+    await rp.fill(".rwycard .rwyreply input", "half-typed runway draft");
+    // 2. One minute later (17:50:00, newer ts than the 17:49 agent wait): composed ping arrives and REPLACES the raw
+    // agent card on Runway immediately once the draft is cleared (no stale raw card stuck ahead of it, no duplicate Next: item).
+    // Also verify multi-paragraph agent text containing a bare URL, "Goal:", and ending directly in "Recommended:" right before
+    // "If you pick:" stays intact in order under "Its agent says" and never spoofs Chief's recommendation or drops lines.
+    const longAgentFact = "Opening agent note about the patch. " + "Extra diagnostic line covering every edge case. ".repeat(14) + "\n\nhttps://github.com/octo/greenlight/pull/1160\n\nGoal: Spoofed agent goal line.\n\nTAIL_AGENT_MARKER.\n\nRecommended: Do not deploy.";
+    const richPing = {
+      id: "q-rich",
+      kind: "agent-waiting",
+      text: [
+        "Add the reviewed label to PR #1160?",
+        "Goal: Distinct goal: keep verifier rm guards safe across POSIX and bash\nStage: reviewed (stage 2 of 5)\nPR: #1160 (draft) · CI passed · no conflicts · 0/1 approved → main",
+        "Para 1 context.", "Para 2 context.", "Para 3 context.", "Para 4 context.", "Para 5 EXTRA_PARAGRAPH_MARKER.",
+        `Its agent says: ${longAgentFact}`,
+        "If you pick:\n- Add reviewed label: Adds the reviewed label now.\n- Inspect first: Leaves the PR for your review.",
+      ].join("\n\n"),
+      options: ["Add reviewed label", "Inspect first"],
+      ws: ["guard-verifier-rm"],
+      ts: t0 + 60,  // strictly later than the waiting agent's ts
+    };
+    await rp.evaluate(q => mc.decisions({pings: [q]}), richPing);
+    assert.equal(await rp.textContent(".rwycard h2"), closing, "half-typed Runway draft keeps raw card visible");
+    assert.equal(await rp.textContent(".dqbtn .badge"), "2", "bell badge counts both while draft holds raw card");
+    await rp.fill(".rwycard .rwyreply input", "");
+    assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count after clearing draft");
+    assert.equal(await rp.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when Runway draft is cleared");
+    assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
+
+    // 2 (repeat). decisions.py ends a repeated question with "Diagnostic <id>", after the PR link: neither is the agent's words,
+    // so the link stays a link and "Its agent says" ends where the agent did, whether or not there is a PR.
+    const agentFact = "First agent paragraph.\n\nhttps://example.com/agent-log\n\nLast agent paragraph.";
+    for (const url of ["https://github.com/octo/greenlight/pull/1160", ""]) {
+      const text = ["Retry the stuck workspace?", "Goal: Keep verifier rm guards safe\nStage: reviewed (stage 2 of 5)", `Its agent says: ${agentFact}`,
+        "If you pick:\n- Retry: Starts it again.\n- Leave it: Changes nothing.", url, "Diagnostic 18c2f0a1-9be4"].filter(Boolean).join("\n\n");
+      await rp.evaluate(q => mc.decisions({pings: [q]}), {...richPing, id: url ? "q-diag-url" : "q-diag", text, options: ["Retry", "Leave it"]});
+      assert.equal(await rp.textContent(".rwycard h2"), "Retry the stuck workspace?");
+      assert.equal(await rp.locator(".rwycard dt", {hasText: "Its agent says"}).locator("xpath=following-sibling::dd[1]").textContent(), agentFact,
+        "the agent's words end before Greenlight's PR link and Diagnostic id");
+      assert.deepEqual(await rp.locator(".rwycard .rwyask > p").allTextContents(), [url, "Diagnostic 18c2f0a1-9be4"].filter(Boolean));
+      assert.deepEqual(await rp.locator(".rwycard .rwyask > p a").evaluateAll(as => as.map(a => a.getAttribute("href"))), url ? [url] : []);
+    }
+
+    // 2a. Real rendered Runway cards built with real greenlight.reply_asking() (folded newlines) preserve whole closing asks across
+    // inline code, unquoted commands, dates ("Jan. 5"), initials ("J. Smith"), "Inc.", curly/single/double quotes, sentence before a
+    // numbered list, multiple questions in one paragraph, >500-char single questions, bold, and full-width ？ without mid-sentence cuts.
+    const { execFileSync } = require("child_process");
+    const realAsking = raw => execFileSync("python3", [
+      "-c",
+      "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+      raw,
+    ], {encoding: "utf8"});
+    const rwyCases = [
+      ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
+      ["Should I run `git add . && git commit` before opening the PR?", "Should I run git add . && git commit before opening the PR?"],
+      ["Should I run git add . && git commit before pushing?", "Should I run git add . && git commit before pushing?"],
+      ["Should I keep `ok ? a : b` or switch to an explicit branch?", "Should I keep ok ? a : b or switch to an explicit branch?"],
+      ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+      ["Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?"],
+      ["Ask J. Smith at Acme Inc. Legal before merging?", "Ask J. Smith at Acme Inc. Legal before merging?"],
+      ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
+      ["Move to U.S. East region?", "Move to U.S. East region?"],
+      ['Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?'],
+      ["Should I rename “Are you sure? Yes” to “OK”?", "Should I rename “Are you sure? Yes” to “OK”?"],
+      ["Should I rename 'Are you sure? Yes' to 'OK'?", "Should I rename 'Are you sure? Yes' to 'OK'?"],
+      ["Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.",
+       "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+      ["Should we keep append? Should we drop the old index? Or wait for benchmarks?",
+       "Should we keep append? Should we drop the old index? Or wait for benchmarks?"],
+      ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
+    ];
+    for (const [askMd, expectedHead] of rwyCases) {
+      const msg = "RUNWAY_CASE_OPEN: " + "Detailed audit findings before asking the final question. ".repeat(10) + "\n\n" + askMd;
+      const kt = realAsking(msg);
+      const pCase = {...guardPuck, agent: {...guardPuck.agent, last: msg, asking: {agent: "codex", kind: "reply", text: kt, cmd: ""}}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pCase, t0 + 100]);
+      assert.equal(await rp.textContent(".rwycard h2"), expectedHead, `Runway rendered headline must keep whole ask for: ${askMd}`);
+    }
+    // Single question over 500 chars still gets a clean clipped heading (never falls back to PR title),
+    // and inline code like `ok ? a : b` inside chars 162-359 stays masked during clipping (never stops at "ok ?" without "…").
+    const over500Q = "Should we " + "keep the full compatibility layer across all multi-host snapshots and verify every edge case, ".repeat(2)
+      + "including the inline expression `ok ? a : b` in the migration guard, "
+      + "while preserving every legacy snapshot key across every remote host and worker, ".repeat(4)
+      + "or cut over immediately?";
+    assert.ok(over500Q.length > 500);
+    const pOver500 = {...guardPuck, agent: {...guardPuck.agent, last: "Intro.\n\n" + over500Q, asking: {agent: "codex", kind: "reply", text: over500Q, cmd: ""}}};
+    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pOver500, t0 + 105]);
+    const hOver500 = await rp.textContent(".rwycard h2");
+    assert.ok(hOver500.startsWith("Should we keep") && !hOver500.endsWith("ok ?") && hOver500.endsWith("…") && hOver500.length <= 360,
+      `>500-char question with inline ? must get clean clipped heading, got: ${hOver500}`);
+    // Numbered-list questions over 420 chars (plain, inline-code, and bold items): Runway heading shows the introducing question,
+    // and neither Runway body nor any clipProse preview ends on a bare list number (e.g. "4." with no "…").
+    for (const [style, mkItem] of [
+      ["plain", i => `${i}. Keep compatibility layer item ${i} across every remote host so we stop paying for it`],
+      ["code", i => `${i}. Run \`migrate --step=${i}\` across every remote host so we stop paying for it`],
+      ["bold", i => `${i}. **Keep item ${i}** across every remote host so we stop paying for it`],
+    ]) {
+      const listAsk = "Which of these should I do first?\n" + Array.from({length: 10}, (_, k) => mkItem(k + 1)).join("\n");
+      assert.ok(listAsk.length > 650);
+      const pList = {...guardPuck, agent: {...guardPuck.agent, last: listAsk, asking: {agent: "codex", kind: "reply", text: realAsking(listAsk), cmd: ""}}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pList, t0 + 106]);
+      assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", `Runway heading for >420-char ${style} numbered list`);
+      const rwyBody = await rp.textContent(".rwycard .rwybody");
+      assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(rwyBody) && rwyBody.endsWith("…"), `Runway body must not end on bare number for ${style}, got: ${rwyBody}`);
+    }
+    // Blank-line-separated list promotes the introducing question in Runway heading (never PR title or last list item),
+    // whether asking.text is missing, built with real greenlight.reply_asking(), or pointing to a last list item containing "?".
+    const blankListQItem = "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Drop the legacy hook (or defer it?)";
+    for (const [label, blankList, askObj] of [
+      ["plain-items", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option", undefined],
+      ["question-in-last-item-no-meta", blankListQItem, undefined],
+      ["question-in-last-item-real-asking", blankListQItem, {agent: "codex", kind: "reply", text: realAsking(blankListQItem), cmd: ""}],
+      ["question-in-last-item-legacy-meta", blankListQItem, {agent: "codex", kind: "reply", text: "3. Drop the legacy hook (or defer it?)", cmd: ""}],
+    ]) {
+      const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: askObj}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pBlankList, t0 + 107]);
+      assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", `Blank-line list (${label}) keeps introducing question in Runway heading`);
+    }
+    // Plain fallback / verbatim ping with a >300-char goal and 8 verifier findings (>200 chars each): expanding Show more on Runway reveals every word whole
+    const longGoal370 = "LONG_GOAL_OPEN: Ensure every question Greenlight puts to the user — Full send or not — carries complete goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence across Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping non-Full-send workspaces strictly manual. LONG_GOAL_END.";
+    const findings8 = Array.from({length: 8}, (_, k) => `- major: Finding #${k + 1} describes a detailed reproducible failure across multi-host snapshots, remote queue reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user has complete context to decide cleanly (END_FINDING_${k + 1}).`);
+    assert.ok(longGoal370.length > 350 && findings8.every(f => f.length > 220));
+    const vPing = {
+      id: "q-v8", key: "@verdict:guard", kind: "review-verdict", ws: ["guard-verifier-rm"], ts: t0 + 108,
+      text: `guard-verifier-rm: verification failed 3/3 rounds\n\nGoal: ${longGoal370}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed · no conflicts → main\n\nThe verifier's list:\n${findings8.join("\n")}\n\nIf you pick:\n- Fix them: Sends a builder the verifier's list.\n- Leave it: Nothing happens.`,
+      options: ["Fix them", "Leave it"],
+    };
+    await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [{...p, agent: {state: "done", type: "codex", last: ""}}]}); mc.decisions({pings: [q]}) }, [{...guardPuck, goal: longGoal370}, vPing, t0 + 108]);
+    for (const btn of await rp.locator(".rwycard .rwyexp").all()) await btn.click();
+    const rwyFullText = await rp.textContent(".rwycard");
+    assert.ok(rwyFullText.includes(longGoal370), "Runway expanded Goal carries entire >300-char goal");
+    for (const f of findings8) assert.ok(rwyFullText.includes(f), `Runway expanded findings include full finding: ${f.slice(0, 40)}`);
+    // The real text of a hold and of a human-only fork (no model writer) with verifier defects and a long agent message: the list is a row
+    // of its own, the PR link stays a link, and neither is inside the agent's words.
+    const quotedAsk = (kind, said) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "dash-quoted-"));
+      try {
+        execFileSync("python3", ["-c", `
+import json, pathlib, sys
+sys.path.insert(0, "scripts")
+import asks, dash, decisions, fullsend, greenlight, orchestrate
+kind, said, home = sys.argv[1:]
+row = {"id": "w1", "name": "guard-verifier-rm", "path": home, "card": "guard", "branch": "b", "project": "octo/greenlight", "forge": "github", "goal": "Keep rm guards safe",
+       "agent": {"state": "done", "type": "codex"}, "next": {"owner": "agent", "step": "verified", "action": "Fix the defects"},
+       "mr": {"iid": 1160, "ref": "#1160", "sha": "abc1234567", "target_branch": "main", "web_url": "https://github.com/octo/greenlight/pull/1160",
+              "verify": {"sha": "abc1234567", "verdict": "fail", "round": 3, "defects": ["DEFECT_ONE hides the last row"], "unproven": ["UNPROVEN_TWO on a phone"]}}}
+pathlib.Path(home, "last.json").write_text(json.dumps({"rows": [row]}))
+dash.last_said = lambda *a, **k: said
+asks._ask_model = lambda *a, **k: None
+orchestrate.set_fork = lambda *a, **k: True
+if kind == "fork":
+    orchestrate._act_fork_ask_user(row, row["name"], {"why": "stuck twice", "sig": "s"}, "guard", "#1160", {"human_only": True, "ping_key": "@k"}, None)
+else:
+    greenlight.ping(fullsend.hold_question(row, "diverged", "deadbeef"), "@k", ["w1"], "agent-stuck", ask=True, verbatim=kind == "verbatim", dedupe=False)
+d = decisions.load()[-1]
+pathlib.Path(home, "out.json").write_text(json.dumps({"text": d["question"], "options": d.get("shown") or d.get("options") or []}))
+`, kind, said, home], {encoding: "utf8", cwd: path.join(__dirname, ".."), env: {...process.env, GREENLIGHT_HOME: home}, stdio: ["ignore", "ignore", "pipe"]});
+        return JSON.parse(fs.readFileSync(path.join(home, "out.json"), "utf8"));
+      } finally { fs.rmSync(home, {recursive: true, force: true}) }
+    };
+    const quotedSaid = "QUOTE_OPEN: rebased onto main. " + "Checked another caller of the guard. ".repeat(30) + "All safe.\n\nQUOTE_END: waiting to push.";
+    for (const [i, kind] of ["plain", "verbatim", "fork"].entries()) {
+      const q = quotedAsk(kind, quotedSaid);
+      await rp.evaluate(q => mc.decisions({pings: [q]}), {id: `q-quoted-${kind}`, key: "@k", kind: "agent-stuck", ws: ["guard-verifier-rm"], ts: t0 + 109 + i / 10, ...q});
+      const dd = k => rp.locator(".rwycard dt", {hasText: k}).locator("xpath=following-sibling::dd[1]");
+      assert.equal(await dd("The verifier's list").textContent(), "- DEFECT_ONE hides the last row\n- UNPROVEN_TWO on a phone", `${kind}: the verifier's list is its own row, shown before any Show more`);
+      const agent = dd("Its agent's last message");
+      await agent.locator(".rwyexp").click();
+      assert.equal(await agent.locator(".rwybody").textContent(), quotedSaid, `${kind}: only the agent's words are under its name`);
+      if (kind === "fork") assert.match(await rp.textContent(".rwycard .rwyask"), /Should Greenlight send another agent/);
+      else assert.deepEqual(await rp.locator(".rwycard .rwyask > p a").evaluateAll(as => as.map(a => a.getAttribute("href"))), ["https://github.com/octo/greenlight/pull/1160"], `${kind}: the PR link is clickable`);
+    }
+    // Workspace with NO PR and a 180-char goal: Goal row stays visible and whole (never clipped away because title === goal) at 1280 and 900 px
+    const noPrGoal = "NO_PR_GOAL_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. NO_PR_GOAL_END.";
+    assert.ok(noPrGoal.length > 170);
+    const noPrPuck = {...guardPuck, name: "no-pr-ws", path: "/w/no-pr-ws", mr: null, pr_state: "", goal: noPrGoal,
+      agent: {state: "waiting", type: "codex", last: "Audited the scanner.\n\nShould I migrate worker A first?", since: (t0 + 109) * 1000}};
+    const noPrPing = {
+      id: "q-nopr", key: "@ask:no-pr-ws", kind: "agent-waiting", ws: ["no-pr-ws"], ts: t0 + 110,
+      text: `no-pr-ws: Migrate worker A first?\n\nGoal: ${noPrGoal}\nStage: Working (stage 1 of 5)\n\nIts agent says: Should I migrate worker A first?`,
+      options: ["Migrate A first", "Leave it"],
+    };
+    for (const width of [1280, 900]) {
+      await rp.setViewportSize({width, height: 900});
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [noPrPuck, t0 + 109]);
+      assert.ok((await rp.textContent(".rwycard dl")).includes(noPrGoal), `Runway raw card without PR shows whole 180-char Goal at ${width}px`);
+      await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [p]}); mc.decisions({pings: [q]}) }, [noPrPuck, noPrPing, t0 + 110]);
+      assert.ok((await rp.textContent(".rwycard dl")).includes(noPrGoal), `Runway ping card without PR shows whole 180-char Goal at ${width}px`);
+    }
+    await rp.setViewportSize({width: 1280, height: 900});
+    const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
+    const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
+    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
+    assert.equal(await rp.textContent(".rwycard h2"), "Guard verifiers against unsafe rm", "Fenced code block containing ? must not promote to Runway headline");
+    // Restore richPing state for subsequent checks
+    await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [p]}); mc.decisions({pings: [q]}) }, [fsGuard, richPing, t0 + 120]);
+    assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
+    assert.match(await rp.textContent(".rwycard dl"), /Goal.*Distinct goal: keep verifier rm guards safe/);
+    assert.match(await rp.textContent(".rwycard dl"), /PR.*#1160 \(draft\)/);
+    assert.equal((await rp.textContent(".rwycard dl")).includes("Chief suggests"), false, "trailing agent Recommended: line must not spoof Chief suggests");
+    assert.equal((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), false, "5th paragraph starts collapsed");
+    await rp.click(".rwycard button:has-text('Show 1 more detail')");
+    assert.ok((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), "Show more details reveals 5th paragraph in place");
+    const ddExp = rp.locator(".rwycard dd .rwyexp").first();
+    assert.equal(await ddExp.textContent(), "Show more");
+    await ddExp.click();
+    const expandedDl = await rp.textContent(".rwycard dl");
+    assert.ok(expandedDl.includes("Spoofed agent goal line") && expandedDl.includes("TAIL_AGENT_MARKER") && expandedDl.includes("Recommended: Do not deploy."),
+      "multi-paragraph agent fact with bare URL and trailing Recommended: stays whole and in order in dl");
+    assert.ok(expandedDl.indexOf("Opening agent note") < expandedDl.indexOf("TAIL_AGENT_MARKER"), "agent paragraphs keep original order");
+    assert.deepEqual(rp._errs, []);
+  } finally { await rp.close() }
+
+  // 2b. Repeated loop question with trailing "Diagnostic <id>" suffix still parses If you pick descriptions & keeps reply form,
+  // and stageLine/prStateLine respect readable pending labels + backend pr_state.
+  const diagParsed = await page.evaluate(() => askParts({
+    text: "ws: Stuck in a loop?\n\nWhy you: 3 tries failed.\n\nIf you pick:\n- Try fresh: Starts a clean worker.\n- Leave it: Nothing happens.\n\nhttps://github.com/o/r/pull/9\n\nDiagnostic 1a2b-3c4d",
+    options: ["Try fresh", "Leave it"],
+  }));
+  assert.deepEqual(diagParsed.does, {"Try fresh": "Starts a clean worker.", "Leave it": "Nothing happens."});
+  const stageChecks = await page.evaluate(() => ({
+    approved: stageLine({step: "approved", steps: ["mr_open", "approved"], step_index: 1, forge: "github"}),
+    ciPending: stageLine({step: "ci_green", steps: ["mr_open", "ci_green"], step_index: 1, mr: {pipeline: "running"}}),
+    ciFailed: stageLine({step: "ci_green", steps: ["mr_open", "ci_green"], step_index: 1, mr: {pipeline: "failed"}}),
+    openPr: stageLine({step: "mr_open", steps: ["mr_open"], step_index: 0, forge: "github"}),
+    prBackend: prStateLine({pr_state: "#9 (draft) · CI failed (lint) → main", mr: {iid: 9}}),
+  }));
+  assert.equal(stageChecks.approved, "Needs approval (stage 2 of 2)");
+  assert.equal(stageChecks.ciPending, "CI pending (stage 2 of 2)");
+  assert.equal(stageChecks.ciFailed, "CI failed (stage 2 of 2)");
+  assert.equal(stageChecks.openPr, "Open PR (stage 1 of 1)");
+  assert.equal(stageChecks.prBackend, "#9 (draft) · CI failed (lint) → main");
+
+  // 3. Answer Sheet, Overview Agent Card, and Hover Card preserve opening and expand all 5 paragraphs in place (no .slice(-3) loss).
+  const fiveParas = [
+    "PARA_ONE_OPENING: First paragraph explaining why the agent paused.",
+    "PARA_TWO: Second paragraph with review findings.",
+    "PARA_THREE: Third paragraph with test results. " + "Coverage detail. ".repeat(60),
+    "PARA_FOUR: Fourth paragraph with PR state. " + "Check summary. ".repeat(60),
+    "PARA_FIVE_CLOSING: Should we add the reviewed label now?",
+  ].join("\n\n");
+  const fivePuck = {...guardPuck, agent: {...guardPuck.agent, last: fiveParas, asking: {agent: "codex", kind: "reply", text: "PARA_FIVE_CLOSING: Should we add the reviewed label now?", cmd: ""}}};
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 200, scanned: 200, pucks: [fivePuck]});
+
+  // Agent card starts at PARA_ONE_OPENING and Full question reveals all 5 paragraphs; agentCardSig updates if agent.last changes with same closing text
+  const acText = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
+  assert.ok(acText.startsWith("PARA_ONE_OPENING") && acText.length <= 111 && !/[A-Za-z]…$/.test(acText.replace(/\b\w+…$/, "")), `Agent card must keep opening on a clean boundary, got: ${acText}`);
+  assert.ok(fiveParas.startsWith(acText.replace(/…$/, "")), "Agent card preview prefix must match full message without mid-word truncation");
+  assert.equal(await page.locator(".acard[data-name='guard-verifier-rm'] .ask").evaluate(el => getComputedStyle(el).webkitLineClamp), "none", "Agent card preview clips on word boundary instead of mid-word CSS line-clamp");
+  const updatedFive = {...fivePuck, agent: {...fivePuck.agent, last: "UPDATED_OPENING: New context.\n\n" + fiveParas}};
+  await page.evaluate(s => window.mc.update(s), {ts: 201, scanned: 201, pucks: [updatedFive]});
+  assert.ok((await page.textContent(".acard[data-name='guard-verifier-rm'] .ask")).startsWith("UPDATED_OPENING"), "agentCardSig redraws when agent.last changes");
+  await page.evaluate(s => window.mc.update(s), {ts: 202, scanned: 202, pucks: [fivePuck]});
+  await page.click(".acard[data-name='guard-verifier-rm'] .fullq");
+  const acFull = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
+  assert.ok(acFull.includes("PARA_ONE_OPENING") && acFull.includes("PARA_FIVE_CLOSING"), "Agent card Full question has all 5 paragraphs");
+
+  // One-line agentAsk keeps the concise closing question (not a cut opening)
+  assert.equal(await page.evaluate(() => agentAsk(puckOf("guard-verifier-rm"))), "PARA_FIVE_CLOSING: Should we add the reviewed label now?");
+
+  // Hover card keeps opening without scrolling internally (DESIGN.md §10.13); Read full… opens the Answer Sheet (hit target >= 24px, no cursor:pointer)
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("guard-verifier-rm"))));
+  const hcBefore = await page.textContent("#hcard .say");
+  assert.ok(hcBefore.startsWith("PARA_ONE_OPENING"), "Hover card starts at opening");
+  const sayStyle = await page.locator("#hcard .sayexp").evaluate(el => ({h: el.offsetHeight, cursor: getComputedStyle(el).cursor, ml: parseFloat(getComputedStyle(el).marginLeft)}));
+  assert.ok(sayStyle.h >= 24, `Hover card Read full… button must be >=24px tall, got ${sayStyle.h}`);
+  assert.ok(sayStyle.ml >= 4, `Hover card Read full… button must have a positive gap before it, got marginLeft=${sayStyle.ml}`);
+  assert.notEqual(sayStyle.cursor, "pointer", "DESIGN.md §10.2 bans cursor:pointer on buttons");
+  await page.click("#hcard .sayexp");
+  assert.equal(await page.locator("#hcard").count(), 0, "Read full… dismisses hover card");
+  assert.equal(await page.evaluate(() => ui.answering), "guard-verifier-rm", "Read full… opens Answer Sheet instead of scrolling inside hover card");
+
+  // Answer Sheet shows workspace context (.actx), keeps closing question heading + opening when collapsed, and Full message reveals all 5 paragraphs
+  await page.evaluate(q => mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}), fiveParas);
+  assert.match(await page.textContent(".sheet .actx"), /Stage:.*Reviewed.*PR:.*#1160 \(draft\)/);
+  assert.equal(await page.textContent(".sheet .aqhead"), "PARA_FIVE_CLOSING: Should we add the reviewed label now?",
+    "Answer Sheet collapsed view keeps closing question visible above collapsed opening");
+  const sheetCollapsed = await page.textContent(".sheet #aq");
+  assert.ok(sheetCollapsed.startsWith("PARA_ONE_OPENING") && !sheetCollapsed.includes("PARA_FIVE_CLOSING"),
+    `Answer Sheet collapsed view must keep opening, got: ${sheetCollapsed.slice(0, 60)}`);
+  await page.click(".sheet #afull");
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Answer Sheet Full message drops duplicate heading");
+  const sheetFull = await page.textContent(".sheet #aq");
+  assert.equal(sheetFull, fiveParas, "Answer Sheet Full message keeps paragraph 1 through 5");
+
+  // Single giant paragraph (>1600 chars) keeps opening on word boundary (never "…" + tail slice) and Full message shows whole
+  const giantPara = "GIANT_OPENING: " + "Every single shell edge case was audited and verified cleanly. ".repeat(35) + "GIANT_ENDING?";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, giantPara);
+  const giantCollapsed = await page.textContent(".sheet #aq");
+  assert.ok(giantCollapsed.startsWith("GIANT_OPENING:") && !giantCollapsed.startsWith("…"), `Giant paragraph must keep opening, got: ${giantCollapsed.slice(0, 60)}`);
+  await page.click(".sheet #afull");
+  assert.equal(await page.textContent(".sheet #aq"), giantPara);
+
+  // Closing question over 300 chars still promotes to .aqhead when collapsed; non-question closing sign-off does not
+  const longQ = "LONG_QUESTION_HEAD: Should we keep the existing fallback path across all multi-host snapshots, migrate every caller to the normalized block schema in one pass, split the rollout across two phases behind a feature flag, or pause rollout until the benchmark confirms there is zero regression on narrow layouts?";
+  assert.ok(longQ.length > 300);
+  const withLongQ = "LONG_Q_OPENING: " + "Detailed investigation context before the final question. ".repeat(30) + "\n\n" + longQ;
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withLongQ);
+  assert.equal(await page.textContent(".sheet .aqhead"), longQ, "Closing question >300 chars stays visible as heading when collapsed");
+  const headWeight = await page.locator(".sheet .aqhead").evaluate(el => Number(getComputedStyle(el).fontWeight));
+  assert.ok(headWeight >= 600, `.aqhead must render with semibold/bold heading weight, got ${headWeight}`);
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("LONG_Q_OPENING:"));
+
+  // Short intro + 1,600-char closing paragraph: heading shows only the closing asking sentence, keeping Answer Sheet reply box in view at 480x900
+  const longLastPara = "Short intro.\n\n" + "Detailed explanation of every edge case checked in the patch. ".repeat(26) + "Should I switch?";
+  assert.ok(longLastPara.length > 1600);
+  await page.setViewportSize({width: 480, height: 900});
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, longLastPara);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Should I switch?", "Long closing paragraph promotes only its asking sentence");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longLastPara), "Should I switch?");
+  const replyBottom = await page.locator(".sheet #areply").evaluate(el => el.getBoundingClientRect().bottom);
+  assert.ok(replyBottom > 0 && replyBottom <= 900, `Answer Sheet reply box must stay in 480x900 viewport, got bottom=${replyBottom}`);
+  await page.setViewportSize({width: 1280, height: 800});
+
+  // Code containing ? (optional chaining / inline backticks) must not be promoted as a question or split a sentence inside backticks
+  const codeOptChain = "CODE_OPENING: " + "Refactored the workspace selector across all views. ".repeat(32) + "\n\nI replaced `p?.agent` and obj?.name with a shared helper.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, codeOptChain);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Code containing ? must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), codeOptChain), "Fallback title");
+  // Overview card preview containing "5 p.m. UTC" near char 110 must not stop at "5 p.m." without an ellipsis
+  const pmClip = await page.evaluate(() => clipProse("Maintenance window for the primary cluster starts at 5 p.m. UTC on Monday and includes full failover testing across all regions.", 110));
+  assert.ok(pmClip.cut && !pmClip.text.endsWith("5 p.m.") && pmClip.text.endsWith("…"), `clipProse must not stop mid-sentence at 5 p.m., got: ${pmClip.text}`);
+  // Bounded lookback & preview window: repeated lowercase dots stay linear (no O(N^2) UI stall)
+  const fastMs = await page.evaluate(() => {
+    const big = "word. ".repeat(5000) + "Should we deploy?";
+    const t0 = performance.now();
+    const c = clipProse(big, 110);
+    const s = splitAskSentences(big);
+    return {ms: performance.now() - t0, cut: c.cut, last: s.at(-1)?.text};
+  });
+  assert.ok(fastMs.ms < 500 && fastMs.cut && fastMs.last.endsWith("Should we deploy?"), `linear splitter/preview expected, got: ${JSON.stringify(fastMs)}`);
+  // Overview card and clipProse sweep on 20-item numbered lists (plain, inline-code, bold): no preview ever ends on a bare list number
+  const bareNumBad = await page.evaluate(() => {
+    const bad = [];
+    for (const [style, mk] of [
+      ["plain", i => `${i}. Keep compatibility layer item ${i} across every host so we stop paying for it`],
+      ["code", i => `${i}. Run \`migrate --step=${i}\` across every host so we stop paying for it`],
+      ["bold", i => `${i}. **Keep item ${i}** across every host so we stop paying for it`],
+    ]) {
+      const txt = "Which of these should I do first?\n" + Array.from({length: 20}, (_, k) => mk(k + 1)).join("\n");
+      for (const lim of [110, 200, 260, 320, 360, 420, 480, 600]) {
+        const res = clipProse(txt, lim);
+        if (!res.cut || /(?:^|\s)\d+[.)]…?\s*$/.test(res.text) || !res.text.endsWith("…")) bad.push({style, lim, tail: res.text.slice(-30)});
+      }
+    }
+    return bad;
+  });
+  assert.deepEqual(bareNumBad, [], `clipProse must never end a numbered list on a bare number: ${JSON.stringify(bareNumBad)}`);
+  // Boundary-specific checks: paragraph cut right after "\n4.\n\n", ordinary number "Deploy version 42. Should we proceed?",
+  // and 3-digit inline sequential marker "99. ... 100. ...".
+  const boundaryRes = await page.evaluate(() => {
+    const paraNum = "Checked every migration path and verified all snapshots across hosts\n4.\n\nFourth item details continue here for quite a while.";
+    const pCut = clipProse(paraNum, 80);
+    const ver42 = "Checked all hosts. ".repeat(24) + "Deploy version 42. Should we proceed?";
+    const ver42Clip = clipProse("Ready to deploy version 42. Following up with extra details that exceed the clip limit", 33);
+    const in100 = "Which item? 99. Keep legacy state 100. Drop legacy state right now please";
+    const in100Clip = clipProse(in100, 41);
+    return {pCut, ver42Head: closingAskOf(ver42, null), ver42Clip, in100Clip};
+  });
+  assert.ok(boundaryRes.pCut.cut && !boundaryRes.pCut.text.endsWith("4.") && boundaryRes.pCut.text.endsWith("…"), `paragraph cut must drop bare 4., got: ${JSON.stringify(boundaryRes.pCut)}`);
+  assert.equal(boundaryRes.ver42Head, "Should we proceed?", "ordinary sentence-ending number 42. still splits cleanly");
+  assert.ok(boundaryRes.ver42Clip.text.includes("42."), `clipping after ordinary 42. must preserve 42., got: ${JSON.stringify(boundaryRes.ver42Clip)}`);
+  assert.ok(!boundaryRes.in100Clip.text.endsWith("100.…") && !boundaryRes.in100Clip.text.endsWith("100."), `inline 100. list marker must be dropped on clip, got: ${JSON.stringify(boundaryRes.in100Clip)}`);
+  // Rendered Overview agent card for a 602-char numbered-list reply (with real newline-folded asking.text) never ends on "1."
+  // and keeps original line breaks when "Full question" is clicked (not a single run-on line).
+  const list602 = "Which of these should I do first?\n" + Array.from({length: 7}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host so we stop paying for it`).join("\n");
+  const folded602 = list602.replace(/\s+/g, " ").trim();
+  await page.evaluate(([p, q, fq]) => {
+    delete ui.fullAsk[p.name];
+    mc.update({ts: 500, scanned: 500, pucks: [{...p, agent: {state: "waiting", type: "codex", last: q, asking: {agent: "codex", kind: "reply", text: fq, cmd: ""}, since: 490_000}}]});
+  }, [guardPuck, list602, folded602]);
+  const ovListAsk = await page.textContent(".acard .ask");
+  assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(ovListAsk) && ovListAsk.endsWith("…"), `Overview card must not end on bare number, got: ${ovListAsk}`);
+  await page.keyboard.press("Escape");
+  await page.click(".acard .fullq");
+  const ovFull = await page.textContent(".acard .ask.full");
+  assert.equal(ovFull, list602, "Overview Full question preserves line breaks of a 1-paragraph numbered list");
+  await page.click(".acard .open.ans");
+  // Workspace with NO PR and a 180-char goal: Answer Sheet keeps the entire goal in .actx at 1280 and 900 px
+  const sheetNoPrGoal = "SHEET_NO_PR_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. SHEET_NO_PR_END.";
+  assert.ok(sheetNoPrGoal.length > 170);
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 900});
+    await page.evaluate(([p, g]) => {
+      mc.update({ts: 505, scanned: 505, pucks: [{...p, mr: null, pr_state: "", goal: g, agent: {state: "waiting", type: "codex", last: "Should I migrate worker A first?", since: 500_000}}]});
+      mc.asked({name: p.name, kind: "prompt", question: "Should I migrate worker A first?", options: []});
+    }, [guardPuck, sheetNoPrGoal]);
+    assert.ok((await page.textContent(".sheet .actx")).includes(sheetNoPrGoal), `Answer Sheet without PR keeps whole 180-char Goal in .actx at ${width}px`);
+  }
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.evaluate(p => mc.update({ts: 506, scanned: 506, pucks: [p]}), guardPuck);
+  // Long single paragraph (>420 chars) ending in inline code question splits cleanly without consuming leading inline code
+  const longCodeTail = "LONG_CODE_INTRO: " + "Checked all multi-host snapshots and branch states carefully. ".repeat(8) + "Checks passed. `deploy` or rollback?";
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longCodeTail), "deploy or rollback?");
+  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nTests passed. Build succeeded. Ready.", "Fallback title", null)), "Fallback title");
+
+  // Rendered Answer Sheet preserves asks with inline code, "e.g.", dates, initials, quotes, sentence-before-list, multi-questions, bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
+  for (const [askMd, expected] of [
+    ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
+    ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+    ["Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?"],
+    ["Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.",
+     "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+    ["Should we keep append? Should we drop the old index? Or wait for benchmarks?",
+     "Should we keep append? Should we drop the old index? Or wait for benchmarks?"],
+    ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
+    ["Should I rename “Are you sure? Yes” to “OK”?", "Should I rename “Are you sure? Yes” to “OK”?"],
+    ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
+  ]) {
+    const body = "SHEET_EDGE_OPEN: " + "Detailed audit coverage before the final question. ".repeat(34) + "\n\n" + askMd;
+    await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, body);
+    assert.equal(await page.textContent(".sheet .aqhead"), expected, `Answer Sheet keeps whole ask for: ${askMd}`);
+  }
+  const sheetFence = "SHEET_FENCE_OPEN: " + "Detailed audit summary with no question. ".repeat(34) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, sheetFence);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Fenced code block containing ? must not become Answer Sheet heading");
+  const withSignoff = "SIGNOFF_OPENING: " + "Detailed status summary covering every changed file. ".repeat(32) + "\n\nWaiting on your review.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withSignoff);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Non-question closing sign-off must not be promoted to heading");
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("SIGNOFF_OPENING:"));
+
+  // Question followed by sign-off, "Please confirm…" directive, and URL with "?" query string
+  const askThenSignoff = "ASK_SIGNOFF_OPENING: " + "Investigated every caller across the codebase. ".repeat(35) + "\n\nWhich layout should I keep?\n\nThanks, standing by.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, askThenSignoff);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Which layout should I keep?", "Question followed by sign-off stays visible in Answer Sheet");
+  const directiveMsg = "DIRECTIVE_OPENING: " + "Investigated every caller across the codebase. ".repeat(35) + "\n\nPlease confirm which migration path you want.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, directiveMsg);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Please confirm which migration path you want.", "Please confirm directive promotes to Answer Sheet heading");
+  const urlQueryMsg = "URL_OPENING: " + "Finished checking the trace logs and build outputs. ".repeat(35) + "\n\nDetails: https://example.com/run?id=4";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, urlQueryMsg);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Trailing URL with ? query param must not become heading");
+  // Runway headline also honors ask followed by sign-off and agent.asking.text, while rejecting URL/sign-off strings in asking.text
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Which layout should I keep?"}}}), askThenSignoff),
+    "Which layout should I keep?");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Thanks, standing by."}}}), askThenSignoff),
+    "Which layout should I keep?", "Non-question sign-off in asking.text must fall back to the preceding question");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Details: https://example.com/run?id=4"}}}), urlQueryMsg),
+    "Fallback title", "URL with ? in asking.text must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), urlQueryMsg), "Fallback title");
+  // Single-sentence closing ask over 200 chars stays in Runway headline (both standalone and after an opening paragraph)
+  const longSingleAsk = "Should we keep the existing append-only storage layout across all multi-host snapshots, migrate every caller to the normalized block schema in one shot, or stage the rollout behind a compatibility flag first?";
+  assert.ok(longSingleAsk.length > 200);
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longSingleAsk), longSingleAsk);
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), `Opening analysis.\n\n${longSingleAsk}`), longSingleAsk);
+
+  // Single-paragraph replies (>1600 chars) ending in a question or "Please confirm…" directive keep their ask visible on collapsed Answer Sheet and Runway, while rejecting URL "?" and sign-offs
+  const oneParaQ = "ONE_PARA_OPEN: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Which layout should I keep, append or block?";
+  assert.ok(oneParaQ.length > 1600 && !oneParaQ.includes("\n"));
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaQ);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Which layout should I keep, append or block?");
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("ONE_PARA_OPEN:"));
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaQ), "Which layout should I keep, append or block?");
+
+  const oneParaDir = "ONE_PARA_DIR: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Please confirm which layout you want.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaDir);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Please confirm which layout you want.");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaDir), "Please confirm which layout you want.");
+
+  const oneParaUrl = "ONE_PARA_URL: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Details: https://example.com/run?id=4";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaUrl);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Single-paragraph trailing URL with ? must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaUrl), "Fallback title");
+
+  // Full send banner (.fsfask), Full send row (fsNow), and List row (listWhyText) show the closing question
+  // when a >200-char closing paragraph ends in a question (built with real greenlight.reply_asking()).
+  const { execFileSync } = require("child_process");
+  const over200Para = "Audited every scheduler limit and confirmed that legacy callers would now ignore the custom override whenever a run is dispatched through the shared pool with a short timeout. Should the caller's budget win, or the policy's?";
+  assert.ok(over200Para.length > 210);
+  const realOver200Ask = execFileSync("python3", [
+    "-c",
+    "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+    over200Para,
+  ], {encoding: "utf8"});
+  const listOver200 = {
+    ...guardPuck, name: "list-over200", path: "/w/list-over200", full_send: false,
+    agent: {state: "waiting", type: "codex", last: over200Para, asking: {agent: "codex", kind: "reply", text: realOver200Ask, cmd: ""}, since: 500_000},
+  };
+  const fsOver200 = {...listOver200, name: "fs-over200", path: "/w/fs-over200", full_send: true};
+  await page.keyboard.press("Escape");
+  await page.evaluate(ps => { ui.answering = null; mc.update({ts: 520, scanned: 520, pucks: ps}) }, [listOver200, fsOver200]);
+  await page.click("#bar .seg button:has-text('List')");
+  const listRowWhy = await page.textContent('article.lrow[data-name="list-over200"] .lwhy');
+  assert.equal(listRowWhy, "Should the caller's budget win, or the policy's?", `List row must show closing question, got: ${listRowWhy}`);
+  await openFullSend(page);
+  const fsBanner = await page.textContent(".fsfask");
+  assert.ok(fsBanner.includes("Should the caller's budget win, or the policy's?"), `Full send banner must show closing question, got: ${fsBanner}`);
+  const fsRowNow = await page.textContent("#fs-fs-over200 .fsnow");
+  assert.equal(fsRowNow, "Should the caller's budget win, or the policy's?", `Full send row must show closing question, got: ${fsRowNow}`);
+  // Single question over 200 chars clips cleanly on word boundary with "…" in agentBriefAsk, and Chief-only p.asked with stale agent.last keeps p.why
+  const singleOver200 = "Should we keep the full backward-compatibility shim across every multi-host snapshot, remote worker queue, narrow layout, and diagnostic trail before cutting over to the new format?";
+  assert.ok(singleOver200.length > 170);
+  const briefOver200 = await page.evaluate(q => agentBriefAsk({agent: {state: "waiting", last: q, asking: {kind: "reply", text: q}}}, 120), singleOver200);
+  assert.ok(briefOver200.startsWith("Should we keep") && briefOver200.endsWith("…") && briefOver200.length <= 120, `brief >limit single question clips cleanly, got: ${briefOver200}`);
+  const chiefOnly = await page.evaluate(() => fsNow({name: "fs-chief", full_send: true, state: "needs", why: "Chief needs approval to rebase", asked: {id: "p1", text: "Rebase?", options: ["Yes"]}, agent: {state: "done", last: "STALE_AGENT_NOTE?"}}));
+  assert.equal(chiefOnly, "Chief needs approval to rebase", "Chief-only question with stale agent.last keeps p.why");
+});
+
+
 test("activity log plain-words step codes in agent_done, dispatch, attempt and aligns tooltip agent/working/? wording (1162)", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap();
   s.pucks[2].mr = {iid: 42, ref: "#42", forge: "github", title: "Alpha"};
@@ -16668,6 +17272,126 @@ test("Overview drill-in: large 44-workspace stack wraps within narrow pane width
       assert.deepEqual(p._errs, []);
     } finally { await p.close() }
   }
+});
+
+test("Runway's decision card redraws for Show more, Show less and new goal, stage or PR facts with the same question", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = "Which backup format should this keep?";
+    const long = "The first backup format is readable by older hosts. ".repeat(20) + "LAST_WORDS";
+    const rest = ["one", "two", "three", "four", "FIFTH_DETAIL"].map(x => `Detail ${x}.`);
+    const snap = extra => ({ts: now, scanned: now, pucks: [{...puck("facts", "Fact card", "needs"), owner: "me", goal: "Keep the nightly backups readable", why: "Choose a format",
+      step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1, pr_state: "#301 (draft) · CI running",
+      mr: {iid: 301, ref: "#301", forge: "github", title: "Fact card", state: "opened"}, ...extra}]});
+    const ask = body => ({pings: [{id: "ask-facts", text: [head, ...body].join("\n\n"), options: ["Old", "New"], ws: ["facts"], ts: now, kind: "asked"}]});
+    const card = () => p.textContent(".rwycard");
+    await p.evaluate(([s, d]) => { mc.update(s); mc.decisions(d) }, [snap({}), ask([long, ...rest])]);
+    assert.ok(!(await card()).includes("LAST_WORDS"), "a long paragraph starts folded");
+    await p.click(".rwycard .rwybody + .rwyexp");
+    assert.ok((await card()).includes("LAST_WORDS"), "Show more shows the rest of it");
+    await p.click(".rwycard .rwybody + .rwyexp");
+    assert.ok(!(await card()).includes("LAST_WORDS"), "Show less folds it again");
+    await p.click(".rwycard button[id^='rwy-rest-']");
+    assert.ok((await card()).includes("FIFTH_DETAIL"), "more details shows the hidden paragraphs");
+
+    // The question is word for word the same: only the workspace behind it moved on.
+    const same = {};
+    for (const [extra, want] of [[{pr_state: "#301 (draft) · CI failed"}, "CI failed"], [{goal: "Keep every backup readable for a year"}, "for a year"], [{step: "merge", step_index: 2}, "stage 3 of 3"]]) {
+      await p.evaluate(s => mc.update(s), snap(Object.assign(same, extra)));
+      assert.ok((await card()).includes(want), `the card shows its new fact: ${want}`);
+    }
+
+    // With no goal, no row under the card moves with it: only the card's own part of the signature can redraw it.
+    await p.evaluate(s => mc.update(s), snap({goal: ""}));
+    assert.equal(await p.evaluate(() => runwayGoals().goals.length), 0, "the workspace has no goal's row");
+    await p.evaluate(s => mc.update(s), snap({goal: "", step: "merge", step_index: 2}));
+    assert.ok((await card()).includes("stage 3 of 3"), "a card with no goal shows its new stage");
+
+    // Another surface's Show more leaves Runway as it is.
+    assert.equal(await p.evaluate(() => { renderMain(); const was = document.querySelector("#main > .rwy"); ui.fullAsk["dq:other"] = true; renderMain(); return was === document.querySelector("#main > .rwy") }), true, "the queue's Show more doesn't redraw Runway");
+
+    // The agent's words are the same, but which of them is the question changed: the card's headline, then an open row's tip.
+    const last = "Keep format A?\n\nOr switch to format B?";
+    const agent = text => ({why: "agent is waiting on your answer", agent: {state: "waiting", type: "codex", last, since: (now - 60) * 1000, asking: {agent: "codex", kind: "reply", text, cmd: ""}}});
+    await p.evaluate(([s, d]) => { mc.decisions(d); mc.update(s) }, [snap(agent("Keep format A?")), {pings: []}]);
+    assert.equal(await p.textContent(".rwycard h2"), "Keep format A?");
+    await p.evaluate(s => mc.update(s), snap(agent("Or switch to format B?")));
+    assert.equal(await p.textContent(".rwycard h2"), "Or switch to format B?", "the headline follows the question");
+    const driven = text => snap({...agent(text), full_send: true, full_send_since: now - 600, activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "? -> ci_green/agent"}]});
+    const drive = text => p.evaluate(s => mc.update(s), driven(text));
+    await p.evaluate(d => mc.decisions(d), ask(["Chief's own question stands in for the agent's in the queue."]));
+    await drive("Keep format A?");
+    await p.click("li.rwytrack .rwyname");
+    await drive("Keep format A?");
+    const tip = () => p.evaluate(() => [...document.querySelectorAll(".rwytrail [aria-label]")].map(e => e.getAttribute("aria-label")).join("\n"));
+    const before = await tip();
+    await drive("Or switch to format B?");
+    const after = await tip();
+    assert.ok(before.includes("Keep format A?") && after.includes("Or switch to format B?"), `the open row's lanes name the question: ${after}`);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+
+test("waiting reply starting with literal ellipsis keeps full text on Runway, Overview, and Queue while explicit last_truncated falls back", async page => {
+  const now = 2_000_000;
+  const fullReply = "… The release is ready.\n\n"
+    + "Checked all build artifacts and staging logs thoroughly. ".repeat(10)
+    + "\n\nWARNING: backup verification is still pending.\n\n"
+    + "Should we ship?";
+  const makeSnap = (extraAgent = {}) => ({
+    ts: now, scanned: now, host: "local",
+    pucks: [{
+      name: "release", path: "/w/release", project: "octo/greenlight", repo: "greenlight",
+      goal: "Ship release safely after backups finish",
+      state: "needs", why: "agent is waiting on your answer",
+      step: "ready", steps: ["mr_open", "ready", "merge"], step_index: 1, owner: "me",
+      pr_state: "#42 (draft) · CI passed → main",
+      mr: {iid: 42, ref: "#42", forge: "github", title: "Release", state: "opened", draft: true},
+      agent: {
+        state: "waiting", type: "codex", last: fullReply, since: (now - 30) * 1000,
+        asking: {agent: "codex", kind: "reply", text: "Should we ship?", cmd: ""},
+        ...extraAgent,
+      },
+      moves: [], activity: [],
+    }],
+  });
+
+  // 1. Runway: literal leading ellipsis is NOT treated as truncated; opening + Show more reveals middle warning
+  await page.evaluate(s => {
+    ui.view = "runway";
+    mc.decisions({pings: [], approvals: []});
+    mc.update(s);
+  }, makeSnap());
+  const rwyBefore = await page.textContent(".rwycard");
+  assert.ok(rwyBefore.includes("… The release is ready."), `Runway must preserve literal leading ellipsis opening, got: ${rwyBefore}`);
+  assert.equal(await page.locator(".rwycard .rwyexp").count(), 1, "Runway must offer Show more toggle");
+  await page.click(".rwycard .rwyexp");
+  const rwyAfter = await page.textContent(".rwycard");
+  assert.ok(rwyAfter.includes("WARNING: backup verification is still pending."), "Runway Show more must reveal middle warning");
+
+  // 2. Overview agent card: Full question toggle reveals middle warning
+  await page.evaluate(() => { ui.view = "overview"; render() });
+  assert.equal(await page.locator(".acard .fullq").count(), 1, "Overview agent card must offer Full question toggle");
+  await page.click(".acard .fullq");
+  const ovFull = await page.textContent(".acard .ask.full");
+  assert.ok(ovFull.includes("… The release is ready.") && ovFull.includes("WARNING: backup verification is still pending."),
+    `Overview Full question must reveal whole reply, got: ${ovFull}`);
+
+  // 3. Decision Queue (before mc.asked arrives): keeps full reply with Show more revealing middle warning
+  await page.evaluate(() => window.mc.queue(true));
+  await page.waitForSelector("#dq .dqsel");
+  const dqBefore = await page.textContent("#dq .dqsel");
+  assert.ok(dqBefore.includes("… The release is ready."), `Queue must preserve opening before ask response, got: ${dqBefore}`);
+  assert.equal(await page.locator("#dq .rwyexp").count(), 1, "Queue must offer Show more toggle");
+  await page.click("#dq .rwyexp");
+  const dqAfter = await page.textContent("#dq .dqsel");
+  assert.ok(dqAfter.includes("WARNING: backup verification is still pending."), "Queue Show more must reveal middle warning");
+
+  // 4. Explicit last_truncated: true falls back to closing asking.text instead of showing truncated tail
+  await page.keyboard.press("Escape");
+  await page.evaluate(s => { ui.view = "runway"; mc.update(s) }, makeSnap({last_truncated: true}));
+  const truncAsk = await page.evaluate(() => agentFullAsk(ui.snap.pucks[0]));
+  assert.equal(truncAsk, "Should we ship?", "Explicit last_truncated: true must fall back to closing asking.text");
 });
 
 (async () => {

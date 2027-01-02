@@ -143,7 +143,7 @@ def test_a_long_closing_paragraph_keeps_its_question():
         ws = _ws("Done.\n\n" + para)
         greenlight.agent_overlay(ws, {})
     text = ws["agent"]["asking"]["text"]
-    assert len(text) == 200 and text.startswith("…") and text.endswith("Should I use seconds?")  # the card shows the ask, not its start
+    assert text == para and text.startswith("I compared both units") and text.endswith("Should I use seconds?")  # keeps full closing paragraph without mid-sentence truncation
     assert rem.call_args.args == ("w", greenlight.prompt_text(ws["agent"]))  # the brief keeps what the card shows
 
 
@@ -1120,6 +1120,84 @@ def test_agy_explicit_sid_reads_transcript_when_workspace_uris_empty(gl_home, mo
     assert reads == [tr]
 
 
+def test_remember_ask_keeps_long_closing_paragraph_without_600_char_cut(gl_home):
+    """A closing paragraph over 600 chars keeps its opening and closing question across remember_ask, _keeps, and _lost_question."""
+    import orchestrate
+
+    para = (
+        "OPENING_LAYOUT_SUMMARY: "
+        + "I checked the existing append layout and compared it against the block layout across every consumer. " * 8
+        + "Should I use the append layout?"
+    )
+    assert len(para) > 850
+    greenlight.remember_ask("ws-long", para, 1_700_000_000_000)
+    saved = greenlight.asked()["ws-long"]["q"]
+    assert saved == para and saved.startswith("OPENING_LAYOUT_SUMMARY:") and saved.endswith("Should I use the append layout?")
+    # Repeating the exact same long question in the same session keeps the saved timestamp without rewriting
+    ts_before = greenlight.asked()["ws-long"]["ts"]
+    with mock.patch.object(greenlight.time, "time", return_value=ts_before + 60):
+        greenlight.remember_ask("ws-long", para, 1_700_000_000_000)
+    assert greenlight.asked()["ws-long"]["ts"] == ts_before
+    # orchestrate.open_question and _lost_question both carry the full question (never cut mid-word at 600 chars)
+    row = {"id": "ws-long", "name": "layout-ws", "card": "layout-ws", "agent": {"state": "none"}}
+    assert orchestrate.open_question(row) == para
+    brief_tail = orchestrate._lost_question(row)
+    assert "OPENING_LAYOUT_SUMMARY:" in brief_tail and "Should I use the append layout?" in brief_tail
+    # However long the question is, it's saved whole
+    huge = "HUGE_OPENING: " + ("context detail sentence. " * 1000) + "Should I use the append layout?"
+    greenlight.remember_ask("ws-huge", huge, 1_700_000_000_000)
+    saved_huge = greenlight.asked()["ws-huge"]["q"]
+    assert saved_huge == huge and saved_huge.startswith("HUGE_OPENING:") and saved_huge.endswith("Should I use the append layout?")
+
+
+def test_waiting_action_closing_question_never_splits_abbrevs_dates_quotes_or_code():
+    """_closing_question / waiting_action keeps whole closing questions even past the 300-char one-line limit."""
+    pad = "Audited every migration path and verified all snapshots across hosts. " * 6
+    cases = [
+        "Deploy at 5 p.m. UTC or wait until Monday?",
+        "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?",
+        "Ask J. Smith at Acme Inc. Legal before merging?",
+        'Should I rename “Are you sure? Yes” to “OK”?',
+        "Should I rename 'Are you sure? Yes' to 'OK'?",
+        "Should I run git add . && git commit before pushing?",
+    ]
+    for ask in cases:
+        ag = {"state": "waiting", "asking": {"kind": "reply", "text": f"{pad}{ask}"}}
+        action = greenlight.waiting_action(ag)
+        assert action == f"agent is waiting on you: {ask}", (ask, action)
+    # Bounded abbreviation lookback keeps repeated lowercase dots strictly linear (no quadratic blowup)
+    import re
+    import time
+    t0 = time.monotonic()
+    big = "word. " * 5000 + "Ship now?"
+    assert greenlight._closing_question(big, 300) == "Ship now?"
+    assert time.monotonic() - t0 < 0.5
+    # Numbered-list questions over 420 chars (plain, inline-code, and bold items) never split at a list number or end on a bare "4."
+    for style, items in [
+        ("plain", [f"{i}. Keep compatibility layer item {i} across every host so we stop paying for it" for i in range(1, 8)]),
+        ("code", [f"{i}. Run `migrate --step={i}` across every host so we stop paying for it" for i in range(1, 8)]),
+        ("bold", [f"{i}. **Keep item {i}** across every host so we stop paying for it" for i in range(1, 8)]),
+    ]:
+        msg = "Which of these should I do first?\n" + "\n".join(items)
+        assert len(msg) > 420
+        assert greenlight._closing_question(msg, 300) == "Which of these should I do first?", style
+        for lim in (110, 200, 260, 300, 360):
+            clipped = greenlight._clip_words(msg, lim)
+            assert clipped.endswith("…") and not re.search(r"\b\d+[.)]…\Z", clipped), (style, lim, clipped)
+    # Ordinary sentence-ending number ("Deploy version 42. Should we proceed?") still splits and is never stripped on clip,
+    # while inline 3-digit sequential markers ("99. ... 100. ...") are recognized as list markers.
+    num_end = f"{pad}Deploy version 42. Should we proceed?"
+    assert greenlight._closing_question(num_end, 300) == "Should we proceed?"
+    keep_42 = "Ready to deploy version 42. Following up with full verification checks across hosts"
+    assert greenlight._clip_words(keep_42, 33).startswith("Ready to deploy version 42.")
+    inline_100 = f"{pad}Which item? 99. Keep legacy state 100. Drop legacy state"
+    assert greenlight._closing_question(inline_100, 300) == "Which item?"
+    assert not greenlight._clip_words("Which item? 99. Keep legacy state 100. Drop legacy state", 41).endswith("100.…")
+    # Blank-line-separated list whose last item contains "?" still returns the introducing question from ask_para()
+    blank_list_q = "Audited the scripts.\n\nWhich of these should I do first?\n\n1. Option A\n\n2. Option B (or defer it?)"
+    assert greenlight.ask_para(blank_list_q) == "Which of these should I do first?"
+
+
 def test_pending_questions_direct_lookup_bounds_file_opens(gl_home, monkeypatch):
     """When agent_type and sid are known, pending_questions reads the target transcript directly
     instead of scanning all three harnesses' transcript stores."""
@@ -1305,4 +1383,3 @@ def test_pending_questions_direct_lookup_fallback_and_safety(gl_home, monkeypatc
     escaped.write_text(custom_file.read_text())
     for bad in ("../escape", "bad/id"):
         assert dash.pending_questions(str(ws), "claude", bad) is None
-

@@ -120,7 +120,9 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
     assert dash.answer("ws", " Do both:\r\n- keep the cache  \n\n- log misses\n", chat=True)["ok"]
     assert o.call_args.args[-2] == "Do both:\n- keep the cache\n\n- log misses"  # at its prompt, a reply keeps its lines
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
-    assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 4000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
+    assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 5000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "OPENING " + "x" * 25000 + " CLOSING_TAIL?"}, "t1", {"tail": ["❯"]})):
+    assert dash.ask_user("ws")["question"] == "OPENING " + "x" * 25000 + " CLOSING_TAIL?"  # however long, whole
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
 DONE = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
 TERMS = {"terminals": [{"worktreeId": "w1", "agentIdentity": "claude", "handle": "t1"}]}
@@ -471,11 +473,12 @@ with mock.patch.object(dash.greenlight, "mr_details", return_value=GH_MR) as md,
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
     {"id": "w1", "name": "ws-gh", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Merge MR for #20",
      "mr": {"iid": 23, "ref": "#23", "forge": "github", "web_url": "u", "state": "opened", "role": "author"},
-     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
+     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": "", "said": "x" * 30_000}}]}))
 with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws-gh", "worktreeId": "w1", "path": "/nonexistent", "comment": "Merge MR for #20",
                                                                   "branch": "refs/heads/b"}, {})}):
     _sn = dash.snapshot()
     pk = _sn["pucks"][0]
+assert "said" not in pk["agent"]  # the page reads `last`: a long message goes out once, not twice
 assert _sn["scan_started"] is None, "a last.json from before scans kept their start: the page falls back to scanned"
 assert (pk["forge"], pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("github", "#23", "github", "queued", "mr_open")
 # pre-PR GitHub workspace: puck still carries top-level forge before any PR exists
@@ -2333,3 +2336,17 @@ assert dash.NAME_RE.match("fix-auth") and not dash.NAME_RE.match("fix-auth\n")
 assert dash.SESSION_RE.match("mc-1234abcd") and not dash.SESSION_RE.match("mc-1234abcd\n")
 assert dash.TASK_ID_RE.match("t-1234abcd") and not dash.TASK_ID_RE.match("t-1234abcd\n")
 print("dash regex newline rejection ok")
+
+# _remember_board_agents preserves long asking text (never cut at 200 chars)
+from dash_rpc import snapshot as _snap_mod
+_long_board_ask = "BOARD_OPENING: " + "Detailed audit findings before the question. " * 16 + "Should we ship?"
+assert len(_long_board_ask) > 700
+_now_obs = time.time()
+_snap_mod._remember_board_agents(
+    {"w-long": ({"displayName": "ws-long", "path": "/w/ws-long", "agents": [{}]},
+                {"state": "waiting", "asking": {"kind": "reply", "text": _long_board_ask}})},
+    _now_obs,
+)
+_live_back, _ = _snap_mod._recent_board_agents(_now_obs - 1)
+assert _live_back and _live_back["w-long"][1]["asking"]["text"] == _long_board_ask
+print("dash board-agents full prompt ok")

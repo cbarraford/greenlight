@@ -2767,6 +2767,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let (p5b, pipe5b) = startRealTail()
             let replacedKept = spin(until: { startLine.v == "#start 2 3" && outboxC.waiting.map(\.key) == ["b3"] }) && outboxC.seen(testH) == 3
             stopTail(p5b, pipe5b)
+            // the same with a line longer than one argument may be on Linux: a long agent message
+            let long = #"{"text":"\#(String(repeating: "All checks passed. ", count: 10_000))?","key":"l2"}"#
+            try "\(line("l1"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.setSeen(50, testH)
+            outboxC.ping(line("l1"), from: testH); outboxC.ping(long, from: testH)
+            try appendLine(long); try appendLine(line("l3"))
+            answered(["l1", "l2"])
+            let (p5l, pipe5l) = startRealTail()
+            let longKept = spin(until: { startLine.v == "#start 2 3" && outboxC.waiting.map(\.key) == ["l3"] }) && outboxC.seen(testH) == 3
+            stopTail(p5l, pipe5l)
             // c. an outbox that's there and can't be read right now
             try "\(line("c1"))\n\(line("c2"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: boxURL.path)
@@ -2825,6 +2835,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
             check("core: a reconnect keeps its place past a last line without its newline", partialKept && partialNext)
             check("core: a reconnect after the outbox was replaced under a running tail takes only what's new", replacedKept)
+            check("core: a reconnect finds its place after a very long line too", longKept)
             check("core: an outbox that can't be read is tried again, from the same place", unreadableKept)
             check("core: a blank line in an outbox counts as one of its lines", blankCounted)
             check("core: a host's last outbox line is never kept where another host's count is",
