@@ -773,6 +773,63 @@ def test_fetch_ci_priority_state_paginates_active_runs():
         srv.server_close()
 
 
+def test_fetch_ci_priority_state_catches_queued_to_in_progress_transition_and_truncated_pulls():
+    port_box: dict[str, int] = {}
+    state = {"status": "queued"}
+
+    class _TransitionHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/repos/octo/repo/pulls?state=open&per_page=100":
+                payload = [_pr_entry(10, branch="ci/fix", labels=("ci",))]
+                next_u = f"http://127.0.0.1:{port_box['port']}/repos/octo/repo/pulls?state=open&per_page=100&page=2"
+                link = f'<{next_u}>; rel="next"'
+            elif self.path == "/repos/octo/repo/pulls/12":
+                payload = {**_pr_entry(12, branch="normal", labels=()), "state": "open"}
+                link = None
+            elif self.path == "/repos/octo/repo/pulls/42":
+                payload = {**_pr_entry(42, branch="ci/paged", labels=("ci",)), "state": "open"}
+                link = None
+            elif self.path.startswith("/repos/octo/repo/actions/workflows/tests.yml/runs?status="):
+                queried = self.path.split("status=", 1)[1].split("&", 1)[0]
+                # Advance queued -> in_progress right before `queued` is checked: forward-order querying still catches it.
+                if queried == "queued" and state["status"] == "queued":
+                    state["status"] = "in_progress"
+                runs = (
+                    [{"id": 850, "status": state["status"], "pull_requests": [{"number": 10}]}]
+                    if queried == state["status"] else []
+                )
+                payload = {"workflow_runs": runs}
+                link = None
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if link:
+                self.send_header("Link", link)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), _TransitionHandler)
+    port_box["port"] = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        api_url = f"http://127.0.0.1:{srv.server_port}"
+        assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=999, max_pages=1) == (False, True)
+        # Truncated /pulls pagination still verifies PR #42 directly via /pulls/42
+        assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=42, run_id=999, max_pages=1) == (True, False)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsys):
     busy_runners = {"runners": [_runner("m1", busy=True, labels=("mac-gui",)), _runner("m2", busy=True, labels=("mac-headless",))]}
     idle_runners = {"runners": [_runner("m1", labels=("mac-gui",)), _runner("m2", labels=("mac-headless",))]}
@@ -839,6 +896,24 @@ def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsy
         out_xfer, err_xfer = capsys.readouterr()
         assert json.loads(out_xfer.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
         assert "priority=yield)" in err_xfer
+
+    # 2b. Partial API failure: /pulls confirms #42 lost `ci`, another `ci` PR exists, /runs fails -> must NOT restore stale PR_PRIORITY=true
+    routes_partial_fail = {
+        "/repos/octo/repo/actions/runners?per_page=100": (200, busy_runners),
+        "/repos/octo/repo/pulls?state=open&per_page=100": (
+            200,
+            [_pr_entry(42, branch="ci/fast", labels=()), _pr_entry(50, branch="ci/other", labels=("ci",))],
+        ),
+    }
+    with _fake_github_api(routes_partial_fail) as api_url:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
+        monkeypatch.setenv("PR_PRIORITY", "true")
+        monkeypatch.setenv("PR_NUMBER", "42")
+        monkeypatch.setenv("RUN_ID", "900")
+        assert ci_mac_route.cmd_route() == 0
+        out_partial, err_partial = capsys.readouterr()
+        assert json.loads(out_partial.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "priority=normal, priority_fallback=HTTPError)" in err_partial
 
     # 3. PR_PRIORITY=false: rerun after adding `ci` label detects self-priority; ordinary PR yields
     routes = {
