@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""The checks a change must pass, picked from `.greenlight/checklist.md` by the files it touches.
+"""The checks a change must pass, picked from `.greenlight/checklist.md` and `.greenlight/checklist/*.md` by the files it touches.
 
   checklist.py [--base origin/main] [--all]     from anywhere in the worktree
 
 One item per `- ` line: "- `app/*.html` (when it applies): what to drive and what must hold." The backticked names before
 the first colon are its trigger: a path, a glob, `{a,b}`, a folder ending in `/`, or a bare file name. An item whose trigger
-names no file of the repo is general, and always printed.
+names no file of the repo is general, and always printed. New items go in `.greenlight/checklist/<branch name with slashes
+as dashes>.md` so open PRs do not conflict.
 
-The list is read from the base branch, so a change can't drop the check that would catch it; the items it adds are printed
-too. When the diff can't be worked out, every item is printed. The last line is always `end of checklist`: without it, the
-output was cut. The file is text for people and agents to read: nothing in it is run, so it needs no approval (trust.py).
-Stdlib only.
+The list is read from the base branch (`checklist.md`, then sorted `checklist/*.md`), so a change can't drop the check that
+would catch it; the items it adds are printed too. When the diff can't be worked out, every item is printed. The last line
+is always `end of checklist`: without it, the output was cut. These files are text for people and agents to read: nothing
+in them is run, so they need no approval (trust.py). Stdlib only.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 
 FILE = ".greenlight/checklist.md"
+DIR = ".greenlight/checklist"
 END = "end of checklist"
 
 
@@ -79,6 +81,74 @@ def _git(root: str, *args: str) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
+def _is_checklist_path(rel: str) -> bool:
+    prefix = f"{DIR}/"
+    return rel == FILE or (rel.startswith(prefix) and "/" not in rel[len(prefix):] and rel.endswith(".md"))
+
+
+def _sort_key(rel: str) -> tuple[bool, str]:
+    return (rel != FILE, rel)
+
+
+def files(root: str | Path) -> list[Path]:
+    """Regular (non-symlink) checklist files in `root`, in stable order: checklist.md then sorted checklist/*.md."""
+    base = Path(root)
+    gl_dir = base / ".greenlight"
+    if gl_dir.is_symlink() or not gl_dir.is_dir():
+        return []
+    found: list[str] = []
+    legacy = base / FILE
+    if not legacy.is_symlink() and legacy.is_file():
+        found.append(FILE)
+    folder = base / DIR
+    if not folder.is_symlink() and folder.is_dir():
+        for p in folder.iterdir():
+            rel = f"{DIR}/{p.name}"
+            if not p.is_symlink() and p.is_file() and _is_checklist_path(rel):
+                found.append(rel)
+    return [base / rel for rel in sorted(found, key=_sort_key)]
+
+
+def read(root: str | Path) -> list[str]:
+    """All checklist items in a worktree: checklist.md plus every .md file in .greenlight/checklist/."""
+    items: list[str] = []
+    for path in files(root):
+        items.extend(parse(path.read_text(encoding="utf-8", errors="replace")))
+    return items
+
+
+def _base_files(root: str, sha: str) -> list[str] | None:
+    """Regular-file checklist paths present on `sha`, in stable order: checklist.md then sorted checklist/*.md."""
+    out = _git(root, "ls-tree", "--full-tree", "-z", sha, "--", FILE, f"{DIR}/")
+    if out is None:
+        return None
+    found: list[str] = []
+    for entry in out.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, rel = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
+            continue
+        if _is_checklist_path(rel):
+            found.append(rel)
+    return sorted(found, key=_sort_key)
+
+
+def _read_base(root: str, sha: str) -> tuple[list[str] | None, str]:
+    """Items from `sha` (checklist.md plus .greenlight/checklist/*.md), or (None, failing path)."""
+    files = _base_files(root, sha)
+    if files is None:
+        return None, f"{FILE} or {DIR}/"
+    items: list[str] = []
+    for rel in files:
+        text = _git(root, "show", f"{sha}:{rel}")
+        if text is None:
+            return None, rel
+        items.extend(parse(text))
+    return items, ""
+
+
 def _names(out: str | None) -> set[str] | None:
     return None if out is None else {x for x in out.split("\0") if x}
 
@@ -92,18 +162,23 @@ def main(argv: list[str] | None = None) -> int:
     if not root:
         print("checklist: not in a git checkout", file=sys.stderr)
         return 1
-    here = Path(root) / FILE
-    mine = parse(here.read_text(encoding="utf-8", errors="replace")) if here.is_file() else []
-    sha = (_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{a.base}^{{commit}}") or "").strip()
-    listed = _git(root, "ls-tree", "--full-tree", "--name-only", sha, "--", FILE) if sha else ""
-    text = _git(root, "show", f"{sha}:{FILE}") if listed else ""
-    if listed is None or text is None:  # never pass this branch's own list off as the base's
-        print(f"checklist: can't read {FILE} on {a.base}", file=sys.stderr)
+    try:
+        mine = read(root)
+    except OSError as e:
+        print(f"checklist: can't read worktree checklist: {e}", file=sys.stderr)
         return 1
-    base = parse(text)
-    items = base + [i for i in mine if i not in base]
+    sha = (_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{a.base}^{{commit}}") or "").strip()
+    if sha:
+        base, bad = _read_base(root, sha)
+        if base is None:  # never pass this branch's own list off as the base's
+            print(f"checklist: can't read {bad} on {a.base}", file=sys.stderr)
+            return 1
+    else:
+        base = []
+    base_set = set(base)
+    items = base + [i for i in mine if i not in base_set]
     if not items:
-        print(f"checklist: no items in {FILE}, here or on {a.base}", file=sys.stderr)
+        print(f"checklist: no items in {FILE} or {DIR}/, here or on {a.base}", file=sys.stderr)
         return 1
     changed = _names(_git(root, "diff", "--name-only", "--no-renames", "-z", "--merge-base", sha)) if sha else None
     new = _names(_git(root, "ls-files", "--others", "--exclude-standard", "-z"))

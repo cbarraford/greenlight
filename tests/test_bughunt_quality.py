@@ -109,6 +109,41 @@ def test_build_track_b_context_no_coverage_cache_returns_empty(git_repo, tmp_pat
     assert ctx == {"diff_hunks": "", "uncovered_lines": [], "checklist_items": []}
 
 
+def test_match_lifecycle_checklist_reads_combined_checklist_files(git_repo, gl_home):
+    repo = git_repo("combined-checklist")
+    (repo / ".greenlight" / "checklist").mkdir(parents=True)
+    (repo / ".greenlight" / "checklist.md").write_text("- `scripts/*.py`: Legacy item.\n")
+    (repo / ".greenlight" / "checklist" / "b-pr.md").write_text("- `scripts/*.py`: Item B.\n")
+    (repo / ".greenlight" / "checklist" / "a-pr.md").write_text("- `scripts/*.py`: Item A.\n")
+    hits = bq._match_lifecycle_checklist(repo, {"scripts/foo.py"})
+    assert hits == [
+        "`scripts/*.py`: Legacy item.",
+        "`scripts/*.py`: Item A.",
+        "`scripts/*.py`: Item B.",
+    ]
+    # Also works with only .greenlight/checklist/*.md (no legacy checklist.md).
+    (repo / ".greenlight" / "checklist.md").unlink()
+    assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == [
+        "`scripts/*.py`: Item A.",
+        "`scripts/*.py`: Item B.",
+    ]
+    # An existing but empty checklist file suppresses fallback to lifecycle.md.
+    (repo / ".greenlight" / "checklist" / "a-pr.md").unlink()
+    (repo / ".greenlight" / "checklist" / "b-pr.md").unlink()
+    (repo / ".greenlight" / "checklist.md").write_text("# Checklist\n")
+    (repo / ".greenlight" / "lifecycle.md").write_text("## Checklist\n- `scripts/*.py`: Lifecycle fallback.\n")
+    assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == []
+
+
+def test_match_lifecycle_checklist_rejects_symlinked_fallback(git_repo, tmp_path, gl_home):
+    repo = git_repo("symlink-fallback")
+    outside = tmp_path / "outside-gl"
+    outside.mkdir()
+    (outside / "lifecycle.md").write_text("## Checklist\n- `scripts/*.py`: External leak.\n")
+    (repo / ".greenlight").symlink_to(outside)
+    assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == []
+
+
 def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch, gl_home):
     repo = git_repo("cov-json-repo")
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "empty-tmp"))

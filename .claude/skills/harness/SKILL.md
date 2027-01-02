@@ -162,3 +162,4 @@ stream and prompts, not just argv in a test.
 and `usage.py` that points here, so the PR reviewers, the verifier and the nightly bug hunt each walk this skill against the
 diff. As a reviewer: go through every section above, and flag anything missing that the change doesn't explain away.
 A behaviour gap (a fall-through branch, no `Norm`, a usage source that never says signed out) is a finding even when every test passes.
+Add new checklist items in `.greenlight/checklist/<branch name with slashes as dashes>.md`.
