@@ -125,8 +125,14 @@ import XCTest
         }
         snap("answers-gallery-\(size.lowercased())")
         add.tap()
+        XCTAssertTrue(add.goes(Self.showSecs), "the widget gallery stayed open")
         press(phone.buttons["Done"])
-        let w = try XCTUnwrap(installed, "no widget on the Home Screen")
+        var added: XCUIElement?
+        try until("the widget is on the Home Screen", Self.showSecs) {
+            added = installed
+            return added != nil
+        }
+        let w = try XCTUnwrap(added, "no widget on the Home Screen")
         XCTAssertEqual(w.frame.width > 220, size == "Medium", "another size was added: \(w.frame)")
     }
 

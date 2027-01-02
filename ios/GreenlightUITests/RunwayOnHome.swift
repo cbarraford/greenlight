@@ -59,6 +59,7 @@ import XCTest
         XCTAssertEqual(at?.at, page.rawValue, "never at \(page) in the gallery")
         XCTAssertEqual(at?.of, Page.allCases.count, "a widget or a size came or went: Page is out of date")
         add.tap()
+        XCTAssertTrue(add.goes(Self.showSecs), "the widget gallery stayed open")
         press(phone.buttons["Done"])
     }
 
