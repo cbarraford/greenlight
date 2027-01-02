@@ -415,7 +415,10 @@ def _fetch_open_ci_prs(
         if isinstance(data, list):
             if pr_number is not None and not seen_pr:
                 seen_pr = any(
-                    isinstance(pr, dict) and not isinstance(pr.get("number"), bool) and pr.get("number") == pr_number
+                    isinstance(pr, dict)
+                    and isinstance(pr.get("number"), int)
+                    and not isinstance(pr.get("number"), bool)
+                    and pr.get("number") == pr_number
                     for pr in data
                 )
             ci_prs.update(_same_repo_ci_prs(data, repo))

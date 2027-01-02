@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -721,6 +722,14 @@ def test_fetch_ci_priority_state_detects_self_active_ci_and_ignores_forks():
     routes3 = {"/repos/octo/repo/pulls?state=open&per_page=100": (200, [_pr_entry(11, repo="other/repo", labels=("ci",))])}
     with _fake_github_api(routes3) as api_url:
         assert ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12) == (False, False)
+
+    # Strict mode (`fail_open=False`) propagates workflow-runs HTTP errors when another `ci` PR exists
+    routes_runs_err = {
+        "/repos/octo/repo/pulls?state=open&per_page=100": (200, pulls),
+        "/repos/octo/repo/actions/workflows/tests.yml/runs?status=requested&per_page=100": (500, {"message": "boom"}),
+    }
+    with _fake_github_api(routes_runs_err) as api_url, pytest.raises(urllib.error.HTTPError):
+        ci_mac_route.fetch_ci_priority_state(api_url, "octo/repo", "tok", pr_number=12, run_id=700)
 
     with pytest.raises(ValueError, match="repository"):
         ci_mac_route.fetch_ci_priority_state("https://api.github.com", "bad/repo/x", "tok")
