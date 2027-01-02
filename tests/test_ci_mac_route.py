@@ -830,6 +830,67 @@ def test_fetch_ci_priority_state_catches_queued_to_in_progress_transition_and_tr
         srv.server_close()
 
 
+def test_cmd_route_truncated_pulls_skips_direct_lookup_for_seen_unlabeled_pr(monkeypatch, capsys):
+    port_box: dict[str, int] = {}
+    seen_paths: list[str] = []
+    busy_runners = {"runners": [_runner("m1", busy=True, labels=("mac-gui",)), _runner("m2", busy=True, labels=("mac-headless",))]}
+
+    class _TruncatedHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(self.path)
+            if self.path == "/repos/octo/repo/actions/runners?per_page=100":
+                payload, link = busy_runners, None
+            elif self.path.startswith("/repos/octo/repo/pulls?state=open&per_page=100"):
+                page = int(self.path.split("page=")[-1]) if "&page=" in self.path else 1
+                # Page 1 already shows PR #42 without `ci`; 5 pages still link to page 6 (truncated).
+                payload = [_pr_entry(42, branch="ci/fast", labels=())] if page == 1 else []
+                next_u = f"http://127.0.0.1:{port_box['port']}/repos/octo/repo/pulls?state=open&per_page=100&page={page + 1}"
+                link = f'<{next_u}>; rel="next"'
+            else:
+                self.send_response(500)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if link:
+                self.send_header("Link", link)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), _TruncatedHandler)
+    port_box["port"] = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "tok",
+            "GH_TOKEN": "gh-tok",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
+            "WANT_APP": "true",
+            "WANT_NATIVE": "true",
+            "WANT_IPHONE": "false",
+            "PR_PRIORITY": "true",
+            "PR_NUMBER": "42",
+            "RUN_ID": "900",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert "priority=normal)" in err
+        assert "/repos/octo/repo/pulls/42" not in seen_paths
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_cmd_route_ci_priority_yield_live_rerun_and_fail_open(monkeypatch, capsys):
     busy_runners = {"runners": [_runner("m1", busy=True, labels=("mac-gui",)), _runner("m2", busy=True, labels=("mac-headless",))]}
     idle_runners = {"runners": [_runner("m1", labels=("mac-gui",)), _runner("m2", labels=("mac-headless",))]}

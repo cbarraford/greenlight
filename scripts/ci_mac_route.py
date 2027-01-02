@@ -406,78 +406,53 @@ def _fetch_open_ci_prs(
     url: str | None = f"{base}/repos/{repo}/pulls?state=open&per_page=100"
     ci_prs: dict[int, str] = {}
     seen_urls: set[str] = set()
+    seen_pr = False
     for _ in range(max_pages):
         if not url or url in seen_urls:
             break
         seen_urls.add(url)
         data, next_url = _api_get_json(url, token, origin=origin, timeout=timeout)
         if isinstance(data, list):
+            if pr_number is not None and not seen_pr:
+                seen_pr = any(
+                    isinstance(pr, dict) and not isinstance(pr.get("number"), bool) and pr.get("number") == pr_number
+                    for pr in data
+                )
             ci_prs.update(_same_repo_ci_prs(data, repo))
         url = next_url
     truncated = bool(url and url not in seen_urls)
-    if truncated and pr_number is not None and pr_number not in ci_prs:
+    if truncated and pr_number is not None and not seen_pr:
         pr_data, _ = _api_get_json(f"{base}/repos/{repo}/pulls/{pr_number}", token, origin=origin, timeout=timeout)
         if isinstance(pr_data, dict) and pr_data.get("state") == "open":
             ci_prs.update(_same_repo_ci_prs([pr_data], repo))
     return ci_prs
 
 
-def fetch_ci_priority_state(
+def _resolve_ci_priority(
     api_url: str,
     repo: str,
     token: str,
     *,
+    event_priority: bool = False,
     pr_number: int | None = None,
     run_id: int | None = None,
     timeout: float = 10.0,
     max_pages: int = 5,
-) -> tuple[bool, bool]:
-    """Return `(is_self_priority, other_ci_pr_active)` using open same-repo PR labels and active `tests.yml` runs."""
-    if not _REPO_RE.fullmatch(repo):
-        raise ValueError("invalid repository name")
-    origin = _validate_api_origin(api_url)
-    ci_prs = _fetch_open_ci_prs(
-        api_url, repo, token, origin=origin, pr_number=pr_number, timeout=timeout, max_pages=max_pages,
-    )
-    if pr_number is not None and pr_number in ci_prs:
-        return True, False
-
-    other_prs = {n: b for n, b in ci_prs.items() if n != pr_number}
-    if not other_prs:
-        return False, False
-
-    active = _has_active_pr_run(
-        api_url,
-        repo,
-        token,
-        origin=origin,
-        pr_nums=set(other_prs),
-        branches={b for b in other_prs.values() if b},
-        run_id=run_id,
-        timeout=timeout,
-        max_pages=max_pages,
-    )
-    return False, active
-
-
-def _resolve_ci_priority(
-    api_url: str,
-    repo: str,
-    gh_token: str,
-    *,
-    event_priority: bool,
-    pr_number: int | None,
-    run_id: int | None,
+    fail_open: bool = True,
 ) -> tuple[bool, bool, str]:
     """Resolve `(priority, yield_to_priority, err_name)` with live PR labels isolated from run-lookup failures."""
-    if not gh_token:
+    if fail_open and not token:
         return event_priority, False, ""
-    if not _REPO_RE.fullmatch(repo):
-        return event_priority, False, "ValueError"
     try:
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("invalid repository name")
         origin = _validate_api_origin(api_url)
-        ci_prs = _fetch_open_ci_prs(api_url, repo, gh_token, origin=origin, pr_number=pr_number)
+        ci_prs = _fetch_open_ci_prs(
+            api_url, repo, token, origin=origin, pr_number=pr_number, timeout=timeout, max_pages=max_pages,
+        )
     except _API_ERRORS as e:
+        if not fail_open:
+            raise
         return event_priority, False, type(e).__name__
 
     priority = (pr_number in ci_prs) if pr_number is not None else event_priority
@@ -491,17 +466,43 @@ def _resolve_ci_priority(
         active = _has_active_pr_run(
             api_url,
             repo,
-            gh_token,
+            token,
             origin=origin,
             pr_nums=set(other_prs),
             branches={b for b in other_prs.values() if b},
             run_id=run_id,
-            timeout=10.0,
-            max_pages=5,
+            timeout=timeout,
+            max_pages=max_pages,
         )
         return False, active, ""
     except _API_ERRORS as e:
+        if not fail_open:
+            raise
         return False, False, type(e).__name__
+
+
+def fetch_ci_priority_state(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    pr_number: int | None = None,
+    run_id: int | None = None,
+    timeout: float = 10.0,
+    max_pages: int = 5,
+) -> tuple[bool, bool]:
+    """Return `(is_self_priority, other_ci_pr_active)` using open same-repo PR labels and active `tests.yml` runs."""
+    priority, active, _ = _resolve_ci_priority(
+        api_url,
+        repo,
+        token,
+        pr_number=pr_number,
+        run_id=run_id,
+        timeout=timeout,
+        max_pages=max_pages,
+        fail_open=False,
+    )
+    return priority, active
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
