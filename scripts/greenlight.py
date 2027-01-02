@@ -5137,12 +5137,12 @@ def resolve(key, why, only=None, *, keep_pinged=False):
     _ensure_state_dir()
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        ask = ("id", "asked", "last_ts", "user_reopened")
-        if only and not any(_mod("decisions").is_open(r) and all(r.get(k) == only.get(k) for k in ask) for r in _mod("decisions").load()):
-            return
-        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
+        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}), only=only)
+        if not keys:
+            return False
         if not keep_pinged:
             pinged({k: t for k, t in pinged().items() if k not in keys})
+        return key in keys
 
 
 def release_closed_key(key):
@@ -5274,31 +5274,40 @@ def stuck_moot(key, rec, row, card):
     return ""
 
 
-def close_moot_stuck(key, rec, row):
+def close_moot_stuck(key, rec, row, *, scan_started=None):
     """Close `key` when stuck_moot says it no longer applies, and drop the card's fork verdict that asked it, so the row isn't
     held as the user's (asking_holds) on a question that's gone and the tick judges the step afresh if the agent stops on it
     again. Runs inside keep()/keep_rows(), under their ws_state.lock(): it loads and saves the card without taking it again
     (a second flock on a new fd would wait on this process forever). Fails open: the question stays as it was."""
+    if not isinstance(rec, dict) or rec.get("user_reopened"):
+        return
+    pv = _mod("ping_validity")
+    if scan_started is not None and pv.scan_predates_ping(rec, scan_started):
+        return
     try:
         import ws_state  # noqa: PLC0415
         card = ws_state.load(row["card"]) if row and row.get("card") and ws_state.path(row["card"]).exists() else {}
         why = stuck_moot(key, rec, row, card)
         if not why:
             return
+    except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
+        diag.event("close_stale", op="stuck", err=type(e).__name__)
+        return
+    if not resolve(key, why, only=rec if rec.get("id") else None):
+        return
+    try:
         if (s := _asked_fork(card, key)[0]) is not None:
             card["forks"] = {k: v for k, v in card["forks"].items() if k != s}
             ws_state.save(card)
     except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
         diag.event("close_stale", op="stuck", err=type(e).__name__)
-        return
-    resolve(key, why)
     if ":asked@" in key and row and row.get("id") and why not in ("its agent's question was answered", "an agent is working on it again"):
         ts_s = key.rsplit(":asked@", 1)[1]
         if ts_s.isdigit():
             saved = asked().get(row["id"])
             if isinstance(saved, dict) and saved.get("ts") == int(ts_s):
                 saved_q = str(saved.get("q") or "")
-                if _mod("ping_validity").stale_agent_waiting_reason(row, rec={"kind": "agent-waiting", "question": saved_q})[0]:
+                if pv.stale_agent_waiting_reason(row, rec={"kind": "agent-waiting", "question": saved_q})[0]:
                     forget_stale_ask(row["id"], expected_ts=int(ts_s), expected_q=saved_q)
 
 
@@ -5338,6 +5347,7 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
         stuck_ids = {r.get("key"): [t.get("worktree_id") for t in [r] + (r.get("workspaces") or []) if t.get("worktree_id")]
                      for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
         stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}
+        stuck_recs.update({r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:") and _mod("decisions").is_open(r)})
     return undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs
 
 
@@ -5379,15 +5389,13 @@ def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned
                 continue
             row = by_key.get(wid) if wid else None
             why, token = pv.evaluate_prefix_row(key, rec, row, scan_started=scan_started, scanned_ids=scanned_ids)
-            if why:
-                resolve(key, why)
+            if why and resolve(key, why, only=rec if isinstance(rec, dict) and rec.get("id") else None):
                 diag.event("ping_clear", ping_kind=pv.ping_kind_token((rec or {}).get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(wid) if wid else None)
                 continue
         if rec and isinstance(rec.get("valid_while"), dict):
             why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started, scanned_ids=scanned_ids)
-            if why:
-                resolve(key, why)
+            if why and resolve(key, why, only=rec if rec.get("id") else None):
                 ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
                 diag.event("ping_clear", ping_kind=pv.ping_kind_token(rec.get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(ws_id) if ws_id else None)
@@ -5414,10 +5422,18 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
                 continue
             if key.startswith(ws_prefixes):
                 names = stuck_ids.get(key) or stuck_ws.get(key, [])
+                rec = stuck_recs.get(key)
+                if scanned_ids is not None:
+                    target_ids = [rec["worktree_id"]] if rec and rec.get("worktree_id") else names
+                    if not target_ids or not any(n in scanned_ids for n in target_ids):
+                        continue
                 if names and not any(name in by_key for name in names):
-                    resolve(key, "workspace removed")
-                elif rec := stuck_recs.get(key):
-                    close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")))
+                    ping_ts = open_pings.get(key)
+                    if scan_started is not None and isinstance(ping_ts, (int, float)) and ping_ts >= int(scan_started):
+                        continue
+                    resolve(key, "workspace removed", only=rec if isinstance(rec, dict) and rec.get("id") else None)
+                elif rec:
+                    close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")), scan_started=scan_started)
                 continue
             if key.startswith("@undo:"):
                 names = undo_ws.get(key, [])

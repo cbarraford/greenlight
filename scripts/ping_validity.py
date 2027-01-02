@@ -25,6 +25,7 @@ from typing import Any, TypeGuard
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+from gl_core import forge as _forge  # noqa: E402
 
 THREAD_KINDS = frozenset({"threads", "mr-threads", "review-threads"})
 ASKING_KINDS = frozenset({"trust", "trust-prompt", "agent-waiting", "asking"})
@@ -38,12 +39,33 @@ _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _GH_RERUN_RE = re.compile(r"\bgh\s+run\s+rerun\b([^\n;|&`\"')]+)", re.I)
 _GLAB_RETRY_RE = re.compile(r"\bglab\s+ci\s+retry\b([^\n;|&`\"')]+)", re.I)
 _RETRY_VERB_RE = re.compile(r"\b(?:re-?run(?:ning)?|retr(?:y|ying)|re-?trigger(?:ing)?)\b", re.I)
+_CLI_PREFIX_RE = re.compile(
+    r"^(?:(?:please\s+)?(?:(?:should|can|may)\s+i\s+|(?:do\s+you\s+)?want\s+me\s+to\s+|"
+    r"would\s+you\s+like(?:\s+me)?\s+to\s+|(?:is\s+it\s+)?ok(?:ay)?\s+to\s+|permission\s+to\s+)?"
+    r"(?:allow|approve|confirm|run|running|execute|executing|retry|retrying|rerun|re-run)"
+    r"(?:\s+(?:running|executing|this\s+command|the\s+command|command))?)$",
+    re.I,
+)
+_CLI_TAIL_OK_RE = re.compile(r"^(?:(?:now|again|please)\s*)*[.!?]*$", re.I)
+_COMPOUND_ACTION_RE = re.compile(
+    r"(?<![/-])\b(?:deploy|merge|push|release|ship|publish|rebase|delete|revert)\b(?![/-])",
+    re.I,
+)
+_HISTORICAL_CI_RE = re.compile(
+    r"\b(?:i|we|it|already)\s+(?:already\s+)?(?:ran|reran|re-ran|retried|retriggered|re-triggered|executed|tried)\b"
+    r"|\b(?:earlier|previous|prior|old|original|last)\s+(?:command|run|job|pipeline|attempt|retry|rerun)\b"
+    r"|\b(?:command|run|job|pipeline)\s+was\b"
+    r"|\b(?:was|were|has\s+been|had\s+been)\s+(?:ran|run|reran|re-ran|retried|retriggered|re-triggered|executed)\b"
+    r"|\b(?:and\s+it|it|that|which)\s+(?:already\s+)?(?:passed|succeeded|completed|is\s+green)\b"
+    r"|\bafter\s+(?:running|retrying|rerunning|re-running)\b",
+    re.I,
+)
 _GH_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)(?:/job/(\d+))?",
+    r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)(?:/job/(\d+))?",
     re.I,
 )
 _GL_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/(jobs|pipelines)/(\d+)",
+    r"https?://([^/\s]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/(jobs|pipelines)/(\d+)",
     re.I,
 )
 _RETRY_RUN_RE = re.compile(
@@ -129,41 +151,72 @@ def _valid_repo(repo: str) -> str:
     return s if _VALID_REPO_RE.fullmatch(s) else ""
 
 
-def _parse_cli_retry_args(args: str, *, allow_job_flag: bool) -> tuple[str, str, str]:
-    """Return `(repo, bare_id, flag_job_id)` from `gh run rerun` / `glab ci retry` trailing arguments."""
+def _url_host(url: str) -> str:
+    if not isinstance(url, str):
+        return ""
+    m = re.match(r"^https?://([^/\s]+)", url.strip(), re.I)
+    return _forge.clean_host(m[1]) if m else ""
+
+
+def _default_host(forge: str) -> str:
+    return "github.com" if forge == "github" else "gitlab.com" if forge == "gitlab" else ""
+
+
+def _split_repo_spec(raw: str, *, is_github: bool) -> tuple[str, str]:
+    """Return `(host, repo)` from a `-R`/`--repo` value, supporting host-qualified forms."""
+    s = raw.strip().rstrip("/")
+    has_scheme = bool(re.match(r"^https?://", s, re.I))
+    rest = re.sub(r"^https?://", "", s, flags=re.I) if has_scheme else s
+    if rest.count("/") >= 2:
+        first, _, tail = rest.partition("/")
+        cand = _forge.clean_host(first)
+        if cand and (is_github or has_scheme or cand in ("gitlab.com", "localhost") or ":" in cand or cand.startswith("[")):
+            return cand, _valid_repo(tail)
+    return "", _valid_repo(rest)
+
+
+def _parse_cli_retry_args(args: str, *, allow_job_flag: bool) -> tuple[str, str, str, str] | None:
+    """Return `(host, repo, bare_id, flag_job_id)` from `gh run rerun` / `glab ci retry` trailing arguments."""
     toks = [t.strip(",:?.") for t in args.split() if t.strip(",:?.")]
-    repo, bare_id, job_id = "", "", ""
+    host, repo, bare_id, job_id = "", "", "", ""
     value_flags = {"-R", "--repo", "--hostname", *({"-j", "--job"} if allow_job_flag else ())}
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok in value_flags and i + 1 < len(toks):
-            val = toks[i + 1]
-            if tok in ("-R", "--repo"):
-                repo = _valid_repo(val)
-            elif tok in ("-j", "--job") and val.isdigit():
-                job_id = val
-            i += 2
+        flag, eq, eq_val = tok.partition("=")
+        if eq and flag in value_flags:
+            val, step = eq_val, 1
+        elif tok in value_flags and i + 1 < len(toks):
+            flag, val, step = tok, toks[i + 1], 2
+        else:
+            if not tok.startswith("-") and tok.isdigit() and len(tok) >= 4 and not bare_id:
+                bare_id = tok
+            i += 1
             continue
-        if tok.startswith("--repo="):
-            repo = _valid_repo(tok.split("=", 1)[1])
-        elif allow_job_flag and tok.startswith("--job="):
-            val = tok.split("=", 1)[1]
-            if val.isdigit():
-                job_id = val
-        elif not tok.startswith("-") and tok.isdigit() and len(tok) >= 4 and not bare_id:
-            bare_id = tok
-        i += 1
-    return repo, bare_id, job_id
+        if flag in ("-R", "--repo"):
+            rh, repo = _split_repo_spec(val, is_github=allow_job_flag)
+            host = host or rh
+        elif flag == "--hostname":
+            if not (host := _forge.clean_host(val)):
+                return None
+        elif val.isdigit():
+            job_id = val
+        i += step
+    return host, repo, bare_id, job_id
 
 
 def _parse_gh_rerun(args: str) -> dict[str, str] | None:
-    repo, run_id, job_id = _parse_cli_retry_args(args, allow_job_flag=True)
+    parsed = _parse_cli_retry_args(args, allow_job_flag=True)
+    if parsed is None:
+        return None
+    host, run_repo, run_id, job_id = parsed
     if not run_id and not job_id:
         return None
     out: dict[str, str] = {"forge": "github"}
-    if repo:
-        out["repo"] = repo
+    if host:
+        out["host"] = host
+    if run_repo:
+        out["repo"] = run_repo
     if job_id:
         out["job_id"] = job_id
     elif run_id:
@@ -172,71 +225,143 @@ def _parse_gh_rerun(args: str) -> dict[str, str] | None:
 
 
 def _parse_glab_retry(args: str) -> dict[str, str] | None:
-    repo, job_id, _ = _parse_cli_retry_args(args, allow_job_flag=False)
+    parsed = _parse_cli_retry_args(args, allow_job_flag=False)
+    if parsed is None:
+        return None
+    host, repo, job_id, _ = parsed
     if not job_id:
         return None
     out: dict[str, str] = {"forge": "gitlab", "job_id": job_id}
+    if host:
+        out["host"] = host
     if repo:
         out["repo"] = repo
     return out
 
 
-def _parse_url_ci_retry(text: str) -> dict[str, str] | None:
-    for clause in re.split(r"[\n;]|(?<=[.!?])\s+", text):
-        if not _RETRY_VERB_RE.search(clause):
+def _cli_match_in_sentence(sent: str, pattern: re.Pattern[str], parser: Any) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for m in pattern.finditer(sent):
+        tail = sent[m.end():].lstrip("`'\" )")
+        if not _CLI_TAIL_OK_RE.fullmatch(tail):
             continue
-        if m := _GH_URL_RE.search(clause):
-            out: dict[str, str] = {"forge": "github", "run_id": m[2]}
-            if repo := _valid_repo(m[1]):
-                out["repo"] = repo
-            if m[3]:
-                out["job_id"] = m[3]
-            return out
-        if m := _GL_URL_RE.search(clause):
-            key = "pipeline_id" if m[2].lower() == "pipelines" else "job_id"
-            out = {"forge": "gitlab", key: m[3]}
-            if repo := _valid_repo(m[1]):
-                out["repo"] = repo
-            return out
-    return None
-
-
-def _parse_prose_ci_retry(text: str) -> dict[str, str] | None:
-    m = _RETRY_RUN_RE.search(text) or _RUN_THEN_RETRY_RE.search(text)
-    if not m:
-        return None
-    kind_low = m.group("kind").lower()
-    cid = m.group("id")
-    forge = ""
-    if any(w in kind_low for w in ("github", "action", "workflow")):
-        forge = "github"
-    elif "gitlab" in kind_low:
-        forge = "gitlab"
-    if kind_low.endswith("pipeline"):
-        id_key = "pipeline_id"
-        forge = forge or "gitlab"
-    elif kind_low.endswith("job"):
-        id_key = "job_id"
-    else:
-        id_key = "run_id"
-    out: dict[str, str] = {id_key: cid}
-    if forge:
-        out["forge"] = forge
+        prefix = sent[:m.start()].strip()
+        prefix = re.sub(r"^[^:\n]{1,80}:\s*", "", prefix).strip("`'\"( ")
+        if prefix and not _CLI_PREFIX_RE.fullmatch(prefix):
+            continue
+        if parsed := parser(m[1]):
+            out.append(parsed)
     return out
+
+
+def _parse_url_ci_retry_sentence(sent: str) -> list[dict[str, str]]:
+    if not _RETRY_VERB_RE.search(sent):
+        return []
+    out: list[dict[str, str]] = []
+    for m in _GH_URL_RE.finditer(sent):
+        host = _forge.clean_host(m[1])
+        if not host:
+            continue
+        item: dict[str, str] = {"forge": "github", "host": host, "run_id": m[3]}
+        if repo := _valid_repo(m[2]):
+            item["repo"] = repo
+        if m[4]:
+            item["job_id"] = m[4]
+        out.append(item)
+    for m in _GL_URL_RE.finditer(sent):
+        host = _forge.clean_host(m[1])
+        if not host:
+            continue
+        key = "pipeline_id" if m[3].lower() == "pipelines" else "job_id"
+        item = {"forge": "gitlab", "host": host, key: m[4]}
+        if repo := _valid_repo(m[2]):
+            item["repo"] = repo
+        out.append(item)
+    return out
+
+
+_MULTI_ID_TAIL_RE = re.compile(r"^\s*(?:,|/|\bor\b|\band\b)\s*(?:#|(?:run|job|pipeline)\s+)?\d{5,}\b", re.I)
+
+
+def _parse_prose_ci_retry_sentence(sent: str) -> tuple[list[dict[str, str]], bool]:
+    out: list[dict[str, str]] = []
+    ambiguous = False
+    for pat in (_RETRY_RUN_RE, _RUN_THEN_RETRY_RE):
+        for m in pat.finditer(sent):
+            if _MULTI_ID_TAIL_RE.match(sent[m.end():]):
+                ambiguous = True
+            kind_low = m.group("kind").lower()
+            cid = m.group("id")
+            forge = ""
+            if any(w in kind_low for w in ("github", "action", "workflow")):
+                forge = "github"
+            elif "gitlab" in kind_low:
+                forge = "gitlab"
+            if kind_low.endswith("pipeline"):
+                id_key = "pipeline_id"
+                forge = forge or "gitlab"
+            elif kind_low.endswith("job"):
+                id_key = "job_id"
+            else:
+                id_key = "run_id"
+            item: dict[str, str] = {id_key: cid}
+            if forge:
+                item["forge"] = forge
+            out.append(item)
+    return out, ambiguous
+
+
+def _ci_target_identity(target: dict[str, str]) -> tuple[str, str, str]:
+    return (
+        target.get("run_id") or "",
+        target.get("job_id") or "",
+        target.get("pipeline_id") or "",
+    )
+
+
+def _merge_ci_targets(targets: list[dict[str, str]]) -> dict[str, str] | None:
+    """Return a single unambiguous CI retry target, or None if empty or conflicting."""
+    by_id: dict[tuple[str, str, str], dict[str, str]] = {}
+    for t in targets:
+        ident = _ci_target_identity(t)
+        prev = by_id.get(ident)
+        if prev is None:
+            by_id[ident] = dict(t)
+            continue
+        for k in ("forge", "host", "repo"):
+            if t.get(k) and prev.get(k) and t[k].lower() != prev[k].lower():
+                return None
+            if t.get(k) and not prev.get(k):
+                prev[k] = t[k]
+    return next(iter(by_id.values())) if len(by_id) == 1 else None
 
 
 def _parse_text_ci_retry(text: str) -> dict[str, str] | None:
     if not text:
         return None
-    if m := _GH_RERUN_RE.search(text):
-        if parsed := _parse_gh_rerun(m[1]):
-            return parsed
-    if m := _GLAB_RETRY_RE.search(text):
-        if parsed := _parse_glab_retry(m[1]):
-            return parsed
-    if parsed := _parse_url_ci_retry(text):
-        return parsed
-    return _parse_prose_ci_retry(text)
+    body = "\n".join(ln for ln in text.splitlines() if not re.match(r"^\s*Options:\s*", ln, re.I))
+    found: list[dict[str, str]] = []
+    has_other_question = False
+    for raw_sent in re.split(r"\n+|(?<=[.!?])\s+", body):
+        sent = raw_sent.strip()
+        if not sent:
+            continue
+        sent_targets: list[dict[str, str]] = []
+        if not _HISTORICAL_CI_RE.search(sent) and not _COMPOUND_ACTION_RE.search(sent):
+            sent_targets.extend(_cli_match_in_sentence(sent, _GH_RERUN_RE, _parse_gh_rerun))
+            sent_targets.extend(_cli_match_in_sentence(sent, _GLAB_RETRY_RE, _parse_glab_retry))
+            sent_targets.extend(_parse_url_ci_retry_sentence(sent))
+            prose_targets, ambiguous = _parse_prose_ci_retry_sentence(sent)
+            if ambiguous:
+                return None
+            sent_targets.extend(prose_targets)
+        if sent_targets:
+            found.extend(sent_targets)
+        elif sent.endswith("?"):
+            has_other_question = True
+    if has_other_question or not found:
+        return None
+    return _merge_ci_targets(found)
 
 
 def _normalize_ci_target(
@@ -260,9 +385,20 @@ def _normalize_ci_target(
     forge = str(forge_raw).strip().lower() if isinstance(forge_raw, str) else ""
     repo_raw = raw.get("repo") or row_d.get("project") or rec_d.get("repo") or ""
     repo = _valid_repo(repo_raw) if isinstance(repo_raw, str) else ""
+    host = ""
+    if "host" in raw and raw.get("host"):
+        host = _forge.clean_host(raw.get("host"))
+        if not host:
+            return None
+    elif not raw.get("repo") or (isinstance(row_d.get("project"), str) and repo.lower() == row_d["project"].lower()):
+        cand_host = _url_host(str(row_mr.get("web_url") or row_mr.get("pipeline_url") or ""))
+        if cand_host and not ((forge == "gitlab" and cand_host == "github.com") or (forge == "github" and cand_host == "gitlab.com")):
+            host = cand_host
     out: dict[str, str] = {}
     if forge in ("github", "gitlab"):
         out["forge"] = forge
+    if host:
+        out["host"] = host
     if repo:
         out["repo"] = repo
     if run_id.isdigit():
@@ -451,9 +587,12 @@ def _failed_job_refs(job: dict[str, Any]) -> tuple[str, str]:
     return "", jid
 
 
-def _ci_target_in_failed_jobs(target: dict[str, str], mr: dict[str, Any]) -> bool:
+def _ci_target_in_failed_jobs(target: dict[str, str], mr: dict[str, Any], *, target_host: str = "") -> bool:
     for job in mr.get("failed_jobs") or ():
         if not isinstance(job, dict):
+            continue
+        jh = _url_host(str(job.get("url") or ""))
+        if target_host and jh and jh != target_host:
             continue
         j_run, j_job = _failed_job_refs(job)
         if target.get("job_id") and j_job == target["job_id"]:
@@ -462,17 +601,21 @@ def _ci_target_in_failed_jobs(target: dict[str, str], mr: dict[str, Any]) -> boo
             return True
     if target.get("pipeline_id"):
         purl = str(mr.get("pipeline_url") or "").rstrip("/")
-        if purl.endswith(f"/{target['pipeline_id']}") and str(mr.get("pipeline") or "").lower() in ("failed", "canceled", "cancelled"):
-            return True
+        ph = _url_host(purl)
+        if (not target_host or not ph or ph == target_host) and purl.endswith(f"/{target['pipeline_id']}"):
+            if str(mr.get("pipeline") or "").lower() in ("failed", "canceled", "cancelled"):
+                return True
     return False
 
 
-def _ci_target_proved_green_by_mr(target: dict[str, str], mr: dict[str, Any]) -> tuple[str, str]:
-    """Short-circuit only when the MR payload proves the exact cited pipeline ID succeeded."""
+def _ci_target_proved_green_by_mr(target: dict[str, str], mr: dict[str, Any], *, target_host: str = "") -> tuple[str, str]:
+    """Short-circuit only when the MR payload proves the exact cited pipeline ID succeeded on the same host."""
     if str(mr.get("pipeline") or "").lower() != "success" or mr.get("failed_jobs"):
         return "", ""
     if pid := target.get("pipeline_id"):
-        if str(mr.get("pipeline_url") or "").rstrip("/").endswith(f"/{pid}"):
+        purl = str(mr.get("pipeline_url") or "").rstrip("/")
+        ph = _url_host(purl)
+        if (not target_host or not ph or ph == target_host) and purl.endswith(f"/{pid}"):
             return f"CI pipeline {pid} succeeded", "ci_ok"
     return "", ""
 
@@ -517,26 +660,56 @@ def _save_ci_cache(cache: dict[str, dict[str, Any]]) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _ci_target_query(target: dict[str, str]) -> tuple[str, str, str, list[str]] | None:
+def _host_flags(forge: str, host: str) -> list[str]:
+    default_h = _default_host(forge)
+    if host and host != default_h:
+        return ["--hostname", host]
+    env_vars = ("GH_HOST",) if forge == "github" else ("GITLAB_HOST", "GITLAB_URI", "GL_HOST")
+    for var in env_vars:
+        if (val := _forge.clean_host(os.environ.get(var, ""))) and val != default_h:
+            return ["--hostname", default_h]
+    return []
+
+
+def _resolved_ci_host(target: dict[str, str], forge: str, repo: str) -> str:
+    """Resolve and verify the forge host for `target`, or return '' when unsupported/invalid."""
+    import greenlight  # noqa: PLC0415
+    default_h = _default_host(forge)
+    if raw_host := target.get("host"):
+        host = _forge.clean_host(raw_host)
+        if not host:
+            return ""
+    else:
+        host = (greenlight.gitlab_host(repo) if forge == "gitlab" else greenlight.forge_host(repo)) or default_h
+    if host != default_h and greenlight.forge_for_host(host) != forge:
+        return ""
+    return host
+
+
+def _ci_target_query(target: dict[str, str]) -> tuple[str, str, str, str, list[str]] | None:
     forge = target.get("forge") or ""
     repo = _valid_repo(target.get("repo") or "")
     if not forge or not repo:
         return None
+    host = _resolved_ci_host(target, forge, repo)
+    if not host:
+        return None
+    hflags = _host_flags(forge, host)
     if forge == "github":
         if jid := target.get("job_id"):
             if jid.isdigit():
-                return f"github:{repo}:job:{jid}", "job", jid, ["gh", "api", f"repos/{repo}/actions/jobs/{jid}"]
+                return f"github:{host}:{repo}:job:{jid}", host, "job", jid, ["gh", "api", *hflags, f"repos/{repo}/actions/jobs/{jid}"]
         if rid := target.get("run_id"):
             if rid.isdigit():
-                return f"github:{repo}:run:{rid}", "run", rid, ["gh", "api", f"repos/{repo}/actions/runs/{rid}"]
+                return f"github:{host}:{repo}:run:{rid}", host, "run", rid, ["gh", "api", *hflags, f"repos/{repo}/actions/runs/{rid}"]
     elif forge == "gitlab":
         enc = urllib.parse.quote(repo, safe="")
         if jid := target.get("job_id"):
             if jid.isdigit():
-                return f"gitlab:{repo}:job:{jid}", "job", jid, ["glab", "api", f"projects/{enc}/jobs/{jid}"]
+                return f"gitlab:{host}:{repo}:job:{jid}", host, "job", jid, ["glab", "api", *hflags, f"projects/{enc}/jobs/{jid}"]
         if pid := target.get("pipeline_id"):
             if pid.isdigit():
-                return f"gitlab:{repo}:pipeline:{pid}", "pipeline", pid, ["glab", "api", f"projects/{enc}/pipelines/{pid}"]
+                return f"gitlab:{host}:{repo}:pipeline:{pid}", host, "pipeline", pid, ["glab", "api", *hflags, f"projects/{enc}/pipelines/{pid}"]
     return None
 
 
@@ -560,7 +733,7 @@ def _fetch_ci_run_state(target: dict[str, str], *, now: float | None = None) -> 
     spec = _ci_target_query(target)
     if spec is None:
         return "", ""
-    cache_key, kind_label, cid, cmd = spec
+    cache_key, host, kind_label, cid, cmd = spec
     now_ts = time.time() if now is None else now
     with _CI_CACHE_LOCK:
         cache = _load_ci_cache(now_ts)
@@ -569,10 +742,8 @@ def _fetch_ci_run_state(target: dict[str, str], *, now: float | None = None) -> 
     try:
         from _gl import forge_limit  # noqa: PLC0415
         import greenlight  # noqa: PLC0415
-        if target["forge"] == "github":
-            host = greenlight.forge_host(target["repo"]) or forge_limit.HOST
-            if forge_limit.held(host, now_ts):
-                return "", ""
+        if target["forge"] == "github" and forge_limit.held(host, now_ts):
+            return "", ""
         raw = greenlight.run(cmd, timeout=15, tries=1)
         data = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
         why, token, terminal = _interpret_ci_api(target["forge"], kind_label, cid, data) if isinstance(data, dict) else ("", "", False)
@@ -586,17 +757,39 @@ def _fetch_ci_run_state(target: dict[str, str], *, now: float | None = None) -> 
     return why, token
 
 
+def _row_ci_host(row: dict[str, Any] | None, forge: str) -> str:
+    if isinstance(row, dict):
+        raw_mr = row.get("mr")
+        mr: dict[str, Any] = raw_mr if isinstance(raw_mr, dict) else {}
+        if h := _url_host(str(mr.get("web_url") or mr.get("pipeline_url") or "")):
+            return h
+        if proj := str(row.get("project") or ""):
+            import greenlight  # noqa: PLC0415
+            if h := (greenlight.gitlab_host(proj) if forge == "gitlab" else greenlight.forge_host(proj)):
+                return h
+    return _default_host(forge)
+
+
 def _evaluate_ci_run(
     target: dict[str, str],
     row: dict[str, Any] | None,
 ) -> tuple[str, str]:
+    forge = target.get("forge") or ""
     mr = (row.get("mr") or {}) if isinstance(row, dict) and isinstance(row.get("mr"), dict) else {}
     row_repo = str(row.get("project") or "") if isinstance(row, dict) and isinstance(row.get("project"), str) else ""
     same_repo = not target.get("repo") or not row_repo or target["repo"].lower() == row_repo.lower()
-    if mr and same_repo:
-        if _ci_target_in_failed_jobs(target, mr):
+    row_host = _row_ci_host(row, forge)
+    target_host = _forge.clean_host(target.get("host") or "") or (row_host if same_repo else _default_host(forge))
+    default_h = _default_host(forge)
+    if target_host and default_h and target_host != default_h:
+        import greenlight  # noqa: PLC0415
+        if greenlight.forge_for_host(target_host) != forge:
             return "", ""
-        if why := _ci_target_proved_green_by_mr(target, mr):
+    same_host = bool(target_host and row_host and target_host == row_host)
+    if mr and same_repo and same_host:
+        if _ci_target_in_failed_jobs(target, mr, target_host=target_host):
+            return "", ""
+        if why := _ci_target_proved_green_by_mr(target, mr, target_host=target_host):
             if why[0]:
                 return why
     return _fetch_ci_run_state(target)
@@ -812,15 +1005,18 @@ def resolve_keyless_record(
     ws_id: str | None,
     *,
     via: str = "predicate",
+    only: dict[str, Any] | None = None,
 ) -> bool:
     """Close an open keyless `via == 'ping'` decision record and emit outbox/diag events."""
     import decisions  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    ask = ("id", "ts", "asked", "last_ts", "user_reopened")
     closed = False
     with decisions.book() as recs:
         for r in recs:
             if (r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r)
-                    and not r.get("user_reopened") and not r.get("key")):
+                    and not r.get("user_reopened") and not r.get("key")
+                    and (only is None or all(r.get(k) == only.get(k) for k in ask))):
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
                 greenlight.outbox({"resolve_record": rec_id, "reason": why})
@@ -856,7 +1052,7 @@ def reconcile_keyless(
         why, token = evaluate(pred, rec, by_key=lookup, scan_started=scan_started, scanned_ids=scanned_ids)
         if why and resolve_keyless_record(
             str(rec["id"]), why, token, str(rec.get("kind") or "other"),
-            str(pred.get("ws_id") or rec.get("worktree_id") or "") or None, via="predicate",
+            str(pred.get("ws_id") or rec.get("worktree_id") or "") or None, via="predicate", only=rec,
         ):
             closed += 1
     return closed
@@ -952,11 +1148,11 @@ def reconcile_workspace_fast(
             continue
         key = rec.get("key")
         if key and key in pings and key not in resolved_keys:
-            greenlight.resolve(key, why)
-            resolved_keys.add(str(key))
-            diag.event("ping_clear", ping_kind=ping_kind_token(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(ws_ref))
-            closed += 1
+            if greenlight.resolve(key, why, only=rec if rec.get("id") else None):
+                resolved_keys.add(str(key))
+                diag.event("ping_clear", ping_kind=ping_kind_token(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(ws_ref))
+                closed += 1
         elif not key and rec.get("id"):
-            if resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), ws_ref, via="fast"):
+            if resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), ws_ref, via="fast", only=rec):
                 closed += 1
     return closed

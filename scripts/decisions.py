@@ -2164,17 +2164,32 @@ def format_calibrate(cal):
     return lines
 
 
-def resolve(key, why, withdraw=None):
+def resolve(key, why, withdraw=None, *, only=None):
     """Close a shared question under the answer lock. A failed withdrawal leaves its keys open for retry."""
     keys = {key}
+    ask = ("id", "ts", "asked", "last_ts", "user_reopened")
     with book() as recs:
+        if only and not any(
+            "key" in r and "answer" in r and "closed" in r and is_open(r)
+            and _owns_key(r, key) and all(r.get(k) == only.get(k) for k in ask)
+            for r in recs
+        ):
+            return set()
         for r in recs:
             if "key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, key):
+                if only and not all(r.get(k) == only.get(k) for k in ask):
+                    continue
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
                 keys.update(r.get("loop_keys", ()))
                 if r["key"]:
                     keys.add(r["key"])
+        if only:
+            still_open = {
+                k for k in keys
+                if any("key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, k) for r in recs)
+            }
+            keys -= still_open
         if withdraw:
             for delivered in keys:
                 withdraw(delivered)

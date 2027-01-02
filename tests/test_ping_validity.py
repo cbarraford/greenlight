@@ -386,8 +386,30 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
         {"id": "dup1", "via": "ping", "key": dup_key, "kind": "agent-stalled", "worktree_id": wid, "answer": None, "closed": None},
         {"id": "dup2", "via": "ping", "key": dup_key, "kind": "agent-stalled", "worktree_id": wid, "answer": None, "closed": None},
     ]
+    with decisions.book() as book_recs:
+        book_recs.extend(dup_recs)
+    dup_recs = [r for r in decisions.load() if r["id"] in ("dup1", "dup2")]
     assert ping_validity.reconcile_workspace_fast(str(repo), working=True, open_recs=dup_recs, open_pings=open_pings) == 1
     assert dup_key in open_pings
+
+    # Stale open_recs snapshot in reconcile_workspace_fast must NOT close a replacement record on the same key
+    greenlight.pinged({dup_key: 1001})
+    new_wd_id = decisions.asked("new question?", "ping", dup_key, [wid], "merge-held", extra={"worktree_id": wid})
+    assert ping_validity.reconcile_workspace_fast(str(repo), working=True, open_recs=dup_recs, open_pings={dup_key: 1001}) == 0
+    assert dup_key in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == new_wd_id))
+
+    # Closing one of two open records sharing a key via only= preserves the shared key in pinged() for the remaining open record
+    shared_key = f"shared::{wid}"
+    greenlight.pinged({shared_key: 1002})
+    rid_s1 = decisions.asked("q1?", "ping", shared_key, [wid], "agent-waiting", extra={"worktree_id": wid})
+    rid_s2 = decisions.asked("q2?", "ping", shared_key, [wid], "merge-held", extra={"worktree_id": wid})
+    rec_s1 = next(r for r in decisions.load() if r["id"] == rid_s1)
+    assert greenlight.resolve(shared_key, "q1 stale", only=rec_s1) is False
+    assert shared_key in greenlight.pinged()
+    recs_after = {r["id"]: r for r in decisions.load()}
+    assert not decisions.is_open(recs_after[rid_s1]) and decisions.is_open(recs_after[rid_s2])
+    greenlight.resolve(shared_key, "cleanup")
 
     # OSError during Path.resolve() skips the record rather than falling through to clear an unrelated workspace
     other_ws = d / "ws-unrelated"
@@ -1505,7 +1527,7 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
         "forge": "github", "repo": "cbarraford/greenlight", "job_id": "987654321",
     }
     assert ping_validity.extract_ci_retry("gh run rerun --hostname ghe.local -j 987654321", row=base_row) == {
-        "forge": "github", "repo": "cbarraford/greenlight", "job_id": "987654321",
+        "forge": "github", "host": "ghe.local", "repo": "cbarraford/greenlight", "job_id": "987654321",
     }
     assert ping_validity.extract_ci_retry("glab ci retry 123456 -R group/sub/proj") == {
         "forge": "gitlab", "repo": "group/sub/proj", "job_id": "123456",
@@ -1514,19 +1536,19 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
         "forge": "gitlab", "repo": "group/proj", "job_id": "654321",
     }
     assert ping_validity.extract_ci_retry("Retry https://github.com/cbarraford/greenlight/actions/runs/53164554373/job/987654321?") == {
-        "forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373", "job_id": "987654321",
+        "forge": "github", "host": "github.com", "repo": "cbarraford/greenlight", "run_id": "53164554373", "job_id": "987654321",
     }
     assert ping_validity.extract_ci_retry("Please rerun https://gitlab.com/group/proj/-/pipelines/777888") == {
-        "forge": "gitlab", "repo": "group/proj", "pipeline_id": "777888",
+        "forge": "gitlab", "host": "gitlab.com", "repo": "group/proj", "pipeline_id": "777888",
     }
     assert ping_validity.extract_ci_retry("Retry https://gitlab.com/group/proj/-/jobs/444555") == {
-        "forge": "gitlab", "repo": "group/proj", "job_id": "444555",
+        "forge": "gitlab", "host": "gitlab.com", "repo": "group/proj", "job_id": "444555",
     }
     assert ping_validity.extract_ci_retry("Approve retrying GitHub Actions run 53164554373 (from commit 6be757efef)?", row=base_row) == {
-        "forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373",
+        "forge": "github", "host": "github.com", "repo": "cbarraford/greenlight", "run_id": "53164554373",
     }
     assert ping_validity.extract_ci_retry("GitHub Actions run 53164554373 failed — retry it?", row=base_row) == {
-        "forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373",
+        "forge": "github", "host": "github.com", "repo": "cbarraford/greenlight", "run_id": "53164554373",
     }
     assert ping_validity.extract_ci_retry("Retry GitLab job 9876543?", row={**base_row, "forge": "gitlab", "project": "g/p"}) == {
         "forge": "gitlab", "repo": "g/p", "job_id": "9876543",
@@ -1543,12 +1565,31 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
         "Should I retry the local unit tests?",
         "CI failed at https://github.com/cbarraford/greenlight/actions/runs/53164554373. Should I retry a different approach?",
         "gh run rerun --failed",
+        "I ran `gh run rerun 53164554373 -R cbarraford/greenlight` and it passed. Should I deploy?",
+        "Should I deploy after `gh run rerun 53164554373`?",
+        "Should I deploy after retrying https://github.com/cbarraford/greenlight/actions/runs/53164554373?",
+        "Should I deploy to production or retry https://github.com/cbarraford/greenlight/actions/runs/53164554373?",
+        "Should I deploy or retry https://github.com/cbarraford/greenlight/actions/runs/53164554373?",
+        "Allow `gh run rerun 53164554373` and deploy to production?",
+        "Retry run 53164554373 and deploy?",
+        "Retry run 53164554373 or deploy?",
+        "Retry run 53207018760? Also should I deploy?",
+        "Retry run 53207018760 or 53164554373?",
+        "gh run rerun 53164554373 && ./deploy.sh",
     ):
         assert ping_validity.extract_ci_retry(non_retry) is None, non_retry
+    # Current retry question paired with historical command cites ONLY the current run, never the earlier command
+    assert ping_validity.extract_ci_retry(
+        "Retry GitHub Actions run 53207018760? The earlier command was `gh run rerun 53164554373`.",
+        row=base_row,
+    ) == {"forge": "github", "host": "github.com", "repo": "cbarraford/greenlight", "run_id": "53207018760"}
+    assert ping_validity.extract_ci_retry("Allow `gh run rerun 53164554373 -R cbarraford/greenlight`?") == {
+        "forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373",
+    }
 
     # build_for_row attaches ci_run only for CI-retry-eligible kinds (never for merge-held/threads)
     pred = ping_validity.build_for_row(base_row, kind="agent-waiting")
-    assert pred["ci_run"] == {"forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373"}
+    assert pred["ci_run"] == {"forge": "github", "host": "github.com", "repo": "cbarraford/greenlight", "run_id": "53164554373"}
     assert "ci_run" not in ping_validity.build_for_row(base_row, kind="merge-held")
 
     # 2. Zero forge API churn when cited run is still in row["mr"]["failed_jobs"]
@@ -1817,3 +1858,214 @@ def test_automation_removed_and_disabled_invalidate_auto_fail_ping(isolated_home
     # Corrupt automations.json fails open
     (d / "automations.json").write_text("{not json", encoding="utf-8")
     assert ping_validity.evaluate({"automation": "gone_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == ("", "")
+
+
+def test_ci_retry_verification_regressions_history_host_race_and_partial_scan(
+    isolated_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover all four round-1 verification defects end to end:
+    1. Historical `gh run rerun` commands never close deploy questions or override a current failing retry.
+    2. Custom/enterprise hosts never alias public GitHub/GitLab in URL parsing, API lookup, MR shortcuts, or cache.
+    3. Concurrent replacement during slow CI lookup in `_close_stale_with_predicates` or `close_moot_stuck` never
+       closes the replacement record or emits a retraction for it.
+    4. Partial scan `keep_rows([B])` and pre-ping `scan_started` never close unscanned workspace A's `@stuck:` ask.
+    """
+    from _gl import forge_limit
+
+    d = isolated_home
+    repo_a = d / "ws-a"
+    sha_old = _init_git_repo(repo_a)
+    subprocess.run(["git", "-C", str(repo_a), "checkout", "-q", "-b", "feat/a"], check=True)
+    sha_new = _commit_file(repo_a, "remote.txt", "remote\n", "remote head")
+    subprocess.run(["git", "-C", str(repo_a), "reset", "--hard", "-q", sha_old], check=True)
+    repo_b = d / "ws-b"
+    sha_b = _init_git_repo(repo_b)
+
+    wid_a, wid_b = f"repo::{repo_a}", f"repo::{repo_b}"
+    row_a_current = {
+        "id": wid_a, "name": "trial", "card": "trial", "path": str(repo_a),
+        "project": "cbarraford/greenlight", "forge": "github", "branch": "feat/a",
+        "next": {"owner": "me", "step": "ci_green", "action": "agent waiting"},
+        "mr": {"iid": 1448, "ref": "#1448", "state": "opened", "sha": sha_old, "pipeline": "failed",
+               "web_url": "https://github.com/cbarraford/greenlight/pull/1448"},
+        "agent": {"state": "idle", "type": "claude"},
+    }
+    row_a_lagging = {**row_a_current, "mr": {**row_a_current["mr"], "sha": sha_new}}
+    row_b = {
+        "id": wid_b, "name": "other", "card": "other", "path": str(repo_b),
+        "project": "cbarraford/greenlight", "forge": "github", "branch": "main",
+        "next": {"owner": "working", "step": "ci_green", "action": "working"},
+        "mr": {"iid": 1449, "ref": "#1449", "state": "opened", "sha": sha_b, "pipeline": "running",
+               "web_url": "https://github.com/cbarraford/greenlight/pull/1449"},
+        "agent": {"state": "working", "type": "claude"},
+    }
+    monkeypatch.setattr(forge_limit, "held", lambda *a, **kw: None)
+
+    # 1. Historical command in deploy question and earlier command beside failing retry
+    api_calls: list[list[str]] = []
+    def fake_gh(cmd: list[str], **kw: object) -> str:
+        api_calls.append(list(cmd))
+        if "53164554373" in cmd[-1]:
+            return json.dumps({"status": "completed", "conclusion": "success"})
+        return json.dumps({"status": "completed", "conclusion": "failure"})
+    monkeypatch.setattr(greenlight, "run", fake_gh)
+
+    q_deploy = "I ran `gh run rerun 53164554373 -R cbarraford/greenlight` and it passed. Should I deploy?"
+    greenlight.remember_ask(wid_a, q_deploy)
+    ts_deploy = greenlight.asked()[wid_a]["ts"]
+    key_deploy = f"@stuck:trial:asked@{ts_deploy}"
+    greenlight.pinged({key_deploy: ts_deploy})
+    rid_deploy = decisions.asked(f"trial: {q_deploy}", "ping", key_deploy, [wid_a], "agent-waiting", extra={"worktree_id": wid_a})
+    greenlight.close_stale([row_a_current], scan_started=ts_deploy + 10)
+    assert key_deploy in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_deploy))
+    assert greenlight.asked().get(wid_a, {}).get("q") == q_deploy
+    greenlight.resolve(key_deploy, "test cleanup")
+
+    q_mixed = "Retry GitHub Actions run 53207018760? The earlier command was `gh run rerun 53164554373`."
+    greenlight.remember_ask(wid_a, q_mixed)
+    ts_mixed = greenlight.asked()[wid_a]["ts"]
+    key_mixed = f"@stuck:trial:asked@{ts_mixed}"
+    greenlight.pinged({key_mixed: ts_mixed})
+    rid_mixed = decisions.asked(f"trial: {q_mixed}", "ping", key_mixed, [wid_a], "agent-waiting", extra={"worktree_id": wid_a})
+    greenlight.close_stale([row_a_current], scan_started=ts_mixed + 10)
+    assert key_mixed in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_mixed))
+    assert greenlight.asked().get(wid_a, {}).get("q") == q_mixed
+    assert all("53164554373" not in c[-1] for c in api_calls)
+    greenlight.resolve(key_mixed, "test cleanup")
+
+    # 2. Enterprise / unsupported host never aliases public github.com or gitlab.com (empty cache AND primed cache)
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    api_calls.clear()
+    # Unconfigured host github.example.org stays open with zero API calls
+    q_ghe = "Retry https://github.example.org/cbarraford/greenlight/actions/runs/53164554373?"
+    assert ping_validity.stale_ci_retry_reason(row_a_current, q_ghe) == ("", "")
+    assert api_calls == []
+    # Prime public github.com cache with success for 53164554373 -> enterprise URL STILL stays open
+    why_pub, tok_pub = ping_validity.stale_ci_retry_reason(
+        row_a_current, "Retry https://github.com/cbarraford/greenlight/actions/runs/53164554373?",
+    )
+    assert "completed (success)" in why_pub and tok_pub == "ci_ok"
+    assert ping_validity.stale_ci_retry_reason(row_a_current, q_ghe) == ("", "")
+    assert len(api_calls) == 1
+    # Configured custom host passes --hostname and uses its own cache key
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"github.example.org": "github"})
+    why_ghe, tok_ghe = ping_validity.stale_ci_retry_reason(row_a_current, q_ghe)
+    assert "completed (success)" in why_ghe and tok_ghe == "ci_ok"
+    assert api_calls[-1] == ["gh", "api", "--hostname", "github.example.org", "repos/cbarraford/greenlight/actions/runs/53164554373"]
+    # Self-hosted GitLab URL does NOT short-circuit on gitlab.com MR pipeline success
+    gl_green_row = {
+        "id": "gl::a", "name": "gl", "path": str(repo_a), "project": "group/proj", "forge": "gitlab",
+        "next": {"owner": "me", "step": "ci_green", "action": "waiting"},
+        "mr": {"iid": 1, "state": "opened", "sha": sha_old, "pipeline": "success", "failed_jobs": [],
+               "web_url": "https://gitlab.com/group/proj/-/merge_requests/1",
+               "pipeline_url": "https://gitlab.com/group/proj/-/pipelines/777888"},
+    }
+    assert ping_validity.stale_ci_retry_reason(
+        gl_green_row, "Retry https://gitlab.example.org/group/proj/-/pipelines/777888?",
+    ) == ("", "")
+    # Even when row MR itself carries the unconfigured enterprise host's pipeline_url, stay open until configured
+    gl_ent_row = {
+        **gl_green_row,
+        "mr": {**gl_green_row["mr"],
+               "web_url": "https://gitlab.example.org/group/proj/-/merge_requests/1",
+               "pipeline_url": "https://gitlab.example.org/group/proj/-/pipelines/777888"},
+    }
+    assert ping_validity.stale_ci_retry_reason(
+        gl_ent_row, "Retry https://gitlab.example.org/group/proj/-/pipelines/777888?",
+    ) == ("", "")
+
+    # 3. Concurrent replacement during slow CI lookup in keep_rows/_close_stale_with_predicates AND close_moot_stuck
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    _reset_ping_state(d)
+    last_file = d / "last.json"
+    last_file.write_text(json.dumps({
+        "scan_id": "s1", "scan_started_ns": 1, "scan_clock_id": "c", "rows": [row_a_current, row_b],
+    }), encoding="utf-8")
+    greenlight.pinged({wid_a: 1000})
+    rid_ci = decisions.asked(
+        "trial: Retry GitHub Actions run 53164554373?", "ping", wid_a, [wid_a], "agent-waiting",
+        extra={"worktree_id": wid_a, "valid_while": {"ws_id": wid_a, "head_sha": sha_old, "local_head_sha": sha_old}},
+    )
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == rid_ci:
+                r.update(ts=1000, last_ts=1000)
+    replaced_merge_id: list[str] = []
+
+    def slow_replace_on_api(cmd: list[str], **kw: object) -> str:
+        if not replaced_merge_id:
+            greenlight.resolve(wid_a, "answered concurrently")
+            greenlight.pinged({wid_a: 1050})
+            replaced_merge_id.append(
+                decisions.asked("trial: Merge now?\nOptions: Merge | Hold", "ping", wid_a, [wid_a], "merge-held", extra={"worktree_id": wid_a})
+            )
+        return json.dumps({"status": "completed", "conclusion": "success"})
+
+    monkeypatch.setattr(greenlight, "run", slow_replace_on_api)
+    assert greenlight.keep_rows([row_a_current], 2, "c", started=1100) is True
+    assert replaced_merge_id and wid_a in greenlight.pinged()
+    merge_rec = next(r for r in decisions.load() if r["id"] == replaced_merge_id[0])
+    assert decisions.is_open(merge_rec)
+    # Outbox must NOT have a resolve event for the new question with the old CI reason
+    assert not any(e.get("resolve") == wid_a and "53164554373" in str(e.get("why") or "") for e in greenlight.outbox_events())
+
+    # Same race guard on @stuck: path (close_moot_stuck)
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    _reset_ping_state(d)
+    greenlight.remember_ask(wid_a, "Retry GitHub Actions run 53164554373?")
+    ts_race = greenlight.asked()[wid_a]["ts"]
+    stuck_key = f"@stuck:trial:asked@{ts_race}"
+    greenlight.pinged({stuck_key: ts_race})
+    rid_stuck = decisions.asked("trial: Retry GitHub Actions run 53164554373?", "ping", stuck_key, [wid_a], "agent-waiting", extra={"worktree_id": wid_a})
+    replaced_stuck_id: list[str] = []
+
+    def slow_replace_stuck(cmd: list[str], **kw: object) -> str:
+        if not replaced_stuck_id:
+            greenlight.resolve(stuck_key, "answered concurrently")
+            greenlight.pinged({stuck_key: ts_race + 1})
+            replaced_stuck_id.append(
+                decisions.asked("trial: Merge now?", "ping", stuck_key, [wid_a], "merge-held", extra={"worktree_id": wid_a})
+            )
+        return json.dumps({"status": "completed", "conclusion": "success"})
+
+    monkeypatch.setattr(greenlight, "run", slow_replace_stuck)
+    stuck_rec = next(r for r in decisions.load() if r["id"] == rid_stuck)
+    greenlight.close_moot_stuck(stuck_key, stuck_rec, row_a_current, scan_started=ts_race + 10)
+    assert replaced_stuck_id and stuck_key in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == replaced_stuck_id[0]))
+    assert greenlight.asked().get(wid_a, {}).get("ts") == ts_race  # asked.json untouched when resolve guarded out
+
+    # 4. Partial scan keep_rows([B]) and pre-ping scan_started never close unscanned workspace A's @stuck: ask
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    _reset_ping_state(d)
+    monkeypatch.setattr(greenlight, "run", fake_gh)
+    for label, row_a_saved, q_text in (
+        ("lagging", row_a_lagging, "Should I keep going on this branch?"),
+        ("ci", row_a_current, "Retry GitHub Actions run 53164554373?"),
+    ):
+        _reset_ping_state(d)
+        last_file.write_text(json.dumps({
+            "scan_id": "s1", "scan_started_ns": 1, "scan_clock_id": "c", "rows": [row_a_saved, row_b],
+        }), encoding="utf-8")
+        greenlight.remember_ask(wid_a, q_text)
+        ts_a = greenlight.asked()[wid_a]["ts"]
+        key_a = f"@stuck:trial:asked@{ts_a}"
+        greenlight.pinged({key_a: ts_a})
+        rid_a = decisions.asked(f"trial: {q_text}", "ping", key_a, [wid_a], "agent-waiting", extra={"worktree_id": wid_a})
+        # Partial scan of B only -> A stays open and asked.json survives!
+        assert greenlight.keep_rows([row_b], 2, "c", started=ts_a + 10) is True
+        assert key_a in greenlight.pinged(), label
+        assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_a)), label
+        assert greenlight.asked().get(wid_a, {}).get("ts") == ts_a, label
+        # Scan of A that started BEFORE the ping -> A still stays open!
+        assert greenlight.keep_rows([row_a_saved], 3, "c", started=ts_a - 5) is True
+        assert key_a in greenlight.pinged(), label
+        assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_a)), label
+        # Fresh scan of A started AFTER the ping -> A closes and asked.json retires!
+        assert greenlight.keep_rows([row_a_saved], 4, "c", started=ts_a + 20) is True
+        assert key_a not in greenlight.pinged(), label
+        assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_a)), label
+        assert wid_a not in greenlight.asked(), label
