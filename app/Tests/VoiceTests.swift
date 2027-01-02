@@ -1878,7 +1878,8 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         let stalledProc = s.proc
         s.stop()
         s.q.sync {}
-        if let stalledProc, stalledProc.isRunning { stalledProc.waitUntilExit() }
+        // Not waitUntilExit(): warm() launched it on s.q, and then this thread can miss the exit's wake-up and wait forever.
+        spin(10.0) { !(stalledProc?.isRunning ?? false) }
         let stoppedWarm = stalledProc != nil && !(stalledProc?.isRunning ?? true) && s.proc == nil && !s.ready && s.kin == nil && s.kout == nil && s.status.isEmpty
 
         // Stale warm() completion (ok == true on SIGTERM) after stop() + newer warm() must not clobber newer proc/handles.
