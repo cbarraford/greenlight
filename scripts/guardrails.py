@@ -550,15 +550,17 @@ def _busy_children(job, rec):
     return any(pid not in prev or seconds > prev[pid] for pid, seconds in cpu.items())
 
 
-def _child_cpu_settling(job, rec, now):
-    """True while a stalled job's child CPU is still inside the MIN_CHILD_CPU_SPAN confirmation window."""
+def _child_cpu_settling(job, rec, now, mins):
+    """True while a stalled job's child CPU is inside a bounded confirmation window before escalating."""
     if not job or job.get("waits") or not job.get("cpu"):
+        return False
+    if now - rec["changed"] >= mins * 60 + 2 * MIN_CHILD_CPU_SPAN:
         return False
     sample = rec.get("cpu_sample")
     if not isinstance(sample, dict) or not isinstance(sample.get("cpu"), dict):
         return True
     if sample["cpu"] != job["cpu"]:
-        return False
+        return True
     ts = sample.get("ts")
     return not isinstance(ts, int | float) or now - ts < MIN_CHILD_CPU_SPAN
 
@@ -770,7 +772,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
         rec.pop("stalled", None)  # _escalate says so again while it lasts
         waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
-            if (not waiting_job or t - rec["changed"] >= mins * 120) and not _child_cpu_settling(job, rec, t):
+            if (not waiting_job or t - rec["changed"] >= mins * 120) and not _child_cpu_settling(job, rec, t, mins):
                 out += _escalate(r, rec, term, opts, mins, card)
         if job:
             rec["root"] = job["root"]

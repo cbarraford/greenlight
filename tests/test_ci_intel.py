@@ -205,6 +205,11 @@ lb_inline = ci_intel.classify("iphone-chief", "ERROR: 127.0.0.1:8080: connection
 assert lb_inline["kind"] == "unknown" and lb_inline["infra"] is None, lb_inline
 lb_direct = ci_intel.classify("iphone-chief", "Connecting to 127.0.0.1:8080\nConnectionResetError: Connection reset by peer")
 assert lb_direct["kind"] == "unknown" and lb_direct["infra"] is None, lb_direct
+lb_conn_err = ci_intel.classify(
+    "iphone-chief",
+    "ConnectionError: HTTPConnectionPool(host='127.0.0.1', port=8080)\nConnectionResetError: Connection reset by peer",
+)
+assert lb_conn_err["kind"] == "unknown" and lb_conn_err["infra"] is None, lb_conn_err
 lb_chained = ci_intel.classify(
     "iphone-chief",
     loopback_tb + "During handling of the above exception, another exception occurred:\nTraceback (most recent call last):\n"

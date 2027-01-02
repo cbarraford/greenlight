@@ -2489,15 +2489,16 @@ def test_watchdog_multi_tick_restarts_idle_leftover_child_and_respects_fractiona
     assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=0) == []
     assert not kill.called
 
-    # Tick 1 (t=1790, before stall): child grew sub-second from 0:05.10 -> 0:05.90, resetting cpu_sample.ts to 1790
+    # Tick 1 (t=1800, first stalled tick): child grew sub-second from 0:05.10 -> 0:05.90,
+    # defers without pinging and resets cpu_sample.ts to 1800
     cpu_str[0] = "0:05.90"
-    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1790) == []
-    assert not kill.called
-
-    # Tick 2 (t=1805, stalled, only 15s since cpu_sample changed at 1790 < MIN_CHILD_CPU_SPAN): defers without pinging or killing
-    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1805) == []
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1800) == []
     assert not kill.called and not guardrails._load_watch()[r["id"]].get("pinged")
 
-    # Tick 3 (t=1830, 40s >= MIN_CHILD_CPU_SPAN with zero CPU growth): restarts once automatically (no manual state edits)
-    out = guardrails.watchdog([r.copy()], {}, OPTS_W, now=1830)
+    # Tick 2 (t=1815, only 15s since cpu_sample changed at 1800 < MIN_CHILD_CPU_SPAN): still defers without pinging or killing
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1815) == []
+    assert not kill.called and not guardrails._load_watch()[r["id"]].get("pinged")
+
+    # Tick 3 (t=1840, 40s >= MIN_CHILD_CPU_SPAN with zero CPU growth): restarts once automatically (no manual state edits)
+    out = guardrails.watchdog([r.copy()], {}, OPTS_W, now=1840)
     assert out == ["ended stalled agent on ws for one retry"] and kill.call_count == 1
