@@ -86,12 +86,16 @@ def test_workflow_diff_only_triggers_iphone_when_iphone_or_header_blocks_change(
         "    runs-on: xcode-27",
         "  ci-gate:",
         "    runs-on: ubuntu-latest",
+        "  iphone-build-route:",
+        "    runs-on: ubuntu-latest",
+        "  iphone-test-route:",
+        "    runs-on: ubuntu-latest",
     ]) + "\n"
     # Editing python-and-lint (line 8) or macos-swift (line 14) does NOT affect iPhone.
     assert iphone_ci.workflow_diff_affects_iphone(sample, sample, "@@ -8,1 +8,1 @@\n") is False
     assert iphone_ci.workflow_diff_affects_iphone(sample, sample, "@@ -14,1 +14,1 @@\n") is False
     # Editing header (line 2), changes (line 5), iphone-build (line 10), iphone (line 12), or ci-gate (line 16) DOES affect iPhone.
-    for line in (2, 5, 10, 12, 16):
+    for line in (2, 5, 10, 12, 16, 18, 20):
         assert iphone_ci.workflow_diff_affects_iphone(sample, sample, f"@@ -{line},1 +{line},1 @@\n") is True
     # Missing expected job blocks fails closed.
     assert iphone_ci.workflow_diff_affects_iphone("jobs:\n  other:\n    runs-on: x\n", sample, "@@ -1,1 +1,1 @@\n") is True
