@@ -125,7 +125,7 @@ struct Draft {
     private(set) var pairing = false                    // a pair call is in flight
     private(set) var hostNotices: [Host: String] = [:]  // Host (incl. token) → unresolved host-management notice
     /// Where a `greenlight://` widget link asks the app to open.
-    enum Route: Equatable { case loft, answer(String), space(Place) }
+    enum Route: Equatable { case loft, center, answer(String), space(Place) }
 
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
@@ -447,6 +447,9 @@ struct Draft {
         switch link {
         case .loft:
             route = .loft
+            return nil
+        case .center:
+            route = .center
             return nil
         case .question(let device, let id):
             guard let host = hosts.first(where: { $0.host.device == device })?.host else {

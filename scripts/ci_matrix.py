@@ -14,7 +14,7 @@ NATIVE = {"floors", "settings", "multi"}
 PHONE = {
     "pair-and-answer": "PairAndAnswer",
     "board": "CenterBoard",
-    "widgets": "AnswersOnHome",
+    "widgets": "AnswersOnHome,RunwayOnHome,CenterOnHome,CenterRedraw",
     "chief": "ChiefChat",
     "live": "LiveChat,WithoutTailscale",
 }

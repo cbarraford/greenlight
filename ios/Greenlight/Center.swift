@@ -127,40 +127,6 @@ struct Center: View {
 }
 
 extension Space.State {
-    var icon: String {
-        switch self {
-        case .needs: "needs-fill"
-        case .crashed: "crashed"
-        case .raised: "your-move"
-        case .working: "working"
-        case .ci, .quiet: "waiting"
-        case .queued: "queued"
-        case .done: "done"
-        }
-    }
-    var words: String {
-        switch self {
-        case .needs: "Needs you"
-        case .crashed: "Crashed"
-        case .raised: "Your move"
-        case .working: "Working"
-        case .ci: "CI"
-        case .queued: "Queued"
-        case .quiet: "Waiting on others"
-        case .done: "Done"
-        }
-    }
-    /// Its glyph's colour on the page.
-    var ink: Color {
-        switch self {
-        case .needs: .needs
-        case .crashed: .crashed
-        case .raised: Color(DS.Palette.statusYourMoveFg)
-        case .working: Color(DS.Palette.statusWorkingFg)
-        case .ci: Color(DS.Palette.statusCiFg)
-        case .queued, .quiet, .done: .muted
-        }
-    }
     var look: Look {
         let back: Color = switch self {
         case .needs: Color(DS.Palette.statusNeedsSolid)
@@ -171,72 +137,6 @@ extension Space.State {
         case .queued, .quiet, .done: Color(DS.Palette.elementRest)
         }
         return Look(icon: icon, words: words, ink: self == .needs ? Color(DS.Palette.statusNeedsOnSolid) : ink, back: back)
-    }
-    /// DESIGN.md §10.9's hex: what it's filled with, its edge and its words.
-    fileprivate var hex: (fill: Color, edge: Color?, ink: Color) {
-        switch self {
-        case .needs: (Color(DS.Palette.statusNeedsSolid), nil, Color(DS.Palette.statusNeedsOnSolid))
-        case .crashed: (Color(DS.Palette.statusCrashedSolid), nil, Color(DS.Palette.statusCrashedOnSolid))
-        case .raised: (Color(DS.Palette.statusYourMoveBg), Color(DS.Palette.statusYourMoveBorder), ink)
-        case .working: (Color(DS.Palette.statusWorkingBg), Color(DS.Palette.statusWorkingBorder), ink)
-        case .ci: (Color(DS.Palette.statusCiBg), Color(DS.Palette.statusCiBorder), ink)
-        case .queued, .quiet, .done: (.surface, .hairline, .muted)
-        }
-    }
-}
-
-private struct Hex: View {
-    @Environment(\.accessibilityReduceMotion) private var still
-    @State private var pulses = 0
-    let space: Space
-    var body: some View {
-        let look = space.state.hex, bare = space.ref.isEmpty
-        VStack(spacing: DS.Space.s2) {
-            Icon(space.state.icon, 12)
-            Text(space.name).type(DS.TypeRole.strong).lineLimit(2).minimumScaleFactor(0.75)
-            Text(bare ? "No PR" : space.ref).type(DS.TypeRole.label).monospacedDigit().lineLimit(1)
-        }
-        .multilineTextAlignment(.center)
-        .foregroundStyle(look.ink)
-        .padding(.horizontal, DS.Space.s8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(look.fill, in: Hexagon())
-        .overlay { if look.edge != nil || bare { Hexagon().stroke(look.edge ?? .edge, style: StrokeStyle(lineWidth: 1.5, dash: bare ? [4, 3] : [])) } }
-        .contentShape(Hexagon())
-        .animation(.easeOut(duration: 0.15), value: space.state)
-        .phaseAnimator(0...6, trigger: pulses) { $0.scaleEffect($1.isMultiple(of: 2) ? 1 : 1.06) } animation: { _ in .easeOut(duration: 1.2) }  // §10.9: three pulses, then rest
-        .onChange(of: space.state) { _, new in if new == .needs, !still { pulses += 1 } }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(space.name), \(bare ? "no PR" : space.ref), \(space.state.words). \(space.title)")
-    }
-}
-
-private struct Hexagon: Shape {
-    func path(in r: CGRect) -> Path {
-        Path { p in
-            p.addLines([(0.5, 0), (1, 0.25), (1, 0.75), (0.5, 1), (0, 0.75), (0, 0.25)].map { CGPoint(x: r.minX + r.width * $0.0, y: r.minY + r.height * $0.1) })
-            p.closeSubpath()
-        }
-    }
-}
-
-/// Rows of three and two hexes, each row tucked into the one above.
-private struct Comb: Layout {
-    private let gap = DS.Space.s4
-
-    private func cell(_ i: Int, _ width: CGFloat) -> CGRect {
-        let w = (width - 2 * gap) / 3, h = w * 2 / 3.squareRoot(), k = i % 5, short = k > 2
-        return CGRect(x: CGFloat(short ? k - 3 : k) * (w + gap) + (short ? (w + gap) / 2 : 0), y: CGFloat(i / 5 * 2 + (short ? 1 : 0)) * (h * 0.75 + gap), width: w, height: h)
-    }
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
-        let width = proposal.replacingUnspecifiedDimensions().width
-        return CGSize(width: width, height: subviews.isEmpty ? 0 : cell(subviews.count - 1, width).maxY)
-    }
-    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
-        for (i, v) in subviews.enumerated() {
-            let c = cell(i, bounds.width)
-            v.place(at: CGPoint(x: bounds.minX + c.minX, y: bounds.minY + c.minY), proposal: ProposedViewSize(c.size))
-        }
     }
 }
 

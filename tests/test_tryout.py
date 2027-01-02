@@ -2189,6 +2189,18 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     excluded = [cfg["tests"] for cfg in ui_cfgs if cfg["flag"] == "--skip"]
     assert len(selected) == len(set(selected)) and len(excluded) == 1
     assert sorted(excluded[0].split(",")) == sorted([*selected, tryout.GATE_CMDS["test-ios-push"][-1]])
+    ui_classes = {
+        m.group(1)
+        for p in (SCRIPTS.parent / "ios/GreenlightUITests").glob("*.swift")
+        for m in re.finditer(r"\bclass\s+(\w+)\s*:\s*\w+\s*\{(.*?)^\}", p.read_text(), re.S | re.M)
+        if re.search(r"\bfunc\s+test\w+\(", m.group(2))
+    }
+    for test in [*selected, *excluded[0].split(",")]:
+        target, cls = test.split("/", 1)
+        assert target == "GreenlightUITests" and cls in ui_classes, f"missing iOS UI test class in workflow: {test}"
+    # Dropping any single shard must never satisfy the mapping.
+    for drop in checks:
+        assert "test-ios-ci" not in tryout.ci_reusable_gates(checks - {drop})
     answers = iter([set(), checks])
 
     def fetch(_path, _sha, running):

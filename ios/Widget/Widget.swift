@@ -5,6 +5,7 @@ import WidgetKit
     var body: some Widget {
         AnswersWidget()
         RunwayWidget()
+        CenterWidget()
     }
 }
 
@@ -34,6 +35,19 @@ struct RunwayWidget: Widget {
     }
 }
 
+struct CenterWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: CenterGlance.widgetKind, provider: CenterProvider()) { e in
+            CenterFamilyFace(glance: e.glance)
+                .widgetURL(AppLink.center.url)
+                .containerBackground(Color.canvas, for: .widget)
+        }
+        .configurationDisplayName("Center")
+        .description("Every workspace as a hex, coloured and marked by its state.")
+        .supportedFamilies([.systemSmall, .systemLarge])
+    }
+}
+
 private struct FamilyFace: View {
     @Environment(\.widgetFamily) private var family
     let glance: Glance
@@ -46,12 +60,22 @@ private struct RunwayFamilyFace: View {
     var body: some View { RunwayFace(glance: glance, family: family) }
 }
 
+private struct CenterFamilyFace: View {
+    @Environment(\.widgetFamily) private var family
+    let glance: CenterGlance
+    var body: some View { CenterFace(glance: glance, family: family) }
+}
+
 struct Entry: TimelineEntry {
     let date: Date, glance: Glance
 }
 
 struct RunwayEntry: TimelineEntry {
     let date: Date, glance: RunwayGlance
+}
+
+struct CenterEntry: TimelineEntry {
+    let date: Date, glance: CenterGlance
 }
 
 /// Asks the hosts itself. The app and each push ask for a new look; between those, iOS gives a widget one about every 15 minutes.
@@ -122,6 +146,36 @@ struct RunwayProvider: TimelineProvider {
             let now = Date.now
             let glance = await RunwayGlance.ask(try? Vault().load().get(), now: now)
             completion(Timeline(entries: [RunwayEntry(date: now, glance: glance)], policy: .after(now.addingTimeInterval(15 * 60))))
+        }
+    }
+}
+
+struct CenterProvider: TimelineProvider {
+    func placeholder(in _: Context) -> CenterEntry {
+        let items: [CenterGlance.Item] = [
+            .init(device: "sample", hostName: "Mac", space: Space(id: "w1", name: "sign-in", title: "Sign-in", project: "acme/shop", ref: "#1", url: "", state: .needs, agent: "waiting", next: "Answer")),
+            .init(device: "sample", hostName: "Mac", space: Space(id: "w2", name: "billing", title: "Billing", project: "acme/shop", ref: "#2", url: "", state: .crashed, agent: "stopped", next: "Check")),
+            .init(device: "sample", hostName: "Mac", space: Space(id: "w3", name: "search", title: "Search", project: "acme/shop", ref: "#3", url: "", state: .working, agent: "working", next: "Build")),
+            .init(device: "sample", hostName: "Mac", space: Space(id: "w4", name: "export", title: "Export", project: "acme/shop", ref: "#4", url: "", state: .ci, agent: "none", next: "CI")),
+            .init(device: "sample", hostName: "Mac", space: Space(id: "w5", name: "boot", title: "Boot", project: "acme/shop", ref: "#5", url: "", state: .quiet, agent: "none", next: "Review")),
+        ]
+        return CenterEntry(date: .now, glance: CenterGlance(loaded: true, items: items))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (CenterEntry) -> Void) {
+        let fallback = placeholder(in: context)
+        if context.isPreview { return completion(fallback) }
+        Task {
+            let glance = await CenterGlance.ask(try? Vault().load().get(), currentHosts: { try? Vault().load().get() })
+            completion(CenterEntry(date: .now, glance: glance))
+        }
+    }
+
+    func getTimeline(in _: Context, completion: @escaping @Sendable (Timeline<CenterEntry>) -> Void) {
+        Task {
+            let now = Date.now
+            let glance = await CenterGlance.ask(try? Vault().load().get(), now: now, currentHosts: { try? Vault().load().get() })
+            completion(Timeline(entries: [CenterEntry(date: now, glance: glance)], policy: .after(now.addingTimeInterval(15 * 60))))
         }
     }
 }

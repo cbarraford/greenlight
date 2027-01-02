@@ -219,6 +219,11 @@ followed by those closest to merging, kept in earliest-stage-first order. The la
 were fully checked since you last looked. Tapping a change opens its workspace; tapping anywhere else opens Greenlight. Change names are
 marked privacy-sensitive, and an unreachable host shows its last known state with an "As of" time.
 
+**Center** puts the board's hexes on the Home Screen or in StandBy, most urgent first, with both state colour and icon so it still reads when
+tinted or in night StandBy. The small size shows up to eight hexes and opens the Center on tap; the large size shows up to fourteen named
+hexes with counts by state, and tapping a hex opens its workspace. When more workspaces exist than fit, it shows how many are left out; when
+nothing is going on, it shows a calm empty state; and an unreachable host shows its last known board with an "As of" time.
+
 ## Take a phone off
 
 ```bash

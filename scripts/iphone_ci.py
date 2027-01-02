@@ -54,7 +54,10 @@ SHARDS: dict[str, dict[str, Any]] = {
     "widgets": {
         "shard": "widgets",
         "flag": "--only",
-        "tests": "GreenlightUITests/AnswersOnHome",
+        "tests": (
+            "GreenlightUITests/AnswersOnHome,GreenlightUITests/RunwayOnHome,"
+            "GreenlightUITests/CenterOnHome,GreenlightUITests/CenterRedraw"
+        ),
         "show_secs": 15,
     },
     "remaining": {
@@ -64,7 +67,8 @@ SHARDS: dict[str, dict[str, Any]] = {
             "GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,"
             "GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,"
             "GreenlightUITests/WithoutTailscale,GreenlightUITests/AnswersOnHome,"
-            "GreenlightUITests/Notifications"
+            "GreenlightUITests/RunwayOnHome,GreenlightUITests/CenterOnHome,"
+            "GreenlightUITests/CenterRedraw,GreenlightUITests/Notifications"
         ),
         "show_secs": 15,
     },
@@ -115,12 +119,17 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/Greenlight/Alerts.swift": ("unit", "pair-and-answer"),
     "ios/Greenlight/Push.swift": ("unit", "pair-and-answer", "widgets"),
     "ios/Greenlight/Face.swift": ("remaining",),
+    "ios/Greenlight/RunwayFace.swift": ("unit", "widgets"),
+    "ios/Greenlight/CenterFace.swift": ("unit", "widgets"),
+    "ios/Greenlight/Hex.swift": ("unit", "board", "widgets"),
     "ios/GreenlightUITests/PairAndAnswer.swift": ("pair-and-answer",),
     "ios/GreenlightUITests/CenterBoard.swift": ("board",),
     "ios/GreenlightUITests/ChiefChat.swift": ("chief",),
     "ios/GreenlightUITests/LiveChat.swift": ("live",),
     "ios/GreenlightUITests/WithoutTailscale.swift": ("live",),
     "ios/GreenlightUITests/AnswersOnHome.swift": ("widgets",),
+    "ios/GreenlightUITests/RunwayOnHome.swift": ("widgets",),
+    "ios/GreenlightUITests/CenterRedraw.swift": ("widgets",),
     "ios/GreenlightUITests/AwayHours.swift": ("remaining",),
     "ios/GreenlightUITests/Locking.swift": ("remaining",),
     "ios/GreenlightUITests/LoftGoals.swift": ("remaining",),

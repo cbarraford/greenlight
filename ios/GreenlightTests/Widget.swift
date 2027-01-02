@@ -1564,4 +1564,329 @@ private extension Glance.Box {
             Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-runway-\(tag).png")
         }
     }
+
+    // ---- Center hexes widget (#1201)
+
+    private func space(_ id: String, name: String, state: Space.State, ref: String = "#1", project: String = "acme/shop") -> Space {
+        Space(id: id, name: name, title: name, project: project, ref: ref, url: "", state: state, agent: "none", next: "")
+    }
+
+    @Test func centerLinksOrderCountsAndMore() async throws {
+        #expect(AppLink(AppLink.center.url) == .center)
+        let (a, b) = (try host("a"), try host("b"))
+        let store = Store(vault: StubVault(.success([a])), known: Known(name: "test-\(UUID().uuidString)"))
+        defer { store.known.forgetAll() }
+        #expect(store.open(.center) == nil)
+        #expect(store.route == .center)
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // Mixed states out of order + duplicate PR #99 on host b (more urgent on b).
+        let boardA = BoardPage(workspaces: [
+            space("s1", name: "done-ws", state: .done, ref: "#1"),
+            space("s2", name: "quiet-ws", state: .quiet, ref: "#2"),
+            space("s3", name: "shared-pr", state: .working, ref: "#99"),
+            space("s4", name: "needs-ws", state: .needs, ref: "#4"),
+            space("s5", name: "ci-ws", state: .ci, ref: "#5"),
+            space("s6", name: "crashed-ws", state: .crashed, ref: "#6"),
+            space("s7", name: "raised-ws", state: .raised, ref: "#7"),
+            space("s8", name: "queued-ws", state: .queued, ref: "#8"),
+            space("s9", name: "working-ws", state: .working, ref: "#9"),
+            space("s10", name: "extra-1", state: .quiet, ref: "#10"),
+        ])
+        let boardB = BoardPage(workspaces: [
+            space("b1", name: "shared-pr", state: .needs, ref: "#99"),
+            space("b2", name: "extra-2", state: .done, ref: "#11"),
+            space("b3", name: "extra-3", state: .done, ref: "#12"),
+            space("b4", name: "extra-4", state: .done, ref: "#13"),
+            space("b5", name: "extra-5", state: .done, ref: "#14"),
+            space("b6", name: "extra-6", state: .done, ref: "#15"),
+        ])
+
+        let first = CenterGlance.look([(a, .ok(boardA)), (b, .ok(boardB))], was: [:], at: t0)
+        // 10 + 6 - 1 duplicate PR #99 = 15 unique workspaces!
+        #expect(first.glance.items.count == 15)
+        // Most urgent first: two .needs (needs-ws, shared-pr from host b), then .crashed, .raised, .working, .ci, .queued...
+        #expect(first.glance.items[0].space.state == .needs)
+        #expect(first.glance.items[1].space.state == .needs)
+        #expect(first.glance.items[1].device == "b" && first.glance.items[1].link == AppLink.space(device: "b", id: "b1").url)
+        #expect(first.glance.items[2].space.state == .crashed)
+        #expect(first.glance.items[3].space.state == .raised)
+        #expect(first.glance.items[4].space.state == .working)
+
+        // Small fits 8 -> 7 more; Large fits 14 -> 1 more.
+        #expect(first.glance.shown(limit: CenterGlance.smallLimit).count == 8)
+        #expect(first.glance.moreCount(limit: CenterGlance.smallLimit) == 7)
+        #expect(first.glance.moreText(limit: CenterGlance.smallLimit) == "+7 more")
+        #expect(first.glance.shown(limit: CenterGlance.largeLimit).count == 14)
+        #expect(first.glance.moreCount(limit: CenterGlance.largeLimit) == 1)
+
+        // VoiceOver counts by state (no double-counting wording).
+        #expect(first.glance.countsSummary.contains("2 need you"))
+        #expect(first.glance.countsSummary.contains("1 crashed"))
+        let summary = first.glance.accessibilitySummary(limit: CenterGlance.smallLimit)
+        #expect(summary.hasPrefix("Showing 8 of 15. "))
+        #expect(summary.contains("2 need you"))
+
+        // Empty, down, unpaired, stale & locked Keychain fallbacks.
+        let empty = CenterGlance.look([(a, .ok(BoardPage(workspaces: [])))], was: [:], at: t0).glance
+        #expect(empty.loaded && empty.items.isEmpty && empty.countsSummary == "Nothing going on")
+        let down = CenterGlance.look([(a, .offline)], was: [:], at: t0).glance
+        #expect(!down.loaded && down.countsSummary == "Can't reach your host")
+        let unpaired = CenterGlance.look([], was: [:], at: t0).glance
+        #expect(!unpaired.paired && unpaired.countsSummary == "Pair a host")
+
+        let stale = CenterGlance.look([(a, .ok(boardA)), (b, .offline)], was: first.known, at: t0 + 600).glance
+        #expect(stale.asOf == t0 && stale.items.count == 15)
+
+        // Dedupe edge cases: multiple workspaces for same PR on one host stay, empty project/ref never collide, ties keep pairing order.
+        let z = try host("z")
+        let sameHostMulti = BoardPage(workspaces: [
+            space("m1", name: "pr-one-a", state: .working, ref: "#77"),
+            space("m2", name: "pr-one-b", state: .working, ref: "#77"),
+            space("m3", name: "no-proj", state: .working, ref: "#1", project: ""),
+            space("m4", name: "no-ref", state: .working, ref: ""),
+            space("m5", name: "tied", state: .raised, ref: "#50"),
+        ])
+        let otherHost = BoardPage(workspaces: [
+            space("o1", name: "no-proj-b", state: .working, ref: "#1", project: ""),
+            space("o2", name: "no-ref-b", state: .working, ref: ""),
+            space("o3", name: "tied", state: .raised, ref: "#50"),
+        ])
+        // Pairing order has z before a: tie on #50 must pick z (matching Store.spots), not lexicographic "a".
+        let edge = CenterGlance.look([(z, .ok(sameHostMulti)), (a, .ok(otherHost))], was: [:], at: t0).glance
+        #expect(edge.items.filter { $0.space.ref == "#77" }.count == 2)
+        #expect(edge.items.filter { $0.space.project.isEmpty }.count == 2)
+        #expect(edge.items.filter { $0.space.ref.isEmpty }.count == 2)
+        let tied = try #require(edge.items.first { $0.space.ref == "#50" })
+        #expect(tied.device == "z")
+        #expect(edge.items.filter { $0.space.ref == "#50" }.count == 1)
+
+        // formatAsOf: same day (time only), same year (month + day, no year), different year (includes year).
+        let cal = Calendar.current
+        let refNow = try #require(cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 15, minute: 30)))
+        let sameDay = try #require(cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 9, minute: 5)))
+        let sameYear = try #require(cal.date(from: DateComponents(year: 2026, month: 3, day: 4, hour: 9, minute: 5)))
+        let priorYear = try #require(cal.date(from: DateComponents(year: 2025, month: 12, day: 28, hour: 9, minute: 5)))
+        let fDay = CenterGlance.formatAsOf(sameDay, now: refNow)
+        let fYear = CenterGlance.formatAsOf(sameYear, now: refNow)
+        let fPrior = CenterGlance.formatAsOf(priorYear, now: refNow)
+        let mar = sameYear.formatted(.dateTime.month(.abbreviated))
+        let jun = sameDay.formatted(.dateTime.month(.abbreviated))
+        #expect(fDay.hasPrefix("As of ") && !fDay.contains("2026") && !fDay.contains(jun))
+        #expect(fYear.hasPrefix("As of ") && fYear.contains(mar) && !fYear.contains("2026"))
+        #expect(fPrior.hasPrefix("As of ") && fPrior.contains("2025"))
+
+        // Privacy-redacted VoiceOver label omits workspace name while keeping state words.
+        let sampleSpace = space("p1", name: "secret-branch", state: .ci, ref: "#4")
+        #expect(sampleSpace.widgetLabel(redacted: false) == "secret-branch, CI")
+        #expect(sampleSpace.widgetLabel(redacted: true) == "CI")
+    }
+
+    @Test func centerAskPersistsFallsBackErasesRevokedAndUnpaired() async throws {
+        let (a, b) = (try host("a"), try host("b"))
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let boardA = BoardPage(workspaces: [space("a1", name: "alpha", state: .needs, ref: "#1")])
+        let boardB = BoardPage(workspaces: [space("b1", name: "beta", state: .working, ref: "#2")])
+        let file = URL.temporaryDirectory.appending(path: "center-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        // 1. Live fetch persists both hosts to disk.
+        let live = await CenterGlance.ask([a, b], file: file, now: t0) { _ in [(a, .ok(boardA)), (b, .ok(boardB))] }
+        #expect(live.loaded && live.asOf == nil && live.items.count == 2)
+
+        // 2. Locked Keychain reads persisted cache with its timestamp.
+        let locked = await CenterGlance.ask(nil, file: file, now: t0 + 300)
+        #expect(locked.items.count == 2 && locked.asOf == t0)
+
+        // 3. Offline host keeps its cached board with As of.
+        let offline = await CenterGlance.ask([a, b], file: file, now: t0 + 600) { _ in [(a, .ok(boardA)), (b, .offline)] }
+        #expect(offline.items.count == 2 && offline.asOf == t0)
+
+        // 4. Revoked (401) host's cached workspaces are erased from both glance and center.json.
+        let revokedOne = await CenterGlance.ask([a, b], file: file, now: t0 + 900) { _ in [(a, .ok(boardA)), (b, .revoked)] }
+        #expect(revokedOne.items.map(\.device) == ["a"] && revokedOne.asOf == nil)
+        let afterRevoke = await CenterGlance.ask(nil, file: file, now: t0 + 950)
+        #expect(afterRevoke.items.map(\.device) == ["a"])
+
+        // 5. All hosts revoked drops all cached data and reports unpaired.
+        let revokedAll = await CenterGlance.ask([a], file: file, now: t0 + 1200) { _ in [(a, .revoked)] }
+        #expect(!revokedAll.paired && revokedAll.items.isEmpty)
+        let afterAllRevoked = await CenterGlance.ask(nil, file: file, now: t0 + 1250)
+        #expect(afterAllRevoked.items.isEmpty && !afterAllRevoked.loaded)
+
+        // 6. Unpairing a host drops its cached board.
+        _ = await CenterGlance.ask([a, b], file: file, now: t0 + 1500) { _ in [(a, .ok(boardA)), (b, .ok(boardB))] }
+        let removedB = await CenterGlance.ask([a], file: file, now: t0 + 1800) { _ in [(a, .ok(boardA))] }
+        #expect(removedB.items.map(\.device) == ["a"])
+    }
+
+    @Test func centerAskConcurrentRevocationAndUnpairNeverRestoreStaleHost() async throws {
+        let (a, b) = (try host("a"), try host("b"))
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let boardA = BoardPage(workspaces: [space("a1", name: "alpha", state: .needs, ref: "#1")])
+        let boardB = BoardPage(workspaces: [space("b1", name: "beta", state: .working, ref: "#2")])
+
+        // 1. Overlapping .offline finishing after a concurrent .revoked must not restore revoked workspaces.
+        let offlineFile = URL.temporaryDirectory.appending(path: "center-race-offline-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: offlineFile) }
+        _ = await CenterGlance.ask([a], file: offlineFile, now: t0) { _ in [(a, .ok(boardA))] }
+
+        let offlineGate = SyncGate()
+        let slowOffline = Task {
+            await CenterGlance.ask([a], file: offlineFile, now: t0 + 60) { _ in
+                await offlineGate.arriveAndWait()
+                return [(a, .offline)]
+            }
+        }
+        await offlineGate.waitForArrival()
+        let revoked1 = await CenterGlance.ask([a], file: offlineFile, now: t0 + 70) { _ in [(a, .revoked)] }
+        #expect(!revoked1.paired && revoked1.items.isEmpty)
+        await offlineGate.release()
+        let staleOffline = await slowOffline.value
+        #expect(!staleOffline.paired && staleOffline.items.isEmpty)
+        let lockedAfterOffline = await CenterGlance.ask(nil, file: offlineFile, now: t0 + 80)
+        #expect(lockedAfterOffline.items.isEmpty && !lockedAfterOffline.loaded)
+
+        // 2. Overlapping delayed .ok finishing after a concurrent .revoked must not restore revoked workspaces.
+        let okFile = URL.temporaryDirectory.appending(path: "center-race-ok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: okFile) }
+        _ = await CenterGlance.ask([a], file: okFile, now: t0) { _ in [(a, .ok(boardA))] }
+
+        let okGate = SyncGate()
+        let slowOk = Task {
+            await CenterGlance.ask([a], file: okFile, now: t0 + 60) { _ in
+                await okGate.arriveAndWait()
+                return [(a, .ok(boardA))]
+            }
+        }
+        await okGate.waitForArrival()
+        let revoked2 = await CenterGlance.ask([a], file: okFile, now: t0 + 70) { _ in [(a, .revoked)] }
+        #expect(!revoked2.paired && revoked2.items.isEmpty)
+        await okGate.release()
+        let staleOk = await slowOk.value
+        #expect(!staleOk.paired && staleOk.items.isEmpty)
+        let lockedAfterOk = await CenterGlance.ask(nil, file: okFile, now: t0 + 80)
+        #expect(lockedAfterOk.items.isEmpty && !lockedAfterOk.loaded)
+
+        // 3. A host unpaired mid-fetch is dropped before publishing or caching.
+        let unpairFile = URL.temporaryDirectory.appending(path: "center-race-unpair-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: unpairFile) }
+        _ = await CenterGlance.ask([a, b], file: unpairFile, now: t0) { _ in [(a, .ok(boardA)), (b, .ok(boardB))] }
+        let afterUnpair = await CenterGlance.ask([a, b], file: unpairFile, now: t0 + 90, fetch: { _ in
+            [(a, .ok(boardA)), (b, .ok(boardB))]
+        }, currentHosts: { [a] })
+        #expect(afterUnpair.items.map(\.device) == ["a"])
+        let lockedAfterUnpair = await CenterGlance.ask(nil, file: unpairFile, now: t0 + 100)
+        #expect(lockedAfterUnpair.items.map(\.device) == ["a"])
+    }
+
+    @Test func apiBoardsDistinguishesOkRevokedAndOfflineInPairingOrder() async throws {
+        let okSrv = try LocalHTTP(board: true) { _ in
+            .json(200, ##"{"workspaces":[{"id":"w1","name":"sign-in","title":"Sign-in","project":"acme/shop","ref":"#1","url":"","state":"needs","agent":"waiting","next":"Answer"}]}"##)
+        }
+        let revokedSrv = try LocalHTTP(board: true) { _ in .json(401, #"{"why":"revoked"}"#) }
+        let downSrv = try LocalHTTP(board: true) { _ in .json(503, #"{"why":"down"}"#) }
+        defer { okSrv.stop(); revokedSrv.stop(); downSrv.stop() }
+
+        let hOk = Host(url: okSrv.url, name: "studio", token: "t", device: "z-ok")
+        let hRev = Host(url: revokedSrv.url, name: "mini", token: "t", device: "a-rev")
+        let hDown = Host(url: downSrv.url, name: "box", token: "t", device: "m-down")
+        let replies = await API.boards([hOk, hRev, hDown])
+        #expect(replies.map(\.host.device) == ["z-ok", "a-rev", "m-down"])
+        if case .ok(let page) = replies[0].reply {
+            #expect(page.workspaces.map(\.name) == ["sign-in"])
+        } else {
+            Issue.record("expected .ok for 200 board")
+        }
+        #expect(replies[1].reply == .revoked)
+        #expect(replies[2].reply == .offline)
+    }
+
+    @Test func centerPictures() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let raw: [(String, Space.State, String)] = [
+            ("sign-in", .needs, "#1"), ("billing", .crashed, "#2"), ("release", .raised, "#3"),
+            ("export", .working, "#4"), ("hooks", .working, "#5"), ("search", .working, "#6"),
+            ("audit", .ci, "#7"), ("boot", .ci, "#8"), ("tokens", .queued, ""),
+            ("cache", .quiet, "#10"), ("docs", .quiet, "#11"), ("clean", .done, "#12"),
+            ("lint", .done, "#13"), ("notes", .done, "#14"), ("readme", .done, "#15"),
+            ("sync", .done, "#16"),
+        ]
+        let items = raw.enumerated().map { i, x in
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("w\(i)", name: x.0, state: x.1, ref: x.2))
+        }
+        let states: [String: CenterGlance] = [
+            "board": CenterGlance(loaded: true, items: items),
+            "old": CenterGlance(loaded: true, items: items, asOf: t0),
+            "empty": CenterGlance(loaded: true, items: []),
+            "down": CenterGlance(loaded: false),
+        ]
+        let sizes: [(String, WidgetFamily, CGSize)] = [
+            ("small", .systemSmall, .init(width: 170, height: 170)),
+            ("large", .systemLarge, .init(width: 360, height: 376)),
+        ]
+        for (state, glance) in states {
+            for (size, family, box) in sizes {
+                for look in [ColorScheme.light, .dark] {
+                    let face = CenterFace(glance: glance, family: family).padding(16).frame(width: box.width, height: box.height)
+                    let r = ImageRenderer(content: face.background(Color.canvas).environment(\.colorScheme, look))
+                    r.scale = 3
+                    Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-\(state)-\(look == .dark ? "dark" : "light").png")
+                }
+            }
+        }
+        // Tinted Home Screen / StandBy monochrome preview (no colour: icons, CI label + outline weight carry every state).
+        for (size, family, box) in sizes {
+            let face = CenterFace(glance: states["board"]!, family: family)
+                .padding(16)
+                .frame(width: box.width, height: box.height)
+                .background(Color.canvas)
+                .environment(\.colorScheme, .dark)
+                .environment(\.widgetMonochrome, true)
+            let r = ImageRenderer(content: face)
+            r.scale = 3
+            Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-standby.png")
+        }
+        // Accessibility text sizes (AX2 and AX5) for small and large, plus monochrome CI vs Waiting rows.
+        for (tag, a11y) in [("a11y2", DynamicTypeSize.accessibility2), ("a11y5", DynamicTypeSize.accessibility5)] {
+            for (size, family, box) in sizes {
+                let face = CenterFace(glance: states["old"]!, family: family)
+                    .padding(16)
+                    .frame(width: box.width, height: box.height)
+                    .background(Color.canvas)
+                    .environment(\.dynamicTypeSize, a11y)
+                let r = ImageRenderer(content: face)
+                r.scale = 3
+                Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-\(tag).png")
+            }
+        }
+        let ciAndQuiet = [
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("c1", name: "audit", state: .ci, ref: "#7")),
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("q1", name: "cache", state: .quiet, ref: "#10")),
+        ]
+        let a11yMono = CenterFace(glance: CenterGlance(loaded: true, items: ciAndQuiet), family: .systemLarge)
+            .padding(16).frame(width: 360, height: 376).background(Color.canvas)
+            .environment(\.colorScheme, .dark)
+            .environment(\.widgetMonochrome, true)
+            .environment(\.dynamicTypeSize, .accessibility3)
+        let a11yMonoR = ImageRenderer(content: a11yMono)
+        a11yMonoR.scale = 3
+        Attachment.record(try #require(a11yMonoR.uiImage?.pngData()), named: "shot-center-large-a11y-standby-ci-quiet.png")
+
+        // Stale 100-workspace small widget (overflow + As of) and 1-workspace centered small widget.
+        let hundred = (0..<100).map { i in
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("h\(i)", name: "ws-\(i)", state: i == 0 ? .needs : .working, ref: "#\(i + 1)"))
+        }
+        let stale100 = CenterFace(glance: CenterGlance(loaded: true, items: hundred, asOf: t0), family: .systemSmall)
+            .padding(16).frame(width: 170, height: 170).background(Color.canvas)
+        let stale100R = ImageRenderer(content: stale100)
+        stale100R.scale = 3
+        Attachment.record(try #require(stale100R.uiImage?.pngData()), named: "shot-center-small-old-100.png")
+
+        let single = CenterFace(glance: CenterGlance(loaded: true, items: Array(items.prefix(1))), family: .systemSmall)
+            .padding(16).frame(width: 170, height: 170).background(Color.canvas)
+        let singleR = ImageRenderer(content: single)
+        singleR.scale = 3
+        Attachment.record(try #require(singleR.uiImage?.pngData()), named: "shot-center-small-single.png")
+    }
 }
