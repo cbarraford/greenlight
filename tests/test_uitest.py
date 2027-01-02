@@ -3738,9 +3738,8 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.action("loseHost", secs=0)
         ui1.action("dropQuestion", key=f"@auto-today-{run}")
         for k in keys:
-            with contextlib.suppress(Exception):
-                cli("resolve", k, "uitest done")
-            with contextlib.suppress(Exception), open(box, "a") as f:
+            cli("resolve", k, "uitest done")
+            with open(box, "a") as f:
                 f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
 
 
