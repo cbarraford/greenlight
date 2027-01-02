@@ -103,7 +103,7 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
 _LOOPBACK_RE = re.compile(r"\b127\.0\.0\.1\b")
 _LOOPBACK_ERR_KW_RE = re.compile(
-    r"(?:exception|error|\brequest from|\bconnect(?:ing|ion)?\s+to|\breset|\brefused|\bclosed|\bfailed)\b",
+    r"(?-i:\b[A-Z]\w*(?:Error|Exception)\b)|\b(?:exception|error|request from|connect(?:ing|ion)?\s+to|reset|refused|closed|failed)\b",
     re.I,
 )
 _REMOTE_HOST_RE = re.compile(r"https?://(?!127\.0\.0\.1\b|localhost\b|\[::1\])", re.I)

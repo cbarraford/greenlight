@@ -232,6 +232,11 @@ health_then_remote = ci_intel.classify(
     "ConnectionResetError: [Errno 104] Connection reset by peer\n",
 )
 assert health_then_remote["kind"] == "infra" and health_then_remote["infra"] == "network", health_then_remote
+last_err_then_ssh = ci_intel.classify(
+    "iphone-chief",
+    "GET http://127.0.0.1/health 200 OK last_error=null\nssh: connect to host github.com port 22: Connection reset by peer\n",
+)
+assert last_err_then_ssh["kind"] == "infra" and last_err_then_ssh["infra"] == "network", last_err_then_ssh
 # XCTest raw Test Case / Swift Testing Test case lines
 xc_raw = ci_intel.classify("iphone-chief", "Test Case '-[GreenlightPhoneUITests.ChiefTests testFoo]' failed (0.123 seconds).")
 assert xc_raw["kind"] == "test" and xc_raw["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testFoo]"], xc_raw
