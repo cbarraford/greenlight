@@ -45,6 +45,11 @@ def _runner(
     }
 
 
+def _parse_route_outputs(out: str) -> tuple[dict[str, object], int]:
+    kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return json.loads(kv["mac_routes"]), int(kv["iphone_max_parallel"])
+
+
 def test_default_routes_are_all_hosted():
     r = ci_mac_route.default_routes()
     assert r["swift"] == "xcode-27"
@@ -65,13 +70,23 @@ def test_plan_routes_three_macs_no_double_booking():
     ]
     routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=True)
     assert routes["build"] == "xcode-27"
-    # 2 idle gui (desktop-1 + dual-1) take settings + floors; laptop-1 takes swift; multi + all 5 iphone overflow to xcode-27
-    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
+    # 2 idle gui (desktop-1 + dual-1) + 1 bounded queue slot (online_gui=3 >= 2, queued_gui=0) take all 3 native shards;
+    # laptop-1 takes swift without double-booking; all iphone shards overflow to xcode-27.
+    assert routes["native"]["multi"] == ci_mac_route.SELF_GUI
     assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["multi"] == "xcode-27"
+    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
     assert routes["swift"] == ci_mac_route.SELF_HEADLESS
     assert all(v == "xcode-27" for v in routes["iphone"].values())
-    assert summary == {"idle_gui": 2, "idle_headless": 2, "native_self": 2, "swift_self": 1, "iphone_self": 0}
+    assert summary == {
+        "idle_gui": 2,
+        "idle_headless": 2,
+        "queued_gui": 0,
+        "queued_headless": 0,
+        "native_self": 3,
+        "swift_self": 1,
+        "iphone_self": 0,
+        "iphone_max_parallel": 2,
+    }
 
 
 def test_plan_routes_requires_full_label_set_case_insensitively_and_ignores_malformed():
@@ -91,10 +106,21 @@ def test_plan_routes_requires_full_label_set_case_insensitively_and_ignores_malf
         {"os": "macOS", "status": "online", "busy": False, "labels": 123},
     ]
     routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
-    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
+    # Only 1 online gui Mac -> strictly idle-only, longest-first (multi takes the 1 slot).
+    assert routes["native"]["multi"] == ci_mac_route.SELF_GUI
     assert routes["native"]["floors"] == "xcode-27"
+    assert routes["native"]["settings"] == "xcode-27"
     assert routes["swift"] == ci_mac_route.SELF_HEADLESS
-    assert summary == {"idle_gui": 1, "idle_headless": 1, "native_self": 1, "swift_self": 1, "iphone_self": 0}
+    assert summary == {
+        "idle_gui": 1,
+        "idle_headless": 1,
+        "queued_gui": 0,
+        "queued_headless": 0,
+        "native_self": 1,
+        "swift_self": 1,
+        "iphone_self": 0,
+        "iphone_max_parallel": 2,
+    }
 
 
 def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
@@ -113,6 +139,7 @@ def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
     assert routes["iphone"]["chief"] == "xcode-27"
     assert routes["iphone"]["pair-and-answer"] == "xcode-27"
     assert summary["iphone_self"] == 2
+    assert summary["iphone_max_parallel"] == 4
 
 
 def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
@@ -121,24 +148,76 @@ def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
         _runner("dual-1", labels=("mac-gui", "mac-headless")),
         _runner("laptop-1", status="offline", labels=("mac-headless",)),
     ]
-    # Only dual-1 is idle: assigned to native.settings, so swift + rest stay on xcode-27 (zero double-booking)
+    # 2 online gui Macs (1 idle dual-1 + 1 busy desktop-1, queued_gui=0): multi takes dual-1, floors queues 1 locally,
+    # settings + swift spill to xcode-27 (zero double-booking of dual-1).
     routes, summary = ci_mac_route.plan_routes(runners, want_app=True, want_native=True, want_iphone=False)
-    assert routes["native"]["settings"] == ci_mac_route.SELF_GUI
-    assert routes["native"]["floors"] == "xcode-27"
-    assert routes["native"]["multi"] == "xcode-27"
+    assert routes["native"]["multi"] == ci_mac_route.SELF_GUI
+    assert routes["native"]["floors"] == ci_mac_route.SELF_GUI
+    assert routes["native"]["settings"] == "xcode-27"
     assert routes["swift"] == "xcode-27"
-    assert summary["native_self"] == 1 and summary["swift_self"] == 0
+    assert summary["native_self"] == 2 and summary["swift_self"] == 0
 
 
 def test_busy_desktop_pools_still_use_hosted_runners():
     runners = [_runner(name, busy=True, labels=("mac-gui", "mac-headless")) for name in ("mini", "mgmt")]
-    assert ci_mac_route.plan_routes(runners)[0] == ci_mac_route.default_routes()
+    # Single busy gui Mac -> strictly hosted fallback (no queuing behind a lone Mac).
     assert ci_mac_route.plan_routes(runners[:1])[0] == ci_mac_route.default_routes()
+    # Two busy gui Macs when another run already has a queued mac-gui job -> strictly hosted fallback (no pileup).
+    assert ci_mac_route.plan_routes(runners, queued_gui=1)[0] == ci_mac_route.default_routes()
+
+
+def test_busy_desktop_pools_queue_one_native_shard_when_queue_empty():
+    runners = [_runner(name, busy=True, labels=("mac-gui", "mac-headless")) for name in ("mini", "mgmt")]
+    # Two busy gui Macs and zero queued -> queue at most 1 native-ui shard (longest-first: multi), spill the rest.
+    r_busy, s_busy = ci_mac_route.plan_routes(runners)
+    assert r_busy["native"] == {"multi": ci_mac_route.SELF_GUI, "floors": "xcode-27", "settings": "xcode-27"}
+    assert r_busy["swift"] == "xcode-27"
+    assert s_busy["native_self"] == 1
+
+
+def test_queued_demand_subtracts_idle_slots_without_double_booking_dual_macs():
+    dual_idle = [_runner(name, labels=("mac-gui", "mac-headless")) for name in ("mini", "mgmt")]
+    # One dual Mac is already spoken for by another run's queued mac-gui job:
+    # native gets only the 1 remaining idle Mac (multi), and swift gets 0 (not the spoken-for dual Mac!).
+    r, s = ci_mac_route.plan_routes(dual_idle, want_app=True, want_native=True, queued_gui=1)
+    assert r["native"] == {"multi": ci_mac_route.SELF_GUI, "floors": "xcode-27", "settings": "xcode-27"}
+    assert r["swift"] == "xcode-27"
+    assert s["native_self"] == 1 and s["swift_self"] == 0 and s["queued_gui"] == 1
+
+    # Even when want_native=False, a queued mac-gui job still reserves 1 dual Mac away from iphone/swift.
+    r2, s2 = ci_mac_route.plan_routes(
+        dual_idle, want_app=False, want_native=False, want_iphone=True,
+        selected={"remaining", "live", "board", "chief", "pair-and-answer"}, queued_gui=1,
+    )
+    assert s2["iphone_self"] == 1 and s2["iphone_max_parallel"] == 3
+    assert r2["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
+    assert r2["iphone"]["live"] == "xcode-27"
+
+    # Queued headless demand suppresses busy-pool queueing on dedicated iPhone dispatch.
+    busy_headless = [_runner(name, busy=True, labels=("mac-headless",)) for name in ("mini", "mgmt")]
+    r3, s3 = ci_mac_route.plan_routes(
+        busy_headless, want_app=False, want_native=False, want_iphone=True,
+        selected={"remaining", "live"}, queued_headless=1,
+    )
+    assert r3 == ci_mac_route.default_routes() and s3["iphone_self"] == 0 and s3["iphone_max_parallel"] == 2
+
+    # 3 idle headless Macs + 5 selected shards -> 3 local + 2 hosted = max_parallel 5.
+    three_headless = [_runner(name, labels=("mac-headless",)) for name in ("mini", "mgmt", "cb-mbp-m2")]
+    r4, s4 = ci_mac_route.plan_routes(
+        three_headless, want_app=False, want_native=False, want_iphone=True,
+        selected={"remaining", "live", "board", "chief", "pair-and-answer"},
+    )
+    assert s4["iphone_self"] == 3 and s4["iphone_max_parallel"] == 5
+    assert r4["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
+    assert r4["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
+    assert r4["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
+    assert r4["iphone"]["chief"] == "xcode-27"
 
 
 def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
     runners = [_runner("mini", labels=("mac-gui", "mac-headless")), _runner("mgmt", labels=("mac-headless",))]
     monkeypatch.setattr(ci_mac_route, "fetch_runners", lambda *_: runners)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
     for key, value in {"SAME_REPO": "true", "RUNNERS_READ_TOKEN": "tok", "GITHUB_REPOSITORY": "octo/repo",
                        "WANT_APP": "false", "WANT_NATIVE": "false", "WANT_IPHONE": "true"}.items():
         monkeypatch.setenv(key, value)
@@ -146,7 +225,8 @@ def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
     def route(matrix):
         monkeypatch.setenv("IPHONE_MATRIX", matrix)
         assert ci_mac_route.cmd_route() == 0
-        return json.loads(capsys.readouterr().out.removeprefix("mac_routes="))
+        routes, _ = _parse_route_outputs(capsys.readouterr().out)
+        return routes
 
     assert route("")["build"] == ci_mac_route.SELF_HEADLESS
     runners[0]["busy"] = True
@@ -164,6 +244,7 @@ def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
 
 def test_cmd_route_live_http_and_fallbacks(monkeypatch, capsys):
     payload = {"runners": [_runner("m1", labels=("mac-gui",)), _runner("m2", labels=("mac-headless",))]}
+    monkeypatch.delenv("GH_TOKEN", raising=False)
     with _fake_github_api({"/repos/octo/repo/actions/runners?per_page=100": (200, payload)}) as api_url:
         env = {
             "SAME_REPO": "true",
@@ -178,25 +259,92 @@ def test_cmd_route_live_http_and_fallbacks(monkeypatch, capsys):
             monkeypatch.setenv(k, v)
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
-        assert out.startswith("mac_routes=")
-        parsed = json.loads(out.removeprefix("mac_routes="))
+        parsed, max_p = _parse_route_outputs(out)
+        assert max_p == 2
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
-        assert parsed["native"]["settings"] == ci_mac_route.SELF_GUI
+        assert parsed["native"]["multi"] == ci_mac_route.SELF_GUI
         assert parsed["native"]["floors"] == "xcode-27"
         assert "m1" not in err and "m2" not in err  # never leak runner names in public notice
 
         # Fork / missing token -> all hosted, exit 0
         monkeypatch.setenv("SAME_REPO", "false")
         assert ci_mac_route.cmd_route() == 0
-        parsed_fork = json.loads(capsys.readouterr().out.removeprefix("mac_routes="))
-        assert parsed_fork == ci_mac_route.default_routes()
+        parsed_fork, max_p_fork = _parse_route_outputs(capsys.readouterr().out)
+        assert parsed_fork == ci_mac_route.default_routes() and max_p_fork == 2
 
         # API error -> all hosted, exit 0 (never fails changes job)
         monkeypatch.setenv("SAME_REPO", "true")
         monkeypatch.setenv("GITHUB_REPOSITORY", "octo/missing")
         assert ci_mac_route.cmd_route() == 0
-        parsed_err = json.loads(capsys.readouterr().out.removeprefix("mac_routes="))
-        assert parsed_err == ci_mac_route.default_routes()
+        parsed_err, max_p_err = _parse_route_outputs(capsys.readouterr().out)
+        assert parsed_err == ci_mac_route.default_routes() and max_p_err == 2
+
+
+def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(monkeypatch, capsys):
+    routes = {
+        "/repos/octo/repo/actions/runners?per_page=100": (
+            200,
+            {"runners": [_runner("m1", labels=("mac-gui",)), _runner("m2", labels=("mac-headless",))]},
+        ),
+        "/repos/octo/repo/actions/workflows/tests.yml/runs?status=in_progress&per_page=12": (
+            200,
+            {"workflow_runs": [{"id": 100}, {"id": 200}, {"id": 300}]},
+        ),
+        "/repos/octo/repo/actions/workflows/tests.yml/runs?status=queued&per_page=12": (
+            200,
+            {"workflow_runs": [{"id": 200}, {"id": 400}]},
+        ),
+        # Run 100 is our own run (must be excluded even if it has queued jobs).
+        "/repos/octo/repo/actions/runs/100/jobs?per_page=100": (
+            200,
+            {"jobs": [{"status": "queued", "labels": ["self-hosted", "macOS", "mac-gui"]}]},
+        ),
+        # Run 200 has 1 queued mac-gui, 1 queued mac-headless, 1 in_progress mac-gui (ignored), 1 hosted (ignored).
+        "/repos/octo/repo/actions/runs/200/jobs?per_page=100": (
+            200,
+            {
+                "jobs": [
+                    {"status": "queued", "labels": ["self-hosted", "macOS", "mac-gui"]},
+                    {"status": "queued", "labels": ["self-hosted", "macOS", "mac-headless"]},
+                    {"status": "in_progress", "labels": ["self-hosted", "macOS", "mac-gui"]},
+                    {"status": "queued", "labels": ["xcode-27"]},
+                    {"status": "queued", "labels": ["self-hosted", "Linux"]},
+                ],
+            },
+        ),
+        # Run 300 returns 500 -> skipped gracefully without losing run 200/400 counts.
+        "/repos/octo/repo/actions/runs/300/jobs?per_page=100": (500, {"message": "boom"}),
+        # Run 400 has 1 queued mac-headless job.
+        "/repos/octo/repo/actions/runs/400/jobs?per_page=100": (
+            200,
+            {"jobs": [{"status": "queued", "labels": ["self-hosted", "macOS", "mac-headless"]}]},
+        ),
+    }
+    with _fake_github_api(routes) as api_url:
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok", exclude_run_id=100) == (1, 2)
+        for k, v in {
+            "SAME_REPO": "true",
+            "RUNNERS_READ_TOKEN": "tok",
+            "GH_TOKEN": "ghtok",
+            "GITHUB_RUN_ID": "100",
+            "GITHUB_REPOSITORY": "octo/repo",
+            "GITHUB_API_URL": api_url,
+            "WANT_APP": "true",
+            "WANT_NATIVE": "true",
+            "WANT_IPHONE": "false",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert ci_mac_route.cmd_route() == 0
+        out, err = capsys.readouterr()
+        parsed, max_p = _parse_route_outputs(out)
+        # m1 is offset by queued_gui=1 and m2 by queued_headless=2 -> everything spills cleanly to hosted!
+        assert parsed == ci_mac_route.default_routes() and max_p == 2
+        assert "queued_gui=1 queued_headless=2" in err
+
+        # Missing token or bad repo returns (0, 0); unreachable/500 runs list fails open to (0, 0).
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "") == (0, 0)
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "bad/repo?x=1", "ghtok") == (0, 0)
+        assert ci_mac_route._safe_queued_demand(api_url, "octo/missing", "ghtok", "100") == (0, 0)
 
 
 def test_cmd_route_skips_api_when_no_mac_jobs_wanted(monkeypatch, capsys):
@@ -227,7 +375,8 @@ def test_cmd_route_skips_api_when_no_mac_jobs_wanted(monkeypatch, capsys):
             monkeypatch.setenv(k, v)
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
-        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        parsed, max_p = _parse_route_outputs(out)
+        assert parsed == ci_mac_route.default_routes() and max_p == 2
         assert "no mac jobs" in err
         assert calls == []
     finally:
@@ -295,17 +444,18 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
             "WANT_IPHONE": "false",
         }.items():
             monkeypatch.setenv(k, v)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
         # Truncated HTTP response raises IncompleteRead -> caught and falls back cleanly
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
-        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert _parse_route_outputs(out) == (ci_mac_route.default_routes(), 2)
         assert "fallback (IncompleteRead)" in err
 
         # Multi-page response discovers idle Mac on page 2 and ignores cross-origin Link
         mode["kind"] = "paged"
         assert ci_mac_route.cmd_route() == 0
         out2, err2 = capsys.readouterr()
-        parsed = json.loads(out2.removeprefix("mac_routes="))
+        parsed, _ = _parse_route_outputs(out2)
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
         assert "mac-p2" not in err2
 
@@ -315,7 +465,7 @@ def test_cmd_route_handles_incomplete_read_and_pagination(monkeypatch, capsys):
         monkeypatch.setenv("WANT_IPHONE", "true")
         assert ci_mac_route.cmd_route() == 0
         out3, err3 = capsys.readouterr()
-        parsed3 = json.loads(out3.removeprefix("mac_routes="))
+        parsed3, _ = _parse_route_outputs(out3)
         assert parsed3["swift"] == ci_mac_route.SELF_HEADLESS
         assert all(v == "xcode-27" for v in parsed3["iphone"].values())
         assert "idle_headless=1" in err3
@@ -365,9 +515,10 @@ def test_fetch_runners_blocks_redirects_without_forwarding_token(monkeypatch, ca
             "WANT_IPHONE": "false",
         }.items():
             monkeypatch.setenv(k, v)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
-        assert json.loads(out.removeprefix("mac_routes=")) == ci_mac_route.default_routes()
+        assert _parse_route_outputs(out) == (ci_mac_route.default_routes(), 2)
         assert "fallback (HTTPError)" in err
         assert leaked_headers == []
     finally:
@@ -495,18 +646,24 @@ def test_workflow_fork_isolation_and_shard_parity():
         assert runs_on.strip() == expected, (job_name, runs_on)
 
     route_steps = WORKFLOW.split("steps: &iphone-routing", 1)[1].split("\n  iphone-build:", 1)[0]
-    assert f"if: {SAME_REPO_GUARD}" in route_steps
+    assert route_steps.count(f"if: {SAME_REPO_GUARD}") == 2  # both checkout and route skip on forks
+    assert "GH_TOKEN: ${{ github.token }}" in route_steps
+    assert "GH_TOKEN: ${{ github.token }}" in route_step
     assert "github.job == 'iphone-test-route' && needs.changes.outputs.iphone_matrix" in route_steps
     assert "iphone-build-route:\n    needs: [changes, python-and-lint]" in WORKFLOW
     assert "iphone-test-route:\n    needs: [changes, iphone-build]" in WORKFLOW
     for name in ("iphone-build-route", "iphone-test-route"):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
+        assert "actions: read" in section
+        assert "iphone_max_parallel: ${{ steps.route.outputs.iphone_max_parallel || '2' }}" in section
         assert "runs-on: ${{ " + SAME_REPO_GUARD + " && " in section
         assert "|| 'ubuntu-latest' }}" in section
         if name == "iphone-test-route":
             assert "steps: *iphone-routing" in section
     assert "needs: [changes, iphone-build, iphone-test-route]" in WORKFLOW
     assert "needs: [changes, python-and-lint, iphone-build-route]" in WORKFLOW
+    iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    steps:\n", 1)[0]
+    assert "max-parallel: ${{ fromJSON(needs.iphone-test-route.outputs.iphone_max_parallel || '2') }}" in iphone_section
 
     # 3. Shard names in ci_mac_route.py must stay in lockstep with iphone_ci.py and tests.yml matrices
     import iphone_ci  # noqa: PLC0415
@@ -546,6 +703,50 @@ def test_workflow_xcode_selection_branches(tmp_path: Path):
     p_missing = subprocess.run(["bash", "-euo", "pipefail", "-c", snippet], env={"RUNNER_ENVIRONMENT": "github-hosted"},
                                capture_output=True, text=True, check=False)
     assert p_missing.returncode != 0
+
+
+def test_workflow_iphone_xcode_alignment_and_mismatch_warning(tmp_path: Path):
+    # Extract the real Select Xcode script from `iphone` and verify BUILD_XCODE preference, regex guard, and mismatch warning.
+    iphone_xcode = WORKFLOW.split("\n  iphone:\n", 1)[1].split("- name: Select Xcode\n", 1)[1].split("- name: Download built", 1)[0]
+    script = iphone_xcode.split("        run: |\n", 1)[1]
+    script = "\n".join(line[10:] if line.startswith("          ") else line for line in script.splitlines())
+    script = script.replace("/Applications", str(tmp_path))
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_xcodebuild = bin_dir / "xcodebuild"
+    fake_xcodebuild.write_text('#!/bin/sh\nprintf "Xcode %s\\nBuild version 27C\\n" "${FAKE_XCODE_VER:-27.2}"\n', encoding="utf-8")
+    fake_xcodebuild.chmod(0o755)
+
+    (tmp_path / "Xcode_27.2.app" / "Contents" / "Developer").mkdir(parents=True)
+    (tmp_path / "Xcode.app" / "Contents" / "Developer").mkdir(parents=True)
+    gh_env = tmp_path / "gh_env"
+
+    def run_select(extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        gh_env.write_text("", encoding="utf-8")
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_ENV": str(gh_env),
+            **extra_env,
+        }
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True, text=True, check=False)
+
+    # 1. Self-hosted runner with matching Xcode_27.2.app selects it when BUILD_XCODE=27.2 (no warning).
+    p_match = run_select({"RUNNER_ENVIRONMENT": "self-hosted", "BUILD_XCODE": "27.2", "FAKE_XCODE_VER": "27.2"})
+    assert p_match.returncode == 0
+    assert f"DEVELOPER_DIR={tmp_path}/Xcode_27.2.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")
+    assert "::warning::" not in p_match.stdout
+
+    # 2. When BUILD_XCODE=27.3 is absent on hosted, falls back to Xcode_27.2.app and emits a cross-Xcode warning.
+    p_drift = run_select({"RUNNER_ENVIRONMENT": "github-hosted", "BUILD_XCODE": "27.3", "FAKE_XCODE_VER": "27.2"})
+    assert p_drift.returncode == 0
+    assert f"DEVELOPER_DIR={tmp_path}/Xcode_27.2.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")
+    assert "::warning::Cross-Xcode iPhone test run: built with Xcode 27.3, running on Xcode 27.2" in p_drift.stdout
+
+    # 3. Malformed BUILD_XCODE (e.g. path traversal) is rejected by regex and falls back safely.
+    p_bad = run_select({"RUNNER_ENVIRONMENT": "self-hosted", "BUILD_XCODE": "../27.2", "FAKE_XCODE_VER": "27.3"})
+    assert p_bad.returncode == 0
+    assert f"DEVELOPER_DIR={tmp_path}/Xcode.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")
 
 
 def test_cli_entry_returns_nonzero_when_command_empty():

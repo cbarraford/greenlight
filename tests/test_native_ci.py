@@ -123,7 +123,8 @@ def test_main_and_nightly(tmp_path):
     iphone_build = WORKFLOW.split("\n  iphone-build:\n")[1].split("    steps:")[0]
     iphone = WORKFLOW.split("\n  iphone:\n")[1].split("    steps:")[0]
     assert "needs.python-and-lint.result == 'success'" in iphone_build
-    assert "max-parallel: 2" in iphone and "needs.iphone-build.result == 'success'" in iphone
+    assert "max-parallel: ${{ fromJSON(needs.iphone-test-route.outputs.iphone_max_parallel || '2') }}" in iphone
+    assert "needs.iphone-build.result == 'success'" in iphone
     assert iphone_ci.ALL_UI_SHARDS.index("remaining") < iphone_ci.ALL_UI_SHARDS.index("board")
     iphone_ci_script = str(Path(__file__).resolve().parents[1] / "scripts/iphone_ci.py")
     output = tmp_path / "result"

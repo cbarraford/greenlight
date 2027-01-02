@@ -32,8 +32,9 @@ SELF_GUI = ["self-hosted", "macOS", "mac-gui"]
 SELF_HEADLESS = ["self-hosted", "macOS", "mac-headless"]
 _SELF_GUI_LABELS = frozenset(lab.lower() for lab in SELF_GUI)
 _SELF_HEADLESS_LABELS = frozenset(lab.lower() for lab in SELF_HEADLESS)
-NATIVE_SHARDS = ("settings", "floors", "multi")
+NATIVE_SHARDS = ("multi", "floors", "settings")
 IPHONE_SHARDS = ("remaining", "live", "board", "chief", "pair-and-answer", "unit")
+HOSTED_IPHONE_MAX_PARALLEL = 2
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -84,6 +85,38 @@ def _count_macs(runners: list[Any], *, include_busy: bool = False) -> tuple[int,
     return gui_only, headless_only, both
 
 
+def _plan_native(
+    gui_only: int,
+    both: int,
+    *,
+    online_gui: int,
+    queued_gui: int,
+    want_native: bool,
+) -> tuple[dict[str, Any], int, int, int]:
+    """Assign native-ui shards longest-first, with at most 1 bounded local queue slot when >=2 gui Macs are online."""
+    native: dict[str, Any] = dict.fromkeys(NATIVE_SHARDS, HOSTED)
+    q_gui = max(0, queued_gui)
+    avail_gui_only = max(0, gui_only - q_gui)
+    q_overflow = max(0, q_gui - gui_only)
+    avail_both = max(0, both - q_overflow)
+    if not want_native:
+        return native, avail_both, 0, q_gui
+    queue_allowance = 1 if online_gui >= 2 and q_gui == 0 else 0
+    assigned = 0
+    for shard in NATIVE_SHARDS:
+        if avail_gui_only > 0:
+            avail_gui_only -= 1
+        elif avail_both > 0:
+            avail_both -= 1
+        elif queue_allowance > 0:
+            queue_allowance -= 1
+        else:
+            break
+        native[shard] = list(SELF_GUI)
+        assigned += 1
+    return native, avail_both, assigned, q_gui
+
+
 def plan_routes(
     runners: list[Any],
     *,
@@ -91,26 +124,24 @@ def plan_routes(
     want_native: bool = True,
     want_iphone: bool = False,
     selected: set[str] | None = None,
+    queued_gui: int = 0,
+    queued_headless: int = 0,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """Assign idle self-hosted macOS runners without double-booking a runner carrying both gui and headless labels."""
+    """Assign self-hosted macOS runners with bounded queueing and cross-run queued-job awareness."""
     routes = default_routes()
     gui_only, headless_only, both = _count_macs(runners)
+    online_gui_only, online_headless_only, online_both = _count_macs(runners, include_busy=True)
     idle_gui, idle_headless = gui_only + both, headless_only + both
+    online_gui, online_headless = online_gui_only + online_both, online_headless_only + online_both
 
-    # Assign native-ui shards first: consume gui_only before both so dual-capability Macs stay free for headless if unneeded.
-    assigned_native = 0
-    for shard in NATIVE_SHARDS if want_native else ():
-        if gui_only > 0:
-            gui_only -= 1
-        elif both > 0:
-            both -= 1
-        else:
-            break
-        routes["native"][shard] = list(SELF_GUI)
-        assigned_native += 1
+    native, both_left, assigned_native, q_gui = _plan_native(
+        gui_only, both, online_gui=online_gui, queued_gui=queued_gui, want_native=want_native,
+    )
+    routes["native"] = native
 
-    # Assign headless jobs (swift first, then longest iPhone shards) to headless_only, then any still-free dual runner.
-    headless_slots = headless_only + both
+    # Assign headless jobs (swift first, then longest selected iPhone shards) after subtracting queued headless demand.
+    q_headless = max(0, queued_headless)
+    headless_slots = max(0, headless_only + both_left - q_headless)
     if want_app and headless_slots > 0:
         routes["swift"] = list(SELF_HEADLESS)
         headless_slots -= 1
@@ -119,10 +150,9 @@ def plan_routes(
     # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
     if want_iphone:
-        # Only a dedicated iPhone dispatch can queue behind multiple busy Macs.
-        if not headless_slots and not (want_app or want_native):
-            _, headless, dual = _count_macs(runners, include_busy=True)
-            headless_slots = int(headless + dual >= 2)
+        # Only a dedicated iPhone dispatch can queue 1 job behind >=2 busy Macs when nothing is already queued locally.
+        if not headless_slots and not (want_app or want_native) and q_headless == 0 and online_headless >= 2:
+            headless_slots = 1
         if headless_slots and selected is None:
             routes["build"] = list(SELF_HEADLESS)
         for shard in IPHONE_SHARDS:
@@ -133,12 +163,22 @@ def plan_routes(
             routes["iphone"][shard] = list(SELF_HEADLESS)
             assigned_iphone += 1
 
+    selected_count = len(selected) if selected else 0
+    iphone_max_parallel = (
+        max(HOSTED_IPHONE_MAX_PARALLEL, min(selected_count, assigned_iphone + HOSTED_IPHONE_MAX_PARALLEL))
+        if want_iphone and selected_count > 0
+        else HOSTED_IPHONE_MAX_PARALLEL
+    )
+
     summary = {
         "idle_gui": idle_gui,
         "idle_headless": idle_headless,
+        "queued_gui": q_gui,
+        "queued_headless": q_headless,
         "native_self": assigned_native,
         "swift_self": int(routes["swift"] != HOSTED),
         "iphone_self": assigned_iphone,
+        "iphone_max_parallel": iphone_max_parallel,
     }
     return routes, summary
 
@@ -220,12 +260,98 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes")
 
 
+def _get_json(url: str, token: str, *, timeout: float = 10.0) -> tuple[Any, str | None]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310 - caller validates origin
+    with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - caller validates origin
+        return json.loads(resp.read().decode("utf-8")), resp.headers.get("Link")
+
+
+def _collect_active_run_ids(
+    base: str, repo: str, token: str, *, exclude_run_id: int | None, timeout: float, max_runs: int,
+) -> list[int]:
+    run_ids: list[int] = []
+    seen: set[int] = set()
+    for status in ("in_progress", "queued"):
+        data, _ = _get_json(
+            f"{base}/repos/{repo}/actions/workflows/tests.yml/runs?status={status}&per_page={max_runs}",
+            token,
+            timeout=timeout,
+        )
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            continue
+        for entry in runs:
+            rid = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(rid, int) or isinstance(rid, bool) or rid == exclude_run_id or rid in seen:
+                continue
+            seen.add(rid)
+            run_ids.append(rid)
+            if len(run_ids) >= max_runs:
+                return run_ids
+    return run_ids
+
+
+def fetch_queued_mac_demand(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    exclude_run_id: int | None = None,
+    timeout: float = 6.0,
+    max_runs: int = 12,
+) -> tuple[int, int]:
+    """Count already-queued self-hosted macOS jobs across other active tests.yml runs."""
+    if not token or not _REPO_RE.fullmatch(repo):
+        return 0, 0
+    _validate_api_origin(api_url)
+    base = api_url.rstrip("/")
+    run_ids = _collect_active_run_ids(
+        base, repo, token, exclude_run_id=exclude_run_id, timeout=timeout, max_runs=max_runs,
+    )
+    queued_gui = queued_headless = 0
+    for rid in run_ids:
+        try:
+            data, _ = _get_json(f"{base}/repos/{repo}/actions/runs/{rid}/jobs?per_page=100", token, timeout=timeout)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+            continue
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list):
+            continue
+        for job in jobs:
+            if not isinstance(job, dict) or job.get("status") != "queued":
+                continue
+            labs = _labels_of(job)
+            if labs >= _SELF_GUI_LABELS:
+                queued_gui += 1
+            elif labs >= _SELF_HEADLESS_LABELS:
+                queued_headless += 1
+    return queued_gui, queued_headless
+
+
+def _safe_queued_demand(api_url: str, repo: str, token: str, run_id_raw: str) -> tuple[int, int]:
+    """Fail-open wrapper around fetch_queued_mac_demand so transient API errors never break routing."""
+    if not token:
+        return 0, 0
+    exclude = int(run_id_raw) if run_id_raw.isdigit() else None
+    try:
+        return fetch_queued_mac_demand(api_url, repo, token, exclude_run_id=exclude)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+        return 0, 0
+
+
 def cmd_route() -> int:
-    """Compute mac_routes for GITHUB_OUTPUT; never fail the workflow on runner-API errors."""
+    """Compute mac_routes and iphone_max_parallel for GITHUB_OUTPUT; never fail on API errors."""
     same_repo = _env_bool("SAME_REPO", False)
     token = (os.environ.get("RUNNERS_READ_TOKEN") or "").strip()
+    gh_token = (os.environ.get("GH_TOKEN") or "").strip()
     repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
     api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip()
+    run_id_raw = (os.environ.get("GITHUB_RUN_ID") or "").strip()
     want_app = _env_bool("WANT_APP", True)
     want_native = _env_bool("WANT_NATIVE", True)
     want_iphone = _env_bool("WANT_IPHONE", False)
@@ -243,20 +369,31 @@ def cmd_route() -> int:
         try:
             with diag.span("ci_mac_route"):
                 runners = fetch_runners(api_url, repo, token)
+                queued_gui, queued_headless = _safe_queued_demand(api_url, repo, gh_token, run_id_raw)
             matrix = os.environ.get("IPHONE_MATRIX")
             selected = {entry["shard"] for entry in json.loads(matrix)} if matrix else None
-            routes, summary = plan_routes(runners, want_app=want_app, want_native=want_native,
-                                          want_iphone=want_iphone, selected=selected)
+            routes, summary = plan_routes(
+                runners,
+                want_app=want_app,
+                want_native=want_native,
+                want_iphone=want_iphone,
+                selected=selected,
+                queued_gui=queued_gui,
+                queued_headless=queued_headless,
+            )
             reason = "ok"
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, KeyError, TypeError) as e:
             reason = f"fallback ({type(e).__name__})"
 
     sys.stderr.write(
         f"::notice::Mac runner routing ({reason}): idle_gui={summary['idle_gui']} idle_headless={summary['idle_headless']} "
+        f"queued_gui={summary['queued_gui']} queued_headless={summary['queued_headless']} "
         f"-> self-hosted swift={summary['swift_self']} native={summary['native_self']}/{len(NATIVE_SHARDS)} "
-        f"build={int(routes['build'] != HOSTED)} iphone={summary['iphone_self']}\n"
+        f"build={int(routes['build'] != HOSTED)} iphone={summary['iphone_self']} "
+        f"iphone_max_parallel={summary['iphone_max_parallel']}\n"
     )
     print(f"mac_routes={json.dumps(routes, separators=(',', ':'))}")
+    print(f"iphone_max_parallel={summary['iphone_max_parallel']}")
     return 0
 
 

@@ -145,6 +145,7 @@ jobs:
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
@@ -254,16 +255,22 @@ jobs:
   iphone-build-route:
     needs: [changes, python-and-lint]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       mac_routes: ${{ steps.route.outputs.mac_routes }}
+      iphone_max_parallel: ${{ steps.route.outputs.iphone_max_parallel || '2' }}
     steps: &iphone-routing
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       - id: route
         if: (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
           WANT_APP: "false"
           WANT_NATIVE: "false"
@@ -279,6 +286,7 @@ jobs:
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
     outputs:
       artifact: ${{ steps.xcode.outputs.artifact }}
+      xcode_ver: ${{ steps.xcode.outputs.xcode_ver }}
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.iphone-build-route.outputs.mac_routes != '' && fromJSON(needs.iphone-build-route.outputs.mac_routes).build || 'xcode-27' }}
     timeout-minutes: 25
     steps:
@@ -288,7 +296,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
-            developer="/Applications/Xcode.app/Contents/Developer"
+            # Prefer Xcode 27.2 when installed locally so built test products match hosted xcode-27 shards.
+            if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+              developer="/Applications/Xcode_27.2.app/Contents/Developer"
+            else
+              developer="/Applications/Xcode.app/Contents/Developer"
+            fi
           else
             developer="/Applications/Xcode_27.2.app/Contents/Developer"
           fi
@@ -297,8 +310,10 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcode_ver="$(xcodebuild -version)"
           echo "$xcode_ver"
+          xcode_num="$(printf '%s\n' "$xcode_ver" | awk 'NR==1{print $2}')"
           echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"
           echo "artifact=ios-products-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "xcode_ver=$xcode_num" >> "$GITHUB_OUTPUT"
       - name: Restore built iPhone test products
         id: ios-build
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -340,10 +355,14 @@ jobs:
   iphone-test-route:
     needs: [changes, iphone-build]
     if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.iphone-build.result == 'success'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       mac_routes: ${{ steps.route.outputs.mac_routes }}
+      iphone_max_parallel: ${{ steps.route.outputs.iphone_max_parallel || '2' }}
     steps: *iphone-routing
 
   # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
@@ -353,7 +372,7 @@ jobs:
     name: iphone (${{ matrix.shard }})
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ fromJSON(needs.iphone-test-route.outputs.iphone_max_parallel || '2') }}
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.iphone_matrix) }}
     needs: [changes, iphone-build, iphone-test-route]
@@ -364,15 +383,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode
+        env:
+          BUILD_XCODE: ${{ needs.iphone-build.outputs.xcode_ver }}
         run: |
           set -euo pipefail
-          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+          developer=""
+          if [[ "${BUILD_XCODE:-}" =~ ^[0-9]+(\.[0-9]+)+$ ]] && [ -d "/Applications/Xcode_${BUILD_XCODE}.app/Contents/Developer" ]; then
+            developer="/Applications/Xcode_${BUILD_XCODE}.app/Contents/Developer"
+          elif [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
             developer="/Applications/Xcode.app/Contents/Developer"
           else
             developer="/Applications/Xcode_27.2.app/Contents/Developer"
           fi
           test -d "$developer"
+          export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          xcode_ver="$(xcodebuild -version)"
+          echo "$xcode_ver"
+          shard_xcode="$(printf '%s\n' "$xcode_ver" | awk 'NR==1{print $2}')"
+          if [ -n "${BUILD_XCODE:-}" ] && [ -n "$shard_xcode" ] && [ "$shard_xcode" != "$BUILD_XCODE" ]; then
+            echo "::warning::Cross-Xcode iPhone test run: built with Xcode $BUILD_XCODE, running on Xcode $shard_xcode"
+          fi
       - name: Download built iPhone test products
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
@@ -531,7 +562,8 @@ jobs:
             done
           '
       - name: Upload failure diagnostics
-        if: failure()
+        # A persistent Mac's home directory also contains unrelated crash reports.
+        if: failure() && runner.environment == 'github-hosted'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: native-ui-diag-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
