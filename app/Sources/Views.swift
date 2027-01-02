@@ -290,7 +290,7 @@ struct RunCard: View, Looked {
         let blocks = parseReplyBlocks(r.live, streaming: true, host: nil, observedAt: nil)
         let hasStructured = blocks.contains(where: \.isStructured)
         if hasStructured {
-            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: nil, failed: false, streaming: true, messageId: "live", copiedProseID: c.copiedProseID)
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: r.start, failed: false, streaming: true, messageId: "live", copiedProseID: c.copiedProseID)
             if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
         } else {
             let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
@@ -365,10 +365,11 @@ struct MsgView: View, Looked {
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
             let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
             let replyHost = m.host ?? m.originHost
+            let replyObservedAt = m.start.map { $0.addingTimeInterval(m.duration) }
             if shouldRenderReplyBlocksInline(blocks, prose: answer.prose) {
-                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString, copiedProseID: copiedProseID)
+                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: replyObservedAt, failed: m.failed, messageId: m.id.uuidString, copiedProseID: copiedProseID)
             } else if !answer.prose.isEmpty {
-                InlineProseBlockView(text: unmood(answer.prose), c: c, host: replyHost, observedAt: nil, failed: m.failed, sourceId: m.id.uuidString, copiedProseID: copiedProseID)
+                InlineProseBlockView(text: unmood(answer.prose), c: c, host: replyHost, observedAt: replyObservedAt, failed: m.failed, sourceId: m.id.uuidString, copiedProseID: copiedProseID)
             }
             work
         }
@@ -859,7 +860,16 @@ struct ChatView: View, Looked {
             HStack(spacing: DS.Space.s8) {
                 Image(ds: "search").foregroundColor(dim).accessibilityHidden(true)
                 TextField("Search prompt history", text: Binding(get: { c.hq ?? "" }, set: { c.hq = $0; c.hsel = 0 }))
-                    .textFieldStyle(.plain).focused($searching).onAppear { searching = true }
+                    .textFieldStyle(.plain)
+                    .accessibilityIdentifier("prompt-history-search")
+                    .focused($searching)
+                    .onAppear {
+                        typing = false
+                        DispatchQueue.main.async {
+                            if c.hq != nil { searching = true }
+                        }
+                    }
+                    .onDisappear { searching = false }
                 if !q.isEmpty { Text("\(ms.count) match\(ms.count == 1 ? "" : "es")").font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim) }
             }.padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
             rule
@@ -974,6 +984,7 @@ struct ChatView: View, Looked {
                     TextField("Message", text: $c.input, prompt: Text(ph).foregroundColor(mono ? dim : faint), axis: .vertical)
                         .textFieldStyle(.plain).font(chatFace(size: DS.TypeRole.bodyCopy.size))
                         .lineLimit(2...10).padding(.vertical, DS.Space.s8).focused($typing)  // two lines to write in over the controls' row, growing to ten
+                        .accessibilityIdentifier("chat-composer")
                         .padding(.leading, mono ? 18 : DS.Space.s4).overlay(alignment: .topLeading) { promptGlyph }
                         .onKeyPress(.return, phases: .down) { k in
                             if k.modifiers.contains(.shift) {  // newline at the cursor
@@ -1012,7 +1023,14 @@ struct ChatView: View, Looked {
             }
             .padding(DS.Space.s4)
             .background { composerBox }
-            .onChange(of: c.hq == nil) { if c.hq == nil { typing = true } }  // ⌃R closed: back to the field
+            .onChange(of: c.hq == nil) {
+                if c.hq == nil {
+                    searching = false
+                    DispatchQueue.main.async {
+                        if c.hq == nil { typing = true }
+                    }
+                }
+            }  // ⌃R closed: back to the field
             if c.hp >= 0 {
                 Text("History \(c.hp + 1) of \(c.walk.count)\(c.hsaved.isEmpty ? "" : " starting “\(c.hsaved.prefix(32))”") · ↑ older · ↓ newer\(c.vim ? "" : " · esc back to your draft")").font(ui(DS.TypeRole.caption)).foregroundColor(dim)
             }

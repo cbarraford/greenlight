@@ -2008,6 +2008,132 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             let composerWorksAfter = App.handleChatTextKeyDown(evCtrlC, tv: plainTV, core: filterCore, paste: false) == nil && filterCore.input.isEmpty
             check("reply-blocks: Filter rows field passes through Control-C, Control-R, vim keys, and ⌘V file paste without touching composer",
                   ignoredByDelegate && ignoredByFocusSet && vimPassedInFilter && pastePassedInFilter && noFileAttached && composerWorksAfter)
+
+            // 18. While ⌃R prompt history (hq) is open, stale focusedInlineInputs never blocks history keys, vim never hijacks typing, and a genuinely focused table filter still keeps Return from overwriting the draft (#1318)
+            let savedSent = filterCore.sent
+            defer { filterCore.sent = savedSent }
+            filterCore.sent = [Sent(t: "alpha prompt", at: observed), Sent(t: "beta prompt", at: observed)]
+            filterCore.input = "keep my draft"
+            filterCore.hsel = 0
+            filterCore.hq = ""
+            filterCore.focusedInlineInputs.insert("table-test")
+            let evDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(kVK_DownArrow))!
+            let evEsc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape))!
+            let evRet = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: UInt16(kVK_Return))!
+            let filterReturnPreservesDraft = App.handleChatTextKeyDown(evRet, tv: filterTV, core: filterCore, paste: false) != nil
+                && filterCore.input == "keep my draft" && filterCore.hq == ""
+            let movedDownWhileHq = App.handleChatTextKeyDown(evDown, tv: plainTV, core: filterCore, paste: false) == nil && filterCore.hsel == 1
+            filterCore.vim = true
+            let typingNotHijackedByVim = App.handleChatTextKeyDown(evVimX, tv: plainTV, core: filterCore, paste: false) != nil
+            filterCore.vim = false
+            let escapedWhileHq = App.handleChatTextKeyDown(evEsc, tv: plainTV, core: filterCore, paste: false) == nil && filterCore.hq == nil && filterCore.input == "keep my draft"
+            filterCore.hsel = 0
+            filterCore.hq = "alpha"
+            let acceptedWhileHq = App.handleChatTextKeyDown(evRet, tv: plainTV, core: filterCore, paste: false) == nil && filterCore.hq == nil && filterCore.input == "alpha prompt"
+            filterCore.focusedInlineInputs.remove("table-test")
+            check("reply-blocks: open ⌃R prompt history tolerates stale focusedInlineInputs without vim hijack while focused table filter keeps Return",
+                  filterReturnPreservesDraft && movedDownWhileHq && typingNotHijackedByVim && escapedWhileHq && acceptedWhileHq)
+
+            // 19. Hosted ChatView with a 7-row table: real ⌃R key path moves focus from composer to prompt-history-search (not inline-table-filter) and Escape/Return restore composer (#1318)
+            let tableCore = Core(session: -1326)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1326))
+                ud.removeObject(forKey: Core.scrollKey(-1326))
+                try? FileManager.default.removeItem(at: tableCore.transcriptFile)
+                try? FileManager.default.removeItem(at: tableCore.questionsURL)
+            }
+            let sevenRows = (1...7).map { "| ws-\($0) | running | \($0)m |" }.joined(separator: "\n")
+            let tableMsg = Msg(.greenlight, "## Where it stands\n\n| Workspace | State | Age |\n| --- | --- | --- |\n\(sevenRows)")
+            tableMsg.start = observed.addingTimeInterval(-3)
+            tableMsg.duration = 3
+            tableMsg.host = "mini"
+            tableMsg.blocks = parseReplyBlocks(tableMsg.text, streaming: false)
+            tableCore.msgs = [tableMsg]
+            tableCore.sent = [Sent(t: "prior prompt", at: observed)]
+            tableCore.input = "my unsent draft"
+            let chatHost = NSHostingView(rootView: ChatView(c: tableCore).frame(width: 440, height: 640))
+            let chatWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            chatWin.contentView = chatHost
+            chatWin.orderBack(nil)
+            defer { chatWin.orderOut(nil) }
+            chatHost.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let composerInput = App.findChatInput(identifier: "chat-composer", placeholder: nil, in: chatHost)
+            if let composerInput { chatWin.makeFirstResponder(composerInput) }
+            let startTV = (chatWin.firstResponder as? NSTextView) ?? plainTV
+            // Open history via real handleChatKeyDown (Control-R)
+            let openedViaKey = App.handleChatKeyDown(evCtrlR, tv: startTV, core: tableCore, chatView: chatHost, window: chatWin, paste: false) == nil && tableCore.hq == ""
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            chatHost.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            let histInput = App.findChatInput(identifier: "prompt-history-search", placeholder: "Search prompt history", in: chatHost)
+            let histHasFocus = histInput.map { App.isChatInputFocused($0, in: chatWin) } == true
+            let filterNotFocused = (chatWin.firstResponder as? NSTextView).map { !Core.isNonComposerTextView($0) } ?? true
+            // Typing into the focused search field updates hq without touching the composer draft
+            let histTV = (chatWin.firstResponder as? NSTextView) ?? startTV
+            histTV.insertText("pri", replacementRange: histTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let typedIntoHistory = tableCore.hq == "pri" && tableCore.input == "my unsent draft"
+            // Escape closes history, preserves draft, and returns focus to composer
+            let closedViaEsc = App.handleChatKeyDown(evEsc, tv: histTV, core: tableCore, chatView: chatHost, window: chatWin, paste: false) == nil
+                && tableCore.hq == nil && tableCore.input == "my unsent draft"
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            let composerRestoredAfterEsc = composerInput.map { App.isChatInputFocused($0, in: chatWin) } == true
+            // Re-open with Control-R and accept with Return: fills prompt and restores composer focus
+            let reopenTV = (chatWin.firstResponder as? NSTextView) ?? startTV
+            let reopened = App.handleChatKeyDown(evCtrlR, tv: reopenTV, core: tableCore, chatView: chatHost, window: chatWin, paste: false) == nil && tableCore.hq == ""
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            let acceptTV = (chatWin.firstResponder as? NSTextView) ?? startTV
+            let acceptedViaRet = App.handleChatKeyDown(evRet, tv: acceptTV, core: tableCore, chatView: chatHost, window: chatWin, paste: false) == nil
+                && tableCore.hq == nil && tableCore.input == "prior prompt"
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            let composerRestoredAfterRet = composerInput.map { App.isChatInputFocused($0, in: chatWin) } == true
+            check("reply-blocks: hosted ChatView with 7-row table moves focus to prompt-history-search on ⌃R and restores composer on Escape/Return",
+                  composerInput != nil && histInput != nil && histInput !== composerInput
+                  && openedViaKey && histHasFocus && filterNotFocused && typedIntoHistory
+                  && closedViaEsc && composerRestoredAfterEsc
+                  && reopened && acceptedViaRet && composerRestoredAfterRet)
+
+            // 20. Excerpt chip strips raw Markdown on full-text fallback, preserves selected literal text, and uses reply's own observation timestamp (not an older chart's) (#1318)
+            let observedISO = ISO8601DateFormatter().string(from: observed)
+            let mdExcerpt = VisualContext.forExcerpt("## Where it stands\n**3** open PRs and `ci` green", host: "mini", observedAt: observed, sourceId: "m-md")
+            let selectedLiteral = VisualContext.forExcerpt("**important** literal", host: "mini", observedAt: observed, sourceId: "m-sel", isMarkdown: false)
+            let mdLabelPlain = mdExcerpt.label == "“Where it stands 3 open PRs and ci green”"
+                && !mdExcerpt.label.contains("##") && !mdExcerpt.label.contains("**")
+                && selectedLiteral.label == "“**important** literal”"
+                && mdExcerpt.promptBlock().contains("observed_at: \(observedISO)")
+                && mdExcerpt.promptBlock().contains("host: mini")
+            let msgObservedCore = Core(session: -1327)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(-1327))
+                ud.removeObject(forKey: Core.scrollKey(-1327))
+                try? FileManager.default.removeItem(at: msgObservedCore.transcriptFile)
+                try? FileManager.default.removeItem(at: msgObservedCore.questionsURL)
+            }
+            // Mixed reply: chart has an older observed_at (2024-01-01T00:00:00Z), prose excerpt must carry the reply's own timestamp (observedISO), NOT the older chart's
+            let mixedObservedMd = "## Where it stands\n**All checks** are green.\n\n```stage\n{\"chart\":\"bar\",\"title\":\"Historical CI\",\"unit\":\"min\",\"observed_at\":\"2024-01-01T00:00:00Z\",\"labels\":[\"A\"],\"series\":[{\"name\":\"t\",\"values\":[5]}]}\n```"
+            let mdMsg = Msg(.greenlight, mixedObservedMd)
+            mdMsg.start = observed.addingTimeInterval(-5)
+            mdMsg.duration = 5
+            mdMsg.host = "mini"
+            mdMsg.blocks = parseReplyBlocks(mixedObservedMd, streaming: false)
+            var msgExcerptOK = false
+            runHosted(MsgView(m: mdMsg, c: msgObservedCore, name: "Chief", canApprove: false)) { _, waitSnap, press in
+                let nodes = waitSnap { $0.contains { $0.0 == "Ask about this excerpt" } }
+                let pressed = press("Ask about this excerpt", nodes)
+                if pressed, let vc = msgObservedCore.visualContexts.first {
+                    msgExcerptOK = vc.kind == "excerpt"
+                        && !vc.label.contains("##")
+                        && !vc.label.contains("**")
+                        && vc.label.contains("Where it stands")
+                        && vc.host == "mini"
+                        && vc.observedAt != nil
+                        && vc.promptBlock().contains("observed_at: \(observedISO)")
+                        && !vc.promptBlock().contains("2024-01-01T00:00:00Z")
+                }
+            }
+            check("reply-blocks: excerpt chip uses rendered plain text label, preserves selected literals, and carries reply's own observation timestamp",
+                  mdLabelPlain && msgExcerptOK)
         }
     }
 }

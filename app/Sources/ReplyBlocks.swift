@@ -980,9 +980,25 @@ struct VisualContext: Identifiable, Equatable, Codable, Sendable {
     var workspace: String? = nil
     var observedAt: Date? = nil
 
-    static func forExcerpt(_ text: String, host: String? = nil, observedAt: Date? = nil, sourceId: String? = nil) -> VisualContext {
+    static func renderedPlainText(_ raw: String) -> String {
+        MDText.parseBlocks(raw)
+            .map { String(md($0.text).characters) }
+            .joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    static func forExcerpt(_ text: String, host: String? = nil, observedAt: Date? = nil, sourceId: String? = nil, isMarkdown: Bool = true) -> VisualContext {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let short = trimmed.count > 42 ? String(trimmed.prefix(41)) + "…" : trimmed
+        let plainCollapsed = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let labelBase: String
+        if isMarkdown {
+            let rendered = renderedPlainText(trimmed)
+            labelBase = rendered.isEmpty ? plainCollapsed : rendered
+        } else {
+            labelBase = plainCollapsed
+        }
+        let short = labelBase.count > 42 ? String(labelBase.prefix(41)) + "…" : labelBase
         let hash = stableFNV64Hex(trimmed)
         let srcPrefix = sourceId.map { "\($0)-" } ?? ""
         return VisualContext(

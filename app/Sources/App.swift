@@ -645,14 +645,91 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             && { let ch = e.charactersIgnoringModifiers?.lowercased(); return ch == "v" || (Int(e.keyCode) == kVK_ANSI_V && ch?.first?.isASCII != true) }()  // the layout's V; a non-Latin layout's on the V key
         if capture == nil, paste, let w = e.window, let c = stageUnder(w) { return c.pasteFiles() ? nil : e }  // voice mode's stage: ⌘V of files or an image attaches them
         guard capture == nil, let tv = e.window?.firstResponder as? NSTextView,
-              let c = allCenters.first(where: { tv.isDescendant(of: $0.chat) })?.core else { return e }
-        return Self.handleChatTextKeyDown(e, tv: tv, core: c, paste: paste)
+              let center = allCenters.first(where: { tv.isDescendant(of: $0.chat) }) else { return e }
+        return Self.handleChatKeyDown(e, tv: tv, core: center.core, chatView: center.chat, window: e.window, paste: paste)
+    }
+
+    static func handleChatKeyDown(_ e: NSEvent, tv: NSTextView, core c: Core, chatView: NSView, window: NSWindow?, paste: Bool) -> NSEvent? {
+        let wasHistoryOpen = c.hq != nil
+        let res = Self.handleChatTextKeyDown(e, tv: tv, core: c, paste: paste)
+        if !wasHistoryOpen && c.hq != nil {
+            Self.focusChatInput(identifier: "prompt-history-search", placeholder: "Search prompt history", in: chatView, window: window, stillMatches: { [weak c] in c?.hq != nil })
+        } else if wasHistoryOpen && c.hq == nil {
+            Self.focusChatInput(identifier: "chat-composer", placeholder: nil, in: chatView, window: window, stillMatches: { [weak c] in c?.hq == nil && c?.recording == nil })
+        }
+        return res
+    }
+
+    static func findChatInput(identifier: String, placeholder: String?, in root: NSView) -> NSView? {
+        func isHistoryField(_ tf: NSTextField) -> Bool {
+            tf.accessibilityIdentifier() == "prompt-history-search"
+                || tf.identifier?.rawValue == "prompt-history-search"
+                || tf.placeholderString == "Search prompt history"
+                || tf.placeholderAttributedString?.string == "Search prompt history"
+        }
+        var queue: [NSView] = [root]
+        var idx = 0
+        var fallbackComposer: NSView? = nil
+        while idx < queue.count {
+            let v = queue[idx]
+            idx += 1
+            let idMatches = v.accessibilityIdentifier() == identifier || v.identifier?.rawValue == identifier
+            if let tf = v as? NSTextField {
+                let phMatches = placeholder != nil && (tf.placeholderString == placeholder || tf.placeholderAttributedString?.string == placeholder)
+                if idMatches || phMatches { return tf }
+                if identifier == "chat-composer", tf.isEditable, !Core.isInlineTableFilterField(tf), !isHistoryField(tf) {
+                    fallbackComposer = tf
+                }
+            } else if let tv = v as? NSTextView, tv.isEditable {
+                if idMatches { return tv }
+                if identifier == "chat-composer", !Core.isNonComposerTextView(tv), !(tv.delegate is NSTextField) {
+                    fallbackComposer = tv
+                }
+            } else if idMatches {
+                var inner: [NSView] = v.subviews
+                var j = 0
+                while j < inner.count {
+                    let sub = inner[j]
+                    j += 1
+                    if let tf = sub as? NSTextField { return tf }
+                    if let tv = sub as? NSTextView, tv.isEditable { return tv }
+                    inner.append(contentsOf: sub.subviews)
+                }
+            }
+            queue.append(contentsOf: v.subviews)
+        }
+        return fallbackComposer
+    }
+
+    static func isChatInputFocused(_ input: NSView, in window: NSWindow) -> Bool {
+        if window.firstResponder === input { return true }
+        if let tv = window.firstResponder as? NSTextView, let tf = input as? NSTextField, tv.delegate === tf {
+            return true
+        }
+        return false
+    }
+
+    static func focusChatInput(identifier: String, placeholder: String?, in root: NSView, window: NSWindow?, stillMatches: @escaping () -> Bool, attempt: Int = 0) {
+        DispatchQueue.main.async { [weak root, weak window] in
+            guard let root, let window, stillMatches() else { return }
+            if let input = Self.findChatInput(identifier: identifier, placeholder: placeholder, in: root) {
+                if Self.isChatInputFocused(input, in: window) { return }
+                if window.makeFirstResponder(input), Self.isChatInputFocused(input, in: window) { return }
+            }
+            if attempt < 2 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak root, weak window] in
+                    guard let root, let window, stillMatches() else { return }
+                    Self.focusChatInput(identifier: identifier, placeholder: placeholder, in: root, window: window, stillMatches: stillMatches, attempt: attempt + 1)
+                }
+            }
+        }
     }
 
     static func handleChatTextKeyDown(_ e: NSEvent, tv: NSTextView, core c: Core, paste: Bool) -> NSEvent? {
-        let inInlineInput = !c.focusedInlineInputs.isEmpty || Core.isNonComposerTextView(tv)
+        let inFilterTV = Core.isNonComposerTextView(tv)
+        let inInlineInput = !c.focusedInlineInputs.isEmpty || inFilterTV
         if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil && !inInlineInput, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
-        if c.voice.on || inInlineInput { return e }  // the stage's quick-type bar (#14) and inline table filters: no composer history or vim keys there
+        if c.voice.on || inFilterTV || (inInlineInput && c.hq == nil) { return e }  // the stage's quick-type bar (#14) and inline table filters: no composer history or vim keys there (stale focusedInlineInputs never blocks an open ⌃R search)
         if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
             guard c.toEnd else { return nil }
             c.toEnd = false
@@ -661,7 +738,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             return nil
         }
-        guard c.vim else { return e }
+        guard c.vim && c.hq == nil else { return e }
         let m = e.modifierFlags.intersection([.command, .control, .option])
         if m.contains(.command) || m.contains(.option) { return e }  // ⌘A, ⌘V… still work
         let esc = e.keyCode == kVK_Escape || (m == .control && e.charactersIgnoringModifiers == "[")

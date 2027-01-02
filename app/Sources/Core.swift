@@ -145,19 +145,21 @@ final class Core: ObservableObject {
     var copiedProseGen = 0  // monotonic token so repeated copies don't clear the latest Copied state early
     var focusedInlineInputs: Set<String> = []  // inline visual fields (e.g. table filter) currently focused so composer shortcuts don't hijack them
 
+    static func isInlineTableFilterField(_ tf: NSTextField) -> Bool {
+        tf.accessibilityIdentifier() == "inline-table-filter"
+            || tf.identifier?.rawValue == "inline-table-filter"
+            || tf.placeholderString == "Filter rows…"
+            || tf.placeholderAttributedString?.string == "Filter rows…"
+    }
+
     static func isNonComposerTextView(_ tv: NSTextView) -> Bool {
-        func matchesFilter(_ tf: NSTextField) -> Bool {
-            tf.accessibilityIdentifier() == "inline-table-filter"
-                || tf.identifier?.rawValue == "inline-table-filter"
-                || tf.placeholderString == "Filter rows…"
-        }
         if tv.accessibilityIdentifier() == "inline-table-filter" || tv.identifier?.rawValue == "inline-table-filter" {
             return true
         }
-        if let tf = tv.delegate as? NSTextField, matchesFilter(tf) { return true }
+        if let tf = tv.delegate as? NSTextField, isInlineTableFilterField(tf) { return true }
         var cur = tv.superview
         while let v = cur {
-            if let tf = v as? NSTextField, matchesFilter(tf) { return true }
+            if let tf = v as? NSTextField, isInlineTableFilterField(tf) { return true }
             cur = v.superview
         }
         return false
@@ -1852,7 +1854,7 @@ final class Core: ObservableObject {
     func useHist(_ t: String?) { hq = nil; if let t { input = t; toEnd = true } }
     /// ↑↓ and ⌃R in the chat field, and the search field's keys while ⌃R is open. True = handled.
     func historyKey(_ e: NSEvent, _ tv: NSTextView) -> Bool {
-        if editingName || inboxOpen || settingsOpen || !focusedInlineInputs.isEmpty || Self.isNonComposerTextView(tv) { return false }
+        if editingName || inboxOpen || settingsOpen || Self.isNonComposerTextView(tv) { return false }
         let m = e.modifierFlags.intersection([.command, .control, .option, .shift]), k = Int(e.keyCode), ctrl = m == .control
         if hq != nil {
             let ms = hmatches, n = ms.count
@@ -1863,6 +1865,7 @@ final class Core: ObservableObject {
             else { return false }
             return true
         }
+        if !focusedInlineInputs.isEmpty { return false }
         if ctrl && k == kVK_ANSI_R { hsel = 0; hq = ""; return true }
         let s = tv.string as NSString, r = tv.selectedRange()
         // readline keys macOS lacks. ⌃U/⌃W kill through the mark, so ⌃Y yanks them like the built-in ⌃K

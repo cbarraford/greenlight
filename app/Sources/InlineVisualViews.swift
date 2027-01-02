@@ -314,10 +314,7 @@ struct InlineProseBlockView: View, Looked {
     var leading: CGFloat { DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3 }
 
     private static func normalizedPlainText(_ raw: String) -> String {
-        let blockPlain = MDText.parseBlocks(raw)
-            .map { String(md($0.text).characters) }
-            .joined(separator: " ")
-        return blockPlain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        VisualContext.renderedPlainText(raw)
     }
 
     /// True when `needle` is contained in `fullText` (raw, whitespace-normalized, or MDText-rendered plain text).
@@ -408,15 +405,18 @@ struct InlineProseBlockView: View, Looked {
         return nil
     }
 
-    private func chosenExcerpt() -> String {
-        Self.resolveExcerptText(fullText: text, selected: Self.currentSelectedText(matching: text))
+    private func chosenExcerpt() -> (text: String, isMarkdown: Bool) {
+        let selected = Self.currentSelectedText(matching: text)
+        let resolved = Self.resolveExcerptText(fullText: text, selected: selected)
+        let usedSelection = selected.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } == resolved && !resolved.isEmpty
+        return (resolved, !usedSelection)
     }
 
     @ViewBuilder
     private var askExcerptButton: some View {
         Button {
             let chosen = chosenExcerpt()
-            c.attachVisualContext(VisualContext.forExcerpt(chosen, host: host, observedAt: observedAt, sourceId: sourceId))
+            c.attachVisualContext(VisualContext.forExcerpt(chosen.text, host: host, observedAt: observedAt, sourceId: sourceId, isMarkdown: chosen.isMarkdown))
         } label: {
             Text("Ask about this excerpt")
                 .font(ui(DS.TypeRole.labelSm))
@@ -441,7 +441,7 @@ struct InlineProseBlockView: View, Looked {
     private var copyExcerptButton: some View {
         let isCopied = copiedProseID == sourceId
         Button {
-            copyToPasteboard(chosenExcerpt())
+            copyToPasteboard(chosenExcerpt().text)
             c.copiedProseGen &+= 1
             let gen = c.copiedProseGen
             let sid = sourceId
