@@ -470,6 +470,7 @@ extension Voice {
     }
 
     func quiet() {
+        if engine.attachedNodes.contains(player) { player.stop() }
         speaking = 0; newCaption = true
         if ending && awaiting == nil && liveBuf.isEmpty && reads.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
         moveIfIdle()
@@ -487,14 +488,19 @@ extension Voice {
         }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
-        let cbType: AVAudioPlayerNodeCompletionCallbackType = engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack
+        let cbType: AVAudioPlayerNodeCompletionCallbackType = engine.isInManualRenderingMode ? .dataConsumed : .dataPlayedBack
         player.scheduleBuffer(mark, completionCallbackType: cbType) { [weak self] _ in
-            let finish = {
+            DispatchQueue.main.async {
                 guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
-                self.quiet()
+                if tail == 0 {
+                    self.quiet()
+                } else {
+                    self.scheduleLiveTail(tail) { [weak self] in
+                        guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
+                        self.quiet()
+                    }
+                }
             }
-            if tail == 0 { DispatchQueue.main.async(execute: finish) }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + tail, execute: finish) }
         }
     }
 }

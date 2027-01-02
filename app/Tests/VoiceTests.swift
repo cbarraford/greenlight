@@ -2062,29 +2062,39 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         attachOfflinePlayer(v3b, start: true)
         var trailingQuietClear = false
         var nextAudibleKept = false
+        var tailNote = ""
         if v3b.engine.isRunning {
+            var tailCallbacks: [(delay: Double, run: () -> Void)] = []
+            v3b.scheduleLiveTail = { delay, work in tailCallbacks.append((delay, work)) }
+
             v3b.liveAudio(tone)
             let started = v3b.speaking == 1
             v3b.liveTurnDone()
             v3b.liveAudio(Data(count: 1920))  // trailing 960-frame silent chunk after turnComplete
-            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
-            spin(1.2) { v3b.speaking == 0 }
-            trailingQuietClear = started && v3b.speaking == 0 && !v3b.holdsFloor
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat) { tailCallbacks.count == 1 }
+            spin(2.0) { tailCallbacks.count == 1 }
+            let tailArmed = tailCallbacks.count == 1 && tailCallbacks[0].delay == 0.5 && v3b.speaking == 1
+            if !tailCallbacks.isEmpty { tailCallbacks.removeFirst().run() }
+            trailingQuietClear = started && tailArmed && v3b.speaking == 0 && !v3b.holdsFloor
 
             // Positive case: genuinely audible next turn during the 0.5s tail keeps speaking active until its own turnDone
             v3b.liveAudio(tone)
             v3b.liveTurnDone()
-            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
-            spin(0.20)
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat) { tailCallbacks.count == 1 }
+            spin(2.0) { tailCallbacks.count == 1 }
+            let turn1Tail = tailCallbacks.isEmpty ? nil : tailCallbacks.removeFirst()
             v3b.liveAudio(tone)
-            spin(0.85)
-            let stayedForAudible = v3b.speaking == 1
+            turn1Tail?.run()
+            let stayedForAudible = turn1Tail?.delay == 0.5 && v3b.speaking == 1
             v3b.liveTurnDone()
-            drainOfflineEngine(v3b.engine, format: v3b.speechFormat)
-            spin(1.2) { v3b.speaking == 0 }
-            nextAudibleKept = stayedForAudible && v3b.speaking == 0
+            drainOfflineEngine(v3b.engine, format: v3b.speechFormat) { tailCallbacks.count == 1 }
+            spin(2.0) { tailCallbacks.count == 1 }
+            let turn2Tail = tailCallbacks.isEmpty ? nil : tailCallbacks.removeFirst()
+            turn2Tail?.run()
+            nextAudibleKept = stayedForAudible && turn2Tail?.delay == 0.5 && v3b.speaking == 0
+            tailNote = ", armed \(tailArmed), t1 \(turn1Tail != nil), t2 \(turn2Tail != nil)"
         }
-        check("voice: Gemini Live speaking clears on stopped engine and after trailing silent PCM past liveTurnDone (running \(v3b.engine.isRunning), stopped \(stoppedEngineClear), manual \(manualSpeakingClear), trailing \(trailingQuietClear), audibleKept \(nextAudibleKept))",
+        check("voice: Gemini Live speaking clears on stopped engine and after trailing silent PCM past liveTurnDone (running \(v3b.engine.isRunning), stopped \(stoppedEngineClear), manual \(manualSpeakingClear), trailing \(trailingQuietClear), audibleKept \(nextAudibleKept)\(tailNote))",
               stoppedEngineClear && manualSpeakingClear && trailingQuietClear && nextAudibleKept)
     }
 
@@ -2293,14 +2303,16 @@ private func attachOfflinePlayer(_ v: Voice, start: Bool = false) {
     }
 }
 
-/// Pull scheduled frames through an offline `AVAudioEngine` so `.dataRendered` callbacks fire without hardware audio.
-private func drainOfflineEngine(_ engine: AVAudioEngine, format: AVAudioFormat, frames: AVAudioFrameCount = 8192) {
-    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { return }
-    var remaining = frames
-    while remaining > 0 {
-        let chunk = min(remaining, out.frameCapacity)
+/// Pull scheduled frames through an offline `AVAudioEngine` in small chunks until `until()` is met
+/// so `.dataConsumed` callbacks fire without overshooting into a large underrun gap that drops later `at: nil` buffers.
+private func drainOfflineEngine(_ engine: AVAudioEngine, format: AVAudioFormat, maxFrames: AVAudioFrameCount = 8192, chunkFrames: AVAudioFrameCount = 256, until: () -> Bool = { false }) {
+    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else { return }
+    var renderedTotal: AVAudioFrameCount = 0
+    while !until() && renderedTotal < maxFrames {
+        let chunk = min(chunkFrames, maxFrames - renderedTotal)
         guard (try? engine.renderOffline(chunk, to: out)) == .success else { break }
-        remaining -= chunk
+        renderedTotal += out.frameLength > 0 ? min(maxFrames - renderedTotal, out.frameLength) : chunk
+        RunLoop.main.run(until: Date() + 0.002)
     }
 }
 
