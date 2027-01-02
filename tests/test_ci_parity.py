@@ -167,6 +167,7 @@ def test_gate_requires_both_jobs():
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
     assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
     assert "iphone" in needs.group(1).split(", ")
+    assert "iphone-self" in needs.group(1).split(", ")
     assert "iphone-build" in needs.group(1).split(", ")
     assert "continue-on-error" not in WORKFLOW
 
@@ -203,7 +204,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "cbarraford/greenlight",
-        "IPHONE": "false", "IPHONE_BUILD": "skipped", "IPHONE_UI": "skipped",
+        "IPHONE": "false", "IPHONE_BUILD": "skipped", "IPHONE_UI": "skipped", "IPHONE_SELF": "skipped",
         "GITHUB_RUN_ID": "1001",
         "GITHUB_RUN_NUMBER": "101",
         "GITHUB_REF_NAME": "main",
@@ -539,14 +540,24 @@ def test_iphone_build_cache_and_artifact_handoff():
 
 
 @pytest.mark.parametrize("build_result", ["success", "failure", "skipped"])
-@pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
-def test_required_iphone_matrix_must_pass(build_result, result):
+@pytest.mark.parametrize("hosted_result", ["success", "failure", "skipped", "cancelled", ""])
+@pytest.mark.parametrize("self_result", ["success", "failure", "skipped"])
+def test_required_iphone_matrix_must_pass(build_result, hosted_result, self_result):
     gate = job("ci-gate")
     assert "IPHONE_BUILD: ${{ needs.iphone-build.result }}" in gate
     assert "IPHONE_UI: ${{ needs.iphone.result }}" in gate
+    assert "IPHONE_SELF: ${{ needs.iphone-self.result }}" in gate
     assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone-build")
     assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone")
+    assert "needs.changes.outputs.iphone == 'true'" in job("iphone-self")
     script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
-    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_BUILD=build_result, IPHONE_UI=result)
+    env = _gate_env(
+        GITHUB_EVENT_NAME="pull_request",
+        IPHONE="true",
+        IPHONE_BUILD=build_result,
+        IPHONE_UI=hosted_result,
+        IPHONE_SELF=self_result,
+    )
     p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
-    assert (p.returncode == 0) is (build_result == "success" and result == "success"), p.stdout + p.stderr
+    ok_pools = (hosted_result, self_result) in (("success", "success"), ("success", "skipped"), ("skipped", "success"))
+    assert (p.returncode == 0) is (build_result == "success" and ok_pools), p.stdout + p.stderr
