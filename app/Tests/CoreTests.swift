@@ -4311,20 +4311,24 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     defer { customColors = keep }
     let night = DSPalette.themes[1]
     /// A theme choice in a window of its own, off the screen's front.
-    func host(_ t: DSTheme, dark: Bool) -> (view: NSView, window: NSWindow) {
+    func host(_ t: DSTheme, dark: Bool, offscreen: Bool = false) -> (view: NSView, window: NSWindow) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
+        let style: NSWindow.StyleMask = offscreen ? [.borderless] : [.titled]
+        let origin = offscreen ? NSPoint(x: -10000, y: -10000) : .zero
+        let window = NSWindow(contentRect: NSRect(origin: origin, size: NSSize(width: 200, height: 180)),
+                              styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true  // before ordering: a desktop runner's real pointer near (0, 0) must never pre-hover the tile
+        window.ignoresMouseEvents = true  // before ordering: a desktop runner's real pointer must never pre-hover the tile
         window.colorSpace = .sRGB  // not the display's own profile, which bends the colours read back (#833)
+        window.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
         window.contentView = view
         window.orderBack(nil)
         return (view, window)
     }
     /// The 104pt tile's pixels as sRGB triples, without the name under it (that is set in the theme's font too).
-    func pixels(_ view: NSView) -> [[CGFloat]] {
+    func pixels(_ view: NSView, spinSecs: Double = 0.3) -> [[CGFloat]] {
         view.layoutSubtreeIfNeeded()
-        spin(until: { false }, secs: 0.3)
+        spin(until: { false }, secs: spinSecs)
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return [] }
         view.cacheDisplay(in: view.bounds, to: rep)
         let scale = CGFloat(rep.pixelsHigh) / view.bounds.height, top = (view.bounds.height - view.fittingSize.height) / 2
@@ -4361,15 +4365,19 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
 
     // The border under the pointer and the keys: the hosting view's own enter and exit events, as AppKit sends them for its
     // tracking area, and the control Tab lands on made first responder.
-    let (view, window) = host(night, dark: true)
+    // Ignore real mouse events before ordering and place off-screen so active pointer movement on a desktop Mac cannot cancel hover.
+    let (view, window) = host(night, dark: true, offscreen: true)
     defer { window.orderOut(nil) }
     view.layoutSubtreeIfNeeded()
     view.updateTrackingAreas()
     spin(until: { !view.trackingAreas.isEmpty }, secs: 1.0)
     func pointer(_ type: NSEvent.EventType) {
-        view.updateTrackingAreas()
+        view.layoutSubtreeIfNeeded()
+        if view.trackingAreas.isEmpty { view.updateTrackingAreas() }
         let at = type == .mouseEntered ? NSPoint(x: view.bounds.midX, y: view.bounds.midY) : NSPoint(x: -5, y: -5)
-        for area in view.trackingAreas {
+        let hoverAreas = view.trackingAreas.filter { $0.options.contains(.mouseEnteredAndExited) }
+        let areas = hoverAreas.isEmpty ? Array(view.trackingAreas.prefix(1)) : hoverAreas
+        for area in areas {
             guard let e = NSEvent.enterExitEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0,
                                                  trackingNumber: Int(bitPattern: Unmanaged.passUnretained(area).toOpaque()), userData: nil) else { continue }
@@ -4384,10 +4392,11 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     pointer(.mouseExited)
     let rest = pixels(view), scale = Int(window.backingScaleFactor), rows = 104 * scale, width = max(1, rest.count / rows), corner = Int(DS.Radius.md * 1.5) * scale  // a continuous corner runs on past its radius
     /// The tile's pixels that aren't as at rest, once `done` says so (a loaded Mac draws late); nil when it couldn't be drawn.
-    func lit(until done: (Set<Int>) -> Bool) -> Set<Int>? {
+    func lit(retrigger: (() -> Void)? = nil, until done: (Set<Int>) -> Bool) -> Set<Int>? {
         var out: Set<Int>?
-        for _ in 0..<15 {
-            let now = pixels(view)
+        for attempt in 0..<15 {
+            if attempt > 0 { retrigger?() }
+            let now = pixels(view, spinSecs: attempt == 0 ? 0.1 : 0.3)
             // any difference at all: `line` and `edge` are neighbouring greys
             out = rest.isEmpty || now.count != rest.count ? nil : Set(rest.indices.filter { i in zip(rest[i], now[i]).contains { abs($0 - $1) > 0.01 } })
             if let out, done(out) { break }
@@ -4395,7 +4404,7 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
         return out
     }
     pointer(.mouseEntered)
-    let border = lit { !$0.isEmpty } ?? []
+    let border = lit(retrigger: { pointer(.mouseEntered) }) { !$0.isEmpty } ?? []
     // the 1pt line itself: all of its straight runs, and nothing else but the rounded corners
     let line = Set((0..<rest.count).filter { i in
         let x = min(i % width, width - 1 - i % width), y = min(i / width, rows - 1 - i / width)
@@ -4403,7 +4412,7 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     })
     let stray = border.subtracting(line).filter { i in min(i % width, width - 1 - i % width) >= corner || min(i / width, rows - 1 - i / width) >= corner }
     pointer(.mouseExited)
-    let left = lit { $0.isEmpty }
+    let left = lit(retrigger: { pointer(.mouseExited) }) { $0.isEmpty }
     check("theme choice render: the pointer lights the tile's border (\(border.count) px, \(stray.count) off it) and leaving puts it back (\(left?.count ?? -1) px)",
           !line.isEmpty && line.isSubset(of: border) && stray.isEmpty && left?.isEmpty == true)
     let key = view.subviews.first { String(describing: type(of: $0)) == "KeyViewProxy" }
