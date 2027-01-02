@@ -355,14 +355,28 @@ def palette_jump(ui, target, button, scope, text, hit, command=False):
 
 def palette_pick(ui, scope, text, hit, command=False):
     """In the open palette: Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
-    for _ in range(5):  # Tab steps all → tab → ws → host → action
+    for _ in range(6):  # Tab steps all → tab → ws → transcript → host → action
         if ui.action("paletteState")["scope"] == scope:
             break
         result = ui.key("palette", "tab")
         assert result["ok"], (result, ui.action("paletteState"))
     assert ui.action("paletteState")["scope"] == scope, ui.action("paletteState")
-    wait(lambda: ui.action("paletteText", text=text)["ok"], what="the palette's input")
-    wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
+    # Scope cycling (through transcript) can swap the TextField placeholder; retry paletteText if SwiftUI drops input mid-update.
+    def typed():
+        st = ui.action("paletteState")
+        if st["query"] == text:
+            return True
+        if st["query"]:
+            ui.key("palette", "escape")
+            return False
+        if not ui.action("paletteText", text=text)["ok"]:
+            return False
+        return ui.action("paletteState")["query"] == text
+    wait(typed, what=f"the palette's input ({text!r})")
+    try:
+        wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
+    except AssertionError as err:
+        raise AssertionError(f"{err} (state={ui.action('paletteState')})") from err
     assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", "command": command})["ok"]
 
 
