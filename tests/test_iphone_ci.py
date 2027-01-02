@@ -80,6 +80,8 @@ def test_workflow_diff_only_triggers_iphone_when_iphone_or_header_blocks_change(
         "    runs-on: ubuntu-latest",
         "  iphone-test-route:",
         "    runs-on: ubuntu-latest",
+        "  iphone-self:",
+        "    runs-on: xcode-27",
     ]) + "\n"
     # Editing python-and-lint (line 8) or macos-swift (line 14) does NOT affect iPhone.
     assert iphone_ci.workflow_diff_affects_iphone(sample, sample, "@@ -8,1 +8,1 @@\n") is False
@@ -110,7 +112,11 @@ def test_iphone_ci_is_stateless_in_diag():
 def test_real_workflow_has_all_expected_job_blocks():
     ranges = iphone_ci._job_ranges(WORKFLOW)
     assert set(ranges) >= iphone_ci.WORKFLOW_IPHONE_JOBS
+    assert "iphone-self" in iphone_ci.WORKFLOW_IPHONE_JOBS
     assert "python-and-lint" in ranges and "macos-swift" in ranges
+    # An edit confined to `iphone-self` must trigger iPhone CI.
+    start, _ = ranges["iphone-self"]
+    assert iphone_ci.workflow_diff_affects_iphone(WORKFLOW, WORKFLOW, f"@@ -{start + 1},1 +{start + 1},1 @@\n") is True
 
 
 def test_cli_git_repo_and_github_output(tmp_path, capsys):

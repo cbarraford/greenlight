@@ -167,6 +167,7 @@ def test_gate_requires_both_jobs():
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
     assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
     assert "iphone" in needs.group(1).split(", ")
+    assert "iphone-self" in needs.group(1).split(", ")
     assert "iphone-build" in needs.group(1).split(", ")
     assert "continue-on-error" not in WORKFLOW
 
@@ -203,7 +204,8 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "cbarraford/greenlight",
-        "IPHONE": "false", "IPHONE_BUILD": "skipped", "IPHONE_UI": "skipped",
+        "IPHONE": "false", "IPHONE_MATRIX": "[]", "IPHONE_HOSTED_MATRIX": "[]", "IPHONE_SELF_MATRIX": "[]",
+        "IPHONE_BUILD": "skipped", "IPHONE_UI": "skipped", "IPHONE_SELF": "skipped",
         "GITHUB_RUN_ID": "1001",
         "GITHUB_RUN_NUMBER": "101",
         "GITHUB_REF_NAME": "main",
@@ -530,20 +532,110 @@ def test_iphone_build_cache_and_artifact_handoff():
     for section in (build_job, iphone_job):
         upload = section.split("- name: Upload failure diagnostics", 1)[1]
         assert "if: failure() && runner.environment == 'github-hosted'" in upload
+    assert "xcode_ver: ${{ steps.xcode.outputs.xcode_ver }}" in build_job
+    assert "BUILD_XCODE: ${{ needs.iphone-build.outputs.xcode_ver }}" in iphone_job
     assert "name: ${{ needs.iphone-build.outputs.artifact }}" in iphone_job
     download_block = iphone_job.split("- name: Download built iPhone test products", 1)[1].split("- name: Run the tests", 1)[0]
     assert "github.run_attempt" not in download_block
 
 
 @pytest.mark.parametrize("build_result", ["success", "failure", "skipped"])
-@pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
-def test_required_iphone_matrix_must_pass(build_result, result):
+@pytest.mark.parametrize("hosted_result", ["success", "failure", "skipped", "cancelled", ""])
+@pytest.mark.parametrize("self_result", ["success", "failure", "skipped", "cancelled", ""])
+@pytest.mark.parametrize("split_mode", ["hosted_only", "self_only", "split"])
+def test_required_iphone_matrix_must_pass(build_result, hosted_result, self_result, split_mode):
     gate = job("ci-gate")
+    assert "iphone-test-route" in gate.split("needs:", 1)[1].splitlines()[0]
     assert "IPHONE_BUILD: ${{ needs.iphone-build.result }}" in gate
     assert "IPHONE_UI: ${{ needs.iphone.result }}" in gate
+    assert "IPHONE_SELF: ${{ needs.iphone-self.result }}" in gate
+    assert "IPHONE_MATRIX: ${{ needs.changes.outputs.iphone_matrix }}" in gate
+    assert "IPHONE_HOSTED_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix }}" in gate
+    assert "IPHONE_SELF_MATRIX: ${{ needs.iphone-test-route.outputs.iphone_self_matrix || '[]' }}" in gate
     assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone-build")
     assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone")
+    assert "needs.changes.outputs.iphone == 'true'" in job("iphone-self")
     script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
-    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_BUILD=build_result, IPHONE_UI=result)
+    full_m = '[{"shard":"remaining"},{"shard":"board"}]'
+    hosted_m, self_m, want = {
+        "hosted_only": (full_m, "[]", ("success", "skipped")),
+        "self_only": ("[]", full_m, ("skipped", "success")),
+        "split": ('[{"shard":"board"}]', '[{"shard":"remaining"}]', ("success", "success")),
+    }[split_mode]
+    env = _gate_env(
+        GITHUB_EVENT_NAME="pull_request",
+        IPHONE="true",
+        IPHONE_MATRIX=full_m,
+        IPHONE_HOSTED_MATRIX=hosted_m,
+        IPHONE_SELF_MATRIX=self_m,
+        IPHONE_BUILD=build_result,
+        IPHONE_UI=hosted_result,
+        IPHONE_SELF=self_result,
+    )
     p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
-    assert (p.returncode == 0) is (build_result == "success" and result == "success"), p.stdout + p.stderr
+    assert (p.returncode == 0) is (build_result == "success" and (hosted_result, self_result) == want), p.stdout + p.stderr
+
+
+def test_ci_gate_rejects_dropped_iphone_shard_coverage():
+    gate = job("ci-gate")
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    full_m = '[{"shard":"remaining"},{"shard":"board"}]'
+    # Hosted matrix has only 'board' while self-hosted output fell back to '[]': gate must fail.
+    env = _gate_env(
+        GITHUB_EVENT_NAME="pull_request",
+        IPHONE="true",
+        IPHONE_MATRIX=full_m,
+        IPHONE_HOSTED_MATRIX='[{"shard":"board"}]',
+        IPHONE_SELF_MATRIX="[]",
+        IPHONE_BUILD="success",
+        IPHONE_UI="success",
+        IPHONE_SELF="skipped",
+    )
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert p.returncode != 0, "gate must reject missing self-hosted shards when hosted only ran a subset"
+    assert "do not cover selected shards" in p.stderr
+
+
+@pytest.mark.parametrize(
+    ("overrides", "err_substring"),
+    [
+        ({"IPHONE_MATRIX": ""}, "Missing IPHONE_MATRIX"),
+        ({"IPHONE_HOSTED_MATRIX": ""}, "Missing IPHONE_HOSTED_MATRIX"),
+        ({"IPHONE_SELF_MATRIX": ""}, "Missing IPHONE_SELF_MATRIX"),
+        ({"IPHONE_MATRIX": "[{}]"}, "Invalid IPHONE_MATRIX"),
+        ({"IPHONE_HOSTED_MATRIX": "{}"}, "Invalid IPHONE_HOSTED_MATRIX"),
+        ({"IPHONE_SELF_MATRIX": "[1]"}, "Invalid IPHONE_SELF_MATRIX"),
+        ({"IPHONE_MATRIX": "not-json"}, ""),
+        (
+            {
+                "IPHONE_MATRIX": "[]",
+                "IPHONE_HOSTED_MATRIX": "[]",
+                "IPHONE_SELF_MATRIX": "[]",
+                "IPHONE_UI": "skipped",
+                "IPHONE_SELF": "skipped",
+            },
+            "IPHONE=true with empty IPHONE_MATRIX",
+        ),
+    ],
+)
+def test_ci_gate_rejects_invalid_or_empty_iphone_matrices(overrides, err_substring):
+    gate = job("ci-gate")
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    full_m = '[{"shard":"remaining"},{"shard":"board"}]'
+    env = _gate_env(
+        **{
+            "GITHUB_EVENT_NAME": "pull_request",
+            "IPHONE": "true",
+            "IPHONE_MATRIX": full_m,
+            "IPHONE_HOSTED_MATRIX": full_m,
+            "IPHONE_SELF_MATRIX": "[]",
+            "IPHONE_BUILD": "success",
+            "IPHONE_UI": "success",
+            "IPHONE_SELF": "skipped",
+            **overrides,
+        }
+    )
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert p.returncode != 0, f"gate must reject {overrides}: {p.stdout}{p.stderr}"
+    if err_substring:
+        assert err_substring in p.stderr, p.stderr

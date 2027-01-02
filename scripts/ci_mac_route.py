@@ -45,7 +45,7 @@ _API_ERRORS = (
 )
 _SELF_GUI_LABELS = frozenset(lab.lower() for lab in SELF_GUI)
 _SELF_HEADLESS_LABELS = frozenset(lab.lower() for lab in SELF_HEADLESS)
-NATIVE_SHARDS = ("settings", "floors", "multi")
+NATIVE_SHARDS = ("multi", "floors", "settings")
 IPHONE_SHARDS = ("remaining", "live", "board", "chief", "pair-and-answer", "unit")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
@@ -101,6 +101,8 @@ def _summary(
     idle_gui: int,
     idle_headless: int,
     *,
+    queued_gui: int = 0,
+    queued_headless: int = 0,
     native_self: int = 0,
     swift_self: int = 0,
     iphone_self: int = 0,
@@ -108,6 +110,8 @@ def _summary(
     return {
         "idle_gui": idle_gui,
         "idle_headless": idle_headless,
+        "queued_gui": queued_gui,
+        "queued_headless": queued_headless,
         "native_self": native_self,
         "swift_self": swift_self,
         "iphone_self": iphone_self,
@@ -171,6 +175,34 @@ def _plan_priority_routes(
     )
 
 
+def _plan_native(
+    avail_gui_only: int,
+    avail_both: int,
+    *,
+    online_gui: int,
+    gui_queue_busy: bool,
+    want_native: bool,
+) -> tuple[dict[str, Any], int, int]:
+    """Assign native-ui shards longest-first, with at most 1 bounded local queue slot when >=2 gui Macs are online."""
+    native: dict[str, Any] = dict.fromkeys(NATIVE_SHARDS, HOSTED)
+    if not want_native:
+        return native, avail_both, 0
+    queue_allowance = 1 if online_gui >= 2 and not gui_queue_busy else 0
+    assigned = 0
+    for shard in NATIVE_SHARDS:
+        if avail_gui_only > 0:
+            avail_gui_only -= 1
+        elif avail_both > 0:
+            avail_both -= 1
+        elif queue_allowance > 0:
+            queue_allowance -= 1
+        else:
+            break
+        native[shard] = list(SELF_GUI)
+        assigned += 1
+    return native, avail_both, assigned
+
+
 def plan_routes(
     runners: list[Any],
     *,
@@ -180,14 +212,18 @@ def plan_routes(
     selected: set[str] | None = None,
     priority: bool = False,
     yield_to_priority: bool = False,
+    queued_gui: int = 0,
+    queued_headless: int = 0,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """Assign self-hosted macOS runners with `ci`-label priority and without double-booking dual Macs."""
+    """Assign self-hosted macOS runners with bounded queueing and cross-run queued-job awareness."""
     routes = default_routes()
     gui_only, headless_only, both = _count_macs(runners)
+    online_gui_only, _, online_both = _count_macs(runners, include_busy=True)
     idle_gui, idle_headless = gui_only + both, headless_only + both
+    online_gui = online_gui_only + online_both
 
     if priority:
-        return _plan_priority_routes(
+        routes, summary = _plan_priority_routes(
             runners,
             want_app=want_app,
             want_native=want_native,
@@ -196,24 +232,30 @@ def plan_routes(
             idle_gui=idle_gui,
             idle_headless=idle_headless,
         )
+        summary.update(queued_gui=queued_gui, queued_headless=queued_headless)
+        return routes, summary
 
     if yield_to_priority:
-        return routes, _summary(idle_gui, idle_headless)
+        return routes, _summary(idle_gui, idle_headless, queued_gui=queued_gui, queued_headless=queued_headless)
 
-    # Assign native-ui shards first: consume gui_only before both so dual-capability Macs stay free for headless if unneeded.
-    assigned_native = 0
-    for shard in NATIVE_SHARDS if want_native else ():
-        if gui_only > 0:
-            gui_only -= 1
-        elif both > 0:
-            both -= 1
-        else:
-            break
-        routes["native"][shard] = list(SELF_GUI)
-        assigned_native += 1
+    # Reserve existing queued demand from both pools before assigning new work: dedicated Macs first, then dual Macs.
+    q_gui, q_headless = max(0, queued_gui), max(0, queued_headless)
+    avail_gui_only = max(0, gui_only - q_gui)
+    avail_headless_only = max(0, headless_only - q_headless)
+    q_gui_overflow = max(0, q_gui - gui_only)
+    q_headless_overflow = max(0, q_headless - headless_only)
+    avail_both = max(0, both - q_gui_overflow - q_headless_overflow)
 
-    # Assign headless jobs (swift first, then longest iPhone shards) to headless_only, then any still-free dual runner.
-    headless_slots = headless_only + both
+    gui_queue_busy = q_gui > 0 or (online_both > 0 and q_headless_overflow > 0)
+    headless_queue_busy = q_headless > 0 or (online_both > 0 and q_gui_overflow > 0)
+
+    native, both_left, assigned_native = _plan_native(
+        avail_gui_only, avail_both, online_gui=online_gui, gui_queue_busy=gui_queue_busy, want_native=want_native,
+    )
+    routes["native"] = native
+
+    # Assign headless jobs (swift first, then longest selected iPhone shards) from remaining headless + dual slots.
+    headless_slots = avail_headless_only + both_left
     if want_app and headless_slots > 0:
         routes["swift"] = list(SELF_HEADLESS)
         headless_slots -= 1
@@ -222,7 +264,7 @@ def plan_routes(
     # Prioritize expensive selected suites, including single-suite PRs.
     assigned_iphone = 0
     if want_iphone:
-        headless_slots = _iphone_headless_slots(runners, headless_slots, dedicated=not (want_app or want_native))
+        headless_slots = _iphone_headless_slots(runners, headless_slots, dedicated=not (want_app or want_native or headless_queue_busy))
         if headless_slots and selected is None:
             routes["build"] = list(SELF_HEADLESS)
         for shard in IPHONE_SHARDS:
@@ -236,10 +278,27 @@ def plan_routes(
     return routes, _summary(
         idle_gui,
         idle_headless,
+        queued_gui=q_gui,
+        queued_headless=q_headless,
         native_self=assigned_native,
         swift_self=int(routes["swift"] != HOSTED),
         iphone_self=assigned_iphone,
     )
+
+
+def partition_iphone_matrix(
+    matrix_entries: list[dict[str, Any]], routes: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split selected iPhone matrix entries into self-hosted and hosted pools so each pool keeps its own cap."""
+    self_entries: list[dict[str, Any]] = []
+    hosted_entries: list[dict[str, Any]] = []
+    iphone_routes = routes.get("iphone") or {}
+    for entry in matrix_entries:
+        if iphone_routes.get(entry["shard"], HOSTED) != HOSTED:
+            self_entries.append(entry)
+        else:
+            hosted_entries.append(entry)
+    return self_entries, hosted_entries
 
 
 def _validate_api_origin(api_url: str) -> tuple[str, str]:
@@ -278,16 +337,8 @@ _OPENER = urllib.request.build_opener(_NoRedirect())
 def _api_get_json(
     url: str, token: str, *, origin: tuple[str, str], timeout: float = 10.0,
 ) -> tuple[Any, str | None]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    req = urllib.request.Request(url, headers=headers)  # noqa: S310 - caller validated origin
-    with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - caller validated origin
-        data = json.loads(resp.read().decode("utf-8"))
-        next_url = _next_page_url(resp.headers.get("Link"), origin)
-    return data, next_url
+    data, link = _get_json(url, token, timeout=timeout)
+    return data, _next_page_url(link, origin)
 
 
 def fetch_runners(
@@ -305,7 +356,8 @@ def fetch_runners(
         if not url or url in seen_urls:
             break
         seen_urls.add(url)
-        data, next_url = _api_get_json(url, token, origin=origin, timeout=timeout)
+        data, link = _get_json(url, token, timeout=timeout)
+        next_url = _next_page_url(link, origin)
         page = data.get("runners") if isinstance(data, dict) else None
         if isinstance(page, list):
             for entry in page:
@@ -522,8 +574,130 @@ def _env_int(name: str) -> int | None:
     return None
 
 
+def _get_json(url: str, token: str, *, timeout: float = 10.0) -> tuple[Any, str | None]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310 - caller validates origin
+    with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - caller validates origin
+        return json.loads(resp.read().decode("utf-8")), resp.headers.get("Link")
+
+
+def _remaining_timeout(deadline: float, per_call: float) -> float:
+    return min(per_call, deadline - time.monotonic())
+
+
+def _collect_active_run_ids(
+    base: str,
+    repo: str,
+    token: str,
+    *,
+    timeout: float,
+    deadline: float,
+    max_runs: int,
+) -> tuple[list[int], bool]:
+    run_ids: list[int] = []
+    seen: set[int] = set()
+    for status in ("in_progress", "queued"):
+        rem = _remaining_timeout(deadline, timeout)
+        if rem <= 0:
+            return run_ids, True
+        try:
+            data, _ = _get_json(
+                f"{base}/repos/{repo}/actions/workflows/tests.yml/runs?status={status}&per_page={max_runs}",
+                token,
+                timeout=rem,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 429):
+                return run_ids, True
+            continue
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+            continue
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            continue
+        for entry in runs:
+            rid = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(rid, int) or isinstance(rid, bool) or rid in seen:
+                continue
+            seen.add(rid)
+            run_ids.append(rid)
+            if len(run_ids) >= max_runs:
+                return run_ids, False
+    return run_ids, False
+
+
+def fetch_queued_mac_demand(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    timeout: float = 4.0,
+    total_timeout: float = 10.0,
+    max_runs: int = 12,
+) -> tuple[int, int]:
+    """Count already-queued self-hosted macOS jobs across active tests.yml runs."""
+    if not token or not _REPO_RE.fullmatch(repo):
+        return 0, 0
+    _validate_api_origin(api_url)
+    base = api_url.rstrip("/")
+    deadline = time.monotonic() + max(0.1, total_timeout)
+    run_ids, stopped = _collect_active_run_ids(
+        base, repo, token, timeout=timeout, deadline=deadline, max_runs=max_runs,
+    )
+    if stopped:
+        return 0, 0
+    queued_gui = queued_headless = 0
+    for rid in run_ids:
+        rem = _remaining_timeout(deadline, timeout)
+        if rem <= 0:
+            break
+        try:
+            data, _ = _get_json(f"{base}/repos/{repo}/actions/runs/{rid}/jobs?per_page=100", token, timeout=rem)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 429):
+                break
+            continue
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+            continue
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list):
+            continue
+        for job in jobs:
+            if not isinstance(job, dict) or job.get("status") != "queued":
+                continue
+            labs = _labels_of(job)
+            if labs >= _SELF_GUI_LABELS:
+                queued_gui += 1
+            elif labs >= _SELF_HEADLESS_LABELS:
+                queued_headless += 1
+    return queued_gui, queued_headless
+
+
+def _safe_queued_demand(api_url: str, repo: str, token: str) -> tuple[int, int]:
+    """Fail-open wrapper around fetch_queued_mac_demand so transient API errors never break routing."""
+    if not token:
+        return 0, 0
+    try:
+        return fetch_queued_mac_demand(api_url, repo, token)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+        return 0, 0
+
+
+def _parse_iphone_matrix(raw: str | None) -> list[dict[str, Any]] | None:
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list) or not all(isinstance(e, dict) and isinstance(e.get("shard"), str) for e in parsed):
+        raise ValueError("invalid IPHONE_MATRIX")
+    return parsed
+
+
 def cmd_route() -> int:
-    """Compute mac_routes for GITHUB_OUTPUT; never fail the workflow on runner-API errors."""
+    """Compute mac_routes (and partitioned iPhone matrices) for GITHUB_OUTPUT; never fail on API errors."""
     same_repo = _env_bool("SAME_REPO", False)
     token = (os.environ.get("RUNNERS_READ_TOKEN") or "").strip()
     gh_token = (os.environ.get("GH_TOKEN") or "").strip()
@@ -536,6 +710,10 @@ def cmd_route() -> int:
     pr_number = _env_int("PR_NUMBER")
     run_id = _env_int("RUN_ID")
     yield_to_priority = False
+    matrix_raw = (os.environ.get("IPHONE_MATRIX") or "").strip()
+    matrix_entries: list[dict[str, Any]] | None = None
+    with contextlib.suppress(ValueError, TypeError):
+        matrix_entries = _parse_iphone_matrix(matrix_raw)
     priority_err = ""
 
     routes, summary = plan_routes([], want_app=False, want_native=False, want_iphone=False)
@@ -559,8 +737,10 @@ def cmd_route() -> int:
                     run_id=run_id,
                 )
                 runners = fetch_runners(api_url, repo, token)
-            matrix = os.environ.get("IPHONE_MATRIX")
-            selected = {entry["shard"] for entry in json.loads(matrix)} if matrix else None
+                queued_gui, queued_headless = (0, 0) if priority or yield_to_priority else _safe_queued_demand(api_url, repo, gh_token)
+            if matrix_raw and matrix_entries is None:
+                raise ValueError("invalid IPHONE_MATRIX")
+            selected = {entry["shard"] for entry in matrix_entries} if matrix_entries is not None else None
             routes, summary = plan_routes(
                 runners,
                 want_app=want_app,
@@ -569,6 +749,8 @@ def cmd_route() -> int:
                 selected=selected,
                 priority=priority,
                 yield_to_priority=yield_to_priority,
+                queued_gui=queued_gui,
+                queued_headless=queued_headless,
             )
             reason = "ok"
         except _API_ERRORS as e:
@@ -579,10 +761,15 @@ def cmd_route() -> int:
     sys.stderr.write(
         f"::notice::Mac runner routing ({reason}, priority={priority_note}): "
         f"idle_gui={summary['idle_gui']} idle_headless={summary['idle_headless']} "
+        f"queued_gui={summary['queued_gui']} queued_headless={summary['queued_headless']} "
         f"-> self-hosted swift={summary['swift_self']} native={summary['native_self']}/{len(NATIVE_SHARDS)} "
         f"build={int(routes['build'] != HOSTED)} iphone={summary['iphone_self']}\n"
     )
     print(f"mac_routes={json.dumps(routes, separators=(',', ':'))}")
+    if matrix_entries is not None:
+        self_entries, hosted_entries = partition_iphone_matrix(matrix_entries, routes)
+        print(f"iphone_self_matrix={json.dumps(self_entries, separators=(',', ':'))}")
+        print(f"iphone_hosted_matrix={json.dumps(hosted_entries, separators=(',', ':'))}")
     return 0
 
 
