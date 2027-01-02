@@ -39,7 +39,10 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO, Any, TypeGuard
+from typing import IO, TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # the updater also starts under Python 3.9
+    from typing import TypeGuard
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import diag  # noqa: E402
