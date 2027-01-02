@@ -85,9 +85,7 @@ jobs:
           fi
           "$tools/bin/tmux" -V
           echo "$tools/bin" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/setup-py-ci
-        with:
-          minimal: "true"
+      - uses: ./.github/actions/setup-py-ci  # all of ci-requirements.txt: the suite runs mypy and coverage too
       - run: python3 scripts/run_py_tests.py
 
   js-full-coverage:

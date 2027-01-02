@@ -91,6 +91,7 @@ PACKAGES = {"claude": ("/@anthropic-ai/claude-code/", "/@anthropic-ai/claude-age
 # until the 6 h hold hands it to the user)
 SERVERS = {"mcp-server", "mcp"}  # not `serve`: an ADE may run `opencode serve` per worktree, and it runs the sessions there
 APP_RE = re.compile(r"\.app/Contents/(?:MacOS|Frameworks)/")  # an app's own executable or helpers (an agent CLI it ships in Resources counts)
+FRAMEWORK_PYTHON = "/Python.app/Contents/MacOS/Python"  # what ps shows for python.org's and Homebrew's python3: a launcher, not an app
 LAUNCHERS = ("node", "bun", "deno", "python", "python3", "env")
 LAUNCHER_ARGS = {"run", "-r", "--require", "--import", "--loader"}  # `bun run x.js`, `node --require hook.js x.js`: not the script
 
@@ -100,7 +101,7 @@ def agent_of(argv):
     like one (Claude.app, Codex.app, Antigravity and its helpers) isn't: the CLI agents it starts are counted."""
     if not argv or any(a.startswith("--type=") for a in argv):
         return None
-    if APP_RE.search(argv[0]):  # an app; but one running an agent's package as node (ELECTRON_RUN_AS_NODE) runs that agent
+    if APP_RE.search(argv[0]) and not argv[0].endswith(FRAMEWORK_PYTHON):  # an app; but one running an agent's package as node (ELECTRON_RUN_AS_NODE) runs that agent
         return next((k for a in argv[1:3] for k, pkgs in PACKAGES.items() if any(p in a for p in pkgs)), None)
     skip = False
     for i, a in enumerate(argv[:8]):

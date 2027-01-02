@@ -425,6 +425,7 @@ def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp
 def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, monkeypatch):
     """The pre-push typecheck waits 600 s for that slot, then refuses the push."""
     _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_small_mac_slots", lambda: 0)  # GitHub's hosted Macs have 8 GB or less
     monkeypatch.setenv("HOME", str(tmp_path))  # the desktop's slot is under it
     locks = tmp_path / "locks"
     pools = {}
@@ -571,8 +572,9 @@ def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_pat
     assert execute.call_args.kwargs["heavy_slots"] == 2
 
 
-def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
+def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path, monkeypatch):
     _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_small_mac_slots", lambda: 0)  # GitHub's hosted Macs have 8 GB or less
     locks = tmp_path / "locks"
 
     def batch(_cwd, gates, **_kw):
@@ -1510,8 +1512,9 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     assert 1 <= given["test-ios"] <= 40
 
 
-def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path):
+def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path, monkeypatch):
     _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_small_mac_slots", lambda: 0)  # GitHub's hosted Macs have 8 GB or less
     given = []
 
     def gate(name, **kw):
@@ -1603,6 +1606,7 @@ def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, 
 @pytest.mark.parametrize("split", [True, False])
 def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
     _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_small_mac_slots", lambda: 0)  # GitHub's hosted Macs have 8 GB or less
     monkeypatch.setenv("HOME", str(tmp_path))
     with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire, \
          mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)):
