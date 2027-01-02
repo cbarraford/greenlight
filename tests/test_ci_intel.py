@@ -197,13 +197,37 @@ xc2 = ci_intel.classify(
 assert xc1["kind"] == "test" and xc1["infra"] is None and xc1["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testReply]"], xc1
 assert xc2["kind"] == "test" and xc2["infra"] is None and xc2["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testScroll]"], xc2
 assert xc1["sig"] != xc2["sig"], (xc1, xc2)
-# Loopback connection reset alone is never network infra evidence (same-line or traceback); a real network failure still is
+# Loopback connection reset alone is never network infra evidence (same-line, traceback, chained, or non-traceback);
+# an unrelated 127.0.0.1 health check never suppresses a real remote network failure
 lb_only = ci_intel.classify("iphone-chief", loopback_tb)
 assert lb_only["kind"] == "unknown" and lb_only["infra"] is None, lb_only
 lb_inline = ci_intel.classify("iphone-chief", "ERROR: 127.0.0.1:8080: connection reset by peer")
 assert lb_inline["kind"] == "unknown" and lb_inline["infra"] is None, lb_inline
+lb_direct = ci_intel.classify("iphone-chief", "Connecting to 127.0.0.1:8080\nConnectionResetError: Connection reset by peer")
+assert lb_direct["kind"] == "unknown" and lb_direct["infra"] is None, lb_direct
+lb_chained = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "During handling of the above exception, another exception occurred:\nTraceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 320, in close\n    pass\n'
+    "ConnectionResetError: [Errno 54] Connection reset by peer\n",
+)
+assert lb_chained["kind"] == "unknown" and lb_chained["infra"] is None, lb_chained
 real_net = ci_intel.classify("iphone-chief", loopback_tb + "curl: (56) Recv failure: Connection reset by peer")
 assert real_net["kind"] == "infra" and real_net["infra"] == "network", real_net
+health_then_remote = ci_intel.classify(
+    "iphone-chief",
+    "GET http://127.0.0.1:8080/health 200 OK\nTraceback (most recent call last):\n"
+    '  File "/w/client.py", line 10, in fetch\n    get("https://api.example.com")\n'
+    "ConnectionResetError: [Errno 104] Connection reset by peer\n",
+)
+assert health_then_remote["kind"] == "infra" and health_then_remote["infra"] == "network", health_then_remote
+# XCTest raw Test Case / Swift Testing Test case lines
+xc_raw = ci_intel.classify("iphone-chief", "Test Case '-[GreenlightPhoneUITests.ChiefTests testFoo]' failed (0.123 seconds).")
+assert xc_raw["kind"] == "test" and xc_raw["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testFoo]"], xc_raw
+xc_pass = ci_intel.classify("iphone-chief", "Test Case '-[GreenlightPhoneUITests.ChiefTests testFoo]' passed (0.123 seconds).")
+assert xc_pass["tests"] == [], xc_pass
+xc_swift = ci_intel.classify("iphone-chief", "Test case 'ChiefTests.testBeta()' failed on 'iPhone 16'")
+assert xc_swift["kind"] == "test" and xc_swift["tests"] == ["ChiefTests.testBeta()"], xc_swift
 
 
 # ---- rows

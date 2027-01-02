@@ -102,6 +102,12 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
 )
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
 _LOOPBACK_RE = re.compile(r"\b127\.0\.0\.1\b")
+_LOOPBACK_ERR_RE = re.compile(
+    r"(?:exception|error|request from|connect(?:ing|ion)?\s+to|failed).*\b127\.0\.0\.1\b"
+    r"|\b127\.0\.0\.1\b.*(?:exception|error|reset|refused|closed|failed)",
+    re.I,
+)
+_TB_CHAIN_RE = re.compile(r"^(?:During handling of the above exception|The above exception was the direct cause)")
 _CONN_RESET_RE = re.compile(r"connection reset by peer", re.I)
 UNITTEST_RE = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
 TAP_FAIL_RE = re.compile(r"^not ok(?:[ \t]+\d+)?(?:[ \t]+-[ \t]+|[ \t]+)(?!-\s|\d+\s*$)(\S.{1,238}?)\s*$")
@@ -110,6 +116,7 @@ CJS_FAIL_RE = re.compile(r"^FAIL (\S.{2,238}?)\s*$")  # this repo's script-style
 XCTEST_FAIL_RE = re.compile(
     r"iPhone tests failed:\s*([+-]\[[\w.]+ [\w:]+\])"
     r"|Test Case\s+'([+-]\[[\w.]+ [\w:]+\])'\s+failed\b"
+    r"|Test case\s+'([\w.]+(?:\(\))?)'\s+failed\b"
 )
 TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest, TAP, script-style .cjs, XCTest
     re.compile(r"^FAILED ([\w./-]+\.py(?:::[\w\[\]./-]+)+)"),
@@ -290,32 +297,38 @@ def _infra_lines(lines):
     out: list[str] = []
     tb_gap: int | None = None
     in_loopback_tb = False
-    loopback_pending = 0
+    prev_loopback_err = False
+    last_tb_loopback = False
     for ln in lines:
-        has_loopback = bool(_LOOPBACK_RE.search(ln))
-        if has_loopback:
-            loopback_pending = 2
-            if tb_gap is not None:
-                in_loopback_tb = True
+        stripped = ln.strip()
+        if _TB_CHAIN_RE.match(stripped):
+            prev_loopback_err = last_tb_loopback
+            out.append(ln)
+            continue
         if ln.lstrip().startswith("Traceback (most recent call last):"):
-            tb_gap, in_loopback_tb, loopback_pending = 0, loopback_pending > 0, 0
+            tb_gap, in_loopback_tb, prev_loopback_err, last_tb_loopback = 0, prev_loopback_err, False, False
             out.append(ln)
             continue
         if TB_ANY_FRAME_RE.search(ln):
-            tb_gap, loopback_pending = 0, 0
+            tb_gap, prev_loopback_err = 0, False
             out.append(ln)
             continue
-        scrub = has_loopback
+        has_loopback = bool(_LOOPBACK_RE.search(ln))
+        if has_loopback and tb_gap is not None:
+            in_loopback_tb = True
+        scrub = has_loopback or (tb_gap is None and prev_loopback_err)
         if tb_gap is not None:
-            if TB_END_RE.match(ln.strip()):
+            if TB_END_RE.match(stripped):
                 scrub = scrub or in_loopback_tb
+                last_tb_loopback = in_loopback_tb
                 tb_gap, in_loopback_tb = None, False
             else:
                 tb_gap += 1
                 if tb_gap > 20 or ln.startswith("##["):
-                    tb_gap, in_loopback_tb = None, False
-        elif not has_loopback:
-            loopback_pending = max(0, loopback_pending - 1)
+                    tb_gap, in_loopback_tb, last_tb_loopback = None, False, False
+        else:
+            last_tb_loopback = False
+        prev_loopback_err = bool(_LOOPBACK_ERR_RE.search(ln))
         out.append(_CONN_RESET_RE.sub("", ln) if scrub and _CONN_RESET_RE.search(ln) else ln)
     return out
 
@@ -326,7 +339,8 @@ def classify(job_name, log):
     lines = step_output([PREFIX_RE.sub("", ln) for ln in raw if ln.strip()])
     lines = [ln for ln in lines if ln.strip()]
     tests = failing_tests(lines)
-    infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in _infra_lines(lines))), None)
+    infra_lines = () if tests else _infra_lines(lines)
+    infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in infra_lines)), None)
     err = first_error(lines)
     kind = "test" if tests else "infra" if infra else "unknown"
     basis = ",".join(sorted(TMP_RE.sub("<tmp>", t) for t in tests)) if tests else infra or normalize(err)
@@ -704,9 +718,9 @@ def _base_branches(rows):
             defaults.setdefault(proj, set()).add(b)
         mr = r.get("mr") or {}
         tgt, src = mr.get("target_branch"), mr.get("source_branch") or r.get("branch")
-        if tgt and tgt != src:
+        if tgt and tgt != src and mr.get("state") not in ("merged", "closed"):
             targets.setdefault(proj, set()).add(tgt)
-            if src and mr.get("state") not in ("merged", "closed"):
+            if src:
                 pr_sources.setdefault(proj, set()).add(src)
     return {p: defaults.get(p, set()) | (targets.get(p, set()) - pr_sources.get(p, set()))
             for p in defaults.keys() | targets.keys()}

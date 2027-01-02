@@ -598,6 +598,13 @@ def test_finished_handoff_allows_normal_path_on_newer_ci_and_respects_attempt_li
     ws_working = {**ws_newer, "agent": {"state": "working", "type": "codex", "pane_key": "t:exhausted", "last": ""}}
     acts_live = orchestrate.plan([ws_working], {ws_working["card"]: live_card}, judge=False)
     assert acts_live[0]["do"] == "skip" and "already dispatched" in acts_live[0]["why"], acts_live
+    # Even if CI updates mid-run while the handoff agent is still working, it still skips
+    ws_working_new_ci = {
+        **ws_working,
+        "mr": {**ws_working["mr"], "failed_jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/runs/3/job/303"}]},
+    }
+    acts_live_new_ci = orchestrate.plan([ws_working_new_ci], {ws_working_new_ci["card"]: live_card}, judge=False)
+    assert acts_live_new_ci[0]["do"] == "skip" and "already dispatched" in acts_live_new_ci[0]["why"], acts_live_new_ci
 
     # Attempt limit still applies once MAX_SAME_STEP - 1 dispatches (including the handoff agent) have failed
     ws_limit = _row(

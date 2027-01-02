@@ -433,6 +433,18 @@ def _claude_helpers(pid, kids):
     return idle
 
 
+def _cpu_secs(cpu):
+    """Parse `ps -o time=` preserving fractional seconds when present (macOS centiseconds)."""
+    import external  # noqa: PLC0415
+    whole, dot, frac = str(cpu).partition(".")
+    secs = external.etime_secs(whole) or 0
+    if dot and frac.isdigit():
+        extra = float(f"0.{frac}")
+        if extra:
+            return round(secs + extra, 3)
+    return secs
+
+
 def _job_progress(root, agent, kids):
     """Time spent by tools, excluding the launch shell wrapper and the harness itself (redrawing a spinner is work for it)."""
     import external  # noqa: PLC0415
@@ -460,7 +472,7 @@ def _job_progress(root, agent, kids):
                     or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
                     or session_reaper._is_mcp_server({"argv": argv})):
                 continue
-            active[str(pid)] = external.etime_secs(cpu.partition(".")[0]) or 0
+            active[str(pid)] = _cpu_secs(cpu)
     return {"cpu": active, "waits": sorted(waits)}
 
 
@@ -513,14 +525,25 @@ def _job_observation(r, card, term, kids, prior, now):
     return job, advanced
 
 
+MIN_CHILD_CPU_SPAN = 30  # s of zero CPU growth across two readings before a leftover child counts as idle
+
+
 def _busy_children(job, rec):
-    """True when any child tool is new since the prior reading or used CPU time between readings."""
+    """True when any child tool is new since the prior reading, grew in CPU, or was sampled too recently."""
     cpu = job.get("cpu") or {}
     if not cpu:
         return False
-    prev = rec.get("prev_cpu")
-    if prev is None:
-        prev = rec.get("cpu_base")
+    sample = rec.get("cpu_sample")
+    if isinstance(sample, dict) and isinstance(sample.get("cpu"), dict):
+        prev = sample["cpu"]
+        sampled_at = sample.get("ts")
+        now = rec.get("sampled")
+        if sampled_at is not None and now is not None and now - sampled_at < MIN_CHILD_CPU_SPAN:
+            return True
+    else:
+        prev = rec.get("prev_cpu")
+        if prev is None:
+            prev = rec.get("cpu_base")
     if not isinstance(prev, dict):
         return True
     return any(pid not in prev or seconds > prev[pid] for pid, seconds in cpu.items())
@@ -727,11 +750,6 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
         if job and was_waiting and not job["waits"] and rec["changed"] != t:
             rec["changed"] = t  # waiting for infrastructure wasn't idle agent time
             rec.pop("cpu_base", None)
-        prior_job = (prior or {}).get("job") if same_pane else None
-        if isinstance(prior_job, dict) and isinstance(prior_job.get("cpu"), dict):
-            rec["prev_cpu"] = dict(prior_job["cpu"])
-        else:
-            rec.pop("prev_cpu", None)
         rec["job"] = prior["job"] if (was_waiting and not job) else job
         rec["sampled"] = t
         rec["asleep"] = asleep
@@ -744,6 +762,11 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             rec["root"] = job["root"]
             baseline = rec.get("cpu_base") or {}
             rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
+            sample = rec.get("cpu_sample")
+            if not (isinstance(sample, dict) and sample.get("cpu") == job["cpu"]):
+                rec["cpu_sample"] = {"ts": t, "cpu": dict(job["cpu"])}
+        else:
+            rec.pop("cpu_sample", None)
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
     for wid in [w for w in state if w not in seen and w not in skip_ids and (complete or w in observed)]:

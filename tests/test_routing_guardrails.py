@@ -2006,14 +2006,14 @@ def test_job_progress_ignores_launch_shell_wrappers_only():
     assert guardrails._job_progress(10, "claude", kids) == {"cpu": {}, "waits": []}
     # A subshell spawned under the harness is still counted as a running job
     kids[12] = [(13, "0:00.10", "/bin/bash -c sleep 60")]
-    assert guardrails._job_progress(10, "claude", kids) == {"cpu": {"13": 0}, "waits": []}
+    assert guardrails._job_progress(10, "claude", kids) == {"cpu": {"13": 0.1}, "waits": []}
     # A wrapper shell with a sibling child alongside the harness fails closed (not ignored)
     sibling = {10: [(11, "0:00.05", "/bin/zsh -lic cd -- /wt; claude")],
                11: [(12, "0:02.00", "claude"), (13, "0:00.01", "sleep 60")]}
     assert "11" in guardrails._job_progress(10, "claude", sibling)["cpu"]
     # A wrapper shell that does not reach the expected harness is not ignored
     no_agent = {10: [(11, "0:00.05", "/bin/bash -lic sleep 60")], 11: [(12, "0:00.01", "sleep 60")]}
-    assert guardrails._job_progress(10, "claude", no_agent) == {"cpu": {"11": 0, "12": 0}, "waits": []}
+    assert guardrails._job_progress(10, "claude", no_agent) == {"cpu": {"11": 0.05, "12": 0.01}, "waits": []}
 
 
 _WRAPPER_SHELLS = [
@@ -2436,3 +2436,69 @@ def test_restart_allows_idle_leftover_children_with_zero_cpu_growth(watch, tmp_p
     assert guardrails._restart(r, rec2, term, card2) is False
     assert not kill.called
     assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() == unpushed_head
+
+
+def test_watchdog_multi_tick_restarts_idle_leftover_child_and_respects_fractional_cpu_and_span(watch, tmp_path, monkeypatch):
+    import auto
+    import fullsend
+
+    pane = watch[0]
+    repo, sha = _init_author_pr_repo(tmp_path)
+    r = _working() | {
+        "path": str(repo),
+        "mr": {"iid": 9, "role": "author", "sha": sha, "target_branch": "main", "state": "opened"},
+        "next": {"owner": "working", "step": "ci_green", "action": "Working"},
+        "_base_next": {"owner": "agent", "step": "ci_green", "action": "Fix"},
+    }
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    term = pane.orca("terminal", "list")["terminals"][0] | {"worktreeId": r["id"]}
+    card = ws_state.observe(r)[0]
+    card["dispatches"] = [{
+        "ts": 100, "agent": "codex", "step": "ci_green", "sig": f"ci_green@{sha}", "source": "orchestrate",
+        "sha": sha, "mr_iid": 9, "assignment": ws_state.situation_token(card), "pending": False, "role": "build",
+        "generation": gen, "session": term["session"], "handle": term["handle"],
+    }]
+    ws_state.save(card)
+    r["agent"] = {**r["agent"], "type": "codex"}
+    orig_orca = greenlight.orca
+    monkeypatch.setattr(
+        greenlight, "orca",
+        lambda *a, **k: {"terminals": [term]} if a[:2] == ("terminal", "list") else orig_orca(*a, **k),
+    )
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 0)
+    monkeypatch.setattr(ade_basement, "_session_launched", lambda *_: True)
+    monkeypatch.setattr(ade_basement, "_runs_harness", lambda *_: True)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_k: "")
+    monkeypatch.setattr(greenlight, "asked", dict)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_: "mc-0123abcd 0 1 1 1234")
+    kill = mock.Mock()
+    monkeypatch.setattr(auto, "kill_process_tree", kill)
+
+    cpu_str = ["0:05.10"]
+    monkeypatch.setattr(guardrails, "_jobs", lambda: {1234: [(12, "0:01.00", "codex")], 12: [(55, cpu_str[0], "node worker.js")]})
+
+    # Tick 0: initial observation (records cpu_sample at t=0)
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=0) == []
+    assert not kill.called
+
+    # Tick 1 (t=1850, stalled, but child grew sub-second from 0:05.10 -> 0:05.90): must NOT restart
+    cpu_str[0] = "0:05.90"
+    guardrails.watchdog([r.copy()], {}, OPTS_W, now=1850)
+    assert not kill.called
+
+    # Tick 2 (t=1860, only 10s since cpu_sample changed at 1850 < MIN_CHILD_CPU_SPAN): still must NOT restart
+    state = guardrails._load_watch()
+    for k in ("pinged", "answered", "reported"):
+        state[r["id"]].pop(k, None)
+    guardrails._save_watch(state)
+    guardrails.watchdog([r.copy()], {}, OPTS_W, now=1860)
+    assert not kill.called
+
+    # Tick 3 (t=1900, 50s >= MIN_CHILD_CPU_SPAN with zero CPU growth): restarts once
+    state = guardrails._load_watch()
+    for k in ("pinged", "answered", "reported"):
+        state[r["id"]].pop(k, None)
+    guardrails._save_watch(state)
+    out = guardrails.watchdog([r.copy()], {}, OPTS_W, now=1900)
+    assert out == ["ended stalled agent on ws for one retry"] and kill.call_count == 1
