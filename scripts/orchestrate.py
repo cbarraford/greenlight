@@ -2564,7 +2564,7 @@ def can_restart_stall(r, card, generation):
 
 
 def _handoff_blocks(r, d, s, hpane, *, cur_ci="", now=None):
-    """True while a recorded quota-handoff dispatch for (s, hpane) is still pending or live on the same CI run."""
+    """True while a recorded quota-handoff dispatch for (s, hpane) is pending, actively working, or settling on the same CI run."""
     if d.get("sig") != s or d.get("handoff_pane") != hpane:
         return False
     if d.get("pending"):

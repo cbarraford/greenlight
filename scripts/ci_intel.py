@@ -102,11 +102,11 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
 )
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
 _LOOPBACK_RE = re.compile(r"\b127\.0\.0\.1\b")
-_LOOPBACK_ERR_RE = re.compile(
-    r"(?:exception|error|request from|connect(?:ing|ion)?\s+to|failed).*\b127\.0\.0\.1\b"
-    r"|\b127\.0\.0\.1\b.*(?:exception|error|reset|refused|closed|failed)",
+_LOOPBACK_ERR_KW_RE = re.compile(
+    r"\b(?:exception|error|request from|connect(?:ing|ion)?\s+to|reset|refused|closed|failed)\b",
     re.I,
 )
+_REMOTE_HOST_RE = re.compile(r"https?://(?!127\.0\.0\.1\b|localhost\b|\[::1\])", re.I)
 _TB_CHAIN_RE = re.compile(r"^(?:During handling of the above exception|The above exception was the direct cause)")
 _CONN_RESET_RE = re.compile(r"connection reset by peer", re.I)
 UNITTEST_RE = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
@@ -305,7 +305,7 @@ def _infra_lines(lines):
             prev_loopback_err = last_tb_loopback
             out.append(ln)
             continue
-        if ln.lstrip().startswith("Traceback (most recent call last):"):
+        if stripped.startswith("Traceback (most recent call last):"):
             tb_gap, in_loopback_tb, prev_loopback_err, last_tb_loopback = 0, prev_loopback_err, False, False
             out.append(ln)
             continue
@@ -316,7 +316,7 @@ def _infra_lines(lines):
         has_loopback = bool(_LOOPBACK_RE.search(ln))
         if has_loopback and tb_gap is not None:
             in_loopback_tb = True
-        scrub = has_loopback or (tb_gap is None and prev_loopback_err)
+        scrub = has_loopback or (tb_gap is None and prev_loopback_err and not _REMOTE_HOST_RE.search(ln))
         if tb_gap is not None:
             if TB_END_RE.match(stripped):
                 scrub = scrub or in_loopback_tb
@@ -328,7 +328,7 @@ def _infra_lines(lines):
                     tb_gap, in_loopback_tb, last_tb_loopback = None, False, False
         else:
             last_tb_loopback = False
-        prev_loopback_err = bool(_LOOPBACK_ERR_RE.search(ln))
+        prev_loopback_err = has_loopback and bool(_LOOPBACK_ERR_KW_RE.search(ln))
         out.append(_CONN_RESET_RE.sub("", ln) if scrub and _CONN_RESET_RE.search(ln) else ln)
     return out
 

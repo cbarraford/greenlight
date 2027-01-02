@@ -2411,12 +2411,19 @@ def test_restart_allows_idle_leftover_children_with_zero_cpu_growth(watch, tmp_p
     job = guardrails._read_job(r, card, term, {})
     assert job and job["cpu"] == {"55": 5}
     fp = guardrails.fingerprint(r, term)
-    assert guardrails._restart(r, {"fp": fp, "job": job, "root": job["root"], "prev_cpu": {"55": 4}}, term, card) is False
+    assert guardrails._restart(
+        r, {"fp": fp, "job": job, "root": job["root"], "sampled": 100, "cpu_sample": {"ts": 50, "cpu": {"55": 4}}}, term, card,
+    ) is False
     assert not kill.called
+    # Missing cpu_sample or too-recent sample fails closed
+    assert guardrails._restart(r, {"fp": fp, "job": job, "root": job["root"], "sampled": 100, "cpu_base": {"55": 5}}, term, card) is False
+    assert guardrails._restart(
+        r, {"fp": fp, "job": job, "root": job["root"], "sampled": 70, "cpu_sample": {"ts": 50, "cpu": {"55": 5}}}, term, card,
+    ) is False
 
     # Zero CPU growth between readings lets _restart proceed (once per situation) and keeps commits intact
     head_before = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    rec = {"fp": fp, "job": job, "root": job["root"], "prev_cpu": {"55": 5}}
+    rec = {"fp": fp, "job": job, "root": job["root"], "sampled": 100, "cpu_sample": {"ts": 50, "cpu": {"55": 5}}}
     assert guardrails._restart(r, rec, term, card) is True
     assert kill.called
     assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() == head_before
@@ -2432,7 +2439,7 @@ def test_restart_allows_idle_leftover_children_with_zero_cpu_growth(watch, tmp_p
     card2["dispatches"][0].pop("stalled", None)
     ws_state.save(card2)
     kill.reset_mock()
-    rec2 = {"fp": guardrails.fingerprint(r, term), "job": job, "root": job["root"], "prev_cpu": {"55": 5}}
+    rec2 = {"fp": guardrails.fingerprint(r, term), "job": job, "root": job["root"], "sampled": 100, "cpu_sample": {"ts": 50, "cpu": {"55": 5}}}
     assert guardrails._restart(r, rec2, term, card2) is False
     assert not kill.called
     assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() == unpushed_head
@@ -2482,23 +2489,15 @@ def test_watchdog_multi_tick_restarts_idle_leftover_child_and_respects_fractiona
     assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=0) == []
     assert not kill.called
 
-    # Tick 1 (t=1850, stalled, but child grew sub-second from 0:05.10 -> 0:05.90): must NOT restart
+    # Tick 1 (t=1790, before stall): child grew sub-second from 0:05.10 -> 0:05.90, resetting cpu_sample.ts to 1790
     cpu_str[0] = "0:05.90"
-    guardrails.watchdog([r.copy()], {}, OPTS_W, now=1850)
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1790) == []
     assert not kill.called
 
-    # Tick 2 (t=1860, only 10s since cpu_sample changed at 1850 < MIN_CHILD_CPU_SPAN): still must NOT restart
-    state = guardrails._load_watch()
-    for k in ("pinged", "answered", "reported"):
-        state[r["id"]].pop(k, None)
-    guardrails._save_watch(state)
-    guardrails.watchdog([r.copy()], {}, OPTS_W, now=1860)
-    assert not kill.called
+    # Tick 2 (t=1805, stalled, only 15s since cpu_sample changed at 1790 < MIN_CHILD_CPU_SPAN): defers without pinging or killing
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1805) == []
+    assert not kill.called and not guardrails._load_watch()[r["id"]].get("pinged")
 
-    # Tick 3 (t=1900, 50s >= MIN_CHILD_CPU_SPAN with zero CPU growth): restarts once
-    state = guardrails._load_watch()
-    for k in ("pinged", "answered", "reported"):
-        state[r["id"]].pop(k, None)
-    guardrails._save_watch(state)
-    out = guardrails.watchdog([r.copy()], {}, OPTS_W, now=1900)
+    # Tick 3 (t=1830, 40s >= MIN_CHILD_CPU_SPAN with zero CPU growth): restarts once automatically (no manual state edits)
+    out = guardrails.watchdog([r.copy()], {}, OPTS_W, now=1830)
     assert out == ["ended stalled agent on ws for one retry"] and kill.call_count == 1

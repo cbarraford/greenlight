@@ -348,7 +348,12 @@ def _asleep():
 def _skip_sleep(rec, asleep):
     """The watch record with the time slept since its last observation taken off the stall clock."""
     slept = asleep - rec.get("asleep", asleep) if rec else 0
-    return {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept} if slept > 0 else rec
+    if slept <= 0:
+        return rec
+    out = {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept}
+    if isinstance(out.get("cpu_sample"), dict) and isinstance(out["cpu_sample"].get("ts"), int | float):
+        out["cpu_sample"] = {**out["cpu_sample"], "ts": out["cpu_sample"]["ts"] + slept}
+    return out
 
 
 def _kill(term):
@@ -534,19 +539,28 @@ def _busy_children(job, rec):
     if not cpu:
         return False
     sample = rec.get("cpu_sample")
-    if isinstance(sample, dict) and isinstance(sample.get("cpu"), dict):
-        prev = sample["cpu"]
-        sampled_at = sample.get("ts")
-        now = rec.get("sampled")
-        if sampled_at is not None and now is not None and now - sampled_at < MIN_CHILD_CPU_SPAN:
-            return True
-    else:
-        prev = rec.get("prev_cpu")
-        if prev is None:
-            prev = rec.get("cpu_base")
-    if not isinstance(prev, dict):
+    if not isinstance(sample, dict) or not isinstance(sample.get("cpu"), dict):
         return True
+    sampled_at, now = sample.get("ts"), rec.get("sampled")
+    if not isinstance(sampled_at, int | float) or not isinstance(now, int | float):
+        return True
+    if now - sampled_at < MIN_CHILD_CPU_SPAN:
+        return True
+    prev = sample["cpu"]
     return any(pid not in prev or seconds > prev[pid] for pid, seconds in cpu.items())
+
+
+def _child_cpu_settling(job, rec, now):
+    """True while a stalled job's child CPU is still inside the MIN_CHILD_CPU_SPAN confirmation window."""
+    if not job or job.get("waits") or not job.get("cpu"):
+        return False
+    sample = rec.get("cpu_sample")
+    if not isinstance(sample, dict) or not isinstance(sample.get("cpu"), dict):
+        return True
+    if sample["cpu"] != job["cpu"]:
+        return False
+    ts = sample.get("ts")
+    return not isinstance(ts, int | float) or now - ts < MIN_CHILD_CPU_SPAN
 
 
 def _restart(r, rec, term, card):
@@ -756,7 +770,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
         rec.pop("stalled", None)  # _escalate says so again while it lasts
         waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
-            if not waiting_job or t - rec["changed"] >= mins * 120:
+            if (not waiting_job or t - rec["changed"] >= mins * 120) and not _child_cpu_settling(job, rec, t):
                 out += _escalate(r, rec, term, opts, mins, card)
         if job:
             rec["root"] = job["root"]

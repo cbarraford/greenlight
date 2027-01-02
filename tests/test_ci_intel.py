@@ -214,6 +214,12 @@ lb_chained = ci_intel.classify(
 assert lb_chained["kind"] == "unknown" and lb_chained["infra"] is None, lb_chained
 real_net = ci_intel.classify("iphone-chief", loopback_tb + "curl: (56) Recv failure: Connection reset by peer")
 assert real_net["kind"] == "infra" and real_net["infra"] == "network", real_net
+lb_then_remote_url = ci_intel.classify(
+    "iphone-chief",
+    "Exception occurred during processing of request from ('127.0.0.1', 54321)\n"
+    "fatal: unable to access 'https://github.com/org/repo.git/': Recv failure: Connection reset by peer\n",
+)
+assert lb_then_remote_url["kind"] == "infra" and lb_then_remote_url["infra"] == "network", lb_then_remote_url
 health_then_remote = ci_intel.classify(
     "iphone-chief",
     "GET http://127.0.0.1:8080/health 200 OK\nTraceback (most recent call last):\n"
