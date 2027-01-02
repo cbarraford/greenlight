@@ -54,3 +54,41 @@ struct Vault: HostVault {
         return code == errSecSuccess || code == errSecItemNotFound
     }
 }
+
+/// When you last looked in Greenlight, kept in the Keychain group the app and widget already share so no App Group entitlement is needed.
+struct LastLooked: Sendable {
+    var account = "last-looked"
+    private var item: [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: "greenlight", kSecAttrAccount: account] }
+
+    func load() -> Date? {
+        var out: CFTypeRef?
+        let code = SecItemCopyMatching(item.merging([kSecReturnData: true]) { $1 } as CFDictionary, &out)
+        guard code == errSecSuccess, let data = out as? Data,
+              let secs = try? JSONDecoder().decode(Double.self, from: data), secs.isFinite, secs > 0 else { return nil }
+        return Date(timeIntervalSince1970: secs)
+    }
+
+    @discardableResult func record(at now: Date = .now) -> Bool {
+        guard let data = try? JSONEncoder().encode(now.timeIntervalSince1970) else { return false }
+        let new: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let code = SecItemUpdate(item as CFDictionary, new as CFDictionary)
+        return code == errSecSuccess || code == errSecItemNotFound && SecItemAdd(item.merging(new) { $1 } as CFDictionary, nil) == errSecSuccess
+    }
+
+    func since(now: Date = .now) -> Date { load() ?? now.addingTimeInterval(-86_400) }
+
+    /// Whether leaving the active app should advance the shared "since you last looked" baseline.
+    static func shouldRecord(wasActive: Bool, nowActive: Bool, locked: Bool) -> Bool {
+        wasActive && !nowActive && !locked
+    }
+
+    /// Whether unlocking the app should initialize the baseline when none has been recorded yet.
+    static func shouldRecordOnUnlock(wasLocked: Bool, nowLocked: Bool, existing: @autoclosure () -> Date?) -> Bool {
+        wasLocked && !nowLocked && existing() == nil
+    }
+
+    @discardableResult func clear() -> Bool {
+        let code = SecItemDelete(item as CFDictionary)
+        return code == errSecSuccess || code == errSecItemNotFound
+    }
+}

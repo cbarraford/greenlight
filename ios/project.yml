@@ -99,6 +99,7 @@ targets:
       - Widget
       - Greenlight/API.swift
       - Greenlight/Face.swift
+      - Greenlight/RunwayFace.swift
       - Greenlight/Icons.swift
       - Greenlight/Theme.swift
       - Greenlight/Vault.swift
