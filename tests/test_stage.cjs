@@ -2450,8 +2450,193 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     await bp.evaluate(() => stage.spec({ kind: "list", title: "After trunc", items: [{ label: "z" }] }));
     await bp.locator("#hist [data-go=back]").click();
     const truncAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const truncFoot = await bp.textContent(".foot") || "";
     assert.ok(truncAria.includes("Build last displayed Wed 15 min") && !truncAria.includes("Build latest Wed"),
       `upstream truncated line qualifies last displayed point across Back: ${truncAria}`);
+    assert.ok(truncFoot.includes("displayed avg 12.3 min") && !/(^|· )avg 12\.3 min/.test(truncFoot),
+      `upstream truncated line qualifies displayed avg across Back: ${truncFoot}`);
+
+    // Capped 41-point bar chart with omitted 100 min outlier qualifies displayed subtotal/avg across Back (never "total 40 min")
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1).concat([100]);
+      stage.chart({
+        chart: "bar",
+        title: "CI",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    const cap41Direct = await bp.textContent(".foot") || "";
+    assert.ok(cap41Direct.includes("displayed subtotal 40 min · displayed avg 1 min") && cap41Direct.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(cap41Direct) && !/(^|· )avg 1 min/.test(cap41Direct),
+      `capped 41-point bar qualifies displayed subtotal and avg: ${cap41Direct}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After cap41", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const cap41Back = await bp.textContent(".foot") || "";
+    assert.ok(cap41Back.includes("displayed subtotal 40 min · displayed avg 1 min") && cap41Back.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(cap41Back) && !/(^|· )avg 1 min/.test(cap41Back),
+      `capped 41-point bar preserves displayed subtotal and avg across Back: ${cap41Back}`);
+
+    // Swift-shaped 40-point bar chart with partial=true and partial_note qualifies displayed subtotal/avg across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 40 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1);
+      stage.chart({
+        chart: "bar",
+        title: "CI",
+        unit: "min",
+        partial: true,
+        partial_note: "Showing 40 of 41 points",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After partial40", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const partial40Back = await bp.textContent(".foot") || "";
+    assert.ok(partial40Back.includes("displayed subtotal 40 min · displayed avg 1 min") && partial40Back.includes("Showing 40 of 41 points")
+      && !/\btotal 40 min/.test(partial40Back) && !/(^|· )avg 1 min/.test(partial40Back),
+      `Swift-shaped partial 40-point bar qualifies displayed subtotal and avg across Back: ${partial40Back}`);
+
+    // Complete 40-point bar control keeps unqualified total and avg across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 40 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1);
+      stage.chart({
+        chart: "bar",
+        title: "CI complete 40",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After complete40", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const complete40Back = await bp.textContent(".foot") || "";
+    assert.ok(complete40Back.includes("total 40 min · avg 1 min") && !complete40Back.includes("displayed subtotal") && !complete40Back.includes("displayed avg"),
+      `complete 40-point bar keeps unqualified total and avg across Back: ${complete40Back}`);
+
+    // Ledger bar (<=16 bars) marked partial/truncated/note qualifies displayed subtotal, avg, peak across Back; whitespace-only notes stay complete
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger truncated",
+        unit: "min",
+        truncated_note: "Earlier runs omitted",
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, 4, 6] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After ledger trunc", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const ledgerTruncBack = await bp.textContent(".foot") || "";
+    assert.ok(ledgerTruncBack.includes("displayed subtotal 12 min · displayed avg 4 min · displayed peak Run 3")
+      && ledgerTruncBack.includes("Earlier runs omitted") && !/\btotal 12 min/.test(ledgerTruncBack),
+      `ledger bar with truncated_note qualifies displayed subtotal, avg and peak across Back: ${ledgerTruncBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger partial missing",
+        unit: "min",
+        partial: true,
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, null, 6] }],
+      });
+    });
+    const ledgerPartialMiss = await bp.textContent(".foot") || "";
+    assert.ok(ledgerPartialMiss.includes("displayed subtotal 8 min · displayed avg 4 min (2 of 3 displayed) · displayed peak Run 3")
+      && !/\btotal 8 min/.test(ledgerPartialMiss),
+      `ledger bar with partial=true and missing value qualifies displayed coverage: ${ledgerPartialMiss}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger whitespace notes",
+        unit: "min",
+        partial_note: "  ",
+        truncated_note: "\n ",
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, 4, 6] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After ledger ws", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const ledgerWsBack = await bp.textContent(".foot") || "";
+    assert.ok(ledgerWsBack.includes("total 12 min · avg 4 min · peak Run 3") && !ledgerWsBack.includes("displayed "),
+      `ledger bar with whitespace-only notes keeps unqualified total across Back: ${ledgerWsBack}`);
+
+    // Stacked bar chart capped (>40 with omitted outlier) qualifies displayed subtotal/avg and marks legend sums with + ? across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const build = Array.from({ length: 40 }, () => 1).concat([100]);
+      const review = Array.from({ length: 40 }, () => 2).concat([200]);
+      stage.chart({
+        chart: "bar",
+        stacked: true,
+        title: "Stacked capped",
+        unit: "min",
+        labels,
+        series: [
+          { name: "Build", values: build },
+          { name: "Review", values: review },
+        ],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After stacked cap", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const stackCapFoot = await bp.textContent(".foot") || "";
+    const stackCapLegend = await bp.textContent(".legend") || "";
+    assert.ok(stackCapFoot.includes("Build: displayed subtotal 40 min · displayed avg 1 min")
+      && stackCapFoot.includes("Review: displayed subtotal 80 min · displayed avg 2 min")
+      && stackCapFoot.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(stackCapFoot) && !/\btotal 80 min/.test(stackCapFoot),
+      `capped stacked bar qualifies displayed subtotal and avg across Back: ${stackCapFoot}`);
+    assert.ok(stackCapLegend.includes("40 min + ? Build") && stackCapLegend.includes("80 min + ? Review"),
+      `capped stacked bar legend marks incomplete sums with + ?: ${stackCapLegend}`);
+
+    // Capped bar chart with missing values and all-null values qualifies displayed coverage
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = [null].concat(Array.from({ length: 39 }, () => 2), [100]);
+      stage.chart({ chart: "bar", title: "Capped missing", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capMissFoot = await bp.textContent(".foot") || "";
+    assert.ok(capMissFoot.includes("displayed subtotal 78 min · displayed avg 2 min (39 of 40 displayed)") && capMissFoot.includes("showing 40 of 41"),
+      `capped bar with missing value qualifies displayed coverage: ${capMissFoot}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 41 }, () => null);
+      stage.chart({ chart: "bar", title: "Capped all null", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capNullFoot = await bp.textContent(".foot") || "";
+    assert.ok(capNullFoot.includes("No measured observations (0 of 40 displayed)") && capNullFoot.includes("showing 40 of 41"),
+      `capped all-null bar qualifies 0 of 40 displayed: ${capNullFoot}`);
+
+    // Capped 289-point line chart with omitted first outlier (100 min) and partial line chart qualify "displayed peak" across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `Run ${i + 1}`);
+      const values = [100].concat(Array.from({ length: 288 }, () => 4));
+      stage.chart({ chart: "line", title: "CI outlier first", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capLinePeakDirect = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(capLinePeakDirect.includes("displayed peak 4 min") && !/, peak 4 min/.test(capLinePeakDirect),
+      `capped 289-point line qualifies displayed peak: ${capLinePeakDirect}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After cap line peak", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const capLinePeakBack = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(capLinePeakBack.includes("displayed peak 4 min") && !/, peak 4 min/.test(capLinePeakBack),
+      `capped 289-point line preserves displayed peak across Back: ${capLinePeakBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({ chart: "line", title: "Partial line", unit: "min", partial: true, labels: ["Mon", "Tue"], series: [{ name: "CI", values: [3, 5] }] });
+    });
+    const partialLineAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(partialLineAria.includes("displayed peak 5 min") && !/, peak 5 min/.test(partialLineAria),
+      `partial line chart qualifies displayed peak: ${partialLineAria}`);
     await bp.close();
   }
   console.log("stage ok"); await b.close();

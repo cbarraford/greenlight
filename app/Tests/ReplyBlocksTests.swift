@@ -696,7 +696,94 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             meta: ReplyVisualMeta(title: "CI", unit: "min")
         )
         check("reply-blocks: complete bar chart keeps unqualified Total",
-              completeBar.footerText().contains("Total 15 min") && !completeBar.footerText().contains("Measured subtotal"))
+              completeBar.footerText().contains("Total 15 min") && !completeBar.footerText().contains("Measured subtotal")
+              && !completeBar.footerText().contains("Displayed subtotal"))
+
+        // Capped 41-point bar chart with omitted 100 min outlier qualifies Displayed subtotal/mean/peak (never "Total 40 min")
+        let bar41Labels = (1...41).map { "\"Run \($0)\"" }.joined(separator: ",")
+        let bar41Vals = (Array(repeating: "1", count: 40) + ["100"]).joined(separator: ",")
+        let bar41Reply = """
+        ```stage
+        {"chart":"bar","title":"CI","unit":"min","labels":[\(bar41Labels)],"series":[{"name":"CI","values":[\(bar41Vals)]}]}
+        ```
+        """
+        let bar41Chart = parseReplyBlocks(bar41Reply).compactMap { if case .chart(_, let c) = $0 { return c } else { return nil } }.first
+        let bar41Foot = bar41Chart?.footerText() ?? ""
+        let bar41Md = bar41Chart?.markdownExport() ?? ""
+        check("reply-blocks: capped 41-point bar chart qualifies Displayed subtotal, mean and peak instead of Total",
+              bar41Chart?.labels.count == 40
+              && bar41Chart?.meta.partial == true
+              && bar41Chart?.meta.partialNote == "Showing 40 of 41 points"
+              && bar41Foot.contains("Displayed subtotal 40 min")
+              && bar41Foot.contains("Displayed mean 1 min")
+              && bar41Foot.contains("Displayed peak Run 1")
+              && !bar41Foot.contains("Total 40 min")
+              && bar41Md.contains("Displayed subtotal 40 min")
+              && !bar41Md.contains("Total 40 min"))
+
+        let partialStacked = ChartBlock(
+            kind: "bar",
+            labels: ["Run 1", "Run 2"],
+            series: [
+                ChartSeries(name: "Build", values: [10, 5]),
+                ChartSeries(name: "Review", values: [2, 4]),
+            ],
+            stacked: true,
+            meta: ReplyVisualMeta(title: "Pipeline", unit: "min", partial: true, partialNote: "Showing 2 of 10 points")
+        )
+        let psFoot = partialStacked.footerText()
+        check("reply-blocks: partial stacked bar chart qualifies Displayed subtotal and mean per series",
+              psFoot.contains("Build: Displayed subtotal 15 min · Displayed mean 7.5 min")
+              && psFoot.contains("Review: Displayed subtotal 6 min · Displayed mean 3 min")
+              && !psFoot.contains("Total 15 min") && !psFoot.contains("Total 6 min"))
+
+        // Cover every ReplyVisualMeta.isIncomplete branch and incomplete ChartStats.summaryText branch
+        let noteOnlyBar = ChartBlock(
+            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", partialNote: "Only recent runs")
+        )
+        check("reply-blocks: partialNote-only bar qualifies Displayed subtotal/mean/peak",
+              noteOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
+              && !noteOnlyBar.footerText().contains("Total 6 min"))
+
+        let truncOnlyBar = ChartBlock(
+            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", truncated: true)
+        )
+        check("reply-blocks: truncated-only bar qualifies Displayed subtotal/mean/peak",
+              truncOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
+              && !truncOnlyBar.footerText().contains("Total 6 min"))
+
+        let truncNoteOnlyBar = ChartBlock(
+            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", truncatedNote: "Earlier runs omitted")
+        )
+        check("reply-blocks: truncatedNote-only bar qualifies Displayed subtotal/mean/peak",
+              truncNoteOnlyBar.footerText().contains("Displayed subtotal 6 min · Displayed mean 3 min · Displayed peak B")
+              && !truncNoteOnlyBar.footerText().contains("Total 6 min"))
+
+        let wsNoteBar = ChartBlock(
+            kind: "bar", labels: ["A", "B"], series: [ChartSeries(name: "CI", values: [2, 4])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", partialNote: "   ", truncatedNote: "\n ")
+        )
+        check("reply-blocks: whitespace-only notes stay complete Total",
+              wsNoteBar.footerText().contains("Total 6 min · Mean 3 min · Peak B")
+              && !wsNoteBar.footerText().contains("Displayed"))
+
+        let partialMissingBar = ChartBlock(
+            kind: "bar", labels: ["A", "B", "C"], series: [ChartSeries(name: "CI", values: [10, nil, 0])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", partial: true)
+        )
+        check("reply-blocks: incomplete bar with missing values qualifies displayed coverage",
+              partialMissingBar.footerText().contains("Displayed subtotal 10 min · Displayed mean 5 min across 2 of 3 displayed observations · Displayed peak A")
+              && !partialMissingBar.footerText().contains("Total 10 min"))
+
+        let partialAllNilBar = ChartBlock(
+            kind: "bar", labels: ["A", "B", "C"], series: [ChartSeries(name: "CI", values: [nil, nil, nil])],
+            meta: ReplyVisualMeta(title: "CI", unit: "min", partial: true)
+        )
+        check("reply-blocks: incomplete all-nil bar qualifies 0 of N displayed",
+              partialAllNilBar.footerText() == "No measured observations (0 of 3 displayed)")
 
         let multiNoted = ChartBlock(
             kind: "bar",

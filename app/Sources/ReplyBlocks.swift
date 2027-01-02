@@ -21,6 +21,13 @@ struct ReplyVisualMeta: Codable, Equatable, Sendable {
         !(title ?? "").isEmpty || !(subtitle ?? "").isEmpty || !(source ?? "").isEmpty || observedAt != nil || partial || truncated == true || !(partialNote ?? "").isEmpty || !(truncatedNote ?? "").isEmpty
     }
 
+    var isIncomplete: Bool {
+        partial
+            || truncated == true
+            || !(partialNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(truncatedNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func formattedObservedAt(relativeTo now: Date = Date()) -> String? {
         guard let observedAt else { return nil }
         let cal = Calendar.current
@@ -287,16 +294,25 @@ struct ChartStats: Equatable, Sendable {
 
     var unknownCount: Int { max(0, totalCount - knownCount) }
 
-    func summaryText(labels: [String], unit: String?, includeTotal: Bool = true) -> String {
-        guard knownCount > 0 else { return "No measured observations (0 of \(totalCount))" }
+    func summaryText(labels: [String], unit: String?, includeTotal: Bool = true, incomplete: Bool = false) -> String {
+        guard knownCount > 0 else {
+            return "No measured observations (0 of \(totalCount)\(incomplete ? " displayed" : ""))"
+        }
         let tot = formatChartNumber(sum, unit: unit)
         let avg = mean.map { formatChartNumber($0, unit: unit) } ?? "—"
         let totPart: String? = includeTotal
-            ? (unknownCount > 0 ? "Measured subtotal \(tot)" : "Total \(tot)")
+            ? (incomplete ? "Displayed subtotal \(tot)" : (unknownCount > 0 ? "Measured subtotal \(tot)" : "Total \(tot)"))
             : nil
-        let avgPart = unknownCount > 0 ? "Mean \(avg) across \(knownCount) of \(totalCount) observations" : "Mean \(avg)"
+        let avgPart: String = if incomplete {
+            unknownCount > 0
+                ? "Displayed mean \(avg) across \(knownCount) of \(totalCount) displayed observations"
+                : "Displayed mean \(avg)"
+        } else {
+            unknownCount > 0 ? "Mean \(avg) across \(knownCount) of \(totalCount) observations" : "Mean \(avg)"
+        }
         let peakLabel = peakIndex.flatMap { labels.indices.contains($0) ? labels[$0] : nil }
-        return [totPart, avgPart, peakLabel.map { "Peak \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        let peakPart = peakLabel.map { incomplete ? "Displayed peak \($0)" : "Peak \($0)" }
+        return [totPart, avgPart, peakPart].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -475,7 +491,7 @@ struct ChartBlock: Codable, Equatable, Sendable {
         var lines = [asTableBlock(rawNumbers: true).markdownExport()]
         if series.count == 1 {
             lines.append("")
-            lines.append("_" + stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar") + "_")
+            lines.append("_" + stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar", incomplete: meta.isIncomplete) + "_")
         }
         return lines.joined(separator: "\n")
     }
@@ -487,10 +503,10 @@ struct ChartBlock: Codable, Equatable, Sendable {
             summary = series.enumerated().map { si, s in
                 let st = stats(seriesIndex: si)
                 let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
-                return "\(name): \(st.summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar"))"
+                return "\(name): \(st.summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar", incomplete: meta.isIncomplete))"
             }.joined(separator: "  |  ")
         } else {
-            summary = stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar")
+            summary = stats().summaryText(labels: labels, unit: meta.unit, includeTotal: kind == "bar", incomplete: meta.isIncomplete)
         }
         if let note = meta.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             return "\(summary)\n\(note)"

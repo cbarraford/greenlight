@@ -976,7 +976,7 @@ struct InlineChartView: View, Looked {
                 })
             }
             .frame(height: 112)
-            .accessibilityLabel("\(block.meta.title ?? "Line chart"), \(block.stats().summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: false))")
+            .accessibilityLabel("\(block.meta.title ?? "Line chart"), \(block.stats().summaryText(labels: block.labels, unit: block.meta.unit, includeTotal: false, incomplete: block.meta.isIncomplete))")
 
             if !block.pins.isEmpty {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {

@@ -1435,6 +1435,7 @@ window.stage = {
       rawSeries = arr(o.series).filter(s => s && typeof s === "object"),
       ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[offset + j])), c: col(s.color, i), c0: s.color}));
     const partialNote = str(o.partial_note).trim(), truncNote = str(o.truncated_note).trim();
+    const seriesIncomplete = capped || partial || upstreamTruncated || !!partialNote || !!truncNote;
     const partialLabel = partialNote || (partial ? "partial data" : "");
     const rawTruncLabel = truncNote || (upstreamTruncated ? "truncated data" : "");
     const truncLabel = rawTruncLabel && rawTruncLabel.toLowerCase() !== partialLabel.toLowerCase()
@@ -1462,9 +1463,13 @@ window.stage = {
         }
         rows.append(r); });
       const tot = known.reduce((a, b) => a + b, 0);
-      const summary = !known.length ? `No measured observations (0 of ${v.length})`
-        : known.length < v.length ? `measured subtotal ${fmtU(tot)} · avg ${fmtU(tot / known.length)} (${known.length} of ${v.length}) · peak ${labels[peak] ?? ""}`
-        : `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} · peak ${labels[peak] ?? ""}`;
+      const summary = !known.length
+        ? `No measured observations (0 of ${v.length}${seriesIncomplete ? " displayed" : ""})`
+        : seriesIncomplete
+          ? `displayed subtotal ${fmtU(tot)} · displayed avg ${fmtU(tot / known.length)}${known.length < v.length ? ` (${known.length} of ${v.length} displayed)` : ""} · displayed peak ${labels[peak] ?? ""}`
+          : known.length < v.length
+            ? `measured subtotal ${fmtU(tot)} · avg ${fmtU(tot / known.length)} (${known.length} of ${v.length}) · peak ${labels[peak] ?? ""}`
+            : `total ${fmtU(tot)} · avg ${fmtU(tot / known.length)} · peak ${labels[peak] ?? ""}`;
       const note = str(o.note).trim();
       return show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), rows,
         $("div", "foot", withNote([summary, note].filter(Boolean).join(" · ")))]));
@@ -1666,7 +1671,7 @@ window.stage = {
           return `${unk} (last measured ${sName} ${lkLbl} ${fmtU(s.v[lk])})`;
         });
         const peak = every.length ? Math.max(...every) : null;
-        g.setAttribute("aria-label", [titleText || "Line chart", ...seriesSummaries, peak != null && `peak ${fmtU(peak)}`,
+        g.setAttribute("aria-label", [titleText || "Line chart", ...seriesSummaries, peak != null && `${seriesIncomplete ? "displayed peak" : "peak"} ${fmtU(peak)}`,
           `${every.length} measured`].filter(Boolean).join(", "));
       } else if (kind === "bar" && ser.length) {
         const baseVal = Math.max(lo, Math.min(max, 0)), at0 = y(baseVal);
@@ -1703,7 +1708,7 @@ window.stage = {
       }
       ser.forEach(s => { const ks = s.v.filter(v => v !== null);
         const tot = ks.length ? fmtU(ks.reduce((a, b) => a + b, 0)) : "";
-        const prefix = kind === "bar" ? (!ks.length ? "Unknown " : (ks.length < s.v.length ? `${tot} + ? ` : `${tot} `)) : "";
+        const prefix = kind === "bar" ? (!ks.length ? "Unknown " : (ks.length < s.v.length || seriesIncomplete ? `${tot} + ? ` : `${tot} `)) : "";
         legend.push([s.c, prefix + s.name]); });
     }
     const pk = $("ol", "pins");
@@ -1719,11 +1724,12 @@ window.stage = {
     const svgSummary = kind === "pie" ? "" : ser.map((s, si) => {
       const ks = s.v.filter(v => v !== null);
       const name = ser.length > 1 ? `${s.name || `Series ${si + 1}`}: ` : "";
-      if (!ks.length) return `${name}No measured observations (0 of ${s.v.length})`;
+      if (!ks.length) return `${name}No measured observations (0 of ${s.v.length}${seriesIncomplete ? " displayed" : ""})`;
       const tot = ks.reduce((a, b) => a + b, 0), avg = tot / ks.length;
-      const cov = ks.length < s.v.length ? ` (${ks.length} of ${s.v.length})` : "";
-      const totLabel = ks.length < s.v.length ? "measured subtotal" : "total";
-      return `${name}${kind === "bar" ? `${totLabel} ${fmtU(tot)} · ` : ""}avg ${fmtU(avg)}${cov}`;
+      const cov = ks.length < s.v.length ? ` (${ks.length} of ${s.v.length}${seriesIncomplete ? " displayed" : ""})` : "";
+      const totLabel = seriesIncomplete ? "displayed subtotal" : (ks.length < s.v.length ? "measured subtotal" : "total");
+      const avgLabel = seriesIncomplete ? "displayed avg" : "avg";
+      return `${name}${kind === "bar" ? `${totLabel} ${fmtU(tot)} · ` : ""}${avgLabel} ${fmtU(avg)}${cov}`;
     }).join(" · ");
     const footNote = withNote([svgSummary, str(o.note).trim()].filter(Boolean).join(" · "));
     show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), g], pk.children.length ? [pk] : [], lg.children.length ? [lg] : [], footNote ? [$("div", "foot", footNote)] : []));
