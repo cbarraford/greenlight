@@ -1435,17 +1435,18 @@ def test_agent_waiting_local_head_lags_remote_expires_and_no_mismatched_stamp(
     # phase_me uses only=cur so a concurrently replaced decision under r["id"] is NOT closed
     greenlight.pinged({wid: int(time.time())})
     stale_rec = decisions.asked("coming-back: stale question?", "ping", wid, [wid], "agent-waiting", extra={"worktree_id": wid})
-    orig_same = orchestrate._same_open_situation
+    orig_stale = ping_validity.stale_agent_waiting_reason
     replaced_id: list[str] = []
-    def _same_with_concurrent_replace(row, text, kind, decs):
-        if not replaced_id:
+    def _stale_with_concurrent_replace(row, text="", *, rec=None):
+        res = orig_stale(row, text, rec=rec)
+        if not replaced_id and rec is not None:
             greenlight.resolve(wid, "superseded concurrently")
             greenlight.pinged({wid: int(time.time())})
             replaced_id.append(decisions.asked("coming-back: brand new question?", "ping", wid, [wid], "agent-waiting", extra={"worktree_id": wid}))
-        return orig_same(row, text, kind, decs)
-    monkeypatch.setattr(orchestrate, "_same_open_situation", _same_with_concurrent_replace)
+        return res
+    monkeypatch.setattr(ping_validity, "stale_agent_waiting_reason", _stale_with_concurrent_replace)
     assert orchestrate.phase_me([row_behind], {}) == []
-    monkeypatch.setattr(orchestrate, "_same_open_situation", orig_same)
+    monkeypatch.setattr(ping_validity, "stale_agent_waiting_reason", orig_stale)
     assert replaced_id and wid in greenlight.pinged()
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == replaced_id[0]))
     assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == stale_rec))
@@ -1711,13 +1712,24 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert asked_key not in greenlight.pinged()
     assert not orchestrate.open_question(green_row)
 
-    # _ask_unasked also retires stale saved question from asked.json so automation isn't wedged on "Waiting for your answer"
-    greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?")
+    # _ask_unasked retires stale saved question even with trailing whitespace, and skips when saved_ts is missing
+    greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?\n")
     assert orchestrate.open_question(green_row)
     idle_row = {**green_row, "card": "ci-ws", "agent": {"state": "idle"}}
     orchestrate._ask_unasked(idle_row)
     assert not orchestrate.open_question(idle_row)
     assert not any(decisions.is_open(d) and str(d.get("key") or "").startswith("@stuck:ci-ws:asked@") for d in decisions.load())
+
+    # close_moot_stuck does NOT delete a different non-stale question saved in the same second (same ts)
+    greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?")
+    same_sec_ts = greenlight.asked()[wid]["ts"]
+    asked_key2 = f"@stuck:ci-ws:asked@{same_sec_ts}"
+    greenlight.pinged({asked_key2: same_sec_ts})
+    decisions.asked("ci-ws: Retry GitHub Actions run 53164554373?", "ping", asked_key2, [wid], "agent-waiting", extra={"worktree_id": wid})
+    asked_rec2 = next(r for r in decisions.load() if r.get("key") == asked_key2)
+    (greenlight.STATE / "asked.json").write_text(json.dumps({wid: {"q": "Different unanswered question?", "ts": same_sec_ts}}), encoding="utf-8")
+    greenlight.close_moot_stuck(asked_key2, asked_rec2, {**green_row, "card": "ci-ws"})
+    assert orchestrate.open_question(idle_row) == "Different unanswered question?"
 
     # forget_stale_ask never deletes a newer saved question with a different timestamp
     greenlight.remember_ask(wid, "Newer unrelated question?")
@@ -1725,7 +1737,22 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert greenlight.forget_stale_ask(wid, expected_ts=newer_ts - 1) is False
     assert orchestrate.open_question(idle_row) == "Newer unrelated question?"
 
-    # 7. phase_me skips pinging an agent-waiting prompt whose cited CI run already succeeded
+    # 7. phase_me skips pinging an agent-waiting prompt whose cited CI run already succeeded,
+    #    and does NOT close an open agent-waiting ping for a DIFFERENT still-failed CI run with identical options!
     monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [{"worktreeId": wid, "branch": "feat/ci", "comment": ""}]})
     monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: orchestrate.scanned_mr_state(r))
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    monkeypatch.setattr(
+        greenlight, "run",
+        lambda cmd, **kw: json.dumps(
+            {"status": "completed", "conclusion": "success"} if "53164554373" in cmd[-1] else {"status": "completed", "conclusion": "failure"}
+        ),
+    )
+    greenlight.pinged({wid: int(time.time())})
+    open_failed_run = decisions.asked(
+        "ci-ws: Approve retrying GitHub Actions run 77777777777?", "ping", wid, [wid], "agent-waiting", extra={"worktree_id": wid},
+    )
     assert orchestrate.phase_me([green_row], {}) == []
+    assert wid in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == open_failed_run))
+    greenlight.resolve(wid, "test cleanup")

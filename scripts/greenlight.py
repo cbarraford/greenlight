@@ -2140,7 +2140,7 @@ def forget_stale_ask(ws_id, *, expected_ts=None, expected_q=None):
             return False
         if expected_ts is not None and rec.get("ts") != expected_ts:
             return False
-        if expected_q is not None and rec.get("q") != expected_q[:600]:
+        if expected_q is not None and str(rec.get("q") or "").strip() != expected_q[:600].strip():
             return False
         cur.pop(ws_id, None)
         tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -4818,7 +4818,11 @@ def close_moot_stuck(key, rec, row):
     if ":asked@" in key and row and row.get("id") and why not in ("its agent's question was answered", "an agent is working on it again"):
         ts_s = key.rsplit(":asked@", 1)[1]
         if ts_s.isdigit():
-            forget_stale_ask(row["id"], expected_ts=int(ts_s))
+            saved = asked().get(row["id"])
+            if isinstance(saved, dict) and saved.get("ts") == int(ts_s):
+                saved_q = str(saved.get("q") or "")
+                if _mod("ping_validity").stale_agent_waiting_reason(row, rec={"kind": "agent-waiting", "question": saved_q})[0]:
+                    forget_stale_ask(row["id"], expected_ts=int(ts_s), expected_q=saved_q)
 
 
 def _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids):
