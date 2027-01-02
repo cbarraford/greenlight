@@ -285,7 +285,6 @@ def _collect_active_run_ids(
     repo: str,
     token: str,
     *,
-    exclude_run_id: int | None,
     timeout: float,
     deadline: float,
     max_runs: int,
@@ -313,7 +312,7 @@ def _collect_active_run_ids(
             continue
         for entry in runs:
             rid = entry.get("id") if isinstance(entry, dict) else None
-            if not isinstance(rid, int) or isinstance(rid, bool) or rid == exclude_run_id or rid in seen:
+            if not isinstance(rid, int) or isinstance(rid, bool) or rid in seen:
                 continue
             seen.add(rid)
             run_ids.append(rid)
@@ -327,7 +326,6 @@ def fetch_queued_mac_demand(
     repo: str,
     token: str,
     *,
-    exclude_run_id: int | None = None,
     timeout: float = 4.0,
     total_timeout: float = 10.0,
     max_runs: int = 12,
@@ -339,7 +337,7 @@ def fetch_queued_mac_demand(
     base = api_url.rstrip("/")
     deadline = time.monotonic() + max(0.1, total_timeout)
     run_ids, stopped = _collect_active_run_ids(
-        base, repo, token, exclude_run_id=exclude_run_id, timeout=timeout, deadline=deadline, max_runs=max_runs,
+        base, repo, token, timeout=timeout, deadline=deadline, max_runs=max_runs,
     )
     if stopped:
         return 0, 0

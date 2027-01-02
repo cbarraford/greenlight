@@ -355,7 +355,7 @@ def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(mo
             200,
             {"workflow_runs": [{"id": 200}, {"id": 400}]},
         ),
-        # Run 100 is our own run (must be excluded even if it has queued jobs).
+        # Run 100 is our own run (still counted so same-run queued jobs aren't double-queued).
         "/repos/octo/repo/actions/runs/100/jobs?per_page=100": (
             200,
             {"jobs": [{"status": "queued", "labels": ["self-hosted", "macOS", "mac-gui"]}]},
@@ -382,7 +382,7 @@ def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(mo
         ),
     }
     with _fake_github_api(routes) as api_url:
-        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok", exclude_run_id=100) == (1, 2)
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (2, 2)
         for k, v in {
             "SAME_REPO": "true",
             "RUNNERS_READ_TOKEN": "tok",
@@ -410,12 +410,14 @@ def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(mo
 
 def test_cmd_route_counts_same_run_queued_native_job_for_iphone_build(monkeypatch, capsys):
     # Two dual-capability Macs are busy, and the current run already queued native-ui-multi on mac-gui.
-    # iphone-build-route must see that same-run queued job and keep build on hosted xcode-27.
+    # iphone-build-route must see that same-run queued job and keep build on hosted xcode-27;
+    # without that queued job, the same two busy dual-capability Macs accept the bounded local build queue slot.
+    dual_macs = [
+        _runner("m1", busy=True, labels=("mac-gui", "mac-headless")),
+        _runner("m2", busy=True, labels=("mac-gui", "mac-headless")),
+    ]
     routes = {
-        "/repos/octo/repo/actions/runners?per_page=100": (
-            200,
-            {"runners": [_runner("m1", busy=True), _runner("m2", busy=True)]},
-        ),
+        "/repos/octo/repo/actions/runners?per_page=100": (200, {"runners": dual_macs}),
         "/repos/octo/repo/actions/workflows/tests.yml/runs?status=in_progress&per_page=12": (
             200,
             {"workflow_runs": [{"id": 100}]},
@@ -448,6 +450,14 @@ def test_cmd_route_counts_same_run_queued_native_job_for_iphone_build(monkeypatc
         parsed = _parse_route_outputs(out)["mac_routes"]
         assert parsed["build"] == "xcode-27"
         assert "queued_gui=1 queued_headless=0" in err
+
+        # Control: with no queued job on run 100, the two busy dual-capability Macs route build locally.
+        routes["/repos/octo/repo/actions/runs/100/jobs?per_page=100"] = (200, {"jobs": []})
+        assert ci_mac_route.cmd_route() == 0
+        out2, err2 = capsys.readouterr()
+        parsed2 = _parse_route_outputs(out2)["mac_routes"]
+        assert parsed2["build"] == ci_mac_route.SELF_HEADLESS
+        assert "queued_gui=0 queued_headless=0" in err2
 
 
 def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit(monkeypatch):

@@ -594,3 +594,48 @@ def test_ci_gate_rejects_dropped_iphone_shard_coverage():
     p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
     assert p.returncode != 0, "gate must reject missing self-hosted shards when hosted only ran a subset"
     assert "do not cover selected shards" in p.stderr
+
+
+@pytest.mark.parametrize(
+    ("overrides", "err_substring"),
+    [
+        ({"IPHONE_MATRIX": ""}, "Missing IPHONE_MATRIX"),
+        ({"IPHONE_HOSTED_MATRIX": ""}, "Missing IPHONE_HOSTED_MATRIX"),
+        ({"IPHONE_SELF_MATRIX": ""}, "Missing IPHONE_SELF_MATRIX"),
+        ({"IPHONE_MATRIX": "[{}]"}, "Invalid IPHONE_MATRIX"),
+        ({"IPHONE_HOSTED_MATRIX": "{}"}, "Invalid IPHONE_HOSTED_MATRIX"),
+        ({"IPHONE_SELF_MATRIX": "[1]"}, "Invalid IPHONE_SELF_MATRIX"),
+        ({"IPHONE_MATRIX": "not-json"}, ""),
+        (
+            {
+                "IPHONE_MATRIX": "[]",
+                "IPHONE_HOSTED_MATRIX": "[]",
+                "IPHONE_SELF_MATRIX": "[]",
+                "IPHONE_UI": "skipped",
+                "IPHONE_SELF": "skipped",
+            },
+            "IPHONE=true with empty IPHONE_MATRIX",
+        ),
+    ],
+)
+def test_ci_gate_rejects_invalid_or_empty_iphone_matrices(overrides, err_substring):
+    gate = job("ci-gate")
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    full_m = '[{"shard":"remaining"},{"shard":"board"}]'
+    env = _gate_env(
+        **{
+            "GITHUB_EVENT_NAME": "pull_request",
+            "IPHONE": "true",
+            "IPHONE_MATRIX": full_m,
+            "IPHONE_HOSTED_MATRIX": full_m,
+            "IPHONE_SELF_MATRIX": "[]",
+            "IPHONE_BUILD": "success",
+            "IPHONE_UI": "success",
+            "IPHONE_SELF": "skipped",
+            **overrides,
+        }
+    )
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert p.returncode != 0, f"gate must reject {overrides}: {p.stdout}{p.stderr}"
+    if err_substring:
+        assert err_substring in p.stderr, p.stderr
