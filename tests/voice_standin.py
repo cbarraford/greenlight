@@ -32,12 +32,17 @@ def frames(f):
 class Voice:
     def __init__(self):
         self.sock, self.line = socket.create_server(("127.0.0.1", 0)), None
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._idle = threading.Event()
+        self._idle.set()
         self.reset()
         threading.Thread(target=self._run, daemon=True).start()
 
     def reset(self):
         """`read`: what it was told to read aloud. `refuse`: turn the next caller away. `down`: the host can't reach it."""
         self.hang_up()
+        self._idle.wait(5)
         self.read, self.refuse, self.down, self.asked, self.gemini, self.calls = [], False, False, 0, False, set()
 
     def connect(self, provider):
@@ -47,9 +52,11 @@ class Voice:
         return socket.create_connection(self.sock.getsockname(), 5)
 
     def hang_up(self):
-        if self.line:
+        with self._conn_lock:
+            c = self.line
+        if c:
             with contextlib.suppress(OSError):
-                self.line.shutdown(socket.SHUT_RDWR)
+                c.shutdown(socket.SHUT_RDWR)
 
     def say(self, words):
         """The caller said this, and the voice hands it to Chief."""
@@ -70,16 +77,31 @@ class Voice:
             self._send(type="session.input_transcript.delta", delta=words)
 
     def _send(self, **event):
-        self.line.sendall(frame(json.dumps(event)))
+        payload = frame(json.dumps(event))
+        with self._conn_lock:
+            c = self.line
+        if c is None:
+            raise RuntimeError("no active voice connection")
+        with self._write_lock:
+            c.sendall(payload)
 
     def _run(self):
         with contextlib.suppress(OSError):
             while True:
-                self.line = self.sock.accept()[0]
-                with contextlib.suppress(OSError, ValueError):
-                    self._serve(self.line)
-                self.line.close()
-                self.line = None
+                c = self.sock.accept()[0]
+                with self._conn_lock:
+                    self._idle.clear()
+                    self.line = c
+                try:
+                    with contextlib.suppress(OSError, ValueError):
+                        self._serve(c)
+                finally:
+                    with self._conn_lock:
+                        if self.line is c:
+                            self.line = None
+                    with contextlib.suppress(OSError):
+                        c.close()
+                    self._idle.set()
 
     def _serve(self, c):
         f = c.makefile("rb")

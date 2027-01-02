@@ -4311,15 +4311,15 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     defer { customColors = keep }
     let night = DSPalette.themes[1]
     /// A theme choice in a window of its own, off the screen's front.
-    func host(_ t: DSTheme, dark: Bool, ignoresMouseEvents: Bool = false) -> (view: NSView, window: NSWindow) {
+    func host(_ t: DSTheme, dark: Bool, offscreen: Bool = false) -> (view: NSView, window: NSWindow) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
-        let style: NSWindow.StyleMask = ignoresMouseEvents ? [.borderless] : [.titled]
-        let origin = ignoresMouseEvents ? NSPoint(x: -10000, y: -10000) : .zero
+        let style: NSWindow.StyleMask = offscreen ? [.borderless] : [.titled]
+        let origin = offscreen ? NSPoint(x: -10000, y: -10000) : .zero
         let window = NSWindow(contentRect: NSRect(origin: origin, size: NSSize(width: 200, height: 180)),
                               styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true  // before ordering: a desktop runner's real pointer must never pre-hover the tile
         window.colorSpace = .sRGB  // not the display's own profile, which bends the colours read back (#833)
-        window.ignoresMouseEvents = ignoresMouseEvents
         window.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
         window.contentView = view
         window.orderBack(nil)
@@ -4366,8 +4366,11 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     // The border under the pointer and the keys: the hosting view's own enter and exit events, as AppKit sends them for its
     // tracking area, and the control Tab lands on made first responder.
     // Ignore real mouse events before ordering and place off-screen so active pointer movement on a desktop Mac cannot cancel hover.
-    let (view, window) = host(night, dark: true, ignoresMouseEvents: true)
+    let (view, window) = host(night, dark: true, offscreen: true)
     defer { window.orderOut(nil) }
+    view.layoutSubtreeIfNeeded()
+    view.updateTrackingAreas()
+    spin(until: { !view.trackingAreas.isEmpty }, secs: 1.0)
     func pointer(_ type: NSEvent.EventType) {
         view.layoutSubtreeIfNeeded()
         if view.trackingAreas.isEmpty { view.updateTrackingAreas() }

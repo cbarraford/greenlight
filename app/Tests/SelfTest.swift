@@ -228,7 +228,7 @@ func unitTest() {
 /// (send, Stop, answer buttons, Compact, Codex, Clear) on a scratch session where greenlight runs, plus the menubar width.
 func selfTest() {
     let d = ud
-    let keep = ["model", "effort", "context", "window", "name", "seen", "seen-\(hostNorm(host))", Core.lastLineKey(host), "sent", "verboseActivity"].map { ($0, d.object(forKey: $0)) }
+    let keep = ["model", "effort", "context", "window", "name", "seen", "seen-\(hostNorm(host))", Core.lastLineKey(host), "sent", "verboseActivity", "audioOut", "audioOutName"].map { ($0, d.object(forKey: $0)) }
     var failed = false
     func onMain<T>(_ f: () -> T) -> T { DispatchQueue.main.sync(execute: f) }
     func check(_ what: String, _ ok: Bool) { print(ok ? "ok  " : "FAIL", what); fflush(stdout); failed = failed || !ok }
@@ -240,6 +240,7 @@ func selfTest() {
         }
     }
     runOfflineUnitTests(check: check)
+    runAudioDeviceHardwareTests(check: check)
     let pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         // a real preview session (a fraction of a cent): it must speak the line, and its audio must play back through the output

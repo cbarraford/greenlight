@@ -134,6 +134,16 @@ import XCTest
         XCTAssertEqual(try host.typed, ["2"])
     }
 
+    func testAChoiceWhoseReplyAndPostSendRefreshFailStillPromotesOnNextPoll() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("cut", ["times": "fail_center"])  // drops /tell reply and fails the very next GET /v1/center/ (send()'s refresh) so the next poll must promote
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("your answer probably arrived"))
+        XCTAssertEqual(try host.typed, ["2"])
+    }
+
     func testAWorkspacesOpenQuestionIsOneTapAway() throws {
         try center("")
         try host("ask", ["name": "job", "workspace": "sign-in"])
@@ -226,14 +236,19 @@ import XCTest
     /// The page that sent it is gone, and the one now on screen still shows the old question.
     func testARefusalThatLandsOnAReopenedPageDoesntAnswerTheNextQuestion() throws {
         try center()
+        relaunch(["-timeout", "60"])  // slow CI runners can take > 10 s across loftAndBack() while /tell is held
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
         type("Keep it in memory")
-        try host("delay", ["secs": "9", "path": "/tell"])
+        try host("hold", ["path": "/tell", "once": "yes"])
         app.buttons["Send"].tap()
+        try until("the message is on its way") { try host.holding > 0 }
         loftAndBack()
         see(text("Where should sessions be kept?"))
         try host("agent", ["asks": "changed"])
+        try host("hold", ["on": "no"])
         wait(note: Self.moved)
         XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertEqual(try host.typed, [])

@@ -219,6 +219,12 @@ def _make_handler(phone_api):
         fail_tell = None
         delay_path = ""
         delay_secs = 0.0
+        hold_event: ClassVar[threading.Event | None] = None
+        hold_armed = False
+        hold_once = False
+        hold_path = ""
+        hold_lock: ClassVar[threading.Lock] = threading.Lock()
+        holding: ClassVar[set[int]] = set()
         fail_path = ""
         blind = False
         refuse = False
@@ -228,10 +234,28 @@ def _make_handler(phone_api):
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
-            up = self.server.fileno() != -1
+            up = self.server.fileno() != -1 and not self.server.stopped.is_set()
             if not up:
                 self.close_connection = True
             ok = up and super().parse_request()
+            wait_ev = None
+            tid = threading.get_ident()
+            if ok:
+                with Handler.hold_lock:
+                    if Handler.hold_event is not None and Handler.hold_armed and (not Handler.hold_path or Handler.hold_path in self.path):
+                        wait_ev = Handler.hold_event
+                        Handler.holding.add(tid)
+                        if Handler.hold_once:
+                            Handler.hold_armed = False
+            if wait_ev is not None:
+                try:
+                    wait_ev.wait(60.0)
+                finally:
+                    with Handler.hold_lock:
+                        Handler.holding.discard(tid)
+                if self.server.fileno() == -1 or self.server.stopped.is_set():
+                    self.close_connection = True
+                    return False
             if ok and Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
                 wait = Handler.delay_secs
                 Handler.delay_secs, Handler.delay_path = 0.0, ""
@@ -278,7 +302,10 @@ def _make_handler(phone_api):
                 Handler.cut_next = False
                 raise ConnectionResetError
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
-                Handler.cut, Handler.cut_next = False, Handler.cut == "twice"
+                cut_mode, Handler.cut = Handler.cut, False
+                Handler.cut_next = cut_mode == "twice"
+                if cut_mode == "fail_center":
+                    Handler.fail_path = "/v1/center/"
                 raise ConnectionResetError
             if self.path == "/v1/pair" and code == 200 and self.server.confirm:
                 end = time.monotonic() + 5
@@ -321,9 +348,21 @@ class Control:
         """The person at the host, asked through the hook the Mac's dialog uses."""
         self.phone_api.allow(device)
 
+    def _set_hold(self, enabled=False, path="", once=False):
+        with self.handler_cls.hold_lock:
+            prev = self.handler_cls.hold_event
+            if prev is not None:
+                prev.set()
+            self.handler_cls.hold_event = threading.Event() if enabled else None
+            self.handler_cls.hold_armed = enabled
+            self.handler_cls.hold_once = enabled and once
+            self.handler_cls.hold_path = path if enabled else ""
+
     def stop(self, **_):
         if self.srv:
             self.srv.stopped.set()
+            self._set_hold(False)
+            self.handler_cls.late_path = ""
             self.srv.shutdown()
             self.srv.server_close()
             self.srv = None
@@ -339,6 +378,7 @@ class Control:
         self.handler_cls.fail_tell = None
         self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
+        self._set_hold(False)
         self.handler_cls.blind = self.handler_cls.refuse = False
         self.handler_cls.slow_until = 0.0
         self.handler_cls.late_path = ""
@@ -353,7 +393,11 @@ class Control:
         key.touch(0o600)
         key.write_text("not-a-real-key", encoding="utf-8")
         (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}, "away": {"enabled": False}}), encoding="utf-8")
-        (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
+        now = int(time.time())
+        (self.home / "last.json").write_text(json.dumps({"ts": now, "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
+        # Keep throwaway homes isolated from host ADE auto-import (orca/cmux/herdr/t3) on every Chief turn.
+        (self.home / "repos.json").write_text("[]", encoding="utf-8")
+        (self.home / "imported.json").write_text(json.dumps({"ts": now, "pending": []}), encoding="utf-8")
         self.start()
         return self.code()
 
@@ -521,6 +565,10 @@ class Control:
         self.handler_cls.delay_secs = float(secs)
         self.handler_cls.delay_path = path
 
+    def hold(self, on="yes", path="", once="no", **_):
+        """Park matching requests until `hold(on='no')` releases them, avoiding fixed-second timing races."""
+        self._set_hold(on == "yes", path=path, once=once == "yes")
+
     def fail(self, path="/v1/questions", **_):
         self.handler_cls.fail_path = path
 
@@ -550,7 +598,9 @@ class Control:
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "parked": len(self.handler_cls.parked), "read": self.voice.read,
+        with self.handler_cls.hold_lock:
+            holding_n = len(self.handler_cls.holding)
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "holding": holding_n, "parked": len(self.handler_cls.parked), "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}
@@ -595,7 +645,7 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
-    os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
+    os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0", "GREENLIGHT_TMUX_SOCKET": f"gl-ios-fixture-{os.getpid()}"}
     phone_live.connect = ctrl.voice.connect  # only override the real connector in this disposable host process
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0

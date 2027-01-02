@@ -469,7 +469,8 @@ extension Voice {
         if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
     }
 
-    func quiet() {
+    func quiet(stopPlayer: Bool = false) {
+        if stopPlayer && engine.attachedNodes.contains(player) { player.stop() }
         speaking = 0; newCaption = true
         if ending && awaiting == nil && liveBuf.isEmpty && reads.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
         moveIfIdle()
@@ -482,18 +483,23 @@ extension Voice {
         if liveTurnOpen { liveTurnOpen = false } else if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
         guard speaking > 0 else { return moveIfIdle() }
         guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
-            if engine.attachedNodes.contains(player) { player.stop() }
-            return quiet()
+            return quiet(stopPlayer: true)
         }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
-        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            let finish = {
+        let cbType: AVAudioPlayerNodeCompletionCallbackType = engine.isInManualRenderingMode ? .dataConsumed : .dataPlayedBack
+        player.scheduleBuffer(mark, completionCallbackType: cbType) { [weak self] _ in
+            DispatchQueue.main.async {
                 guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
-                self.quiet()
+                if tail == 0 {
+                    self.quiet(stopPlayer: true)
+                } else {
+                    self.scheduleLiveTail(tail) { [weak self] in
+                        guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
+                        self.quiet(stopPlayer: true)
+                    }
+                }
             }
-            if tail == 0 { DispatchQueue.main.async(execute: finish) }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + tail, execute: finish) }
         }
     }
 }
@@ -526,13 +532,17 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
     enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
     @Published private(set) var phase = Phase.idle
     private(set) var said = "", gen = 0, opened = 0
-    /// Optional loopback endpoint override for offline `--unittest` preview tests.
+    /// Optional loopback endpoint override for offline preview tests.
     var testEndpoint: (host: String, port: UInt16, tls: Bool)?
-    var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
+    /// Render audio into an offline manual-rendering engine instead of opening a CoreAudio I/O device.
+    let manualRender: Bool
+    private(set) var testVolume: Float?  // latched when the engine starts (offline renders can tear down before a test polls)
     private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
     private(set) var scheduled = 0, played = 0
     private var track = PreviewTrack(), closed = false, api = LiveAPI.openAI
     private let out = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
+
+    init(manualRender: Bool = false) { self.manualRender = manualRender }
     var busy: Bool { if case .loading = phase { return true }; if case .playing = phase { return true }; return false }
 
     /// What Settings shows under the voice picker.
@@ -550,6 +560,7 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
     /// key is read only once a quick run through the menu settles (each pick would otherwise open a session).
     func play(_ voice: String, voiceOn: Bool, muted: Bool = outputMuted(), settle: Double = 0.35, api: LiveAPI = .openAI, key: (() -> String?)? = nil) {
         stop()
+        testVolume = nil
         Speech.shared.tester?.stop()  // an earlier Test line in another voice
         if voiceOn { return phase = .skipped("\(LivePreview.voiceOnNote), so no preview (it would talk over it). \(voice.capitalized) takes over next time voice mode starts.") }
         if muted { return phase = .skipped("This Mac’s sound is muted: unmute it, then press ▶ to hear \(voice.capitalized).") }
@@ -588,10 +599,14 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
         guard g == gen else { return }
         guard let k = key, !k.isEmpty else { return fail(voice, "it needs the \(api.keyName) key (Set key… above, or export \(api.env.name) and relaunch), or the Keychain didn’t let Greenlight read it") }
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
-        if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
-        e.attach(n)
-        if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
-        do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
+        do {
+            if manualRender { try e.enableManualRenderingMode(.offline, format: out, maximumFrameCount: 4096) }
+            else if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
+            e.attach(n)
+            if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
+            try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start()
+        } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
+        testVolume = e.mainMixerNode.outputVolume
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
         let l = LiveVoice()
         l.api = api
@@ -630,16 +645,41 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
             if let c = conv, let o = convert(b, c, out) {
                 if phase == .loading(voice) { phase = .playing(voice) }
                 scheduled += 1
-                n.scheduleBuffer(o, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                let offline = engine?.isInManualRenderingMode == true
+                n.scheduleBuffer(o, completionCallbackType: offline ? .dataRendered : .dataPlayedBack) { [weak self] _ in
                     DispatchQueue.main.async {
                         guard let self, self.gen == g else { return }
                         self.played += 1
                         if self.closed && self.played >= self.scheduled { self.finish(voice) }
                     }
                 }
+                if offline, !renderOffline(o.frameLength, voice: voice) { return }
             }
         }
         if done { closeSession(voice) }
+    }
+
+    /// Pulls frames through an offline `AVAudioEngine` so `.dataRendered` callbacks fire without hardware audio.
+    private func renderOffline(_ frames: AVAudioFrameCount, voice: String) -> Bool {
+        guard let e = engine, e.isInManualRenderingMode,
+              let scratch = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: 4096) else { return true }
+        var rem = frames
+        while rem > 0 {
+            let chunk = min(rem, scratch.frameCapacity)
+            do {
+                let status = try e.renderOffline(chunk, to: scratch)
+                guard status == .success else {
+                    fail(voice, "offline audio render failed (\(status.rawValue))")
+                    return false
+                }
+            } catch {
+                fail(voice, "offline audio render failed (\(error.localizedDescription))")
+                return false
+            }
+            let rendered = scratch.frameLength > 0 ? min(rem, scratch.frameLength) : chunk
+            rem -= rendered
+        }
+        return true
     }
 
     /// The line is over: no more audio from it, and the session goes; what's queued still plays out.
@@ -648,6 +688,9 @@ final class LivePreview: ObservableObject, @unchecked Sendable {
         closed = true
         feed?.invalidate(); feed = nil
         live?.close(); live = nil
+        // Offline manual rendering needs one trailing render quantum past the last scheduled frame so
+        // AVAudioPlayerNode retires the final buffer and fires its `.dataRendered` callback.
+        if engine?.isInManualRenderingMode == true, played < scheduled, !renderOffline(4096, voice: voice) { return }
         if played >= scheduled { finish(voice) }
     }
 
