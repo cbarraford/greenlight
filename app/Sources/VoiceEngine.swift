@@ -135,6 +135,10 @@ final class Voice: NSObject, ObservableObject {
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
     var handOffDelay = 0.10  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
     var awaitTimeout = 8.0  // how long send() waits for Gemini/GPT-Live's transcript cue before flushing the next batch
+    /// Schedules the post-playback echo-tail callback in `liveTurnDone()`; overridable in tests to avoid wall-clock races.
+    var scheduleLiveTail: (Double, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
