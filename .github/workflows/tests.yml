@@ -26,6 +26,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -147,6 +148,9 @@ jobs:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: ${{ steps.filter.outputs.app }}
           WANT_NATIVE: ${{ steps.filter.outputs.native }}
         run: python3 scripts/ci_mac_route.py route >> "$GITHUB_OUTPUT"
@@ -258,6 +262,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -271,6 +276,9 @@ jobs:
           RUNNERS_READ_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           SAME_REPO: "true"
+          PR_PRIORITY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci') && 'true' || 'false' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
           WANT_APP: "false"
           WANT_NATIVE: "false"
           WANT_IPHONE: "true"
@@ -357,6 +365,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
