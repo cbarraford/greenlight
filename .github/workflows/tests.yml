@@ -360,7 +360,6 @@ jobs:
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
-      mac_routes: ${{ steps.route.outputs.mac_routes }}
       iphone_self_matrix: ${{ steps.route.outputs.iphone_self_matrix || '[]' }}
       iphone_hosted_matrix: ${{ steps.route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix }}
     steps: *iphone-routing

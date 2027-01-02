@@ -241,6 +241,11 @@ def test_queued_demand_subtracts_idle_slots_without_double_booking_dual_macs():
     self_m, hosted_m = ci_mac_route.partition_iphone_matrix(matrix, r4)
     assert [e["shard"] for e in self_m] == ["remaining", "board", "live"]
     assert [e["shard"] for e in hosted_m] == ["pair-and-answer", "chief"]
+    # Unknown shards must fail safe to hosted even under default_routes().
+    self_u, hosted_u = ci_mac_route.partition_iphone_matrix(
+        [{"shard": "unknown-shard"}, {"shard": "remaining"}], ci_mac_route.default_routes(),
+    )
+    assert self_u == [] and [e["shard"] for e in hosted_u] == ["unknown-shard", "remaining"]
 
 
 def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
@@ -263,12 +268,33 @@ def test_dispatch_refresh_uses_only_selected_suites(monkeypatch, capsys):
     split = _parse_route_outputs(capsys.readouterr().out)
     assert [e["shard"] for e in split["iphone_self_matrix"]] == ["remaining", "live"]
     assert [e["shard"] for e in split["iphone_hosted_matrix"]] == ["pair-and-answer", "board", "chief"]
+    # All-self, all-hosted (fork/API fallback), empty [], and malformed matrix boundary cases.
+    monkeypatch.setenv("IPHONE_MATRIX", json.dumps([{"shard": "remaining"}, {"shard": "live"}]))
+    assert ci_mac_route.cmd_route() == 0
+    all_self = _parse_route_outputs(capsys.readouterr().out)
+    assert [e["shard"] for e in all_self["iphone_self_matrix"]] == ["remaining", "live"]
+    assert all_self["iphone_hosted_matrix"] == []
+    monkeypatch.setenv("IPHONE_MATRIX", "[]")
+    assert ci_mac_route.cmd_route() == 0
+    empty_m = _parse_route_outputs(capsys.readouterr().out)
+    assert empty_m["iphone_self_matrix"] == [] and empty_m["iphone_hosted_matrix"] == []
+    assert empty_m["mac_routes"]["build"] == "xcode-27"
+    monkeypatch.setenv("SAME_REPO", "false")
+    monkeypatch.setenv("IPHONE_MATRIX", json.dumps([{"shard": "remaining"}]))
+    assert ci_mac_route.cmd_route() == 0
+    fork_m = _parse_route_outputs(capsys.readouterr().out)
+    assert fork_m["iphone_self_matrix"] == [] and fork_m["iphone_hosted_matrix"] == [{"shard": "remaining"}]
+    monkeypatch.setenv("SAME_REPO", "true")
     runners[0]["busy"] = True
     chosen = route('[{"shard":"unit"},{"shard":"chief"}]')["iphone"]
     assert [name for name, labels in chosen.items() if labels != "xcode-27"] == ["chief"]
     assert route('[{"shard":"unit"}]')["iphone"]["unit"] == ci_mac_route.SELF_HEADLESS
     for malformed in ("invalid", "[{}]", "null"):
-        assert route(malformed) == ci_mac_route.default_routes()
+        monkeypatch.setenv("IPHONE_MATRIX", malformed)
+        assert ci_mac_route.cmd_route() == 0
+        bad = _parse_route_outputs(capsys.readouterr().out)
+        assert bad["mac_routes"] == ci_mac_route.default_routes()
+        assert "iphone_self_matrix" not in bad and "iphone_hosted_matrix" not in bad
     runners[1]["busy"] = True
     assert route('[{"shard":"board"}]')["iphone"]["board"] == ci_mac_route.SELF_HEADLESS
     runners[1]["status"] = "offline"
@@ -380,8 +406,9 @@ def test_fetch_queued_mac_demand_counts_other_runs_and_handles_partial_errors(mo
         assert ci_mac_route._safe_queued_demand(api_url, "octo/missing", "ghtok", "100") == (0, 0)
 
 
-def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit():
+def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit(monkeypatch):
     seen_paths: list[str] = []
+    mode = {"queued_status": 500}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -389,7 +416,7 @@ def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit()
             if "status=in_progress" in self.path:
                 status, payload = 200, {"workflow_runs": [{"id": 201}, {"id": 202}, {"id": 203}]}
             elif "status=queued" in self.path:
-                status, payload = 500, {"message": "transient"}
+                status, payload = mode["queued_status"], {"message": "transient"}
             elif "/runs/201/jobs" in self.path:
                 status, payload = 200, {"jobs": [{"status": "queued", "labels": ["self-hosted", "macOS", "mac-gui"]}]}
             elif "/runs/202/jobs" in self.path:
@@ -414,6 +441,20 @@ def test_fetch_queued_mac_demand_preserves_in_progress_and_stops_on_rate_limit()
         # queued=500 does not discard in_progress runs; 429 on run 202 stops immediately without querying run 203.
         assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (1, 0)
         assert not any("/runs/203/jobs" in p for p in seen_paths)
+
+        # 429 on status=queued stops immediately without querying any /jobs endpoint.
+        seen_paths.clear()
+        mode["queued_status"] = 429
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok") == (0, 0)
+        assert not any("/jobs" in p for p in seen_paths)
+
+        # Exhausted total_timeout stops before querying any /jobs endpoint.
+        seen_paths.clear()
+        mode["queued_status"] = 500
+        ticks = iter([0.0, 0.1, 0.2, 5.0])
+        monkeypatch.setattr(ci_mac_route.time, "monotonic", lambda: next(ticks, 5.0))
+        assert ci_mac_route.fetch_queued_mac_demand(api_url, "octo/repo", "ghtok", total_timeout=1.0) == (0, 0)
+        assert not any("/jobs" in p for p in seen_paths)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -824,7 +865,14 @@ def test_workflow_iphone_xcode_alignment_and_mismatch_warning(tmp_path: Path):
     assert f"DEVELOPER_DIR={tmp_path}/Xcode_27.2.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")
     assert "::warning::Cross-Xcode iPhone test run: built with Xcode 27.3, running on Xcode 27.2" in p_drift.stdout
 
-    # 3. Malformed BUILD_XCODE (e.g. path traversal) is rejected by regex and falls back safely.
+    # 3. Major-only BUILD_XCODE (e.g. 27) is accepted and selects Xcode_27.app when present.
+    (tmp_path / "Xcode_27.app" / "Contents" / "Developer").mkdir(parents=True)
+    p_major = run_select({"RUNNER_ENVIRONMENT": "self-hosted", "BUILD_XCODE": "27", "FAKE_XCODE_VER": "27"})
+    assert p_major.returncode == 0
+    assert f"DEVELOPER_DIR={tmp_path}/Xcode_27.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")
+    assert "::warning::" not in p_major.stdout
+
+    # 4. Malformed BUILD_XCODE (e.g. path traversal) is rejected by regex and falls back safely.
     p_bad = run_select({"RUNNER_ENVIRONMENT": "self-hosted", "BUILD_XCODE": "../27.2", "FAKE_XCODE_VER": "27.3"})
     assert p_bad.returncode == 0
     assert f"DEVELOPER_DIR={tmp_path}/Xcode.app/Contents/Developer" in gh_env.read_text(encoding="utf-8")

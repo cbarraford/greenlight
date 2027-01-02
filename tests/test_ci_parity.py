@@ -541,7 +541,7 @@ def test_iphone_build_cache_and_artifact_handoff():
 
 @pytest.mark.parametrize("build_result", ["success", "failure", "skipped"])
 @pytest.mark.parametrize("hosted_result", ["success", "failure", "skipped", "cancelled", ""])
-@pytest.mark.parametrize("self_result", ["success", "failure", "skipped"])
+@pytest.mark.parametrize("self_result", ["success", "failure", "skipped", "cancelled", ""])
 def test_required_iphone_matrix_must_pass(build_result, hosted_result, self_result):
     gate = job("ci-gate")
     assert "IPHONE_BUILD: ${{ needs.iphone-build.result }}" in gate

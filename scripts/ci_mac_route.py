@@ -189,7 +189,7 @@ def partition_iphone_matrix(
     iphone_routes = routes.get("iphone") if isinstance(routes, dict) else None
     for entry in matrix_entries:
         shard = entry.get("shard") if isinstance(entry, dict) else None
-        if isinstance(shard, str) and isinstance(iphone_routes, dict) and iphone_routes.get(shard) != HOSTED:
+        if isinstance(shard, str) and isinstance(iphone_routes, dict) and iphone_routes.get(shard, HOSTED) != HOSTED:
             self_entries.append(entry)
         else:
             hosted_entries.append(entry)
@@ -290,13 +290,13 @@ def _collect_active_run_ids(
     timeout: float,
     deadline: float,
     max_runs: int,
-) -> list[int]:
+) -> tuple[list[int], bool]:
     run_ids: list[int] = []
     seen: set[int] = set()
     for status in ("in_progress", "queued"):
         rem = _remaining_timeout(deadline, timeout)
         if rem <= 0:
-            break
+            return run_ids, True
         try:
             data, _ = _get_json(
                 f"{base}/repos/{repo}/actions/workflows/tests.yml/runs?status={status}&per_page={max_runs}",
@@ -305,7 +305,7 @@ def _collect_active_run_ids(
             )
         except urllib.error.HTTPError as e:
             if e.code in (401, 403, 429):
-                break
+                return run_ids, True
             continue
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
             continue
@@ -319,8 +319,8 @@ def _collect_active_run_ids(
             seen.add(rid)
             run_ids.append(rid)
             if len(run_ids) >= max_runs:
-                return run_ids
-    return run_ids
+                return run_ids, False
+    return run_ids, False
 
 
 def fetch_queued_mac_demand(
@@ -339,9 +339,11 @@ def fetch_queued_mac_demand(
     _validate_api_origin(api_url)
     base = api_url.rstrip("/")
     deadline = time.monotonic() + max(0.1, total_timeout)
-    run_ids = _collect_active_run_ids(
+    run_ids, stopped = _collect_active_run_ids(
         base, repo, token, exclude_run_id=exclude_run_id, timeout=timeout, deadline=deadline, max_runs=max_runs,
     )
+    if stopped:
+        return 0, 0
     queued_gui = queued_headless = 0
     for rid in run_ids:
         rem = _remaining_timeout(deadline, timeout)
@@ -419,8 +421,9 @@ def cmd_route() -> int:
             with diag.span("ci_mac_route"):
                 runners = fetch_runners(api_url, repo, token)
                 queued_gui, queued_headless = _safe_queued_demand(api_url, repo, gh_token, run_id_raw)
-            matrix_entries = _parse_iphone_matrix(matrix_raw)
-            selected = {entry["shard"] for entry in matrix_entries} if matrix_entries else None
+            if matrix_raw and matrix_entries is None:
+                raise ValueError("invalid IPHONE_MATRIX")
+            selected = {entry["shard"] for entry in matrix_entries} if matrix_entries is not None else None
             routes, summary = plan_routes(
                 runners,
                 want_app=want_app,
