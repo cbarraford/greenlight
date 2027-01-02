@@ -469,8 +469,8 @@ extension Voice {
         if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
     }
 
-    func quiet() {
-        if engine.attachedNodes.contains(player) { player.stop() }
+    func quiet(stopPlayer: Bool = false) {
+        if stopPlayer && engine.attachedNodes.contains(player) { player.stop() }
         speaking = 0; newCaption = true
         if ending && awaiting == nil && liveBuf.isEmpty && reads.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
         moveIfIdle()
@@ -483,8 +483,7 @@ extension Voice {
         if liveTurnOpen { liveTurnOpen = false } else if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
         guard speaking > 0 else { return moveIfIdle() }
         guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
-            if engine.attachedNodes.contains(player) { player.stop() }
-            return quiet()
+            return quiet(stopPlayer: true)
         }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
@@ -493,11 +492,11 @@ extension Voice {
             DispatchQueue.main.async {
                 guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
                 if tail == 0 {
-                    self.quiet()
+                    self.quiet(stopPlayer: true)
                 } else {
                     self.scheduleLiveTail(tail) { [weak self] in
                         guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
-                        self.quiet()
+                        self.quiet(stopPlayer: true)
                     }
                 }
             }

@@ -2285,17 +2285,60 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), multiBatch \(multiBatchPendingKept), cancelWhileOpen \(cancelledWhileOpenClean), timeout \(timeoutCleanupWorks), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
               droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && multiBatchPendingKept && cancelledWhileOpenClean && timeoutCleanupWorks && clearedOnHandedSay && clearedOnReopen)
     }
+
+    // 5. voice-5: GPT-Live burst silence (>0.8s received ahead of playback) marks speaking quiet without discarding queued audio
+    do {
+        let burstTone = (0..<2400).map { Int16(10000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
+        var counts = [Int]()
+        var quietStates = [Bool]()
+        var nextTurnLoud = 0
+        for silentPackets in [8, 9] {  // 800 ms (below 0.8 s threshold) and 900 ms (triggers quiet())
+            let v5 = Voice()
+            defer { v5.stopAll(); v5.freshEngine() }
+            v5.on = true; v5.isLive = true; v5.live.api = .openAI
+            attachOfflinePlayer(v5, start: true, outputVolume: 1)
+            v5.onLive(.audio(burstTone))
+            let out = AVAudioPCMBuffer(pcmFormat: v5.speechFormat, frameCapacity: 4096)!
+            let preStatus = try? v5.engine.renderOffline(256, to: out)
+            for _ in 0..<silentPackets { v5.onLive(.audio(Data(count: 4800))) }  // 100 ms silence @ 24 kHz Int16
+            quietStates.append(v5.speaking == 0)
+            let renderStatus = try? v5.engine.renderOffline(4096, to: out)
+            let loud: Int
+            if preStatus == .success && renderStatus == .success, let ch = out.floatChannelData?[0] {
+                loud = (0..<Int(out.frameLength)).filter { abs(ch[$0]) > 0.01 }.count
+            } else {
+                loud = 0
+            }
+            counts.append(loud)
+            if silentPackets == 9 {
+                // Drain 16384 of the remaining 20608 silent frames (4224 left, so the player queue has not run dry),
+                // enqueue a second turn, then render 3 × 4096 frames (12288 > 4224 + 960 cushion + 2400 tone) and count audible output.
+                let silentDrain = AVAudioPCMBuffer(pcmFormat: v5.speechFormat, frameCapacity: 4096)!
+                for _ in 0..<4 { _ = try? v5.engine.renderOffline(4096, to: silentDrain) }
+                v5.onLive(.audio(burstTone))
+                for _ in 0..<3 {
+                    if (try? v5.engine.renderOffline(4096, to: out)) == .success, let ch = out.floatChannelData?[0] {
+                        nextTurnLoud += (0..<Int(out.frameLength)).filter { abs(ch[$0]) > 0.01 }.count
+                    }
+                }
+            }
+        }
+        let burstPreserved = counts.count == 2 && counts.allSatisfy { $0 > 1000 }
+            && quietStates == [false, true] && nextTurnLoud > 1000
+        check("voice: GPT-Live burst silence preserves queued audio output (samples800_900 \(counts), quiet800_900 \(quietStates), nextTurn \(nextTurnLoud))",
+              burstPreserved)
+    }
 }
 
 /// Attach `v.player` in `.offline` manual-rendering mode so unit tests never open a CoreAudio hardware I/O unit
 /// (which can stall inside `ATGetDefaultDeviceAggregateID` / `coreaudiod` on headless CI VMs).
-private func attachOfflinePlayer(_ v: Voice, start: Bool = false) {
+private func attachOfflinePlayer(_ v: Voice, start: Bool = false, outputVolume: Float = 0) {
     do {
         try v.engine.enableManualRenderingMode(.offline, format: v.speechFormat, maximumFrameCount: 4096)
         v.engine.attach(v.player)
         try v.engine.link(v.player, to: v.engine.mainMixerNode, format: v.speechFormat)
         if start {
-            v.engine.mainMixerNode.outputVolume = 0
+            v.engine.mainMixerNode.outputVolume = outputVolume
             try v.engine.start()
         }
     } catch {
