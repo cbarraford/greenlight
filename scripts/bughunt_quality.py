@@ -396,17 +396,13 @@ def _match_lifecycle_checklist(repo_dir: Path, recent_files: set[str]) -> list[s
     if not recent_files:
         return []
     try:
-        bullets = checklist.read(repo_dir)
+        if checklist.files(repo_dir):
+            bullets = checklist.read(repo_dir)
+        else:
+            path = next((p for rel in (".greenlight/lifecycle.md", "lifecycles/greenlight.md") if (p := repo_dir / rel).is_file()), None)
+            bullets = _extract_checklist_section(path.read_text(encoding="utf-8", errors="replace")) if path else []
     except OSError:
         return []
-    if not bullets:
-        path = next((p for rel in (".greenlight/lifecycle.md", "lifecycles/greenlight.md") if (p := repo_dir / rel).is_file()), None)
-        if not path:
-            return []
-        try:
-            bullets = _extract_checklist_section(path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            return []
     norm_files = {_norm_rel(f) for f in recent_files if _norm_rel(f)}
     matched = [_sanitize_text(b[:320], repo_dir) for b in checklist.select(bullets, norm_files, ())[0]]
     return list(dict.fromkeys(matched))[:15]

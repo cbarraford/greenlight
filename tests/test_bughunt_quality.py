@@ -127,6 +127,12 @@ def test_match_lifecycle_checklist_reads_combined_checklist_files(git_repo, gl_h
         "`scripts/*.py`: Item A.",
         "`scripts/*.py`: Item B.",
     ]
+    # An existing but empty checklist file suppresses fallback to lifecycle.md.
+    (repo / ".greenlight" / "checklist" / "a-pr.md").unlink()
+    (repo / ".greenlight" / "checklist" / "b-pr.md").unlink()
+    (repo / ".greenlight" / "checklist.md").write_text("# Checklist\n")
+    (repo / ".greenlight" / "lifecycle.md").write_text("## Checklist\n- `scripts/*.py`: Lifecycle fallback.\n")
+    assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == []
 
 
 def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch, gl_home):

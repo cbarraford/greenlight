@@ -156,6 +156,54 @@ def test_a_base_folder_file_that_cannot_be_read_is_an_error(repo, capsys):
     assert got.out == "" and "can't read" in got.err and rel in got.err
 
 
+def test_symlinks_are_ignored_in_worktree_and_base(repo, tmp_path, capsys):
+    outside = tmp_path / "secret.md"
+    outside.write_text("- `scripts/*.py`: Leaked outside file.\n")
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "ext.md").write_text("- `scripts/*.py`: Leaked outside dir.\n")
+
+    # 1) Symlinked file inside .greenlight/checklist/
+    folder = repo / checklist.DIR
+    folder.mkdir()
+    (folder / "leak.md").symlink_to(outside)
+    _git(repo, "checkout", "-q", "base")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add symlink file")
+    _git(repo, "checkout", "-q", "feat")
+    _git(repo, "merge", "-q", "base")
+    assert all("Leaked" not in i for i in checklist.read(repo))
+    (repo / "scripts" / "a.py").write_text("changed\n")
+    out = run(capsys)
+    assert "Leaked" not in out and "secret.md" not in out
+
+    # 2) Symlinked .greenlight/checklist directory
+    (folder / "leak.md").unlink()
+    folder.rmdir()
+    folder.symlink_to(outside_dir)
+    assert all("Leaked" not in i for i in checklist.read(repo))
+    assert "Leaked" not in run(capsys)
+
+    # 3) Symlinked .greenlight/checklist.md
+    (repo / checklist.FILE).unlink()
+    (repo / checklist.FILE).symlink_to(outside)
+    assert checklist.read(repo) == []
+
+
+def test_unreadable_worktree_checklist_is_an_error(repo, capsys):
+    folder = repo / checklist.DIR
+    folder.mkdir()
+    bad = folder / "unreadable.md"
+    bad.write_text("- `scripts/*.py`: Unreadable.\n")
+    bad.chmod(0o000)
+    try:
+        assert checklist.main(["--base", "base"]) == 1
+        got = capsys.readouterr()
+        assert got.out == "" and "can't read worktree checklist" in got.err
+    finally:
+        bad.chmod(0o644)
+
+
 def test_this_repos_playbook_loads_and_its_checks_stay_out_of_it():
     snap = trust.snapshot(ROOT)
     assert snap["rejected"] == {}, "a playbook file Greenlight can't load, so every host keeps its old copy"

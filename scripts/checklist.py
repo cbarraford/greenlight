@@ -81,43 +81,58 @@ def _git(root: str, *args: str) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
-def _worktree_files(root: Path) -> list[Path]:
-    """Checklist files in `root`, in stable order: checklist.md then sorted checklist/*.md."""
-    files: list[Path] = []
-    legacy = root / FILE
-    if legacy.is_file():
-        files.append(legacy)
-    folder = root / DIR
-    if folder.is_dir():
-        files.extend(sorted((p for p in folder.iterdir() if p.is_file() and p.name.endswith(".md")), key=lambda p: p.name))
-    return files
+def _is_checklist_path(rel: str) -> bool:
+    prefix = f"{DIR}/"
+    return rel == FILE or (rel.startswith(prefix) and "/" not in rel[len(prefix):] and rel.endswith(".md"))
+
+
+def _sort_key(rel: str) -> tuple[bool, str]:
+    return (rel != FILE, rel)
+
+
+def files(root: str | Path) -> list[Path]:
+    """Regular (non-symlink) checklist files in `root`, in stable order: checklist.md then sorted checklist/*.md."""
+    base = Path(root)
+    gl_dir = base / ".greenlight"
+    if gl_dir.is_symlink() or not gl_dir.is_dir():
+        return []
+    found: list[str] = []
+    legacy = base / FILE
+    if not legacy.is_symlink() and legacy.is_file():
+        found.append(FILE)
+    folder = base / DIR
+    if not folder.is_symlink() and folder.is_dir():
+        for p in folder.iterdir():
+            rel = f"{DIR}/{p.name}"
+            if not p.is_symlink() and p.is_file() and _is_checklist_path(rel):
+                found.append(rel)
+    return [base / rel for rel in sorted(found, key=_sort_key)]
 
 
 def read(root: str | Path) -> list[str]:
     """All checklist items in a worktree: checklist.md plus every .md file in .greenlight/checklist/."""
     items: list[str] = []
-    for path in _worktree_files(Path(root)):
+    for path in files(root):
         items.extend(parse(path.read_text(encoding="utf-8", errors="replace")))
     return items
 
 
 def _base_files(root: str, sha: str) -> list[str] | None:
-    """Checklist paths present on `sha`, in stable order: checklist.md then sorted checklist/*.md."""
+    """Regular-file checklist paths present on `sha`, in stable order: checklist.md then sorted checklist/*.md."""
     out = _git(root, "ls-tree", "--full-tree", "-z", sha, "--", FILE, f"{DIR}/")
     if out is None:
         return None
-    prefix = f"{DIR}/"
     found: list[str] = []
     for entry in out.split("\0"):
         if not entry or "\t" not in entry:
             continue
         meta, rel = entry.split("\t", 1)
         parts = meta.split()
-        if len(parts) < 2 or parts[1] != "blob":
+        if len(parts) < 2 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
             continue
-        if rel == FILE or (rel.startswith(prefix) and "/" not in rel[len(prefix):] and rel.endswith(".md")):
+        if _is_checklist_path(rel):
             found.append(rel)
-    return sorted(found, key=lambda r: (r != FILE, r))
+    return sorted(found, key=_sort_key)
 
 
 def _read_base(root: str, sha: str) -> tuple[list[str] | None, str]:
