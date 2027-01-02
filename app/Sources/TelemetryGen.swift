@@ -65,8 +65,8 @@ enum TelemetryGen {
     static let awayDefaultInterruptKinds: [String] = ["automation-failed"]
     static let terminalNotifyKinds: Set<String> = ["agent-waiting", "agent-finished", "auto-merge", "auto-run-done", "auto-run-stuck", "terminal", "auto-run"]
 
-    static let sidebarOps: [String] = ["info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold"]
-    static let pageTreeOps: [String] = ["info", "rm", "goal", "diff", "feedback", "hold"]
+    static let sidebarOps: [String] = ["info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold", "tell"]
+    static let pageTreeOps: [String] = ["info", "rm", "goal", "diff", "feedback", "hold", "tell"]
     static let treeOps: Set<String> = Set(sidebarOps + pageTreeOps)
     static let actedVerb: [String: String] = [
         "merge": "merge",
@@ -80,6 +80,7 @@ enum TelemetryGen {
         "reset-attempts": "reset stage attempts",
         "feedback": "send review notes to its agent",
         "hold": "set the merge hold",
+        "tell": "tell me when",
     ]
 
     static func isLong(_ s: String) -> Bool {

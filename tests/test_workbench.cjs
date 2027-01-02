@@ -240,6 +240,348 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.deepEqual(await lastPost(page, "signoff"), {cmd: "signoff", path: "/w/deploy-z"});
 });
 
+test("Tell me when: offers what can still happen, sends the note, lists the ask and cancels it", async page => {
+  await page.evaluate(() => openPage("feat-x"));
+  await page.click("#wp-tell");
+  const radios = () => page.$$eval(".wtell input[type=radio]", l => l.map(r => [r.value, r.checked, r.disabled]));
+  assert.deepEqual(await radios(), [["agent", false, true], ["ci", false, true], ["merge", true, false]], "no agent works and no CI runs");
+  await page.fill("#wp-tellnote", "Send Priya the new export link");
+  await page.evaluate(s => window.mc.update(s), {...SNAP, ts: 3});
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "a snapshot keeps the draft");
+  await page.focus("#wp-tellnote"); await page.keyboard.press("Enter");
+  const sent = await lastPost(page, "tree");
+  assert.deepEqual([sent.op, sent.path, JSON.parse(sent.text)], ["tell", "/w/feat-x", {
+    when: "merge",
+    note: "Send Priya the new export link",
+    mr: {project: "acme/widgets", ref: "!7", forge: "gitlab", web_url: "https://gitlab.example/acme/widgets/-/merge_requests/7"},
+  }]);
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "sent once");
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", error: "that workspace isn't in the last scan yet"}), sent.req);
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "Send Priya the new export link", "kept after an error");
+  await page.click(".toast .btn.x");
+  await page.click("#wp-tellgo");
+  const sent2 = await lastPost(page, "tree");
+  const ask = {id: "t1", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "Send Priya <b>the</b> link"};
+  // Stale or unknown req is ignored
+  await page.evaluate(a => window.mc.tree({op: "tell", req: 999999, path: "/w/feat-x", ok: true, cancelled: false, asked: [a]}), ask);
+  assert.ok(await page.$(".wtell"), "unknown req ignored");
+  await page.evaluate(([req, a]) => window.mc.tree({op: "tell", req, path: "/w/feat-x", ok: true, cancelled: false, asked: [a]}), [sent2.req, ask]);
+  assert.equal(await page.$(".wtell"), null);
+  assert.match(await page.textContent(".toast"), /I’ll tell you once/);
+  await page.click("#wp-tell");
+  assert.equal(await page.textContent(".wtell .asked small"), "Send Priya <b>the</b> link");
+  // Cancel failure shows cancel-specific error copy; closing and reopening while in flight keeps the reopened form open
+  await page.click(".wtell .asked button");
+  const sentCancelFail = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentCancelFail.text), {cancel: "t1"});
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", error: "host offline"}), sentCancelFail.req);
+  assert.match(await page.textContent(".toast"), /Couldn’t cancel that/);
+  await page.click(".toast .btn.x");
+  await page.click(".wtell .asked button");
+  const sentCancel = await lastPost(page, "tree");
+  await page.click("#wp-tellno");
+  await page.click("#wp-tell");
+  await page.evaluate(req => window.mc.tree({op: "tell", req, path: "/w/feat-x", ok: true, cancelled: true, asked: []}), sentCancel.req);
+  assert.ok(await page.$(".wtell"), "late reply for closed form does not dismiss reopened form");
+  assert.equal(await page.$(".wtell .asked"), null);
+  await page.focus("#wp-tellnote"); await page.keyboard.press("Escape");
+  assert.equal(await page.$(".wtell"), null, "Esc closes it");
+  assert.ok(await page.$("#wp-tell"), "and the page stays");
+  await page.evaluate(() => openPage("deploy-z"));
+  await page.click("#wp-tell");
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "nothing here can happen yet");
+});
+
+test("Tell me when: preserves radio focus, never silently switches event on refresh, and keeps hosts separate", async page => {
+  const live = {
+    ...SNAP, ts: 10,
+    pucks: [
+      {...SNAP.pucks[0], _runHost: "host-a", agent: {state: "working"}, mr: {...SNAP.pucks[0].mr, pipeline: "running"}},
+      {...SNAP.pucks[0], name: "feat-b", _runHost: "host-b", agent: {state: "idle"}},
+    ],
+    asked: [{id: "tb", path: "/w/feat-x", _runHost: "host-b", when: "merge", text: "Tell me when feat-b merges", note: "host-b secret"}],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, live);
+  await page.click("#wp-tell");
+  assert.equal(await page.$(".wtell .asked"), null, "host-b ask does not show on host-a");
+  await page.focus("#wp-tell-agent");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "wp-tell-ci", "arrow key keeps focus on radio");
+  assert.equal(await page.$eval("#wp-tell-ci", r => r.checked), true);
+  // Snapshot arrives where CI finished while user is typing a note: must NOT silently switch to merge
+  await page.fill("#wp-tellnote", "check CI logs");
+  const ciDone = {...live, ts: 11, pucks: [{...live.pucks[0], mr: {...live.pucks[0].mr, pipeline: "success"}}, live.pucks[1]]};
+  await page.evaluate(s => window.mc.update(s), ciDone);
+  assert.equal(await page.$eval("#wp-tellgo", b => b.disabled), true, "does not silently flip to another event");
+  assert.match(await page.textContent(".wtell small"), /No CI is running/);
+  // If every choice becomes disabled while open, say nothing can happen yet (not "Pick another event.")
+  const allDone = {...live, ts: 12, pucks: [{...live.pucks[0], agent: {state: "idle"}, mr: {...live.pucks[0].mr, pipeline: "success", state: "merged"}}, live.pucks[1]]};
+  await page.evaluate(s => window.mc.update(s), allDone);
+  assert.equal(await page.textContent(".wtell small"), "Nothing here can happen yet.");
+  await page.evaluate(s => window.mc.update(s), ciDone);
+  // Explicitly pick merge and save on host-a: host-b's ask on the same path must stay intact
+  await page.click("#wp-tell-merge");
+  await page.click("#wp-tellgo");
+  await page.evaluate(() => window.mc.tree({op: "tell", host: "host-a", path: "/w/feat-x", ok: true,
+    asked: [{id: "ta", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "host-a note"}]}));
+  const asked = await page.evaluate(() => ui.snap.asked);
+  assert.equal(asked.length, 2, "both hosts' asks kept");
+  assert.deepEqual(asked.map(a => [a.id, a._runHost]).sort(), [["ta", "host-a"], ["tb", "host-b"]]);
+  // Heartbeat preserves optimistic ui.raw.asked, and asked-only snapshots refresh an open workspace page
+  await page.evaluate(() => window.mc.heartbeat({ts: 13}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), true, "heartbeat keeps ask state");
+  await page.click("#wp-tell");
+  assert.equal(await page.textContent(".wtell .asked small"), "host-a note");
+  await page.evaluate(s => window.mc.update({...s, ts: 14, asked: [{id: "ta", path: "/w/feat-x", _runHost: "host-a", when: "merge", text: "Tell me when feat-x merges", note: "updated externally"}]}), ciDone);
+  assert.equal(await page.textContent(".wtell .asked small"), "updated externally", "asked-only snapshot updates open page");
+  // A delayed reply from another host sharing the same path does not close this host's open form
+  await page.evaluate(() => window.mc.tree({op: "tell", host: "host-b", path: "/w/feat-x", ok: true, cancelled: true, asked: []}));
+  assert.ok(await page.$(".wtell"), "other host's reply keeps host-a form open");
+  // Correlated req replies: an out-of-order older save reply arriving after a newer cancel must not restore the cancelled ask
+  await page.click("#wp-tell-merge");
+  await page.fill("#wp-tellnote", "new note");
+  await page.click("#wp-tellgo");
+  const req1 = (await lastPost(page, "tree")).req;
+  assert.ok(Number.isInteger(req1), "tell request carries numeric req");
+  await page.click("#wp-tellno");
+  await page.click("#wp-tell");
+  await page.click(".wtell .asked button");
+  const req2 = (await lastPost(page, "tree")).req;
+  assert.ok(req2 > req1, "cancel request gets a higher req");
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-a", path: "/w/feat-x", ok: true, cancelled: true, asked: []}), req2);
+  assert.equal((await page.evaluate(() => ui.snap.asked.filter(a => a._runHost === "host-a"))).length, 0, "cancel cleared host-a ask");
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-a", path: "/w/feat-x", ok: true, cancelled: false,
+    asked: [{id: "ta", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "stale save"}]}), req1);
+  assert.equal((await page.evaluate(() => ui.snap.asked.filter(a => a._runHost === "host-a"))).length, 0, "delayed save does not restore cancelled ask");
+  assert.equal((await page.evaluate(() => ui.raw.asked.filter(a => a._runHost === "host-a"))).length, 0, "delayed save does not restore raw asked");
+});
+
+test("Tell me when: delayed save reply never overwrites a newer snapshot or heartbeat", async page => {
+  // 1. Server-ordered asked_rev: delayed save (asked_rev: 1) after newer snapshot without the ask (asked_rev: 2)
+  await page.evaluate(s => { window.mc.update({...s, ts: 20, asked_rev: 0}); openPage("feat-x"); }, SNAP);
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "delayed note");
+  await page.click("#wp-tellgo");
+  const req1 = (await lastPost(page, "tree")).req;
+  // Second client cancels the saved ask; snapshot arrives at asked_rev 2 without it
+  await page.evaluate(s => window.mc.update({...s, ts: 21, asked_rev: 2, asked: []}), SNAP);
+  // Delayed save reply arrives at asked_rev 1, followed by a heartbeat
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 1,
+    asked: [{id: "t-stale", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "delayed note"}]}), req1);
+  await page.evaluate(() => window.mc.heartbeat({ts: 22}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "button stays off after delayed save and heartbeat");
+  assert.deepEqual(await page.evaluate(() => ui.snap.asked || []), [], "snapshot asked stays empty");
+  assert.deepEqual(await page.evaluate(() => ui.raw.asked || []), [], "raw asked stays empty");
+  await page.click("#wp-tell");
+  assert.equal(await page.$(".wtell .asked"), null, "Cancel does not return for dropped ask");
+
+  // 2. Older periodic snapshot (asked_rev: 2) arriving while save (asked_rev: 3) is in flight does NOT block the newer save
+  await page.fill("#wp-tellnote", "fresh note");
+  await page.click("#wp-tellgo");
+  const req2 = (await lastPost(page, "tree")).req;
+  await page.evaluate(s => window.mc.update({...s, ts: 23, asked_rev: 2, asked: []}), SNAP);
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 3,
+    asked: [{id: "t-fresh", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "fresh note"}]}), req2);
+  await page.evaluate(() => window.mc.heartbeat({ts: 24}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), true, "newer save reply still lights button over older snapshot");
+
+  // 3. Fixture snapshot without asked_rev: delayed save reply (even carrying asked_rev) after a newer fixture snapshot is ignored
+  await page.evaluate(s => window.mc.update({...s, ts: 25, asked: []}), SNAP);
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "fixture delayed");
+  await page.click("#wp-tellgo");
+  const req3 = (await lastPost(page, "tree")).req;
+  await page.evaluate(s => window.mc.update({...s, ts: 26, asked: []}), SNAP);
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 4,
+    asked: [{id: "t-fix", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "fixture delayed"}]}), req3);
+  await page.evaluate(() => window.mc.heartbeat({ts: 27}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "fixture snapshot wins over delayed save reply");
+  await page.click("#wp-tell");
+  assert.equal(await page.$(".wtell .asked"), null, "Cancel stays gone on fixture snapshot");
+  await page.click("#wp-tellno");
+
+  // 4. Multi-host halves: per-host asked_rev rejects host-a's stale reply without blocking host-b's newer reply
+  const dual = {
+    ...SNAP, ts: 30,
+    pucks: [
+      {...SNAP.pucks[0], _runHost: "host-a"},
+      {...SNAP.pucks[0], name: "feat-b", path: "/w/feat-b", _runHost: "host-b"},
+    ],
+    halves: [
+      {host: "host-a", ts: 30, scanned: 30, asked_rev: 0},
+      {host: "host-b", ts: 30, scanned: 30, asked_rev: 0},
+    ],
+    asked: [],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, dual);
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "a delayed");
+  await page.click("#wp-tellgo");
+  const reqA = (await lastPost(page, "tree")).req;
+  const dualAfterCancel = {
+    ...dual, ts: 31,
+    halves: [
+      {host: "host-a", ts: 31, scanned: 31, asked_rev: 2},
+      {host: "host-b", ts: 31, scanned: 31, asked_rev: 0},
+    ],
+    asked: [],
+  };
+  await page.evaluate(s => window.mc.update(s), dualAfterCancel);
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-a", path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 1,
+    asked: [{id: "ta-old", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "a delayed"}]}), reqA);
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "host-a stale reply ignored under halves");
+  await page.evaluate(() => openPage("feat-b"));
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "b fresh");
+  await page.click("#wp-tellgo");
+  const reqB = (await lastPost(page, "tree")).req;
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "host-b", path: "/w/feat-b", ok: true, cancelled: false, asked_rev: 1,
+    asked: [{id: "tb-new", path: "/w/feat-b", when: "merge", text: "Tell me when feat-b merges", note: "b fresh"}]}), reqB);
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), true, "host-b newer reply applies under halves");
+
+  // 5. Out-of-order replies across two workspaces on the same host preserve BOTH asks
+  const twoWs = {
+    ...SNAP, ts: 40, asked_rev: 0, asked: [],
+    pucks: [
+      SNAP.pucks[0],
+      {...SNAP.pucks[0], name: "feat-y", path: "/w/feat-y"},
+    ],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, twoWs);
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "note A");
+  await page.click("#wp-tellgo");
+  const reqWsA = (await lastPost(page, "tree")).req;
+  await page.evaluate(() => openPage("feat-y"));
+  await page.click("#wp-tell");
+  await page.fill("#wp-tellnote", "note B");
+  await page.click("#wp-tellgo");
+  const reqWsB = (await lastPost(page, "tree")).req;
+  const askA = {id: "ta-1", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "note A"};
+  const askB = {id: "tb-2", path: "/w/feat-y", when: "merge", text: "Tell me when feat-y merges", note: "note B"};
+  // B's revision 2 reply (containing full host asked [askB, askA]) arrives BEFORE A's revision 1 reply
+  await page.evaluate(([r, list]) => window.mc.tree({op: "tell", req: r, path: "/w/feat-y", ok: true, cancelled: false, asked_rev: 2, asked: list}), [reqWsB, [askB, askA]]);
+  await page.evaluate(([r, list]) => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 1, asked: list}), [reqWsA, [askA]]);
+  assert.deepEqual((await page.evaluate(() => (ui.snap.asked || []).map(a => a.id).sort())), ["ta-1", "tb-2"], "both workspaces' asks preserved when replies reorder");
+
+  // 6. Older in-flight snapshot (asked_rev: 2) arriving AFTER a newer cancel reply (asked_rev: 3) does NOT resurrect the ask
+  await page.click("#wp-tell");
+  await page.click(".wtell .asked button");
+  const reqCancelB = (await lastPost(page, "tree")).req;
+  await page.evaluate(([r, list]) => window.mc.tree({op: "tell", req: r, path: "/w/feat-y", ok: true, cancelled: true, asked_rev: 3, asked: list}), [reqCancelB, [askA]]);
+  await page.evaluate(([s, list]) => window.mc.update({...s, ts: 41, asked_rev: 2, asked: list}), [twoWs, [askB, askA]]);
+  await page.evaluate(() => window.mc.heartbeat({ts: 42}));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "older snapshot cannot resurrect cancelled ask");
+  assert.deepEqual((await page.evaluate(() => (ui.snap.asked || []).map(a => a.id))), ["ta-1"], "stale rev-2 snapshot keeps rev-3 state");
+
+  // 7. Delayed unversioned reply after a versioned snapshot is rejected, and reused-workspace PR labels disambiguate Cancel buttons
+  await page.evaluate(s => { window.mc.update({...s, ts: 50, asked_rev: 5, asked: []}); openPage("feat-x"); }, SNAP);
+  await page.click("#wp-tell");
+  await page.click("#wp-tellgo");
+  const reqUnver = (await lastPost(page, "tree")).req;
+  await page.evaluate(s => window.mc.update({...s, ts: 51, asked_rev: 6, asked: []}), SNAP);
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false,
+    asked: [{id: "t-unver", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "old"}]}), reqUnver);
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "unversioned delayed reply rejected after versioned snapshot");
+  await page.evaluate(s => window.mc.update({...s, ts: 52, asked_rev: 7, asked: [
+    {id: "t-p7", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "", mr: "acme/widgets#7", mr_host: "github.com"},
+    {id: "t-p8", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "", mr: "acme/widgets#8", mr_host: "github.com"},
+  ]}), SNAP);
+  await page.click("#wp-tell");
+  const labels = await page.$$eval(".wtell .asked", rows => rows.map(r => [r.querySelector("span").textContent, r.querySelector("button").getAttribute("aria-label")]));
+  assert.deepEqual(labels, [["It merges (#7)", "Cancel: It merges (#7)"], ["It merges (#8)", "Cancel: It merges (#8)"]], "reused workspace asks disambiguate by PR");
+  // Same org/repo#7 on two different forge hosts disambiguates by forge host
+  await page.evaluate(s => window.mc.update({...s, ts: 53, asked_rev: 8, asked: [
+    {id: "t-h1", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "", mr: "acme/widgets#7", mr_host: "github.com"},
+    {id: "t-h2", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "", mr: "acme/widgets#7", mr_host: "git.corp.test"},
+  ]}), SNAP);
+  const hostLabels = await page.$$eval(".wtell .asked", rows => rows.map(r => [r.querySelector("span").textContent, r.querySelector("button").getAttribute("aria-label")]));
+  assert.deepEqual(hostLabels, [
+    ["It merges (acme/widgets#7 \u00b7 github.com)", "Cancel: It merges (acme/widgets#7 \u00b7 github.com)"],
+    ["It merges (acme/widgets#7 \u00b7 git.corp.test)", "Cancel: It merges (acme/widgets#7 \u00b7 git.corp.test)"],
+  ], "same-project PRs on different forge hosts disambiguate by host");
+
+  // 8. Switching from single-host snapshot to merged halves preserves a cancel reply's revision protection
+  const singleAsk = {id: "t-mig", path: "/w/feat-x", when: "merge", text: "Tell me when feat-x merges", note: "drop me"};
+  await page.evaluate(([s, a]) => { window.mc.update({...s, ts: 60, asked_rev: 1, asked: [a]}); openPage("feat-x"); }, [SNAP, singleAsk]);
+  await page.click("#wp-tell");
+  await page.click(".wtell .asked button");
+  const reqMig = (await lastPost(page, "tree")).req;
+  // Reply carries real host "devbox" while board is still single-host
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, host: "devbox", path: "/w/feat-x", ok: true, cancelled: true, asked_rev: 2, asked: []}), reqMig);
+  // Secondary host connects and mergeSnapshots emits devbox's cached rev-1 half beside local
+  await page.evaluate(([s, a]) => window.mc.update({
+    ...s, ts: 61,
+    pucks: [{...s.pucks[0], _runHost: "devbox"}, {...s.pucks[0], name: "loc-w", path: "/w/loc", _runHost: "local"}],
+    halves: [{host: "devbox", ts: 61, scanned: 61, asked_rev: 1}, {host: "local", ts: 61, scanned: 61, asked_rev: 0}],
+    asked: [{...a, _runHost: "devbox"}],
+  }), [SNAP, singleAsk]);
+  assert.deepEqual(await page.evaluate(() => ui.snap.asked || []), [], "single-to-merged transition keeps cancelled ask gone in snapshot");
+  await page.evaluate(() => openPage("feat-x"));
+  assert.equal(await page.$eval("#wp-tell", b => b.classList.contains("on")), false, "single-to-merged transition keeps cancelled ask gone");
+});
+
+test("Tell me when: sends displayed MR target for CI and merge (not agent) and keeps form open on mismatch error", async page => {
+  const ghLive = {
+    ...SNAP, ts: 70, asked_rev: 0, asked: [],
+    pucks: [
+      puck("feat-x", {
+        project: "Octo/Widgets",
+        forge: "github",
+        agent: {state: "working", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+        mr: {iid: 42, ref: "#42", state: "opened", pipeline: "running", web_url: "https://WWW.GITHUB.COM/Octo/Widgets/pull/42"},
+      }),
+    ],
+  };
+  await page.evaluate(s => { window.mc.update(s); openPage("feat-x"); }, ghLive);
+  await page.click("#wp-tell");
+  // Agent watch sends no MR target
+  await page.click("#wp-tell-agent");
+  await page.fill("#wp-tellnote", "agent note");
+  await page.click("#wp-tellgo");
+  const sentAgent = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentAgent.text), {when: "agent", note: "agent note"});
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", ok: true, cancelled: false, asked_rev: 1,
+    asked: [{id: "t-ag", path: "/w/feat-x", when: "agent", text: "Tell me when feat-x’s agent stops", note: "agent note"}]}), sentAgent.req);
+  // CI watch sends displayed MR project, ref, forge, and canonicalized host; mismatch error keeps draft and form open
+  await page.click("#wp-tell");
+  await page.click("#wp-tell-ci");
+  await page.fill("#wp-tellnote", "watch #42 CI");
+  await page.click("#wp-tellgo");
+  const sentCi = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentCi.text), {
+    when: "ci",
+    note: "watch #42 CI",
+    mr: {project: "Octo/Widgets", ref: "#42", forge: "github", web_url: "https://WWW.GITHUB.COM/Octo/Widgets/pull/42"},
+  });
+  await page.evaluate(r => window.mc.tree({op: "tell", req: r, path: "/w/feat-x", error: "Workspace now shows #99, not #42 — refresh and try again"}), sentCi.req);
+  assert.ok(await page.$(".wtell"), "form stays open on mismatch rejection");
+  assert.equal(await page.$eval("#wp-tellnote", t => t.value), "watch #42 CI", "draft kept on mismatch rejection");
+  assert.match(await page.textContent(".toast"), /Workspace now shows #99, not #42/);
+  await page.click(".toast .btn.x");
+  // When mr.ref is absent on a GitHub row with iid, tellMrTarget matches the displayed mrRef() rather than fabricating #7
+  const noRef = {
+    ...SNAP, ts: 71, asked_rev: 1, asked: [],
+    pucks: [
+      puck("feat-x", {
+        project: "Octo/Widgets",
+        forge: "github",
+        mr: {iid: 7, state: "opened", pipeline: "running", web_url: "https://[2001:0db8::1]/Octo/Widgets/pull/7"},
+      }),
+    ],
+  };
+  await page.evaluate(s => window.mc.update(s), noRef);
+  await page.click("#wp-tell-merge");
+  await page.fill("#wp-tellnote", "displayed ref");
+  await page.click("#wp-tellgo");
+  const sentNoRef = await lastPost(page, "tree");
+  assert.deepEqual(JSON.parse(sentNoRef.text), {
+    when: "merge",
+    note: "displayed ref",
+    mr: {project: "Octo/Widgets", ref: "!7", forge: "github", web_url: "https://[2001:0db8::1]/Octo/Widgets/pull/7"},
+  });
+});
+
 test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the page; an error keeps the draft", async page => {
   await page.evaluate(() => openPage("feat-x"));
   await page.click("#wp-goal");

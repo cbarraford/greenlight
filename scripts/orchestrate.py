@@ -5002,7 +5002,7 @@ def phase_tasks(peers, rows, workspace=None, *, skip=None, scan_started=None):
     try:
         with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
             done = tasks.check(peers, full=not workspace, only=rows if workspace else None, skip=skip, ping=greenlight.ping,
-                               forge=task_forge_state, judge=task_judge, resolve=greenlight.resolve)
+                               forge=task_forge_state, judge=task_judge, resolve=greenlight.resolve, tell=greenlight.outbox)
             if not workspace:
                 try:
                     import ping_reverify  # noqa: PLC0415

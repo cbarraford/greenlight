@@ -216,6 +216,9 @@ final class Glance: ObservableObject {
     @Published var lost: [LostHost] = []
     @Published var connecting: [HostRef] = []
     @Published var heard: Date?  // when the quietest machine last sent anything
+    @Published var asked: [AskedTell] = []  // what you asked to be told about
+    @Published var showAllAsked = false  // expanded past the default 4-row cap in Glance
+    @Published var uncancelled = [String: String]()  // a Cancel that failed: its ask, and why
     @Published var picked: UUID?  // the question whose notification opened the glance: it comes first
     private var pucks: [[String: Any]] = []
     private var lastAsked = Set<String>()
@@ -238,10 +241,10 @@ final class Glance: ObservableObject {
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles, inline answers and Try again).
 enum GlanceAction: Equatable {
-    case filter(String), round, center, basement, voice, quiet, inbox(UUID?), open(String), answer(UUID, String), retry, quit
+    case filter(String), round, center, basement, voice, quiet, inbox(UUID?), open(String), answer(UUID, String), retry, untell(AskedTell), quit
     /// Actions that leave the Glance popover open instead of dismissing it.
     var keepsGlanceOpen: Bool {
-        switch self { case .quiet, .answer, .retry: return true; default: return false }
+        switch self { case .quiet, .answer, .retry, .untell: return true; default: return false }
     }
 }
 
@@ -270,6 +273,7 @@ struct GlanceView: View {
                 if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
                 else if g.desk.state == .roundPending { roundAction }
             }
+            if !g.asked.isEmpty { askedAbout }
             if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers
         }
@@ -345,6 +349,47 @@ struct GlanceView: View {
             GlanceButton(title: "Try again", glyph: "refresh") { act(.retry) }
                 .background(UITestTag(id: "text:Try again"))
         }.accessibilityElement(children: .contain).accessibilityLabel("I can’t promise quiet")
+    }
+
+    /// What you asked to be told about: the note under it, and a way out.
+    var askedAbout: some View {
+        let expanded = g.showAllAsked && g.asked.count > 4
+        let rows = expanded ? g.asked : Array(g.asked.prefix(4))
+        return VStack(alignment: .leading, spacing: DS.Space.s4) {
+            Text("You asked about").font(ds(DS.TypeRole.label)).foregroundColor(sub).accessibilityAddTraits(.isHeader)
+            if expanded && rows.count > 6 {
+                ScrollView(.vertical) { askedRows(rows) }.frame(height: 220)
+            } else {
+                askedRows(rows)
+            }
+            if g.asked.count > 4 {
+                Button(action: { g.showAllAsked.toggle() }) {
+                    Text(expanded ? "Show fewer" : "+\(g.asked.count - 4) more")
+                        .font(ds(DS.TypeRole.caption)).foregroundColor(sub)
+                        .frame(minHeight: DS.Layout.controlHeightSm, alignment: .leading)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(expanded ? "Show fewer asks" : "Show \(g.asked.count - 4) more asks")
+            }
+        }.accessibilityElement(children: .contain).accessibilityLabel("You asked about")
+    }
+
+    private func askedRows(_ rows: [AskedTell]) -> some View {
+        let labels = AskedTell.displayLabels(for: g.asked)
+        return VStack(alignment: .leading, spacing: DS.Space.s4) {
+            ForEach(rows, id: \.key) { a in
+                let label = labels[a.key] ?? a.text
+                HStack(spacing: DS.Space.s8) {
+                    Image(ds: "bell", size: 12).foregroundColor(dim).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(label).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
+                        if let why = g.uncancelled[a.key] { Text(verbatim: "Couldn’t cancel: \(why)").font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashed).lineLimit(1) }
+                        else if !a.note.isEmpty { Text(a.note).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).help(a.note) }
+                    }
+                    Spacer(minLength: DS.Space.s8)
+                    GlanceButton(title: "Cancel", glyph: "close") { act(.untell(a)) }.accessibilityLabel("Cancel: \(label)")
+                }.frame(minHeight: DS.Layout.controlHeightMd)
+            }
+        }
     }
 
     private func shown(_ h: String) -> String { isLocalHost(h) ? c.localShown : h }

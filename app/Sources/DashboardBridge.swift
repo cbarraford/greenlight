@@ -510,7 +510,7 @@ extension App {
             })
 
         case .tree(let op, let path, let text, let force, let req, let rawHost, let comparisonRaw):
-            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|info|rm|feedback <path>, answered with mc.tree
+            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|tell|info|rm|feedback <path>, answered with mc.tree
             let who = greenlight.wsName(path: path), h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             let comparison = op == "feedback" ? " " + shellQuote(comparisonRaw) : ""
             let isReadOnly = op == "info" || op == "diff"
@@ -525,6 +525,7 @@ extension App {
                 }
                 if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout); self?.wantTrees(.action, only: treesSide(of: h)) }
                 var obj = result.jsonObject() ?? ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h
                 if let req { obj["req"] = req }
                 from?.dashboardJS.tree(obj)
             })

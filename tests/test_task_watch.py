@@ -4,6 +4,8 @@ task-stalled ping per stall, asks once when a task's workspaces are gone, and re
 Most tests pin the "close it with evidence" half: a task closes only on evidence that is its own (its MR, project,
 forge and host; an answer given after it started), because a wrong close loses the user's task silently."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import decisions  # noqa: E402
 import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
 import tasks  # noqa: E402
+from dash_rpc import trees  # noqa: E402
 
 T0 = 1_800_000_000
 HOUR = 3600
@@ -2092,3 +2095,942 @@ def test_a_bare_date_is_late_after_that_day_and_reminds_in_the_morning(gl_home):
     assert ping.calls == []
     tasks.check([], ping=ping, forge=never, judge=never, now=at("09:01"))
     assert len(ping.calls) == 1 and "Reminder from Chief: call the bank" in ping.calls[0]["text"]
+
+
+# "Tell me when": what you asked to be told is said once, with your note, and never becomes a question.
+
+
+def told(rows, now, *, forge=lambda *a: ("merged", T0 + 100) if any(r["mr"]["state"] == "merged" for r in told.rows) else None, full=True, ping=never):
+    """One look at the tasks; the notices it sent."""
+    sent, told.rows = [], rows
+    tasks.check(rows, full=full, ping=ping, forge=forge, judge=never, tell=sent.append, now=now)
+    return sent
+
+
+def scan(home, *rows):
+    (home / "last.json").write_text(json.dumps({"rows": list(rows)}))
+
+
+def working(name, **kw):
+    return row(name, **kw) | {"agent": {"state": "working"}}
+
+
+def test_told_once_with_the_note_when_it_merges(gl_home):
+    scan(gl_home, row("export"))
+    t = tasks.ask_to_be_told("/wt/export", "merge", "  Send Priya the\nnew link ", now=T0)
+    assert [a["note"] for a in tasks.asked_to_be_told()] == ["Send Priya the new link"]
+    assert told([row("export")], T0 + 60) == []
+    [n] = told([row("export", state="merged")], T0 + 120)
+    assert n["told"] == t["id"] and n["title"] == "export merged" and n["ws"] == ["export"]
+    assert n["body"].startswith("Your note: Send Priya the new link\n") and "octo/app#7" in n["body"]
+    assert told([row("export", state="merged")], T0 + 180) == [] and tasks.asked_to_be_told() == []
+
+
+def test_a_pr_closed_without_merging_says_so_with_the_note(gl_home):
+    scan(gl_home, row("export"))
+    tasks.ask_to_be_told("/wt/export", "merge", "tell Priya", now=T0)
+    [n] = told([row("export", state="closed")], T0 + 60)
+    assert n["title"] == "export won’t merge" and n["body"] == "Your note: tell Priya\nocto/app#7 was closed without merging."
+    assert told([row("export", state="closed")], T0 + 120) == []
+
+
+@pytest.mark.parametrize(("state", "title"), [("merged", "export merged"), ("closed", "export won’t merge")])
+def test_a_workspace_deleted_before_its_pr_ended_is_still_followed(gl_home, state, title):
+    scan(gl_home, row("export"))
+    tasks.ask_to_be_told("/wt/export", "merge", now=T0)
+    assert told([row("export")], T0 + 60) == []
+    calls = []
+    def forge_open(*a):
+        calls.append(a)
+        return "opened"
+    assert told([row("other")], T0 + 120, forge=forge_open) == []  # immediate check on disappearance; PR still open: silence
+    assert len(calls) == 1
+    assert told([row("other")], T0 + 180, forge=forge_open) == []  # within RECHECK: does not hammer the forge every tick
+    assert len(calls) == 1
+    assert told([row("other")], T0 + 120 + HOUR + 1, forge=lambda *a: None) == []  # after RECHECK: forge outage stays silent
+    assert [n["title"] for n in told([row("other")], T0 + 120 + 2 * HOUR + 2, forge=lambda *a: state)] == [title]
+
+
+def test_ci_says_passed_or_failed_and_only_once_it_ended(gl_home):
+    for name, end, title in (("a", "success", "CI passed on a"), ("b", "failed", "CI failed on b"), ("c", "canceled", "CI stopped on c")):
+        scan(gl_home, row(name, pipeline="running"))
+        tasks.ask_to_be_told(f"/wt/{name}", "ci", now=T0)
+        assert told([row(name, pipeline="running")], T0 + 60) == [] and told([row(name, pipeline=None)], T0 + 90) == []
+        assert [n["title"] for n in told([row(name, pipeline=end)], T0 + 120)] == [title]
+
+
+def test_an_agent_that_stops_is_told_once(gl_home):
+    scan(gl_home, working("a"))
+    tasks.ask_to_be_told("/wt/a", "agent", "look at the chart", now=T0)
+    assert told([working("a")], T0 + 60) == []
+    [n] = told([row("a")], T0 + 120)
+    assert n["title"] == "a’s agent stopped" and "look at the chart" in n["body"]
+
+
+def test_an_agent_never_seen_working_did_not_stop(gl_home):
+    tasks.add("tell me", done_when="agent_stopped", workspaces=["a"], tell="", now=T0)
+    assert told([row("a")], T0 + 60) == [] and told([working("a")], T0 + 120) == []
+    assert len(told([row("a")], T0 + 180)) == 1
+
+
+def test_a_removed_workspace_ends_what_only_it_could_show(gl_home):
+    scan(gl_home, working("a"))
+    tasks.ask_to_be_told("/wt/a", "agent", now=T0)
+    assert told([working("a")], T0 + 60) == []
+    assert told([row("other")], T0 + 90, full=False) == []  # a micro-tick's one-row scan never says a workspace is gone
+    assert [(n["title"], n["body"]) for n in told([row("other")], T0 + 120)] == [("a is gone", "Its workspace was removed first.")]
+
+
+def test_waiting_to_be_told_never_asks_or_stalls(gl_home):
+    scan(gl_home, row("a"))
+    t = tasks.ask_to_be_told("/wt/a", "merge", now=T0)
+    for h in (1, 30, 24 * 30):
+        assert told([row("a")], T0 + h * HOUR) == []
+    assert not tasks.is_stalled(tasks.show(t["id"]), T0 + 24 * 60 * HOUR)
+
+
+def test_asking_again_changes_the_note_and_cancel_ends_it(gl_home):
+    scan(gl_home, row("a", pipeline="running"), row("b"))
+    one = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
+    assert tasks.ask_to_be_told("/wt/a", "merge", "second", now=T0)["id"] == one["id"]
+    assert tasks.ask_to_be_told("/wt/a", "ci", now=T0)["id"] != one["id"] and tasks.ask_to_be_told("/wt/b", "merge", now=T0)["id"] != one["id"]
+    assert [(a["path"], a["when"], a["note"]) for a in tasks.asked_to_be_told()] == [
+        ("/wt/b", "merge", ""), ("/wt/a", "ci", ""), ("/wt/a", "merge", "second")]
+    out = trees.tree_tell("/wt/a", json.dumps({"cancel": one["id"]}))
+    assert out["ok"] and one["id"] not in [a["id"] for a in out["asked"]]
+    assert [n["title"] for n in told([row("a", state="merged"), row("b", state="merged")], T0 + 60)].count("a merged") == 0
+    with pytest.raises(LookupError):
+        trees.tree_tell("/wt/a", json.dumps({"cancel": one["id"]}))
+
+
+@pytest.mark.parametrize("raw", ["", "[]", "{}", '{"when": "lunch"}', "{" * 9])
+def test_tell_refuses_what_it_cannot_watch(gl_home, raw):
+    scan(gl_home, row("a"))
+    with pytest.raises(ValueError):
+        trees.tree_tell("/wt/a", raw)
+    assert tasks.load() == []
+
+
+def test_cancel_only_drops_what_you_asked_to_be_told(gl_home):
+    plain = tasks.add("ship it", done_when="mr_merged", workspaces=["a"], now=T0)
+    with pytest.raises(LookupError):
+        trees.tree_tell("/wt/a", json.dumps({"cancel": plain["id"]}))
+    assert tasks.show(plain["id"])["status"] == "open"
+
+
+def test_a_plain_task_tells_nobody_and_a_chat_marker_carries_the_note(gl_home):
+    tasks.add("ship it", done_when="mr_merged", workspaces=["a"], now=T0)
+    assert told([row("a", state="merged")], T0 + 60) == []
+    tasks.capture_reply("Will do.\n[task: tell me when b merges | done_when: mr_merged | links: b | tell: buy cake]", chat="chat1", now=T0)
+    tasks.capture_reply("Will do.\n[task: tell me when c merges | done_when: mr_merged | links: c | tell: yes]", chat="chat1", now=T0)
+    sent = told([row("b", state="merged", ref="#8"), row("c", state="merged", ref="#9")], T0 + 120)
+    assert sorted((n["title"], "Your note: buy cake" in n["body"], "Your note" in n["body"]) for n in sent) == [
+        ("b merged", True, True), ("c merged", False, False)]
+
+
+def test_settling_agent_is_still_working_and_chat_seeds_ran(gl_home):
+    settling = row("a") | {"agent": {"state": "idle", "settling": True}}
+    scan(gl_home, settling)
+    tasks.ask_to_be_told("/wt/a", "agent", "check output", now=T0)
+    assert told([settling], T0 + 60) == []
+    [n] = told([row("a")], T0 + 120)
+    assert n["title"] == "a’s agent stopped" and "check output" in n["body"]
+    # Chat ask while agent is working still fires if the agent stops before the first watcher tick
+    scan(gl_home, working("b"))
+    tasks.capture_reply("Will do.\n[task: tell me when b stops | done_when: agent_stopped | links: b | tell: ping me]", chat="c1", now=T0)
+    [n2] = told([row("b")], T0 + 60)
+    assert n2["title"] == "b’s agent stopped" and "ping me" in n2["body"]
+
+
+def test_editing_note_during_check_delivers_updated_note(gl_home):
+    scan(gl_home, row("export"))
+    t = tasks.ask_to_be_told("/wt/export", "merge", "old note", now=T0)
+
+    def slow_forge(*_args):
+        tasks.ask_to_be_told("/wt/export", "merge", "updated note", now=T0 + 30)
+        return ("merged", "2027-01-15T07:59:00Z")
+
+    [n] = told([row("export", state="merged")], T0 + 60, forge=slow_forge)
+    assert n["told"] == t["id"] and "Your note: updated note\n" in n["body"] and "old note" not in n["body"]
+
+
+def test_cancel_tell_is_atomic_and_untruncated_past_50_asks(gl_home):
+    scan(gl_home, row("a"))
+    first = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
+    # Create 51 more active tells so there are 52 active asks in total (past the former 50-item cap)
+    for i in range(51):
+        tasks.add(f"tell {i}", done_when="mr_merged", workspaces=[f"w{i}"], tell="", now=T0 + i + 1)
+    all_asked = tasks.asked_to_be_told()
+    assert len(all_asked) == 52 and first["id"] in [a["id"] for a in all_asked]
+    # Updating the oldest ask's note persists it and includes it in both tree_tell response and snapshot state
+    mr_a = {"project": "octo/app", "ref": "#7", "forge": "github", "host": "github.com"}
+    upd = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "updated oldest", "mr": mr_a}))
+    assert upd["ok"] and upd["cancelled"] is False and len(upd["asked"]) == 52
+    assert any(a["id"] == first["id"] and a["note"] == "updated oldest" for a in upd["asked"])
+    snap_asked, snap_rev = tasks.asked_state()
+    assert snap_rev == upd["asked_rev"] and any(a["id"] == first["id"] and a["note"] == "updated oldest" for a in snap_asked)
+    out = trees.tree_tell("/wt/a", json.dumps({"cancel": first["id"]}))
+    assert out["ok"] and out["cancelled"] is True and out["asked_rev"] > upd["asked_rev"]
+    assert tasks.show(first["id"])["status"] == "dropped" and first["id"] not in [a["id"] for a in out["asked"]]
+    assert len(tasks.asked_to_be_told()) == 51
+    # Once completed, cancel_tell refuses without overwriting status="done"
+    done_t = tasks.ask_to_be_told("/wt/a", "merge", "done one", now=T0 + 60)
+    assert len(told([row("a", state="merged")], T0 + 120)) == 1
+    with pytest.raises(LookupError):
+        tasks.cancel_tell(done_t["id"])
+    assert tasks.show(done_t["id"])["status"] == "done"
+
+
+def test_repeated_chat_and_dashboard_tells_dedupe_to_one_notice(gl_home):
+    scan(gl_home, row("export"))
+    tasks.capture_reply("Ok.\n[task: tell me when export merges | done_when: mr_merged | links: export | tell: first]", chat="c1", now=T0)
+    tasks.capture_reply("Ok.\n[task: notify on export merge | done_when: mr_merged | links: export | tell: second]", chat="c1", now=T0 + 10)
+    tasks.ask_to_be_told("/wt/export", "merge", "third", now=T0 + 20)
+    assert len(tasks.asked_to_be_told()) == 1
+    [n] = told([row("export", state="merged")], T0 + 60)
+    assert "Your note: third\n" in n["body"]
+
+
+def test_closed_mr_with_running_ci_waits_for_ci_to_finish(gl_home):
+    scan(gl_home, row("a", pipeline="running"))
+    tasks.ask_to_be_told("/wt/a", "ci", "check logs", now=T0)
+    assert told([row("a", state="closed", pipeline="running")], T0 + 60) == []
+    [n] = told([row("a", state="closed", pipeline="failed")], T0 + 120)
+    assert n["title"] == "CI failed on a" and "check logs" in n["body"]
+
+
+def test_stale_agent_stop_ask_is_rejected_instead_of_hanging(gl_home):
+    scan(gl_home, row("a"))  # agent already idle before the dashboard submit arrives
+    with pytest.raises(ValueError, match="No agent is working"):
+        tasks.ask_to_be_told("/wt/a", "agent", "check output", now=T0)
+    assert tasks.load() == []
+
+
+def test_dashboard_dedupe_does_not_clobber_multi_workspace_or_other_project_tells(gl_home):
+    # Multi-workspace chat tell for a,b must stay separate from a dashboard ask on a alone
+    scan(gl_home, row("a"), row("b"))
+    [multi] = tasks.capture_reply(
+        "Ok.\n[task: tell me when a and b merge | done_when: mr_merged | links: a, b | tell: keep multi]", chat="c1", now=T0)
+    single = tasks.ask_to_be_told("/wt/a", "merge", "only a", now=T0 + 10)
+    assert single["id"] != multi["id"]
+    assert tasks.show(multi["id"])["tell"]["note"] == "keep multi"
+    # Same workspace name in two projects: project-scoped chat tell for org/one must not be hijacked by org/two
+    r1 = row("dup") | {"path": "/wt/one/dup", "id": "dup-1", "project": "org/one"}
+    r2 = row("dup") | {"path": "/wt/two/dup", "id": "dup-2", "project": "org/two"}
+    scan(gl_home, r1, r2)
+    [p1] = tasks.capture_reply(
+        "Ok.\n[task: tell me when dup merges | done_when: mr_merged | links: dup | tell: one note]",
+        chat="c1", projects=["org/one"], now=T0 + 20)
+    p2 = tasks.ask_to_be_told("/wt/two/dup", "merge", "two note", now=T0 + 30)
+    assert p2["id"] != p1["id"]
+    assert tasks.show(p1["id"])["tell"]["note"] == "one note"
+
+
+def test_distinct_manual_tell_tasks_do_not_collapse(gl_home):
+    scan(gl_home, row("a"))
+    [t1] = tasks.capture_reply("Ok.\n[task: tell me when QA signs off on a | links: a | tell: note 1]", chat="c1", now=T0)
+    [t2] = tasks.capture_reply("Ok.\n[task: tell me when docs are updated on a | links: a | tell: note 2]", chat="c1", now=T0 + 10)
+    assert t1["id"] != t2["id"]
+    assert tasks.show(t1["id"])["tell"]["note"] == "note 1"
+    assert tasks.show(t2["id"])["tell"]["note"] == "note 2"
+
+
+def test_chat_agent_stopped_linked_by_branch_seeds_ran(gl_home):
+    br_row = working("ws-br") | {"branch": "feat/unique-branch"}
+    scan(gl_home, br_row)
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/unique-branch stops | done_when: agent_stopped | links: feat/unique-branch | tell: check it]",
+        chat="c1", now=T0)
+    assert (t.get("watch") or {}).get("ran") is True
+    assert (t.get("watch") or {}).get("paths") == {"feat/unique-branch": "/wt/ws-br"}
+    [n] = told([row("ws-br") | {"branch": "feat/unique-branch"}], T0 + 60)
+    assert "agent stopped" in n["title"] and "check it" in n["body"]
+    # If the original workspace is removed and a different idle workspace takes the branch before the first check,
+    # the pinned path prevents falsely firing "agent stopped" on the new workspace (it reports the original gone instead).
+    scan(gl_home, br_row)
+    tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/unique-branch stops | done_when: agent_stopped | links: feat/unique-branch | tell: orig only]",
+        chat="c2", now=T0 + 120)
+    [gone] = told([row("ws-other") | {"branch": "feat/unique-branch"}], T0 + 150)
+    assert "is gone" in gone["title"] and "orig only" in gone["body"]
+
+
+def test_ci_done_waits_past_stale_pipeline_and_ignores_stale_forge(gl_home):
+    scan(gl_home, row("a", pipeline="failed", sha="old11111"))
+    tasks.capture_reply("Ok.\n[task: tell me when a CI finishes | done_when: ci_done | links: a | tell: check deploy]", chat="c1", now=T0)
+    assert told([row("a", pipeline="failed", sha="old11111")], T0 + 60) == []  # pre-existing finished pipeline does not fire
+    assert told([row("a", pipeline="success", sha="new22222") | {"_stale_forge": True}], T0 + 90) == []  # stale forge vetoed
+    assert told([row("a", pipeline="running", sha="new22222")], T0 + 120) == []
+    [n] = told([row("a", pipeline="success", sha="new22222")], T0 + 180)
+    assert n["title"] == "CI passed on a" and "check deploy" in n["body"]
+    # Fast CI finishing on a new SHA between scans still fires
+    scan(gl_home, row("b", pipeline="failed", sha="old33333"))
+    tasks.capture_reply("Ok.\n[task: tell me when b CI finishes | done_when: ci_done | links: b | tell: yes]", chat="c1", now=T0)
+    assert told([row("b", pipeline="failed", sha="old33333")], T0 + 60) == []
+    assert [n["title"] for n in told([row("b", pipeline="success", sha="new44444")], T0 + 120)] == ["CI passed on b"]
+    # Chat ci_done whose first look hits a stale forge outage does not fire on the old pipeline when forge recovers
+    tasks.add("tell me", done_when="ci_done", workspaces=["c"], tell="", now=T0)
+    assert told([row("c", pipeline="failed", sha="old55555") | {"_stale_forge": True}], T0 + 60) == []
+    assert told([row("c", pipeline="failed", sha="old55555")], T0 + 120) == []
+    assert [n["title"] for n in told([row("c", pipeline="success", sha="new66666")], T0 + 180)] == ["CI passed on c"]
+
+
+def test_chat_ci_done_classifies_github_pr_ref_as_mr(gl_home):
+    created = tasks.capture_reply(
+        "On it.\n[task: tell me when #42 CI finishes | done_when: ci_done | links: octo/app#42 | tell: ping QA]",
+        chat="chat1", now=T0,
+    )
+    assert len(created) == 1 and created[0]["links"]["mr"] == "octo/app#42" and not created[0]["links"].get("issue")
+
+
+def test_cli_cancel_path_handles_pathless_chat_ask(gl_home):
+    pathless = tasks.capture_reply(
+        "Sure.\n[task: tell me when #99 merges | done_when: mr_merged | links: octo/app#99 | tell: ship notes]",
+        chat="chat1", now=T0,
+    )[0]
+    assert any(a["id"] == pathless["id"] and a["path"] == "" for a in tasks.asked_to_be_told())
+    cp = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dash.py"), "tree", "tell", "/cancel"],
+        input=json.dumps({"cancel": pathless["id"]}),
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert cp.returncode == 0, cp.stderr
+    res = json.loads(cp.stdout)
+    assert res["ok"] is True and res["cancelled"] is True and tasks.show(pathless["id"])["status"] == "dropped"
+
+
+def test_chat_tell_does_not_mutate_or_expose_ordinary_task(gl_home):
+    plain = tasks.add("watch a", done_when="mr_merged", workspaces=["a"], source="promise", now=T0)
+    created = tasks.capture_reply(
+        "Okay.\n[task: watch a | done_when: mr_merged | links: a | tell: notify me]",
+        chat="chat1", now=T0 + 10,
+    )
+    assert len(created) == 1 and created[0]["id"] != plain["id"]
+    assert "tell" not in tasks.show(plain["id"])
+    trees.tree_tell("/cancel", json.dumps({"cancel": created[0]["id"]}))
+    assert tasks.show(plain["id"])["status"] == "open" and tasks.show(created[0]["id"])["status"] == "dropped"
+
+
+def test_chat_agent_stopped_linked_only_by_mr_seeds_ran(gl_home):
+    scan(gl_home, working("ws-mr", ref="#42"))
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when octo/app#42 stops | done_when: agent_stopped | links: octo/app#42 | tell: review PR]",
+        chat="c1", now=T0)
+    assert (t.get("watch") or {}).get("ran") is True
+    [n] = told([row("ws-mr", ref="#42")], T0 + 60)
+    assert "review PR" in n["body"] and "agent stopped" in n["body"].lower()
+
+
+def test_partially_pinned_multi_workspace_or_mr_tell_is_not_clobbered(gl_home):
+    # Multi-workspace tell partially pinned (only b present during a tick) must not be matched or corrupted by ask on b
+    scan(gl_home, row("b"))
+    [multi] = tasks.capture_reply(
+        "Ok.\n[task: tell me when a and b merge | done_when: mr_merged | links: a, b | tell: keep multi]", chat="c1", now=T0)
+    tasks.check([row("b")], now=T0 + 5)
+    assert (tasks.show(multi["id"]).get("watch") or {}).get("paths") == {"b": "/wt/b"}
+    single = tasks.ask_to_be_told("/wt/b", "merge", "only b", now=T0 + 10)
+    assert single["id"] != multi["id"]
+    multi_after = tasks.show(multi["id"])
+    assert multi_after["tell"]["note"] == "keep multi"
+    assert (multi_after.get("watch") or {}).get("paths") == {"b": "/wt/b"}
+    # Single-workspace tell with an MR link, once pinned, must also stay separate from a plain workspace ask
+    scan(gl_home, row("c", ref="#9"))
+    [with_mr] = tasks.capture_reply(
+        "Ok.\n[task: tell me when c #9 merges | done_when: mr_merged | links: c, octo/app#9 | tell: mr note]", chat="c1", now=T0 + 20)
+    tasks.check([row("c", ref="#9")], now=T0 + 25)
+    assert (tasks.show(with_mr["id"]).get("watch") or {}).get("paths") == {"c": "/wt/c"}
+    plain = tasks.ask_to_be_told("/wt/c", "merge", "plain c", now=T0 + 30)
+    assert plain["id"] != with_mr["id"]
+    assert tasks.show(with_mr["id"])["tell"]["note"] == "mr note"
+
+
+def test_chat_ci_done_seeds_watch_and_catches_fast_completion(gl_home):
+    # CI is running when Chief captures the ask, and finishes on the same SHA before the first watch tick
+    scan(gl_home, row("fast", pipeline="running", sha="aaa11111"))
+    [t] = tasks.capture_reply(
+        "Ok.\n[task: tell me when fast CI finishes | done_when: ci_done | links: fast | tell: check build]",
+        chat="c1", now=T0,
+    )
+    assert (t.get("watch") or {}).get("ci_ran") is True
+    [n] = told([row("fast", pipeline="success", sha="aaa11111")], T0 + 30)
+    assert n["title"] == "CI passed on fast" and "check build" in n["body"]
+    # Old SHA had failed at capture time, and a new SHA finishes before the first watch tick
+    scan(gl_home, row("fast2", pipeline="failed", sha="old11111"))
+    [t2] = tasks.capture_reply(
+        "Ok.\n[task: tell me when fast2 CI finishes | done_when: ci_done | links: fast2 | tell: recheck]",
+        chat="c1", now=T0 + 60,
+    )
+    assert (t2.get("watch") or {}).get("ci_before") == ["old11111", "failed"]
+    [n2] = told([row("fast2", pipeline="success", sha="new22222")], T0 + 90)
+    assert n2["title"] == "CI passed on fast2" and "recheck" in n2["body"]
+
+
+def test_capture_reply_ci_pins_path_preserves_existing_pins_and_seeds_duplicate_baseline(gl_home):
+    # 1. Chat ci_done linked by branch pins the workspace path so branch reuse before tick 1 cannot fire falsely
+    orig = row("ws-ci-orig", pipeline="running", sha="aaa11111") | {"branch": "feat/ci-pin"}
+    scan(gl_home, orig)
+    [t_ci] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ci-pin CI finishes | done_when: ci_done | links: feat/ci-pin | tell: orig note]",
+        chat="c1", now=T0,
+    )
+    assert (t_ci.get("watch") or {}).get("paths") == {"feat/ci-pin": "/wt/ws-ci-orig"}
+    other = row("ws-ci-other", pipeline="success", sha="bbb22222") | {"branch": "feat/ci-pin"}
+    assert told([other], T0 + 30, full=False) == []  # replacement workspace on same branch does not falsely fire
+
+    # 2. Repeated agent_stopped ask must not overwrite an existing watch's pinned path after branch reuse
+    orig_ag = working("ws-ag-orig") | {"branch": "feat/ag-pin"}
+    scan(gl_home, orig_ag)
+    [t_ag] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ag-pin stops | done_when: agent_stopped | links: feat/ag-pin | tell: note 1]",
+        chat="c1", now=T0 + 40,
+    )
+    assert (t_ag.get("watch") or {}).get("paths") == {"feat/ag-pin": "/wt/ws-ag-orig"}
+    other_ag = working("ws-ag-other") | {"branch": "feat/ag-pin"}
+    scan(gl_home, other_ag)
+    tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/ag-pin stops | done_when: agent_stopped | links: feat/ag-pin | tell: note 2]",
+        chat="c1", now=T0 + 50,
+    )
+    assert (tasks.show(t_ag["id"]).get("watch") or {}).get("paths") == {"feat/ag-pin": "/wt/ws-ag-orig"}
+    assert tasks.show(t_ag["id"])["tell"]["note"] == "note 1"
+
+    # 3. Duplicate chat ci_done ask seeds ci_before when the original ask had no fresh CI data yet
+    scan(gl_home)
+    [t_dup] = tasks.capture_reply(
+        "Ok.\n[task: tell me when late CI finishes | done_when: ci_done | links: late | tell: v1]",
+        chat="c1", now=T0 + 60,
+    )
+    assert not (t_dup.get("watch") or {})
+    scan(gl_home, row("late", pipeline="failed", sha="old99999"))
+    tasks.capture_reply(
+        "Ok.\n[task: notify when late CI finishes | done_when: ci_done | links: late | tell: v2]",
+        chat="c1", now=T0 + 70,
+    )
+    assert (tasks.show(t_dup["id"]).get("watch") or {}).get("ci_before") == ["old99999", "failed"]
+    [n_dup] = told([orig, orig_ag, other_ag, row("late", pipeline="success", sha="new88888")], T0 + 80)
+    assert n_dup["title"] == "CI passed on late" and "v2" in n_dup["body"]
+
+    # 4. Updating an existing ci_done ask via ask_to_be_told while CI is running seeds ci_ran
+    scan(gl_home, row("upd", pipeline="failed", sha="old77777"))
+    [t_upd] = tasks.capture_reply(
+        "Ok.\n[task: tell me when upd CI finishes | done_when: ci_done | links: upd | tell: n1]",
+        chat="c1", now=T0 + 90,
+    )
+    assert (t_upd.get("watch") or {}).get("ci_before") == ["old77777", "failed"]
+    scan(gl_home, row("upd", pipeline="running", sha="new77777"))
+    t_upd2 = tasks.ask_to_be_told("/wt/upd", "ci", "n2", now=T0 + 100)
+    assert t_upd2["id"] == t_upd["id"] and (t_upd2.get("watch") or {}).get("ci_ran") is True
+    [n_upd] = told([orig, orig_ag, other_ag, row("upd", pipeline="success", sha="new77777")], T0 + 110)
+    assert n_upd["title"] == "CI passed on upd" and "n2" in n_upd["body"]
+
+
+def test_branch_reuse_on_new_workspace_does_not_overwrite_pinned_watch(gl_home):
+    scan(gl_home, working("ws1") | {"branch": "feat/reused-branch"})
+    [first] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/reused-branch stops | done_when: agent_stopped | links: feat/reused-branch | tell: note1]",
+        chat="c1", now=T0,
+    )
+    scan(gl_home, working("ws2") | {"branch": "feat/reused-branch"})
+    [second] = tasks.capture_reply(
+        "Ok.\n[task: tell me when feat/reused-branch stops | done_when: agent_stopped | links: feat/reused-branch | tell: note2]",
+        chat="c1", now=T0 + 10,
+    )
+    assert second["id"] != first["id"]
+    assert tasks.show(first["id"])["tell"]["note"] == "note1"
+    assert (tasks.show(first["id"]).get("watch") or {}).get("paths") == {"feat/reused-branch": "/wt/ws1"}
+    assert (tasks.show(second["id"]).get("watch") or {}).get("paths") == {"feat/reused-branch": "/wt/ws2"}
+
+
+def _gl_row(name, *, ref="!7", project="org/app", state="opened", pipeline="running", sha="aaa11111", merged_at=None):
+    mr = {
+        "ref": ref, "state": state, "pipeline": pipeline, "sha": sha,
+        "web_url": f"https://gitlab.com/{project}/-/merge_requests/{ref.lstrip('!')}",
+        "updated_at": "2027-01-15T08:00:00Z",
+    }
+    if merged_at:
+        mr["merged_at"] = merged_at
+    return {
+        "id": f"/wt/{name}", "name": name, "path": f"/wt/{name}", "branch": name,
+        "project": project, "forge": "gitlab",
+        "next": {"step": "ci_green", "owner": "agent", "action": f"{name} action"},
+        "mr": mr,
+    }
+
+
+def test_tell_pins_original_pr_for_ci_and_merge_when_path_switches_pr(gl_home):
+    orig = _gl_row("export", ref="!7", pipeline="running", sha="aaa11111")
+    scan(gl_home, orig)
+    t_ci = tasks.ask_to_be_told("/wt/export", "ci", "check !7 CI", now=T0)
+    t_merge = tasks.ask_to_be_told("/wt/export", "merge", "tell Priya about !7", now=T0)
+    assert t_ci["watch"]["mr"] == "org/app!7" and t_ci["watch"]["mr_forge"] == "gitlab" and t_ci["watch"]["mr_pinned"] is True
+    assert t_merge["watch"]["mr"] == "org/app!7" and t_merge["watch"]["mr_forge"] == "gitlab" and t_merge["watch"]["mr_pinned"] is True
+
+    # Same workspace path switches to !99 with a different SHA, passing CI and merged state: must NOT satisfy !7 watches
+    reused = _gl_row("export", ref="!99", state="merged", pipeline="success", sha="bbb22222", merged_at="2027-01-15T09:00:00Z")
+    forge_calls = []
+
+    def forge_open(*args):
+        forge_calls.append(args)
+        return "opened"
+
+    assert told([reused], T0 + 60, forge=forge_open) == []
+    assert tasks.show(t_ci["id"])["status"] == "open"
+    assert tasks.show(t_merge["id"])["status"] == "open"
+    assert tasks.show(t_ci["id"])["watch"]["mr"] == "org/app!7"
+    assert tasks.show(t_merge["id"])["watch"]["mr"] == "org/app!7"
+    assert forge_calls == [("mr", "org/app", "7", "gitlab")]
+
+    # A new ask on !99 (open, running CI) creates a separate watch rather than hijacking !7
+    reused_open = _gl_row("export", ref="!99", state="opened", pipeline="running", sha="bbb22222")
+    scan(gl_home, reused_open)
+    t_merge_99 = tasks.ask_to_be_told("/wt/export", "merge", "note for !99", now=T0 + 90)
+    assert t_merge_99["id"] != t_merge["id"] and tasks.show(t_merge["id"])["tell"]["note"] == "tell Priya about !7"
+
+    # Only !7's own CI completion / merge closes the !7 watches
+    orig_done = _gl_row("export", ref="!7", state="merged", pipeline="success", sha="aaa11111", merged_at="2027-01-15T09:30:00Z")
+    sent = told([orig_done], T0 + 120, forge=lambda *a: "opened")
+    assert sorted((n["told"], n["title"]) for n in sent) == sorted([
+        (t_ci["id"], "CI passed on export"),
+        (t_merge["id"], "export merged"),
+    ])
+    assert all("org/app!7" in n["body"] and "!99" not in n["body"] for n in sent)
+    assert tasks.show(t_merge_99["id"])["status"] == "open"
+
+
+def test_late_ci_and_merge_tell_saves_are_rejected(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    # last.json advanced from running to success on the same SHA before tree_tell arrived
+    scan(gl_home, _gl_row("export", ref="!7", pipeline="success", sha="aaa11111"))
+    with pytest.raises(ValueError, match="CI already finished"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
+    assert tasks.load() == []
+
+    # Same when CI has no pipeline or forge read is stale
+    scan(gl_home, _gl_row("export", ref="!7", pipeline=None, sha="aaa11111"))
+    with pytest.raises(ValueError, match="No CI is running"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
+    assert tasks.load() == []
+
+    # Same when MR already merged or closed before tree_tell arrived
+    scan(gl_home, _gl_row("export", ref="!7", state="merged", pipeline="success", sha="aaa11111"))
+    with pytest.raises(ValueError, match="already merged"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
+    assert tasks.load() == []
+
+    # Same when forge read is stale or MR identity/state is incomplete
+    scan(gl_home, _gl_row("export", ref="!7", state="opened") | {"_stale_forge": True})
+    with pytest.raises(ValueError, match="No open MR"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
+    scan(gl_home, _gl_row("export", ref="!7", project="", state="opened", pipeline="running"))
+    with pytest.raises(ValueError, match="no longer shows !7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "ping me", "mr": mr7}))
+    with pytest.raises(ValueError, match="no longer shows !7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "ping me", "mr": mr7}))
+    with pytest.raises(ValueError, match="No CI is running"):
+        tasks.ask_to_be_told("/wt/export", "ci", "ping me", now=T0)
+    with pytest.raises(ValueError, match="No open MR"):
+        tasks.ask_to_be_told("/wt/export", "merge", "ping me", now=T0)
+    assert tasks.load() == []
+
+
+def test_tell_rejects_mismatched_displayed_mr_on_create_and_update(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    mr99 = {"project": "org/app", "ref": "!99", "forge": "gitlab", "host": "gitlab.com"}
+
+    # Stale page showing !7 submits CI and merge after last.json already switched to open running !99
+    scan(gl_home, _gl_row("export", ref="!99", state="opened", pipeline="running", sha="bbb22222"))
+    for when in ("ci", "merge"):
+        with pytest.raises(ValueError, match=r"now shows !99, not !7"):
+            trees.tree_tell("/wt/export", json.dumps({"when": when, "note": f"for !7 ({when})", "mr": mr7}))
+    assert tasks.load() == []
+    done99 = _gl_row("export", ref="!99", state="merged", pipeline="success", sha="bbb22222", merged_at="2027-01-15T09:00:00Z")
+    assert told([done99], T0 + 60, forge=never) == []
+
+    # Save valid watches on !99, then confirm stale !7 submissions cannot update !99's notes either
+    scan(gl_home, _gl_row("export", ref="!99", state="opened", pipeline="running", sha="bbb22222"))
+    trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "keep !99 ci", "mr": mr99}))
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep !99 merge", "mr": mr99}))
+    for when in ("ci", "merge"):
+        with pytest.raises(ValueError, match=r"now shows !99, not !7"):
+            trees.tree_tell("/wt/export", json.dumps({"when": when, "note": "overwrite from !7", "mr": mr7}))
+    assert sorted(a["note"] for a in tasks.asked_to_be_told()) == ["keep !99 ci", "keep !99 merge"]
+
+
+def test_tell_rejects_project_forge_and_host_mismatches(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    other_proj = _gl_row("export", ref="!7", project="other/app", state="opened", pipeline="running")
+    scan(gl_home, other_proj)
+    with pytest.raises(ValueError, match=r"now shows other/app!7, not org/app!7"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "proj mismatch", "mr": mr7}))
+
+    other_host = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    other_host["mr"]["web_url"] = "https://gitlab.corp.test/org/app/-/merge_requests/7"
+    scan(gl_home, other_host)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "ci", "note": "host mismatch", "mr": mr7}))
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "empty host mismatch", "mr": {**mr7, "host": ""}}))
+
+    no_url = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    no_url["mr"]["web_url"] = ""
+    scan(gl_home, no_url)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "host vanished", "mr": mr7}))
+    # Non-empty malformed scan web_url (including nonnumeric/out-of-range/empty ports) is rejected without mutating watches
+    good_row = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+    scan(gl_home, good_row)
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep valid", "mr": mr7}))
+    for bad_url in (
+        "not-a-url",
+        "https://[bad/org/app/-/merge_requests/7",
+        "https://gitlab.com:bad/org/app/-/merge_requests/7",
+        "https://gitlab.com:99999/org/app/-/merge_requests/7",
+        "https://gitlab.com:/org/app/-/merge_requests/7",
+    ):
+        bad_row = _gl_row("export", ref="!7", project="org/app", state="opened", pipeline="running")
+        bad_row["mr"]["web_url"] = bad_url
+        scan(gl_home, bad_row)
+        for target in (
+            {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": ""},
+            {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"},
+        ):
+            with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+                trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "should reject", "mr": target}))
+    assert [(a["when"], a["note"]) for a in tasks.asked_to_be_told() if a["path"] == "/wt/export"] == [("merge", "keep valid")]
+    # Both hostless matches cleanly
+    scan(gl_home, no_url)
+    ok_hostless = trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "both hostless", "mr": {**mr7, "host": ""}}))
+    assert ok_hostless["ok"] and any(a["note"] == "both hostless" for a in ok_hostless["asked"])
+
+
+def test_tell_rejects_missing_or_malformed_payload_without_mutating_watches(gl_home):
+    mr7 = {"project": "org/app", "ref": "!7", "forge": "gitlab", "host": "gitlab.com"}
+    scan(gl_home, _gl_row("export", ref="!7", state="opened", pipeline="running"))
+    trees.tree_tell("/wt/export", json.dumps({"when": "merge", "note": "keep original", "mr": mr7}))
+    for bad_payload in (
+        {"when": "ci", "note": "missing mr"},
+        {"when": "merge", "note": "null mr", "mr": None},
+        {"when": "merge", "note": "empty mr", "mr": {}},
+        {"when": "ci", "note": "empty ref", "mr": {"project": "org/app", "ref": "", "forge": "gitlab", "host": "gitlab.com"}},
+        {"when": "merge", "note": "missing host", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab"}},
+        {"when": "merge", "note": "malformed url", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "not-a-url"}},
+        {"when": "merge", "note": "bad port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:bad/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "oob port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:99999/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "empty port", "mr": {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://gitlab.com:/org/app/-/merge_requests/7"}},
+        {"when": "merge", "note": "bad forge", "mr": {"project": "org/app", "ref": "!7", "forge": "github", "host": "gitlab.com"}},
+        {"when": "agent", "note": "agent with mr", "mr": mr7},
+        {"when": "merge", "note": None, "mr": mr7},
+        {"when": "merge", "note": 123, "mr": mr7},
+        {"when": "merge", "note": ["bad"], "mr": mr7},
+        {"when": 123, "note": "bad when", "mr": mr7},
+    ):
+        with pytest.raises(ValueError):
+            trees.tree_tell("/wt/export", json.dumps(bad_payload))
+    assert [(a["when"], a["note"]) for a in tasks.asked_to_be_told()] == [("merge", "keep original")]
+
+
+def test_tell_matches_web_url_hosts_without_idn_collision_and_keeps_persisted_watches(gl_home):
+    # www. + uppercase host and project case-insensitivity match via web_url and host
+    gh_row = row("ghw", project="Octo/App", ref="#7", state="opened", pipeline="running")
+    scan(gl_home, gh_row)
+    res = trees.tree_tell(
+        "/wt/ghw",
+        json.dumps({"when": "ci", "note": "norm ok", "mr": {"project": "octo/app", "ref": "#7", "forge": "github",
+                                                            "web_url": "https://WWW.GITHUB.COM/Octo/App/pull/7"}}),
+    )
+    assert res["ok"] and any(a["note"] == "norm ok" for a in res["asked"])
+
+    # Distinct IDN host faß.de must match faß.de and reject stale fass.de (no IDNA2003 ß->ss collision)
+    fass_unicode = _gl_row("idn", ref="!7", project="org/app", state="opened", pipeline="running")
+    fass_unicode["mr"]["web_url"] = "https://faß.de/org/app/-/merge_requests/7"
+    scan(gl_home, fass_unicode)
+    with pytest.raises(ValueError, match=r"MR changed \(org/app!7\)"):
+        trees.tree_tell("/wt/idn", json.dumps({"when": "merge", "note": "stale fass", "mr": {
+            "project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://fass.de/org/app/-/merge_requests/7"}}))
+    ok_idn = trees.tree_tell("/wt/idn", json.dumps({"when": "merge", "note": "live faß", "mr": {
+        "project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": "https://faß.de/org/app/-/merge_requests/7"}}))
+    assert ok_idn["ok"] and any(a["note"] == "live faß" for a in ok_idn["asked"])
+
+    # Expanded IPv6, IPv4-mapped IPv6, and Unicode IDN web_urls match identically and preserve previously persisted watches
+    for idx, web_url in enumerate([
+        "https://[2001:0db8:0:0:0:0:0:1]/org/app/-/merge_requests/7",
+        "https://[::ffff:192.0.2.128]/org/app/-/merge_requests/7",
+        "https://münchen.de/org/app/-/merge_requests/7",
+    ]):
+        name = f"host{idx}"
+        r = _gl_row(name, ref="!7", project="org/app", state="opened", pipeline="running")
+        r["mr"]["web_url"] = web_url
+        scan(gl_home, r)
+        mr_target = {"project": "org/app", "ref": "!7", "forge": "gitlab", "web_url": web_url}
+        ok_ci = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "ci", "note": f"ci {idx}", "mr": mr_target}))
+        ok_m = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "merge", "note": f"merge {idx}", "mr": mr_target}))
+        assert ok_ci["ok"] and ok_m["ok"]
+        # Updating the persisted watch updates in place rather than duplicating
+        upd_m = trees.tree_tell(f"/wt/{name}", json.dumps({"when": "merge", "note": f"merge {idx} v2", "mr": mr_target}))
+        assert upd_m["ok"] and sum(1 for a in upd_m["asked"] if a["path"] == f"/wt/{name}" and a["when"] == "merge") == 1
+
+
+def test_tell_legacy_mixed_case_mr_forge_matches_without_duplicating(gl_home):
+    legacy_row = row("legacy", project="Octo/App", ref="#9", state="opened", pipeline="running")
+    scan(gl_home, legacy_row)
+    with tasks._book() as recs:
+        recs.append({
+            "id": "t-legacy-forge", "ts": T0, "source": "chat", "text": "Tell me when legacy merges", "status": "open",
+            "links": {"workspaces": ["legacy"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+            "next_check": None, "due": None, "evidence": None, "history": [], "tell": {"note": "old"},
+            "watch": {"paths": {"legacy": "/wt/legacy"}, "mr": "Octo/App#9", "mr_forge": "GitHub", "mr_host": "github.com", "mr_pinned": True},
+        })
+    legacy_target = {"project": "Octo/App", "ref": "#9", "forge": "github", "web_url": legacy_row["mr"]["web_url"]}
+    upd_legacy = trees.tree_tell("/wt/legacy", json.dumps({"when": "merge", "note": "updated legacy", "mr": legacy_target}))
+    assert upd_legacy["ok"] and [a["id"] for a in upd_legacy["asked"] if a["path"] == "/wt/legacy"] == ["t-legacy-forge"]
+    assert tasks.show("t-legacy-forge")["tell"]["note"] == "updated legacy"
+    merged_legacy = row("legacy", project="Octo/App", ref="#9", state="merged", pipeline="success")
+    merged_legacy["mr"]["merged_at"] = "2027-01-15T09:00:00Z"
+    assert [n["told"] for n in told([merged_legacy], T0 + 60)] == ["t-legacy-forge"]
+
+
+def test_failed_outbox_append_persists_pending_delivery_and_retries_without_duplicates(gl_home):
+    scan(gl_home, row("export"))
+    t = tasks.ask_to_be_told("/wt/export", "merge", "Send Priya the link", now=T0)
+    outbox_path = gl_home / "outbox.jsonl"
+    outbox_path.mkdir()
+
+    merged = row("export", state="merged", pipeline="success")
+    merged["mr"]["merged_at"] = "2027-01-15T07:59:00Z"
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 60)
+
+    # Task is closed, pending delivery is persisted in tasks.json
+    closed = tasks.show(t["id"])
+    assert closed["status"] == "done"
+    assert isinstance(closed["tell"].get("pending"), dict)
+    assert closed["tell"]["pending"]["told"] == t["id"]
+
+    # Restore outbox.jsonl and tick again (even with no remaining active tasks): notice is delivered once
+    outbox_path.rmdir()
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 120)
+    sent = outbox(gl_home)
+    assert len(sent) == 1 and sent[0]["told"] == t["id"]
+    assert "Your note: Send Priya the link\n" in sent[0]["body"]
+    assert "pending" not in tasks.show(t["id"])["tell"]
+
+    # Next tick writes nothing more
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 180)
+    assert len(outbox(gl_home)) == 1
+
+    # Simulate crash after outbox append before clearing pending: deduped by task ID, never written twice
+    with tasks._book() as recs:
+        recs[0]["tell"]["pending"] = dict(sent[0])
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 240)
+    assert len(outbox(gl_home)) == 1
+    assert "pending" not in tasks.show(t["id"])["tell"]
+
+    # Reopening a previously delivered tell gets a fresh delivery ID even after editing its note
+    tasks.reopen(t["id"], now=T0 + 300)
+    tasks.ask_to_be_told("/wt/export", "merge", "Updated note after reopen", now=T0 + 310)
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 360)
+    sent2 = outbox(gl_home)
+    assert len(sent2) == 2 and sent2[1]["told"] == f"{t['id']}:1"
+    assert "Your note: Updated note after reopen\n" in sent2[1]["body"]
+    assert "pending" not in tasks.show(t["id"])["tell"]
+
+    # Duplicate capture_reply on a reopened tell also preserves seq so the next completion notifies
+    tasks.reopen(t["id"], now=T0 + 400)
+    tasks.capture_reply(
+        "Ok.\n[task: tell me when export merges | done_when: mr_merged | links: export | tell: Chat note after reopen]",
+        chat="c1", now=T0 + 410,
+    )
+    tasks.check([merged], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 460)
+    sent3 = outbox(gl_home)
+    assert len(sent3) == 3 and sent3[2]["told"] == f"{t['id']}:2"
+    assert "Your note: Chat note after reopen\n" in sent3[2]["body"]
+
+
+def test_pending_tell_clear_failure_does_not_abort_active_watches(gl_home, monkeypatch):
+    scan(gl_home, row("a"), row("b"))
+    t1 = tasks.ask_to_be_told("/wt/a", "merge", "first", now=T0)
+    t2 = tasks.ask_to_be_told("/wt/b", "merge", "second", now=T0)
+    merged_a = row("a", state="merged", pipeline="success")
+    merged_a["mr"]["merged_at"] = "2027-01-15T07:59:00Z"
+    merged_b = row("b", state="merged", pipeline="success")
+    merged_b["mr"]["merged_at"] = "2027-01-15T08:00:00Z"
+    # Close t1 while outbox is blocked so it has a pending delivery
+    (gl_home / "outbox.jsonl").mkdir()
+    tasks.check([merged_a, row("b")], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 60)
+    (gl_home / "outbox.jsonl").rmdir()
+
+    # If clearing t1's pending fails on the next tick, t2 must still be checked and delivered
+    real_clear = tasks._clear_pending_tell
+
+    def flaky_clear(tid, told_id):
+        if tid == t1["id"]:
+            raise OSError("disk busy")
+        real_clear(tid, told_id)
+
+    monkeypatch.setattr(tasks, "_clear_pending_tell", flaky_clear)
+    tasks.check([merged_a, merged_b], ping=never, forge=never, judge=never, tell=greenlight.outbox, now=T0 + 120)
+    assert tasks.show(t2["id"])["status"] == "done"
+    assert {e["told"] for e in outbox(gl_home)} == {t1["id"], t2["id"]}
+
+
+def test_tell_chat_pr_pinning_cross_project_dedupe_and_refless_guard(gl_home):
+    pr7 = row("reuse", project="acme/widgets", ref="#7", state="opened", pipeline="running", sha="aaa11111")
+    pr8_open = row("reuse", project="acme/widgets", ref="#8", state="opened", pipeline="running", sha="bbb22222")
+    pr8_done = row("reuse", project="acme/widgets", ref="#8", state="merged", pipeline="success", sha="bbb22222")
+    pr8_done["mr"]["merged_at"] = "2027-01-15T09:00:00Z"
+    scan(gl_home, pr7)
+    [chat_t7] = tasks.capture_reply(
+        "Ok.\n[task: tell me when reuse merges | done_when: mr_merged | links: reuse | tell: chat 7]",
+        chat="c1", now=T0,
+    )
+    assert (chat_t7.get("watch") or {}).get("mr") == "acme/widgets#7"
+    scan(gl_home, pr8_open)
+    [chat_t8] = tasks.capture_reply(
+        "Ok.\n[task: tell me when reuse merges | done_when: mr_merged | links: reuse | tell: chat 8]",
+        chat="c1", now=T0 + 10,
+    )
+    assert chat_t8["id"] != chat_t7["id"] and (chat_t8.get("watch") or {}).get("mr") == "acme/widgets#8"
+    assert tasks.show(chat_t7["id"])["tell"]["note"] == "chat 7"
+    asked_by_id = {a["id"]: a for a in tasks.asked_to_be_told()}
+    assert asked_by_id[chat_t7["id"]]["mr"] == "acme/widgets#7" and asked_by_id[chat_t7["id"]]["mr_host"] == "github.com"
+    assert asked_by_id[chat_t8["id"]]["mr"] == "acme/widgets#8"
+    # Merging #8 closes only #8's watch, leaving #7 open
+    sent = told([pr8_done], T0 + 30, forge=lambda *a: "opened")
+    assert [n["told"] for n in sent] == [chat_t8["id"]] and tasks.show(chat_t7["id"])["status"] == "open"
+    # Multi-workspace chat asks with reversed link order across different projects still deduplicate to one active ask
+    scan(gl_home, row("mw-a", project="acme/widgets", ref="#70"), row("mw-b", project="acme/tools", ref="#71"))
+    [mw1] = tasks.capture_reply(
+        "Ok.\n[task: tell me when mw-a and mw-b merge | done_when: mr_merged | links: mw-a, mw-b | tell: first]",
+        chat="c1", now=T0 + 60,
+    )
+    mw2 = tasks.capture_reply(
+        "Ok.\n[task: notify when both merge | done_when: mr_merged | links: mw-b, mw-a | tell: second]",
+        chat="c1", now=T0 + 65,
+    )
+    assert mw2 == [] and tasks.show(mw1["id"])["tell"]["note"] == "second"
+    # A ref-less scan row on a reused workspace must not overwrite an existing PR-pinned ask
+    no_mr = row("reuse", project="acme/widgets", ref="#7") | {"mr": {}}
+    scan(gl_home, no_mr)
+    with pytest.raises(ValueError, match="No open MR"):
+        tasks.ask_to_be_told("/wt/reuse", "merge", "should not clobber 7", now=T0 + 70)
+    assert tasks.show(chat_t7["id"])["tell"]["note"] == "chat 7"
+
+
+def test_ci_done_waits_for_known_terminal_pipeline_status(gl_home):
+    scan(gl_home, row("ciw", project="acme/widgets", ref="#7", pipeline="running", sha="aaa11111"))
+    mr_ciw = {"project": "acme/widgets", "ref": "#7", "forge": "github", "host": "github.com"}
+    res = trees.tree_tell("/wt/ciw", json.dumps({"when": "ci", "note": "real terminal only", "mr": mr_ciw}))
+    tid = res["asked"][0]["id"]
+    for non_terminal in ("nonsense", "canceling", "unknown_state", "", None):
+        cur = [row("ciw", project="acme/widgets", ref="#7", pipeline=non_terminal, sha="aaa11111")]
+        orchestrate.phase_tasks(cur, cur)
+        assert tasks.show(tid)["status"] == "open" and outbox(gl_home) == []
+    done_row = [row("ciw", project="acme/widgets", ref="#7", pipeline="success", sha="aaa11111")]
+    orchestrate.phase_tasks(done_row, done_row)
+    assert tasks.show(tid)["status"] == "done"
+    lines = outbox(gl_home)
+    assert len(lines) == 1 and lines[0]["title"] == "CI passed on ciw" and "real terminal only" in lines[0]["body"]
+    for idx, (st, want) in enumerate([("failed", "CI failed"), ("canceled", "CI stopped"), ("skipped", "CI stopped"), ("manual", "CI stopped")]):
+        name = f"term-{idx}"
+        scan(gl_home, row(name, project="acme/widgets", ref=f"#{20 + idx}", pipeline="running", sha=f"sha{idx}"))
+        tasks.ask_to_be_told(f"/wt/{name}", "ci", now=T0 + idx)
+        [n] = told([row(name, project="acme/widgets", ref=f"#{20 + idx}", pipeline=st, sha=f"sha{idx}")], T0 + 60 + idx)
+        assert n["title"] == f"{want} on {name}"
+    # Unknown initial status (e.g. canceling on SHA A) still catches fast completion on SHA B and terminal transition on SHA A
+    scan(gl_home, row("unk-b", project="acme/widgets", ref="#31", pipeline="canceling", sha="shaA"))
+    [t_unk_b] = tasks.capture_reply("Ok.\n[task: tell me when unk-b CI finishes | done_when: ci_done | links: unk-b | tell: sha B]", chat="c1", now=T0)
+    assert (t_unk_b.get("watch") or {}).get("ci_before") == ["shaA", "canceling"]
+    [n_b] = told([row("unk-b", project="acme/widgets", ref="#31", pipeline="success", sha="shaB")], T0 + 30)
+    assert n_b["title"] == "CI passed on unk-b" and "sha B" in n_b["body"]
+    scan(gl_home, row("unk-a", project="acme/widgets", ref="#32", pipeline="canceling", sha="shaA"))
+    tasks.capture_reply("Ok.\n[task: tell me when unk-a CI finishes | done_when: ci_done | links: unk-a | tell: sha A]", chat="c1", now=T0)
+    assert told([row("unk-a", project="acme/widgets", ref="#32", pipeline="canceling", sha="shaA")], T0 + 30) == []
+    [n_a] = told([row("unk-a", project="acme/widgets", ref="#32", pipeline="canceled", sha="shaA")], T0 + 60)
+    assert n_a["title"] == "CI stopped on unk-a" and "sha A" in n_a["body"]
+
+
+def test_pending_tell_hardening_whitelist_malformed_and_read_error(gl_home, monkeypatch):
+    # Reopening an agent_stopped tell clears prior ran/pending so it doesn't immediately re-fire on an idle row
+    scan(gl_home, working("r1"))
+    res = trees.tree_tell("/wt/r1", json.dumps({"when": "agent", "note": "stale note"}))
+    tid = res["asked"][0]["id"]
+    ob = gl_home / "outbox.jsonl"
+    ob.mkdir()
+    orchestrate.phase_tasks([row("r1")], [row("r1")])
+    assert "pending" in tasks.show(tid)["tell"]
+    tasks.reopen(tid, now=T0 + 100)
+    assert "pending" not in tasks.show(tid)["tell"]
+    ob.rmdir()
+    orchestrate.phase_tasks([row("r1")], [row("r1")])
+    assert outbox(gl_home) == []
+    tasks.drop(tid, reason="done", now=T0 + 110)
+
+    # Wrong-task pending spoof is stripped without blocking valid delivery, and valid payload strips unauthorized keys
+    with tasks._book() as recs:
+        recs.append({"id": "t-spoof", "ts": T0, "source": "chat", "text": "spoof", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-other", "title": "spoof"}}})
+        recs.append({"id": "t-extra", "ts": T0, "source": "chat", "text": "extra", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-extra", "title": "done", "body": "ok",
+                                                      "resolve": "k1", "away": True, "ts": 123}}})
+    delivered: list[dict] = []
+    tasks.check([], tell=delivered.append, now=T0 + 200)
+    assert "pending" not in tasks.show("t-spoof")["tell"]
+    assert len(delivered) == 1 and set(delivered[0]) == {"told", "title", "body"}
+
+    # A non-ENOENT read error inside the real _outbox_has_told reader fails closed without invoking tell()
+    greenlight.outbox({"told": "t-rerr", "title": "already sent", "body": "ok"})
+    with tasks._book() as recs:
+        recs.append({"id": "t-rerr", "ts": T0, "source": "chat", "text": "rerr", "status": "done",
+                     "links": {"workspaces": [], "mr": None, "issue": None, "chat": None}, "done_when": "agent_stopped",
+                     "next_check": None, "due": None, "evidence": "done", "history": [],
+                     "tell": {"note": "", "pending": {"told": "t-rerr", "title": "already sent", "body": "ok"}}})
+    import builtins  # noqa: PLC0415
+    real_open = builtins.open
+
+    def fail_outbox_open(path, *args, **kwargs):
+        if Path(path) == gl_home / "outbox.jsonl":
+            raise OSError("transient EIO")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fail_outbox_open)
+    dup_calls: list[dict] = []
+    tasks.check([], tell=dup_calls.append, now=T0 + 210)
+    assert dup_calls == [] and "pending" in tasks.show("t-rerr")["tell"]
+    monkeypatch.setattr(builtins, "open", real_open)
+    tasks.check([], tell=dup_calls.append, now=T0 + 220)
+    assert dup_calls == [] and "pending" not in tasks.show("t-rerr")["tell"]
+
+    # Hand-edited active asks with non-dict watch / watch.paths never crash asked_to_be_told or block ledger writes
+    raw = json.loads((gl_home / "tasks.json").read_text())
+    raw["tasks"].append({"id": "t-badw1", "ts": T0, "source": "chat", "text": "bad watch", "status": "open",
+                         "links": {"workspaces": ["x"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+                         "next_check": None, "due": None, "evidence": None, "history": [], "watch": "corrupt", "tell": {"note": ""}})
+    raw["tasks"].append({"id": "t-badw2", "ts": T0, "source": "chat", "text": "bad paths", "status": "open",
+                         "links": {"workspaces": ["y"], "mr": None, "issue": None, "chat": None}, "done_when": "mr_merged",
+                         "next_check": None, "due": None, "evidence": None, "history": [], "watch": {"paths": ["not-a-dict"]}, "tell": {"note": ""}})
+    (gl_home / "tasks.json").write_text(json.dumps(raw))
+    tasks._TASKS_CACHE = None
+    assert len(tasks.asked_to_be_told()) == 2
+    assert tasks.cancel_tell("t-badw1")["status"] == "dropped"
+    assert tasks.cancel_tell("t-badw2")["status"] == "dropped"
+
+
+def test_asked_rev_monotonically_orders_save_and_cancel(gl_home):
+    scan(gl_home, row("a"))
+    assert tasks.asked_state() == ([], 0)
+    mr_a = {"project": "octo/app", "ref": "#7", "forge": "github", "host": "github.com"}
+    r_save = trees.tree_tell("/wt/a", json.dumps({"when": "merge", "note": "v1", "mr": mr_a}))
+    assert r_save["asked_rev"] == 1
+    asked1, rev1 = tasks.asked_state()
+    assert rev1 == 1 and len(asked1) == 1
+    # Unrelated non-tell task writes do NOT bump asked_rev (avoids busting dashboard stream heartbeats)
+    tasks.add("plain task", done_when="manual", workspaces=["a"], now=T0)
+    assert tasks.asked_state()[1] == rev1
+    r_cancel = trees.tree_tell("/wt/a", json.dumps({"cancel": asked1[0]["id"]}))
+    assert r_cancel["asked_rev"] == rev1 + 1
+    assert tasks.asked_state() == ([], r_cancel["asked_rev"])
+

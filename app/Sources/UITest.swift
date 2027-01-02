@@ -1278,7 +1278,7 @@ final class UITestServer {
                 }
                 let fs = keys.map { $0.convert($0.bounds, to: nil) }.map { [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)] }
                 done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs, "tags": tags, "clippedTags": clippedTags,
-                      "texts": texts, "heard": app.glance.heard?.timeIntervalSince1970 ?? NSNull(), "handledToday": app.greenlight.handledToday])
+                      "texts": texts, "heard": app.glance.heard?.timeIntervalSince1970 ?? NSNull(), "handledToday": app.greenlight.handledToday, "asked": app.glance.asked.map(\.note)])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])

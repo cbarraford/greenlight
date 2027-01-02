@@ -277,5 +277,87 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let bigHost = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
     let bigHeight = bigHost.fittingSize.height
     check("glance render: 20-option long question stays bounded in height (\(Int(bigHeight))pt)", bigHeight >= 300 && bigHeight <= 680)
+
+    // Glance askedAbout expansion (>4 asks, >6 scroll viewport) stays bounded, and MenuBarCoordinator handles untell dedupe/scoping/pruning
+    c.questions = []; g.picked = nil
+    let eightAsks = (1...8).compactMap { i in
+        AskedTell(["id": "t\(i)", "text": "Tell me when ws-\(i) merges", "note": "Note \(i)", "path": "/w/ws-\(i)"], host: "host-a")
+    }
+    g.asked = eightAsks
+    g.showAllAsked = false
+    let collapsedAskedH = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in }).fittingSize.height
+    g.showAllAsked = true
+    let expandedAskedH = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in }).fittingSize.height
+    check("glance render: 8 asks expand past 4 rows and stay bounded in scroll viewport (\(Int(collapsedAskedH)) -> \(Int(expandedAskedH))pt)",
+          expandedAskedH > collapsedAskedH && expandedAskedH <= 680)
+    g.asked = []; g.showAllAsked = false
+
+    final class UntellDeferredExecutor: RemoteExecutor {
+        var calls = [(remote: String, host: String, stdin: String, finish: (RPCResult) -> Void)]()
+        @discardableResult
+        func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+            calls.append((remote, h, stdin, onFinish)); return Process()
+        }
+        @discardableResult
+        func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                    onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                    onFinish: @escaping (RPCResult) -> Void) -> Process { Process() }
+    }
+    let savedExec = defaultExecutor
+    defer { defaultExecutor = savedExec }
+    let deferred = UntellDeferredExecutor()
+    defaultExecutor = deferred
+    let testApp = App()
+    let mbc = testApp.menuBar
+    let rawAsks: [[String: Any]] = [
+        ["id": "same1", "text": "Tell me when a merges", "note": "nA", "path": "", "_runHost": "host-a"],
+        ["id": "same1", "text": "Tell me when a merges", "note": "nB", "path": "/w/a", "_runHost": "host-b"],
+        ["id": "t2", "text": "Tell me when b merges", "note": "", "path": "/w/b", "_runHost": "host-a"],
+        ["id": "t3", "text": "Tell me when c merges", "note": "", "path": "/w/c", "_runHost": "host-a"],
+        ["id": "t4", "text": "Tell me when d merges", "note": "", "path": "/w/d", "_runHost": "host-a"],
+    ]
+    testApp.dashStream.dashSnapObj = ["asked": rawAsks]
+    mbc.syncGlance(refreshPucks: false)
+    mbc.glance.showAllAsked = true
+    let askA = mbc.glance.asked[0], askB = mbc.glance.asked[1]
+    // Duplicate in-flight Cancel on host-a is deduped, and uses /cancel even for a pathless ask
+    mbc.glanceDid(.untell(askA))
+    mbc.glanceDid(.untell(askA))
+    let dedupedCall = deferred.calls.count == 1
+        && deferred.calls[0].host == "host-a"
+        && deferred.calls[0].remote.contains("dash.py tree tell /cancel")
+    // Cancel failure on host-b records error under host-b's key without bleeding onto host-a's same-ID ask
+    mbc.glanceDid(.untell(askB))
+    deferred.calls[1].finish(RPCResult(stdout: #"{"ok": false, "error": "already gone"}"#, exitCode: 1))
+    let hostScopedErr = mbc.glance.uncancelled[askB.key] == "already gone" && mbc.glance.uncancelled[askA.key] == nil
+    // Completing host-a cancel hides only host-a's ask (keeps host-b's same-ID ask) and auto-collapses showAllAsked at <=4
+    deferred.calls[0].finish(RPCResult(stdout: #"{"ok": true, "cancelled": true}"#, exitCode: 0))
+    let keptHostBAndCollapsed = mbc.glance.asked.count == 4
+        && mbc.glance.asked.contains(askB) && !mbc.glance.asked.contains(askA)
+        && !mbc.glance.showAllAsked
+    // Snapshot dropping both asks prunes untold and uncancelled; reappearing askA is then visible again
+    testApp.dashStream.dashSnapObj = ["asked": Array(rawAsks.dropFirst(2))]
+    mbc.syncGlance(refreshPucks: false)
+    let errPruned = mbc.glance.uncancelled.isEmpty
+    testApp.dashStream.dashSnapObj = ["asked": [rawAsks[0]]]
+    mbc.syncGlance(refreshPucks: false)
+    let untoldPruned = mbc.glance.asked == [askA]
+    check("glance untell: /cancel dedupes in-flight, isolates hosts, auto-collapses at <=4, and prunes untold/uncancelled",
+          dedupedCall && hostScopedErr && keptHostBAndCollapsed && errPruned && untoldPruned)
+
+    let reuseAsks = [
+        AskedTell(["id": "r7", "text": "Tell me when CI finishes on reuse", "path": "/w/reuse", "mr": "acme/widgets#7", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "r8", "text": "Tell me when CI finishes on reuse", "path": "/w/reuse", "mr": "acme/widgets#8", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "u1", "text": "Tell me when other merges", "path": "/w/other", "mr": "acme/widgets#9", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "h1", "text": "Tell me when mirror merges", "path": "/w/m1", "mr": "acme/widgets#7", "mr_host": "github.com"], host: "h")!,
+        AskedTell(["id": "h2", "text": "Tell me when mirror merges", "path": "/w/m2", "mr": "acme/widgets#7", "mr_host": "git.corp.test"], host: "h")!,
+    ]
+    let reuseLabels = AskedTell.displayLabels(for: reuseAsks)
+    check("glance asked: disambiguates duplicate same-workspace PR asks and forge hosts while keeping unique rows clean",
+          reuseLabels[reuseAsks[0].key] == "CI finishes on reuse (#7)"
+          && reuseLabels[reuseAsks[1].key] == "CI finishes on reuse (#8)"
+          && reuseLabels[reuseAsks[2].key] == "other merges"
+          && reuseLabels[reuseAsks[3].key] == "mirror merges (acme/widgets#7 · github.com)"
+          && reuseLabels[reuseAsks[4].key] == "mirror merges (acme/widgets#7 · git.corp.test)")
 }
 

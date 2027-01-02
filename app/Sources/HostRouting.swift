@@ -205,6 +205,8 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     out["trees"] = trees
     let merged = tag(primary?["merged"] as? [[String: Any]] ?? [], primaryHost) + tag(secondary?["merged"] as? [[String: Any]] ?? [], secondaryHost)
     if !merged.isEmpty { out["merged"] = merged }  // Runway's merged changes whose workspaces are gone: the page drops doubles by MR
+    let asked = tag(primary?["asked"] as? [[String: Any]] ?? [], primaryHost) + tag(secondary?["asked"] as? [[String: Any]] ?? [], secondaryHost)
+    if !asked.isEmpty { out["asked"] = asked }  // what you asked to be told, on either host
     if primary == nil, let primaryError { out["scan_error"] = primaryError }
     return out
 }
@@ -235,6 +237,7 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
         var m: [String: Any] = ["host": h, "label": hostBadgeName(h, defaultHost: primaryHost), "ts": s["ts"] as? Int ?? 0, "scanned": s["scanned"] as? Int ?? 0]
         m["scan_started"] = s["scan_started"] as? Int  // greenlight.py writes an int; null (an older dash.py) leaves it out
         m["rev"] = s["rev"] as? String  // the host's board signature ("<stream>:<n>"); an older dash.py's integer rev can't be one
+        if let askedRev = s["asked_rev"] as? Int { m["asked_rev"] = askedRev }
         return m
     }
     return out
@@ -894,7 +897,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents", "merged"] {
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents", "merged", "asked", "asked_rev"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

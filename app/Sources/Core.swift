@@ -90,6 +90,7 @@ final class Core: ObservableObject {
             self?.briefCaughtUp = true
         }.store(in: &subs)
         settings.awayHoursDidChange.sink { [weak self] in self?.flushAwayHeld() }.store(in: &subs)
+        settings.quietDidChange.filter { !$0 }.sink { [weak self] _ in self?.flushAwayHeld() }.store(in: &subs)
         settings.awayHoursDidChange.debounce(for: .seconds(1), scheduler: DispatchQueue.main).sink { [weak self] in self?.shareAway() }.store(in: &subs)
     }
     /// Set when the app quits: its ssh processes end, but their turns go on (chat.py runs each in its own session).
@@ -2656,6 +2657,12 @@ final class Core: ObservableObject {
             if let l = try? JSONDecoder().decode(Line.self, from: d) { meetAway(l.away, from: h) }
             return
         }
+        if let id = j["told"] as? String {  // something you asked to be told about happened, or no longer can: said once, never a question
+            guard let title = j["title"] as? String, !title.isEmpty else { return }
+            notify(title: title, body: j["body"] as? String ?? "", subtitle: nil, reply: false, id: "told:\(id)", pingKind: "task-due",
+                   pingHost: h)
+            return
+        }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
@@ -3633,15 +3640,19 @@ final class Core: ObservableObject {
             if didChange { questions = updated }
         }
         var visibleAlerts: [HeldBanner] = []
+        var visibleTold: [HeldBanner] = []
         for b in alerts {
-            if allowsBanner(workspaces: b.workspaces, pingHost: b.pingHost) {
+            if b.id.hasPrefix("told:") {
+                visibleTold.append(b)
+            } else if allowsBanner(workspaces: b.workspaces, pingHost: b.pingHost) {
                 visibleAlerts.append(b)
             } else {
                 logNotify(pingKind: b.pingKind, shown: false, why: "project", reply: b.reply && session == 0)
             }
         }
+        for b in visibleTold { post(b) }  // explicit asks are never dropped by the 3-alert cap or project scope
         for b in visibleAlerts.suffix(3) { post(b) }  // a terminal alert keeps its own banner, so a click still opens its pane
-        return visibleDue.count + min(visibleAlerts.count, 3)
+        return visibleDue.count + visibleTold.count + min(visibleAlerts.count, 3)
     }
 
     /// Updates a question's banner/deferral metadata in a single `questions` write (only if changed).
@@ -3694,7 +3705,7 @@ final class Core: ObservableObject {
         let isAlways = interrupt != nil || alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway && !passive, workspaces: ws, pingHost: pingHost) {  // passive: nothing to hold, and held it would sound in the morning
-            let reholding = asked == nil && why == "away"
+            let reholding = asked == nil && (why == "away" || (why == "quiet" && questionID == nil && bid.hasPrefix("told:")))
             if let id {
                 let isHeld = heldBanners.contains(where: { $0.id == id })
                 if activeBannerIDs.contains(id) || (!reholding && isHeld) {

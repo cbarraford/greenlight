@@ -2302,6 +2302,37 @@ def tree_hold(path: str, on: bool, *, source: DashDataSource | None = None) -> d
     return {**resolve("tree_goal", tree_goal, source=source)(path, goal), "goal": goal, "hold": bool(greenlight.HOLD_RE.search(goal))}
 
 
+def tree_tell(path: str, raw: str) -> dict[str, Any]:
+    """"Tell me when" on a workspace: {"when": agent|ci|merge, "note", "mr"?: {project, ref, forge?, web_url|host}} asks, {"cancel": task id} takes it back."""
+    import tasks  # noqa: PLC0415
+
+    try:
+        o = json.loads(raw)
+    except ValueError:
+        o = None
+    if not isinstance(o, dict):
+        raise ValueError("invalid tell payload")
+    if gone := o.get("cancel"):
+        tasks.cancel_tell(str(gone))
+        asked, rev = tasks.asked_state()
+        return {"ok": True, "cancelled": True, "asked": asked, "asked_rev": rev}
+    when = o.get("when")
+    note = o.get("note", "")
+    if not isinstance(when, str) or not isinstance(note, str):
+        raise ValueError("invalid tell payload")
+    expected_mr: dict[str, Any] | None = None
+    if when in ("ci", "merge"):
+        raw_mr = o.get("mr")
+        if not isinstance(raw_mr, dict):
+            raise ValueError("missing MR target — refresh and try again")
+        expected_mr = raw_mr
+    elif "mr" in o and o["mr"] is not None:
+        raise ValueError("invalid tell payload")
+    tasks.ask_to_be_told(path, when, note, expected_mr=expected_mr)
+    asked, rev = tasks.asked_state()
+    return {"ok": True, "cancelled": False, "asked": asked, "asked_rev": rev}
+
+
 def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:
     out: dict[int, tuple[str, set[int]]] = {}
     pid, cmd = None, ""
