@@ -366,6 +366,7 @@ struct PairLink: Hashable, Sendable {
 enum AppLink: Hashable, Sendable {
     case loft
     case question(device: String, id: String)
+    case space(device: String, id: String)
 
     init?(_ link: URL) {
         guard link.scheme?.lowercased() == "greenlight", let host = link.host()?.lowercased() else { return nil }
@@ -377,8 +378,17 @@ enum AppLink: Hashable, Sendable {
             let id = q.first(where: { $0.name == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !device.isEmpty, !id.isEmpty else { return nil }
             self = .question(device: device, id: id)
+        case "space":
+            guard let device = q.first(where: { $0.name == "host" })?.value, !device.isEmpty,
+                  let id = q.first(where: { $0.name == "id" })?.value, Self.safeID(id) else { return nil }
+            self = .space(device: device, id: id)
         default: return nil
         }
+    }
+
+    /// Rejects path separators, dot segments, and whitespace so workspace links cannot traverse `/v1/center/<id>`.
+    static func safeID(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && !id.contains("..") && !id.contains("/") && !id.contains("\\") && !id.contains(where: \.isWhitespace)
     }
 
     var url: URL {
@@ -389,6 +399,9 @@ enum AppLink: Hashable, Sendable {
             c.host = "loft"
         case .question(let device, let id):
             c.host = "question"
+            c.queryItems = [.init(name: "host", value: device), .init(name: "id", value: id)]
+        case .space(let device, let id):
+            c.host = "space"
             c.queryItems = [.init(name: "host", value: device), .init(name: "id", value: id)]
         }
         return c.url!
@@ -472,6 +485,20 @@ enum API {
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
+
+    /// Each host's Runway and open questions, asked all at once; nil for one that didn't answer.
+    static func runways(_ hosts: [Host]) async -> [(host: Host, runway: RunwayPage?, questions: [Question]?)] {
+        await withTaskGroup(of: (Host, RunwayPage?, [Question]?).self) { group in
+            for h in hosts {
+                group.addTask {
+                    async let r = (try? await runway(h, etag: nil))?.0
+                    async let q = (try? await questions(h, etag: nil))?.questions
+                    return (h, await r, await q)
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+    }
 
     static func runway(_ h: Host, etag: String?) async throws(Trouble) -> (RunwayPage, etag: String?)? { try await page(RunwayPage.self, h, "v1/runway", etag) }
 
