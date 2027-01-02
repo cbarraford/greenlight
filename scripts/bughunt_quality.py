@@ -2,7 +2,7 @@
 """Phase 3 quality & compounding-loop helpers for Greenlight's nightly bug hunter.
 
 Reuses scripts/verify_grade.py, scripts/tryout.py, scripts/audit.py, scripts/harness.py,
-and .greenlight/checklist.md directly (Python stdlib only).
+and scripts/checklist.py directly (Python stdlib only).
 
 Public API:
   - build_track_b_context(repo_dir, commits, recent_files, max_diff_lines=180)
@@ -392,15 +392,21 @@ def _extract_checklist_section(md_text: str) -> list[str]:
 
 
 def _match_lifecycle_checklist(repo_dir: Path, recent_files: set[str]) -> list[str]:
-    """The repo's checklist items these files trigger: its checklist.md, else its lifecycle's `## Checklist`."""
-    path = next((p for rel in (checklist.FILE, ".greenlight/lifecycle.md", "lifecycles/greenlight.md") if (p := repo_dir / rel).is_file()), None)
-    if not path or not recent_files:
+    """The repo's checklist items these files trigger: checklist.md + checklist/*.md, else its lifecycle's `## Checklist`."""
+    if not recent_files:
         return []
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        if checklist.files(repo_dir):
+            bullets = checklist.read(repo_dir)
+        else:
+            path = next(
+                (p for rel in (".greenlight/lifecycle.md", "lifecycles/greenlight.md")
+                 if not (p := repo_dir / rel).parent.is_symlink() and not p.is_symlink() and p.is_file()),
+                None,
+            )
+            bullets = _extract_checklist_section(path.read_text(encoding="utf-8", errors="replace")) if path else []
     except OSError:
         return []
-    bullets = checklist.parse(text) if path.name == "checklist.md" else _extract_checklist_section(text)
     norm_files = {_norm_rel(f) for f in recent_files if _norm_rel(f)}
     matched = [_sanitize_text(b[:320], repo_dir) for b in checklist.select(bullets, norm_files, ())[0]]
     return list(dict.fromkeys(matched))[:15]
