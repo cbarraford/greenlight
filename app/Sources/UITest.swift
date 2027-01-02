@@ -632,6 +632,19 @@ final class UITestServer {
                     "lastChatRole": app.greenlight.msgs.last?.role.rawValue ?? "",
                     "lastChatFailed": app.greenlight.msgs.last?.failed ?? false,
                     "lastChatCanvas": app.greenlight.msgs.last?.canvas ?? false,
+                    "lastChatBlockKinds": (app.greenlight.msgs.last?.resolvedBlocks ?? []).map { b -> String in
+                        switch b {
+                        case .prose: return "prose"
+                        case .code: return "code"
+                        case .table: return "table"
+                        case .chart: return "chart"
+                        case .timeline: return "timeline"
+                        case .card(_, let c): return "card:\(c.kind)"
+                        case .fallback: return "fallback"
+                        case .streamingPlaceholder: return "pending"
+                        }
+                    },
+                    "visualContextCount": app.greenlight.visualContexts.count,
                     "canvasShown": app.greenlight.canvas.has, "canvasCollapsed": app.greenlight.canvas.collapsed,
                     "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed != nil, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
                     "pendingApproval": app.greenlight.hasPendingApproval,
@@ -1012,6 +1025,14 @@ final class UITestServer {
             case "toggleCanvas":  // the chat canvas's header (#208): collapse or show it
                 app.greenlight.canvas.collapsed.toggle()
                 done(["ok": true, "collapsed": app.greenlight.canvas.collapsed])
+            case "expandLastVisual":  // inline visual header's Expand in Canvas button (#1308)
+                let visuals = (app.greenlight.msgs.last?.resolvedBlocks ?? []).filter(\.isVisual)
+                let idx = req["index"] as? Int ?? 0
+                guard visuals.indices.contains(idx) else {
+                    return done(["ok": false, "error": "no visual block at index \(idx) in last reply"])
+                }
+                app.greenlight.canvas.inspect(visuals[idx], popout: req["popout"] as? Bool ?? false)
+                done(["ok": true, "canvasShown": app.greenlight.canvas.has])
             case "openPalette":
                 app.basement()
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [true])

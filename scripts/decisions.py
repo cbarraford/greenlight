@@ -991,14 +991,36 @@ def _quoted(message, prefix, recs):
 
 
 DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
+VISUAL_CONTEXT_HEAD = (
+    "The user attached these selected items from earlier visual replies as follow-up context. "
+    "Revalidate the live host/workspace state before taking any mutating action:\n"
+)
+VISUAL_CONTEXT_TAIL = "\n[End attached visual context]"
 BUTTON = "(Greenlight's button, not typed by the user"  # DashboardBridge.swift askChief: Diagnose, Ask Chief…, Change…
+
+
+def strip_visual_context_preamble(text: str) -> tuple[str, bool]:
+    """Strip one leading VISUAL_CONTEXT_HEAD..TAIL block if present; return (rest, stripped)."""
+    if not text.startswith(VISUAL_CONTEXT_HEAD):
+        return text, False
+    if VISUAL_CONTEXT_TAIL in text:
+        return text.partition(VISUAL_CONTEXT_TAIL)[2].lstrip("\n"), True
+    if "\n\n" not in text:
+        return text, False
+    return text.partition("\n\n")[2].lstrip("\n"), True
 
 
 def reply_of(message):
     """A chat message without the app's own notes above a reply ("(Greenlight, not typed by the user: …)" lines: where the user
-    was, voice, dragged workspaces). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
+    was, voice, dragged workspaces, attached visual contexts). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
     text = message.strip()
     while True:
+        if text.startswith(VISUAL_CONTEXT_HEAD):
+            rest, stripped = strip_visual_context_preamble(text)
+            if not stripped:
+                return text
+            text = rest
+            continue
         end = "\n\n" if text.startswith(DRAGGED_HEAD) else "\n" if text.startswith(("(Greenlight", "(Voice mode: ")) else None
         if end is None or end not in text:
             return text

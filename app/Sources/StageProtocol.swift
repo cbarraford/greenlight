@@ -132,31 +132,143 @@ func staged(_ s: String) -> Staged {
     return out
 }
 
+struct ExtractedControlMarkers {
+    let text: String
+    let hexes: [String]?
+    let end: Bool
+    let console: String?
+    let open: URL?
+    let reset: Bool
+}
+
+private let controlStageFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,})[ \t]*stage(?![A-Za-z0-9])(.*)$"#, options: [.caseInsensitive])
+
+/// Extracts and strips Greenlight control markers (`[hexes:]`, `[voice: off]`, `[console:]`, `[open:]`,
+/// `[chat: reset]`, `[stage: full|normal]`) strictly outside fenced code and `stage` blocks.
+/// Unterminated streaming markers match only on the final line, never mid-reply.
+func extractControlMarkersOutsideFences(_ raw: String) -> ExtractedControlMarkers {
+    guard raw.contains("[") else {
+        return ExtractedControlMarkers(text: raw, hexes: nil, end: false, console: nil, open: nil, reset: false)
+    }
+    let lines = raw.components(separatedBy: "\n")
+    var out = [String]()
+    out.reserveCapacity(lines.count)
+    var inFence: (ch: Character, len: Int, isStage: Bool)? = nil
+    var hexes: [String]? = nil, end = false, console: String? = nil, link: URL? = nil, reset = false
+    var strippedHexes = false, strippedVoice = false, strippedConsole = false, strippedReset = false, strippedStageMode = false
+
+    func stripMarkers(in line: String, isLast: Bool) -> String {
+        guard line.contains("[") else { return line }
+        var cur = line
+        let hexPat = isLast ? #"\[hexe?s?:([^\]\n]*)(\]|$)"# : #"\[hexe?s?:([^\]\n]*)\]"#
+        if !strippedHexes, let r = cur.range(of: hexPat, options: [.regularExpression, .caseInsensitive]) {
+            let inner = cur[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
+            hexes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.lowercased() != "none" }
+            cur.removeSubrange(r); strippedHexes = true
+        }
+        if !strippedVoice, let r = cur.range(of: #"\[voice: ?off\]"#, options: [.regularExpression, .caseInsensitive]) {
+            end = true; cur.removeSubrange(r); strippedVoice = true
+        }
+        let consolePat = isLast ? #"\[console:([^\]\n]*)(\]|$)"# : #"\[console:([^\]\n]*)\]"#
+        if !strippedConsole, let r = cur.range(of: consolePat, options: [.regularExpression, .caseInsensitive]) {
+            console = cur[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
+            cur.removeSubrange(r); strippedConsole = true
+        }
+        let openPat = isLast
+            ? #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#
+            : #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]"#
+        while let r = cur.range(of: openPat, options: [.regularExpression, .caseInsensitive]) {
+            let closed = cur[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            if link == nil, closed { link = forgeURL(String(cur[r].dropFirst(6).dropLast())) }
+            cur.removeSubrange(r)
+        }
+        if !strippedReset, let r = cur.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]) {
+            reset = true; cur.removeSubrange(r); strippedReset = true
+        }
+        if !strippedStageMode, let r = cur.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) {
+            cur.removeSubrange(r); strippedStageMode = true
+        }
+        return cur
+    }
+
+    func isTrailingMarkerTail(_ rest: String, isLast: Bool) -> Bool {
+        var s = rest
+        let hexPat = isLast ? #"\[hexe?s?:([^\]\n]*)(\]|$)"# : #"\[hexe?s?:([^\]\n]*)\]"#
+        let consolePat = isLast ? #"\[console:([^\]\n]*)(\]|$)"# : #"\[console:([^\]\n]*)\]"#
+        let openPat = isLast
+            ? #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#
+            : #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]"#
+        for pat in [hexPat, #"\[voice: ?off\]"#, consolePat, openPat, #"\[chat: ?reset\]"#, #"\[stage: ?(full|normal)\]"#] {
+            while let r = s.range(of: pat, options: [.regularExpression, .caseInsensitive]) { s.removeSubrange(r) }
+        }
+        return s.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    for (i, line) in lines.enumerated() {
+        let isLast = i == lines.count - 1
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if let f = inFence {
+            let closeTok = String(repeating: f.ch, count: f.len)
+            if t.count >= f.len && t.allSatisfy({ $0 == f.ch }) {
+                out.append(line)
+                inFence = nil
+            } else if f.isStage, let closeRange = line.range(of: closeTok, options: .backwards),
+                      isTrailingMarkerTail(String(line[closeRange.upperBound...]), isLast: isLast) {
+                let prefix = String(line[..<closeRange.upperBound])
+                let rest = String(line[closeRange.upperBound...])
+                out.append(prefix + stripMarkers(in: rest, isLast: isLast))
+                inFence = nil
+            } else {
+                out.append(line)
+            }
+            continue
+        }
+        let nsLine = line as NSString
+        if let m = controlStageFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) {
+            let fenceLen = m.range(at: 1).length
+            let closeTok = String(repeating: "`", count: fenceLen)
+            let tailStart = m.range(at: 2).location
+            let tail = nsLine.substring(with: m.range(at: 2))
+            if let closeRange = tail.range(of: closeTok, options: .backwards),
+               isTrailingMarkerTail(String(tail[closeRange.upperBound...]), isLast: isLast) {
+                let openPrefix = nsLine.substring(to: tailStart)
+                let closedPart = openPrefix + String(tail[..<closeRange.upperBound])
+                let rest = String(tail[closeRange.upperBound...])
+                out.append(closedPart + stripMarkers(in: rest, isLast: isLast))
+            } else {
+                out.append(line)
+                inFence = ("`", fenceLen, true)
+            }
+            continue
+        }
+        if let ch = t.first, ch == "`" || ch == "~" {
+            let n = t.prefix(while: { $0 == ch }).count
+            if n >= 3 && !t.dropFirst(n).contains(ch) {
+                inFence = (ch, n, false)
+                out.append(line)
+                continue
+            }
+        }
+        out.append(stripMarkers(in: line, isLast: isLast))
+    }
+    return ExtractedControlMarkers(
+        text: out.joined(separator: "\n"),
+        hexes: hexes,
+        end: end,
+        console: console,
+        open: link,
+        reset: reset
+    )
+}
+
 private func _stagedUncached(_ s: String) -> Staged {
     if !s.contains("[") && !s.contains("`") {
         return Staged(text: s.trimmingCharacters(in: .whitespacesAndNewlines), stage: nil, end: false, hexes: nil, reset: false,
                       console: nil, open: nil, screen: nil, stageOpen: nil)
     }
-    var text = stripTaskMarkers(s), stage: String?, end = false, hexes: [String]?
-    if let r = text.range(of: #"\[hexe?s?:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief's own pick; unclosed while it streams
-        let inner = text[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
-        hexes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.lowercased() != "none" }
-        text.removeSubrange(r)
-    }
-    if let r = text.range(of: #"\[voice: ?off\]"#, options: [.regularExpression, .caseInsensitive]) { end = true; text.removeSubrange(r) }  // Chief ends voice mode
-    var console: String?
-    if let r = text.range(of: #"\[console:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief brings up a terminal tab
-        console = text[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
-        text.removeSubrange(r)
-    }
-    var link: URL?
-    while let r = text.range(of: #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief opens a PR/MR/issue in the browser: the first allowed one; every one is hidden. One [!3] level inside; possessive, so a stray one can't backtrack
-        let closed = text[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil  // its own ], not a nested one's
-        if link == nil, closed { link = forgeURL(String(text[r].dropFirst(6).dropLast())) }  // closed only: a cut-off one never opens
-        text.removeSubrange(r)
-    }
-    let reset = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]).map { text.removeSubrange($0); return true } ?? false  // asked to start over
-    if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }  // the old size line: no full size any more
+    let extracted = extractControlMarkersOutsideFences(stripTaskMarkers(s))
+    var text = extracted.text, stage: String?
+    let end = extracted.end, hexes = extracted.hexes, console = extracted.console, link = extracted.open, reset = extracted.reset
     var stageOpen: String?
     while let open = text.range(of: #"```[ \t]*stage(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) {  // every one, ```Stage too: never for the transcript
         guard let close = text[open.upperBound...].range(of: "```") else {
@@ -548,8 +660,11 @@ func stageCard(_ s: String) -> [String: Any]? {
     let o = (any as? [String: Any]) ?? (any as? [Any]).map { ["items": $0] } ?? [:]
     guard !isStageChart(o) else { return nil }
     if templateDraws(o) { return cardClean(o) as? [String: Any] }
-    let head = ["title", "heading", "kind", "eyebrow", "stat", "tone"]
     let listKey = ["items", "steps", "notes", "list", "lines"].first { o[$0] != nil && !(o[$0] is NSNull) }
+    var head: Set<String> = ["title", "heading", "kind", "eyebrow", "stat", "tone",
+                             "source", "observed_at", "observedAt",
+                             "partial", "truncated", "partial_note", "truncated_note", "note"]
+    if listKey != nil { head.formUnion(["unit", "units", "host"]) }
     let noChart = { (k: String) in k == "chart" && ((o[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
         || (o[k] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true) }
     let rest = o.keys.filter { !head.contains($0) && $0 != listKey && !(o[$0] is NSNull) && !noChart($0) }.sorted()
@@ -558,7 +673,7 @@ func stageCard(_ s: String) -> [String: Any]? {
     let numbered = !raw.isEmpty && raw.allSatisfy { ($0 as? String)?.range(of: #"^\s*\d+[.)]\s"#, options: .regularExpression) != nil }
     let given = o["kind"] as? String ?? ""
     let kind = ["list", "steps", "stat", "flow", "compare", "quote"].contains(given) ? given : (numbered || (listKey == "steps" && !raw.isEmpty)) ? "steps" : "list"
-    let prose = ["sub", "subtitle", "note", "summary", "body", "text", "detail"]  // said, not named: the value is the line
+    let prose = ["sub", "subtitle", "summary", "body", "text", "detail"]  // said, not named: the value is the line
     let extra = rest.compactMap { k -> [String: String]? in
         let v = cardText(o[k])
         return v.isEmpty ? nil : prose.contains(k) ? ["label": v, "detail": "", "tone": ""] : ["label": k, "detail": v, "tone": ""]
@@ -566,7 +681,17 @@ func stageCard(_ s: String) -> [String: Any]? {
     let items = Array((raw.compactMap { cardItem($0, unnumber: kind == "steps") } + extra).prefix(8))
     let title = [o["title"], o["heading"]].map { cardText($0) }.first { !$0.isEmpty } ?? ""
     guard !(title.isEmpty && items.isEmpty) else { return nil }
-    return ["title": title, "kind": kind, "eyebrow": cardText(o["eyebrow"]), "stat": cardText(o["stat"]), "items": items]
+    var out: [String: Any] = ["title": title, "kind": kind, "eyebrow": cardText(o["eyebrow"]), "stat": cardText(o["stat"]), "items": items]
+    let src = cardText(o["source"]); if !src.isEmpty { out["source"] = src }
+    let obs = cardText(o["observed_at"] ?? o["observedAt"]); if !obs.isEmpty { out["observed_at"] = obs }
+    if (o["partial"] as? Bool == true) || (o["truncated"] as? Bool == true) { out["partial"] = true }
+    let pnote = cardText(o["partial_note"] ?? o["truncated_note"]); if !pnote.isEmpty { out["partial_note"] = pnote }
+    let note = cardText(o["note"]); if !note.isEmpty { out["note"] = note }
+    if listKey != nil {
+        let unit = cardText(o["unit"] ?? o["units"]); if !unit.isEmpty { out["unit"] = unit }
+        let host = cardText(o["host"]); if !host.isEmpty { out["host"] = host }
+    }
+    return out
 }
 
 /// Stage-schema enum values (kind/tone/chart) that aren't user facts when falling back to plain lines.
@@ -893,22 +1018,62 @@ func stageNavDecision(_ u: URL?, stagePath: String?, clicked: Bool, mainFrame: B
     for a in StageWsAction.allCases { if let i = stageIndex(u, a.rawValue, cap: stageTargetCap) { return .ws(a, i) } }
     return .cancel
 }
-/// The workspaces the stage may link to (#14), held by the app. `names` only grows while a page lives (a new workspace takes the
+/// The workspaces the stage may link to (#14), held by the app. `entries` only grows while a page lives (a new workspace takes the
 /// next index, one that's gone keeps its own), so a link on a card drawn earlier still goes where it said. `keys` is what the
-/// page gets: each workspace's full name, its short name and its MR ref, when only one workspace has it.
+/// page gets: each workspace's full name, its short name and its MR ref (and host-qualified variants when a host is known), when
+/// only one workspace answers to that key.
 struct StageTargets: Equatable {
-    private(set) var names = [String]()
-    func name(_ i: Int) -> String? { names.indices.contains(i) ? names[i] : nil }
+    struct Entry: Equatable {
+        let name: String
+        let host: String?
+    }
+    private(set) var entries = [Entry]()
+    var names: [String] { entries.map(\.name) }
+    func name(_ i: Int) -> String? { entries.indices.contains(i) ? entries[i].name : nil }
+    func target(_ i: Int) -> Entry? { entries.indices.contains(i) ? entries[i] : nil }
+    /// Matches `puckMatchesHost`: only `_runHost` identifies a puck's host.
+    private static func puckHost(_ p: [String: Any]) -> String? {
+        guard let raw = p["_runHost"] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : hostNorm(trimmed)
+    }
     /// The snapshot's workspaces added (in its order, up to the cap) and the page's map for them.
     mutating func update(_ pucks: [[String: Any]]) -> [String: Int] {
-        for p in pucks { if let n = p["name"] as? String, !n.isEmpty, !names.contains(n), names.count < stageTargetCap { names.append(n) } }
-        var keys = [String: Int](), torn = Set<String>()
-        func add(_ k: String, _ i: Int) { guard !k.isEmpty else { return }; if let was = keys[k], was != i { torn.insert(k) } else { keys[k] = i } }
         for p in pucks {
-            guard let n = p["name"] as? String, let i = names.firstIndex(of: n) else { continue }
-            add(n, i)
-            if let short = n.split(separator: "/").last.map(String.init), short != n { add(short, i) }
-            if let ref = (p["mr"] as? [String: Any])?["ref"] as? String { add(ref, i) }
+            guard let n = p["name"] as? String, !n.isEmpty else { continue }
+            let e = Entry(name: n, host: Self.puckHost(p))
+            if !entries.contains(e), entries.count < stageTargetCap { entries.append(e) }
+        }
+        var keys = [String: Int](), torn = Set<String>()
+        func addKey(_ k: String, _ i: Int) { guard !k.isEmpty else { return }; if let was = keys[k], was != i { torn.insert(k) } else { keys[k] = i } }
+        func addBare(_ k: String, _ i: Int) { guard !k.contains("\u{001F}") else { return }; addKey(k, i) }
+        func markAmbiguous(_ k: String) { guard !k.isEmpty else { return }; torn.insert(k) }
+        for p in pucks {
+            guard let n = p["name"] as? String, !n.isEmpty else { continue }
+            let h = Self.puckHost(p)
+            let short = n.split(separator: "/").last.map(String.init)
+            let ref = (p["mr"] as? [String: Any])?["ref"] as? String
+            let hp = h.flatMap { !$0.isEmpty && !$0.contains("\u{001F}") ? $0.lowercased() + "\u{001F}" : nil }
+            guard let i = entries.firstIndex(of: Entry(name: n, host: h)) else {
+                // Past the cap: still poison bare and host-qualified aliases so an unindexed duplicate never routes to the wrong workspace.
+                if !n.contains("\u{001F}") { markAmbiguous(n) }
+                if let short, short != n, !short.contains("\u{001F}") { markAmbiguous(short) }
+                if let ref, !ref.contains("\u{001F}") { markAmbiguous(ref) }
+                if let hp {
+                    if !n.contains("\u{001F}") { markAmbiguous(hp + n) }
+                    if let short, short != n, !short.contains("\u{001F}") { markAmbiguous(hp + short) }
+                    if let ref, !ref.contains("\u{001F}") { markAmbiguous(hp + ref) }
+                }
+                continue
+            }
+            addBare(n, i)
+            if let short, short != n { addBare(short, i) }
+            if let ref { addBare(ref, i) }
+            if let hp {
+                if !n.contains("\u{001F}") { addKey(hp + n, i) }
+                if let short, short != n, !short.contains("\u{001F}") { addKey(hp + short, i) }
+                if let ref, !ref.contains("\u{001F}") { addKey(hp + ref, i) }
+            }
         }
         torn.forEach { keys[$0] = nil }  // two workspaces answer to it: no link, not a guess
         return keys
@@ -944,7 +1109,8 @@ func stageMarkdown(_ f: String, _ arg: Any) -> String {
         out.append("### \(sec["label"] as? String ?? "")\n" + (sec["rows"] as? [[String: Any]] ?? []).map { line($0, "ref", ["title", "age", "why"]) }.joined(separator: "\n"))
     }
     if let labels = o["labels"] as? [Any], let series = o["series"] as? [[String: Any]] {
-        out.append(series.map { sr in "- **\(sr["name"] as? String ?? "")**: " + zip(labels, sr["values"] as? [Any] ?? []).map { "\($0) \($1)" }.joined(separator: ", ") }.joined(separator: "\n"))
+        let fmtV = { (v: Any) -> String in v is NSNull ? "Unknown" : "\(v)" }
+        out.append(series.map { sr in "- **\(sr["name"] as? String ?? "")**: " + zip(labels, sr["values"] as? [Any] ?? []).map { "\($0) \(fmtV($1))" }.joined(separator: ", ") }.joined(separator: "\n"))
     }
     if !s("note").isEmpty { out.append("_\(s("note"))_") }
     return out.joined(separator: "\n\n")

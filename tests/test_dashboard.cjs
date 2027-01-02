@@ -16670,6 +16670,56 @@ test("Overview drill-in: large 44-workspace stack wraps within narrow pane width
   }
 });
 
+test("mc.openPage target matching (#1318): untagged single-host pucks open by path without host; paired-host twins disambiguate by _runHost", async page => {
+  const singleSnap = {
+    ts: 200, scanned: 200,
+    pucks: [
+      {...puck("fix-auth", "Auth fix A", "idle"), host: "mac-mini", path: "/work/repo-a/fix-auth", project: "repo-a"},
+      {...puck("fix-auth", "Auth fix B", "idle"), host: "mac-mini", path: "/work/repo-b/fix-auth", project: "repo-b"},
+    ],
+  };
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, singleSnap);
+  // Path-only target (what Core.stageAct(.open) sends for untagged single-host pucks) opens the exact workspace page
+  await page.evaluate(() => mc.openPage("fix-auth", {path: "/work/repo-b/fix-auth"}));
+  await page.waitForSelector("#main .wp");
+  const singleOk = await page.evaluate(() => ({
+    text: document.getElementById("main").textContent,
+    post: window.__posts.filter(m => m.cmd === "page").pop(),
+  }));
+  assert.ok(!/deleted or archived/i.test(singleOk.text), `path-only openPage must open untagged puck, got: ${singleOk.text.slice(0, 200)}`);
+  assert.equal(singleOk.post.name, "fix-auth");
+  assert.equal(singleOk.post.path, "/work/repo-b/fix-auth");
+  assert.equal(singleOk.post.host, undefined);
+  await page.evaluate(() => closePage());
+
+  // Control: passing a non-empty host on untagged pucks fails reviewHost(x) === target.host
+  for (const badHost of ["local", "mac-mini"]) {
+    await page.evaluate(h => mc.openPage("fix-auth", {host: h, path: "/work/repo-b/fix-auth"}), badHost);
+    assert.match(await page.textContent("#main"), /deleted or archived/i, `untagged pucks should not match spurious host ${badHost}`);
+    await page.evaluate(() => closePage());
+  }
+
+  // Paired-host snapshot (_runHost tagged): host+path target opens the matching host's twin
+  const pairedSnap = {
+    ts: 201, scanned: 201,
+    pucks: [
+      {...puck("api", "API alpha", "idle"), _runHost: "alpha", host: "local", path: "/work/api"},
+      {...puck("api", "API beta", "idle"), _runHost: "beta", host: "local", path: "/work/api"},
+    ],
+  };
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, pairedSnap);
+  await page.evaluate(() => mc.openPage("api", {host: "beta", path: "/work/api"}));
+  await page.waitForSelector("#main .wp");
+  const pairedOk = await page.evaluate(() => ({
+    text: document.getElementById("main").textContent,
+    post: window.__posts.filter(m => m.cmd === "page").pop(),
+  }));
+  assert.ok(!/deleted or archived/i.test(pairedOk.text), `host+path openPage must open paired-host twin, got: ${pairedOk.text.slice(0, 200)}`);
+  assert.equal(pairedOk.post.name, "api");
+  assert.equal(pairedOk.post.host, "beta");
+  assert.equal(pairedOk.post.path, "/work/api");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -58,7 +58,7 @@ extension Core {
     /// Return on "send …": the page sends what it names, with no Chief turn. True: it has the message, and hands it to Chief if it can't.
     func sendSaid(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard sendWords(t), files.isEmpty, !answersOpen(t), attached.allSatisfy(\.sent), let b = board?() else { return false }
+        guard sendWords(t), files.isEmpty, visualContexts.isEmpty, !answersOpen(t), attached.allSatisfy(\.sent), let b = board?() else { return false }
         guard sendAsking == nil else { return true }  // a second Return while the page reads the first
         let id = UUID().uuidString, by = Date().addingTimeInterval(2)
         newerMessage()  // whoever ends up reading it

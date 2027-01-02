@@ -452,6 +452,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
         check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
         check("runway: a “send …” the page reads is a newer message: an earlier reply doesn't carry on by itself", core.pointed == nil)
+        core.attachVisualContext(VisualContext(id: "vc-send", label: "Row 1", kind: "row", summary: "Row 1 summary"))
+        let withVisual = core.sendSaid("send a"); core.visualContexts = []; core.visualContextRevealID = nil
+        check("runway: a “send …” with visual context attached goes to Chief instead of the page", !withVisual && calls.filter { $0.contains("sendSay") }.count == 1)
         var pageUp = false  // the page is up before the stall, as in the app: a WebContent process still starting would answer late whatever the order
         web.evaluateJavaScript("window.mc = {sendMatch: () => 1, sendSay: () => ({reply: 'Sent.'})}; true") { _, _ in pageUp = true }
         let upBy = Date() + 30

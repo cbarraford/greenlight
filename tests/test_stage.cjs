@@ -103,11 +103,12 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   await p.evaluate(() => stage.chart({ chart: "bar", title: "CI runs", stacked: true, labels: ["Oct 20", "<i>x</i>"], note: "n",
     series: [{ name: "success", values: [44, 30], color: "green" }, { name: "failed", values: [31, "nope"], color: "red" }] }));
   assert.equal(await p.locator("svg.chart rect").count(), 4);
-  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["75", "30"]);  // stack totals; a bad value is 0
-  assert.match(await p.textContent(".legend"), /74 success.*31 failed/);
+  assert.ok((await p.$eval('svg.chart rect[data-missing="1"]', r => +r.getAttribute("height"))) > 0, "missing stacked segment cap is visible");
+  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["75", "30 + ?"]);  // missing series value stays distinct from 0
+  assert.match(await p.textContent(".legend"), /74 success.*31 \+ \? failed/);
   assert.equal(await p.locator("svg.chart i").count(), 0);  // labels are text
   // colours are tokens: green (success) is neutral, red keeps its one meaning (failed); no literal hex reaches the chart
-  assert.deepEqual(await p.$$eval("svg.chart rect", rs => [...new Set(rs.map(r => r.getAttribute("fill")))]), ["var(--c2)", "var(--c-red)"]);  // success is done: neutral
+  assert.deepEqual(await p.$$eval("svg.chart rect:not([data-missing])", rs => [...new Set(rs.map(r => r.getAttribute("fill")))]), ["var(--c2)", "var(--c-red)"]);  // success is done: neutral
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b"], series: [1, 2, 3, 4, 5, 6].map(n => ({ name: "s" + n, values: [n, n] })) }));
   assert.deepEqual(await p.$$eval("svg.chart polyline", ls => ls.map(l => l.getAttribute("stroke"))),
     ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c-rest)", "var(--c-rest)"]);  // fixed order, never cycled
@@ -119,8 +120,8 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["-3", "6"]);  // below zero keeps its number
   assert.equal(await p.$eval(".bar .track i", e => e.style.width), "50%");  // its bar is as long as its size
   assert.match(await p.textContent(".foot"), /total 3 · avg 1\.5 · peak tue/);
-  await p.evaluate(() => stage.chart({ chart: "bar", title: "net", labels: ["mon", "tue"], series: [{ name: "n", values: [-0.04, -1.2] }] }));
-  assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["0", "-1.2"]);  // never "-0"
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "net", labels: ["mon", "tue", "wed"], series: [{ name: "n", values: [-0, -0.04, -1.2] }] }));
+  assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["0", "-0.04", "-1.2"]);  // never "-0", keeps small nonzero precision
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b", "c"], series: [{ name: "x", values: [1, 3, 2] }] }));
   assert.equal(await p.locator("svg.chart polyline").count(), 1);
   // a crowded chart: no text runs into other text or under a bar, and the last column keeps its name
@@ -151,6 +152,396 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   }
   await p.evaluate(() => stage.chart({ chart: "pie", labels: ["a", "b"], series: [{ values: [3, 1] }] }));
   assert.equal(await p.locator("svg.chart path").count(), 2);
+  // #1308 & #1302: missing/null observations stay Unknown or a dotted gap (never coerced to 0), measured 0 stays 0,
+  // and means average only over measured observations; line charts also support gaps, limit lines, pins and >40 points
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "CI latency", unit: "min", labels: ["Mon", "Tue", "Wed"], series: [{ name: "ci", values: [10, null, 0] }] }));
+  assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["10 min", "Unknown", "0 min"]);
+  assert.equal(await p.locator(".bars .track.unknown").count(), 1);
+  assert.match(await p.textContent(".foot"), /measured subtotal 10 min · avg 5 min \(2 of 3\) · peak Mon/);
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Partial", partial: true, labels: ["a", "b"], series: [{ name: "x", values: [4, null] }] }));
+  assert.match(await p.textContent(".foot"), /partial data/);
+  // #1308 verification regressions: stacked bar missing vs zero, small nonzero precision, limitLabel collision, partial flag on small table/timeline, host-disambiguated links
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Build vs Wait", stacked: true, labels: ["A", "B", "C", "D"],
+    series: [{ name: "Build", values: [10, 10, 10, null] }, { name: "Wait", values: [10, null, 0, null] }] }));
+  assert.deepEqual(await p.locator("svg.chart text.v").allTextContents(), ["20", "10 + ?", "10", "Unknown"]);
+  assert.ok((await p.$eval('svg.chart rect[data-missing="1"]', r => +r.getAttribute("height"))) > 0);
+  assert.equal(await p.locator('svg.chart line.gap[data-missing="1"]').count(), 1);
+  assert.match(await p.textContent(".legend"), /30 \+ \? Build.*10 \+ \? Wait/);
+  // #1308 round-2 regressions: dense 12-bar stacked missing cap contrast in light & dark at 480px,
+  // 60-point line end label staying inside SVG bounds at 480px, numbered pin tooltip + key, and timeline 0m vs null
+  await p.setViewportSize({ width: 480, height: 560 });
+  for (const appearance of ["light", "dark"]) {
+    await p.evaluate(app => {
+      document.documentElement.dataset.appearance = app;
+      stage.chart({
+        chart: "bar", title: "Dense stack", stacked: true,
+        labels: Array.from({ length: 12 }, (_, i) => "T" + (i + 1)),
+        series: [
+          { name: "Build", values: Array(12).fill(10) },
+          { name: "Wait", values: Array.from({ length: 12 }, (_, i) => i === 3 ? null : 0) },
+        ],
+      });
+    }, appearance);
+    const capPaint = await p.evaluate(() => {
+      const cap = document.querySelector('svg.chart rect.missing-cap[data-missing="1"]');
+      const cs = getComputedStyle(cap), bg = getComputedStyle(document.body).backgroundColor;
+      return { stroke: cs.stroke, fill: cs.fill, dash: cs.strokeDasharray, bg, h: +cap.getAttribute("height") };
+    });
+    assert.ok(capPaint.h >= 6, `dense missing cap has height in ${appearance}`);
+    assert.notEqual(capPaint.stroke, capPaint.bg, `missing cap stroke must contrast with background in ${appearance}: ${JSON.stringify(capPaint)}`);
+    assert.notEqual(capPaint.stroke, "none", `missing cap stroke must be painted in ${appearance}`);
+    assert.notEqual(capPaint.dash, "none", `missing cap must be dashed in ${appearance}`);
+  }
+  await p.evaluate(() => { delete document.documentElement.dataset.appearance; });
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Trend", unit: "min",
+    labels: Array.from({ length: 60 }, (_, i) => "T" + (i + 1)),
+    series: [{ name: "CI", values: Array.from({ length: 60 }, (_, i) => i === 59 ? 21 : 10 + (i % 7)) }],
+    pins: [{ index: 2, label: "Runner offline" }],
+  }));
+  const lineEndCheck = await p.evaluate(() => {
+    const svg = document.querySelector("svg.chart").getBoundingClientRect();
+    const endLbl = [...document.querySelectorAll("svg.chart text.v")].at(-1).getBoundingClientRect();
+    return { endRight: endLbl.right, svgRight: svg.right, winWidth: window.innerWidth, text: [...document.querySelectorAll("svg.chart text.v")].at(-1).textContent };
+  });
+  assert.equal(lineEndCheck.text, "21 min");
+  assert.ok(lineEndCheck.endRight <= lineEndCheck.svgRight + 1 && lineEndCheck.endRight <= lineEndCheck.winWidth,
+    `final line label must fit inside SVG and viewport at 480px: ${JSON.stringify(lineEndCheck)}`);
+  assert.match(await p.textContent("svg.chart g.pin title"), /1: Runner offline/);
+  assert.deepEqual(await p.locator("ol.pins li").allTextContents(), ["1Runner offline"]);
+  // Flipped long-unit end label must clear a pin on the final point, and skipped/metadata/fallback pins stay numbered cleanly
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Throughput", unit: "requests/second",
+    labels: Array.from({ length: 60 }, (_, i) => "T" + (i + 1)),
+    series: [{ name: "req", values: Array.from({ length: 60 }, (_, i) => i === 1 ? null : (i === 59 ? 123 : 50)) }],
+    pins: [
+      { index: 1, label: "On null" },
+      { index: 99, label: "Out of range" },
+      { index: 2, label: "Deploy", at: "14:02", detail: "v42" },
+      { index: 59, label: "" },
+    ],
+  }));
+  const flippedPinCheck = await p.evaluate(() => {
+    const svg = document.querySelector("svg.chart").getBoundingClientRect();
+    const endLbl = [...document.querySelectorAll("svg.chart text.v")].at(-1).getBoundingClientRect();
+    const lastPin = [...document.querySelectorAll("svg.chart circle.pin-dot")].at(-1).getBoundingClientRect();
+    return {
+      endRight: endLbl.right, svgRight: svg.right,
+      overlapsPin: endLbl.left < lastPin.right - 1 && lastPin.left < endLbl.right - 1 && endLbl.top < lastPin.bottom - 1 && lastPin.top < endLbl.bottom - 1,
+    };
+  });
+  assert.ok(flippedPinCheck.endRight <= flippedPinCheck.svgRight + 1, "flipped end label stays inside SVG: " + JSON.stringify(flippedPinCheck));
+  assert.equal(flippedPinCheck.overlapsPin, false, "flipped end label must not overlap final-point pin: " + JSON.stringify(flippedPinCheck));
+  assert.deepEqual(await p.locator("svg.chart text.pin-num").allTextContents(), ["1", "2"]);
+  assert.deepEqual(await p.locator("svg.chart g.pin title").allTextContents(), ["1: Deploy · 14:02 · v42", "2"]);
+  assert.deepEqual(await p.locator("ol.pins li").allTextContents(), ["1Deploy14:02 · v42", "2T60"]);
+  await p.evaluate(() => stage.spec({
+    kind: "timeline", title: "Phases",
+    items: [
+      { label: "Build", duration_min: 18 },
+      { label: "Review", duration_min: 47 },
+      { label: "Instant", duration_min: 0 },
+      { label: "Unknown", duration_min: null },
+    ],
+  }));
+  assert.deepEqual(await p.locator("ol.timeline time").allTextContents(), ["18m", "47m", "0s", ""]);
+  assert.equal(await p.locator(".phases i").count(), 2, "zero and null durations do not create phantom phase segments");
+  await p.setViewportSize({ width: 1280, height: 720 });
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Tiny latency", unit: "min", labels: ["A", "B", "C", "D"], series: [{ name: "lat", values: [0.04, null, 0, 1.2e-10] }] }));
+  assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["0.04 min", "Unknown", "0 min", "1.2e-10 min"]);
+  assert.match(await p.textContent(".foot"), /measured subtotal 0\.04 min · avg 0\.013 min \(3 of 4\) · peak A/);
+  await p.setViewportSize({ width: 480, height: 560 });
+  for (const [seriesVals, limit, pins] of [
+    [[[10, null, 0]], 5, []],
+    [[[10, null, 5]], 5, []],
+    [[[10, null, 5.75]], 5.75, []],
+    [[[10, -5]], -5, []],
+    [[[7, null, null, null, null, null]], 7, []],
+    [[[10, null, null, null, null, null], [1, 2, 3, 4, 5, 10]], 10, []],
+    [[[999.9, null, null, null, null, null], [100, 200, 300, 400, 500, 999.9]], 999.9, []],
+    [[[-123.4, null, null, null, null, null], [10, 20, 30, 40, 50, 100]], 100, []],
+    [[[10, 2, 3, 4, 5, 4.6]], 5, [{ index: 5, label: "Spike" }]],
+  ]) {
+    await p.evaluate(({ seriesVals, lim, pins }) => stage.chart({ chart: "line", title: "SLO", unit: "min", limit: lim, limitLabel: "SLO target",
+      labels: seriesVals[0].map((_, i) => String.fromCharCode(65 + i)),
+      series: seriesVals.map((values, i) => ({ name: "s" + i, values })), pins }), { seriesVals, lim: limit, pins });
+    const overlaps = await p.$$eval("svg.chart", ([g]) => {
+      const box = e => [e.textContent, e.getBoundingClientRect()], ts = [...g.querySelectorAll("text")].map(box);
+      const hit = ([, a], [, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+      return ts.flatMap((t, i) => ts.slice(i + 1).filter(o => hit(t, o)).map(o => t[0] + " over " + o[0]));
+    });
+    assert.deepEqual(overlaps, [], "line limitLabel must not overlap guide or end label for " + JSON.stringify([seriesVals, limit]));
+  }
+  // #1308 verification regressions:
+  // 1. 60-point descending line (60..1) in min with limit 60 and pin at index 0 at 480px (normal & more contrast):
+  //    painted pin circle and pin number must never overlap the "60 min" guide text.
+  for (const contrastMode of ["no-preference", "more"]) {
+    await p.emulateMedia({ forcedColors: "none", contrast: contrastMode });
+    await p.evaluate(() => stage.chart({
+      chart: "line", title: "Descending 60", unit: "min", limit: 60, limitLabel: "SLO",
+      labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+      series: [{ name: "CI", values: Array.from({ length: 60 }, (_, i) => 60 - i) }],
+      pins: [{ index: 0, label: "Start", at: "00:00", detail: "cold cache" }],
+    }));
+    const pinGuideHits = await p.$$eval("svg.chart", ([g]) => {
+      const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const painted = c => {
+        const r = c.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(c).strokeWidth) || 0) / 2;
+        return { left: r.left - pad, right: r.right + pad, top: r.top - pad, bottom: r.bottom + pad };
+      };
+      const guides = [...g.querySelectorAll("text")].filter(t => !t.classList.contains("v") && !t.classList.contains("pin-num") && /\bmin$/.test(t.textContent));
+      const pins = [...g.querySelectorAll("circle.pin-dot")];
+      const pinNums = [...g.querySelectorAll("text.pin-num")].map(t => t.textContent);
+      const textHits = [...g.querySelectorAll("text")].flatMap((t, i, all) =>
+        all.slice(i + 1).filter(o => hit(t.getBoundingClientRect(), o.getBoundingClientRect())).map(o => t.textContent + " over " + o.textContent));
+      const circleHits = pins.flatMap(c => {
+        const cr = painted(c);
+        return guides.filter(t => hit(cr, t.getBoundingClientRect())).map(t => "pin-dot over " + t.textContent);
+      });
+      return { pinCount: pins.length, pinNums, guideTexts: guides.map(t => t.textContent), textHits, circleHits };
+    });
+    assert.equal(pinGuideHits.pinCount, 1, `pin circle rendered (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.pinNums, ["1"], `pin number rendered (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.ok(pinGuideHits.guideTexts.includes("60 min"), `top 60 min guide present (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.textHits, [], `no text overlap on descending 60-point pinned line (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+    assert.deepEqual(pinGuideHits.circleHits, [], `pin circle must not mask 60 min guide (${contrastMode}): ${JSON.stringify(pinGuideHits)}`);
+  }
+  await p.emulateMedia({ contrast: "no-preference" });
+  // 1b. Reserving the guide gutter must not cause nearby pins (e.g. indices 20 and 23) to collide with each other or a second series end label.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Nearby pins", unit: "min", limit: 60,
+    labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+    series: [
+      { name: "CI", values: Array.from({ length: 60 }, (_, i) => i === 0 ? 60 : (i === 59 ? 1 : 40)) },
+      { name: "Early", values: Array.from({ length: 60 }, (_, i) => i <= 21 ? 37 : null) },
+    ],
+    pins: [{ index: 0, label: "Start" }, { index: 20, label: "A" }, { index: 23, label: "B" }],
+  }));
+  const nearbyPins = await p.$$eval("svg.chart", ([g]) => {
+    const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const painted = c => {
+      const r = c.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(c).strokeWidth) || 0) / 2;
+      return { left: r.left - pad, right: r.right + pad, top: r.top - pad, bottom: r.bottom + pad };
+    };
+    const boxes = [...g.querySelectorAll("circle.pin-dot")].map(painted);
+    const ends = [...g.querySelectorAll("text.v")];
+    const pinHits = boxes.flatMap((a, i) => boxes.slice(i + 1).flatMap((b, j) => hit(a, b) ? [`${i + 1} over ${i + 2 + j}`] : []));
+    const endHits = boxes.flatMap((a, i) => ends.filter(t => hit(a, t.getBoundingClientRect())).map(t => `pin ${i + 1} over ${t.textContent}`));
+    return { count: boxes.length, pinNums: [...g.querySelectorAll("text.pin-num")].map(t => t.textContent), pinHits, endHits };
+  });
+  assert.equal(nearbyPins.count, 3, "all 3 pins rendered: " + JSON.stringify(nearbyPins));
+  assert.deepEqual(nearbyPins.pinNums, ["1", "2", "3"]);
+  assert.deepEqual(nearbyPins.pinHits, [], "nearby pins must not overlap after guide gutter reservation: " + JSON.stringify(nearbyPins));
+  assert.deepEqual(nearbyPins.endHits, [], "staggered pins must not overlap series end labels: " + JSON.stringify(nearbyPins));
+  // 1c. Reserving the guide gutter with a wide unit must not cause two series end labels to overlap.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Wide-unit multi-series", unit: "milliseconds", max: 60,
+    labels: Array.from({ length: 60 }, (_, i) => `T${i + 1}`),
+    series: [
+      { name: "S1", values: Array.from({ length: 60 }, (_, i) => i === 0 ? 60 : (i <= 36 ? 40 : null)) },
+      { name: "S2", values: Array.from({ length: 60 }, (_, i) => 40) },
+    ],
+    pins: [{ index: 0, label: "Start" }],
+  }));
+  const wideEndHits = await p.$$eval("svg.chart", ([g]) => {
+    const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const ends = [...g.querySelectorAll("text.v")];
+    return {
+      count: ends.length,
+      hits: ends.flatMap((a, i) => ends.slice(i + 1).flatMap((b, j) => hit(a.getBoundingClientRect(), b.getBoundingClientRect()) ? [`${i} over ${i + 1 + j}`] : [])),
+    };
+  });
+  assert.equal(wideEndHits.count, 2, "both series end labels rendered: " + JSON.stringify(wideEndHits));
+  assert.deepEqual(wideEndHits.hits, [], "series end labels must not overlap after guide gutter reservation: " + JSON.stringify(wideEndHits));
+  // 2. All-zero/null and all-null line charts without explicit bounds must hide floor-derived 5e-10 / 1e-9 guides.
+  for (const vals of [[0, null, 0], [null, null, null]]) {
+    await p.evaluate(values => stage.chart({
+      chart: "line", title: "Zero/null", unit: "min",
+      labels: ["A", "B", "C"],
+      series: [{ name: "CI", values }],
+    }), vals);
+    const texts = await p.$$eval("svg.chart text", ts => ts.map(t => t.textContent));
+    assert.equal(texts.some(t => /e-10|e-9/i.test(t)), false, `floor-derived guide hidden for ${JSON.stringify(vals)}: ${JSON.stringify(texts)}`);
+  }
+  // 3. Dense 12-bar stacked & grouped charts with unit "seconds" at width 480 in light & dark:
+  //    guide text ("5 seconds", "10 seconds") must not overlap painted bars or missing caps.
+  for (const stacked of [true, false]) for (const appearance of ["light", "dark"]) {
+    await p.evaluate(({ app, stacked }) => {
+      document.documentElement.dataset.appearance = app;
+      stage.chart({
+        chart: "bar", title: "Dense seconds", stacked, unit: "seconds",
+        labels: Array.from({ length: 12 }, (_, i) => `T${i + 1}`),
+        series: [
+          { name: "Build", values: [10, null, 0, 10, null, 0, 10, null, 0, 10, null, 0] },
+          { name: "Review", values: [null, 4, 0, null, 4, 0, null, 4, 0, null, 4, 0] },
+        ],
+      });
+    }, { app: appearance, stacked });
+    const stackCheck = await p.$$eval("svg.chart", ([g]) => {
+      const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const paintedRect = r => {
+        const b = r.getBoundingClientRect(), pad = (parseFloat(getComputedStyle(r).strokeWidth) || 0) / 2;
+        return { left: b.left - pad, right: b.right + pad, top: b.top - pad, bottom: b.bottom + pad };
+      };
+      const ts = [...g.querySelectorAll("text")].map(e => [e.textContent, e.getBoundingClientRect()]);
+      const rs = [...g.querySelectorAll("rect")].map(r => [r.classList.contains("missing-cap") ? "missing-cap" : "bar", paintedRect(r)]);
+      const textHits = ts.flatMap((t, i) => ts.slice(i + 1).filter(o => hit(t[1], o[1])).map(o => `${t[0]} over ${o[0]}`));
+      const rectHits = ts.flatMap(t => rs.filter(r => hit(t[1], r[1])).map(r => `${t[0]} over ${r[0]}`));
+      return {
+        guides: ts.map(([txt]) => txt).filter(txt => txt.includes("seconds")),
+        bars: g.querySelectorAll("rect:not(.missing-cap)").length,
+        caps: g.querySelectorAll('rect.missing-cap[data-missing="1"]').length,
+        textHits,
+        rectHits,
+      };
+    });
+    assert.ok(stackCheck.guides.includes("5 seconds") && stackCheck.guides.includes("10 seconds"),
+      `unit guides present (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    assert.ok(stackCheck.bars > 0, `bars painted (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    if (stacked) assert.ok(stackCheck.caps > 0, `missing caps painted in ${appearance}: ${JSON.stringify(stackCheck)}`);
+    assert.deepEqual(stackCheck.textHits, [], `no text overlap in dense seconds (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+    assert.deepEqual(stackCheck.rectHits, [], `guide text must not overlap painted bars or caps (${stacked ? "stacked" : "grouped"} ${appearance}): ${JSON.stringify(stackCheck)}`);
+  }
+  await p.evaluate(() => { delete document.documentElement.dataset.appearance; });
+  // 3b. Noted single-series bar chart keeps computed coverage/mean alongside note,
+  //     and 480px stacked bar with unit preserves unit in labels, legend and aria-label even when guides are absent (#1308).
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "CI", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "ci", values: [10, null, 0] }],
+    note: "Runner outage Tuesday",
+  }));
+  const notedFoot = await p.textContent(".foot") || "";
+  assert.ok(notedFoot.includes("measured subtotal 10 min") && notedFoot.includes("avg 5 min (2 of 3)") && notedFoot.includes("Runner outage Tuesday"),
+    `noted bar chart must preserve summary alongside note: ${notedFoot}`);
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "series", stacked: true, unit: "seconds",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, null, 0] },
+      { name: "Review", values: [null, 4, 0] },
+    ],
+  }));
+  const unitStack = await p.evaluate(() => {
+    const g = document.querySelector("svg.chart");
+    const vals = [...g.querySelectorAll("text.v")].map(e => e.textContent);
+    const legend = document.querySelector(".legend")?.textContent || "";
+    const aria = g.getAttribute("aria-label") || "";
+    const box = e => [e.textContent || e.tagName, e.getBoundingClientRect()];
+    const ts = [...g.querySelectorAll("text")].map(box);
+    const rs = [...g.querySelectorAll("rect")].map(box);
+    const hit = ([, a], [, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+    const collisions = ts.flatMap((t, i) => [...ts.slice(i + 1), ...rs].filter(o => hit(t, o)).map(o => t[0] + " over " + o[0]));
+    return { vals, legend, aria, collisions };
+  });
+  assert.deepEqual(unitStack.vals, ["10 seconds + ?", "4 seconds + ?", "0 seconds"],
+    `stacked bar labels preserve unit when guides are absent: ${JSON.stringify(unitStack)}`);
+  assert.ok(unitStack.legend.includes("10 seconds + ? Build") && unitStack.legend.includes("4 seconds + ? Review"),
+    `stacked bar legend preserves unit: ${unitStack.legend}`);
+  assert.ok(unitStack.aria.includes("seconds"), `stacked bar aria-label preserves unit: ${unitStack.aria}`);
+  assert.deepEqual(unitStack.collisions, [], `no text/bar collisions on 480px stacked unit bar: ${JSON.stringify(unitStack.collisions)}`);
+  const stackedFoot = await p.textContent(".foot") || "";
+  assert.ok(stackedFoot.includes("Build: measured subtotal 10 seconds · avg 5 seconds (2 of 3)") && stackedFoot.includes("Review: measured subtotal 4 seconds · avg 2 seconds (2 of 3)"),
+    `stacked bar footer preserves per-series coverage and mean: ${stackedFoot}`);
+  await p.evaluate(() => stage.chart({
+    chart: "bar", title: "series", stacked: true, unit: "seconds",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, null, 0] },
+      { name: "Review", values: [null, 4, 0] },
+    ],
+    note: "Runner maintenance",
+  }));
+  const multiNotedFoot = await p.textContent(".foot") || "";
+  assert.ok(multiNotedFoot.includes("Build: measured subtotal 10 seconds · avg 5 seconds (2 of 3)") && multiNotedFoot.includes("Runner maintenance"),
+    `multi-series noted chart preserves per-series summary alongside note: ${multiNotedFoot}`);
+  // 4. Line chart aria-label must identify a missing final bucket as Unknown (never silently announcing a prior value as latest)
+  //    and qualify any last measured value by date and series across single-series, unnamed, multi-series, all-null, and history Back.
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "Queue", values: [10, 0, null] }],
+  }));
+  await p.evaluate(() => stage.spec({ kind: "list", title: "Other", items: [{ label: "x" }] }));
+  await p.locator("#hist [data-go=back]").click();
+  const singleAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!singleAria.includes("latest 0 min"), `must not announce stale Tuesday as latest: ${singleAria}`);
+  assert.ok(singleAria.includes("latest Wed Unknown"), `final missing bucket must be Unknown: ${singleAria}`);
+  assert.ok(singleAria.includes("last measured Queue Tue 0 min"), `last measured must name series and date: ${singleAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "", "Wed"],
+    series: [{ values: [10, 0, null] }],
+  }));
+  const unnamedAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!unnamedAria.includes("latest 0 min"), `unnamed series must not announce stale latest: ${unnamedAria}`);
+  assert.ok(unnamedAria.includes("latest Wed Unknown (last measured Queue bucket 2 0 min)"),
+    `unnamed series + blank bucket still qualify series and bucket: ${unnamedAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [
+      { name: "Build", values: [10, 0, null] },
+      { name: "Review", values: [12, 2, 47] },
+    ],
+  }));
+  const multiAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(!multiAria.includes("latest 0 min"), `multi-series must not announce stale Tuesday as latest: ${multiAria}`);
+  assert.ok(multiAria.includes("Build latest Wed Unknown (last measured Build Tue 0 min)"), `Build summary qualified: ${multiAria}`);
+  assert.ok(multiAria.includes("Review latest Wed 47 min"), `Review latest included: ${multiAria}`);
+  assert.ok(multiAria.includes("peak 47 min") && multiAria.includes("5 measured"), `peak and measured count intact: ${multiAria}`);
+  await p.evaluate(() => stage.chart({
+    chart: "line", title: "Empty queue", unit: "min",
+    labels: ["Mon", "Tue", "Wed"],
+    series: [{ name: "Queue", values: [null, null, null] }],
+  }));
+  const nullAria = await p.getAttribute("svg.chart", "aria-label") || "";
+  assert.ok(nullAria.includes("Queue latest Wed Unknown") && !nullAria.includes("last measured") && nullAria.includes("0 measured"),
+    `all-null line announces Unknown without last measured: ${nullAria}`);
+  await p.setViewportSize({ width: 1280, height: 720 });
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Small partial", partial: true, columns: ["WS", "State"], rows: [["a", "ok"], ["b", "ok"]] }));
+  assert.match(await p.textContent(".foot"), /Partial data/);
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Small partial timeline", partial: true, items: [{ at: "10:00", label: "Build" }, { at: "10:05", label: "Test" }] }));
+  assert.match(await p.textContent(".foot"), /Partial data/);
+  await p.evaluate(() => {
+    stage.targets({ "alpha\x1ffeature": 0, "beta\x1ffeature": 1, "local\x1ffeature": 2 });
+    stage.spec({ kind: "table", title: "Multi-host", columns: ["Workspace", "Host"], rows: [["feature", "alpha"], ["feature", "beta"], ["feature", "localhost"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), ["greenlight-ws:0", "greenlight-ws:1", null]);
+  await p.evaluate(() => {
+    stage.spec({ kind: "table", title: "Host conflict", columns: ["Workspace", "Host"], hosts: ["beta"], rows: [["feature", "alpha"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null]);
+  await p.evaluate(() => {
+    stage.spec({ kind: "table", title: "Ambiguous", columns: ["Workspace", "State"], rows: [["feature", "ok"], ["alpha\x1ffeature", "ok"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null, null]);
+  await p.evaluate(() => {
+    stage.targets({ feature: 0 });
+    stage.spec({ kind: "table", title: "Explicit host without host targets", columns: ["Workspace", "Host"], rows: [["feature", "beta"]] });
+  });
+  assert.deepEqual(await p.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), [null]);
+  await p.evaluate(() => stage.targets({}));
+  await p.evaluate(() => stage.chart({ chart: "pie", title: "Split", labels: ["ok", "missing", "zero"], series: [{ values: [3, null, 0] }] }));
+  assert.match(await p.textContent(".legend"), /Unknown missing/);
+  await p.evaluate(() => stage.chart({ chart: "line", title: "build-1 memory", unit: "%", min: 0, max: 100, limit: 80, limitLabel: "80% limit",
+    labels: ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00"],
+    series: [{ name: "mem", values: [60, 72, null, null, 84, 88] }],
+    pins: [{ index: 4, label: "Passed 80%", at: "14:00" }] }));
+  assert.equal(await p.locator("svg.chart line.gap").count(), 1, "line chart draws dotted baseline across null gap");
+  assert.equal(await p.locator("svg.chart line.limit").count(), 1, "line chart draws threshold limit line");
+  assert.equal(await p.locator("svg.chart circle.pin-dot").count(), 1, "line chart draws numbered pin");
+  assert.equal(await p.locator("svg.chart circle:not(.pin-dot)").count(), 4, "null points do not render circles");
+  assert.ok((await p.getAttribute("svg.chart", "aria-label") || "").includes("build-1 memory"));
+  const sixty = Array.from({ length: 60 }, (_, i) => i);
+  await p.evaluate(n => stage.chart({ chart: "line", title: "60 pts", labels: n.map(i => "t" + i), series: [{ name: "v", values: n }] }), sixty);
+  assert.ok((await p.getAttribute("svg.chart", "aria-label") || "").includes("60 measured"), "line chart retains >40 points (#1302)");
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Merge !42", items: [
+    { at: "10:00", label: "CI build", duration_min: 18 },
+    { at: "10:18", label: "Review wait", duration_min: 47, tone: "needs" },
+    { at: "11:05", label: "Merge", duration_min: 11, tone: "ok" },
+  ] }));
+  assert.equal(await p.locator(".phases i").count(), 3, "timeline with durations draws proportional phase segments");
   // the native templates: facts in, text only out, in every look
   await p.evaluate(() => stage.spec({ kind: "table", eyebrow: "the board", title: "2 workspaces", columns: ["Workspace", "MR", "CI", "<b>Next</b>"],
     rows: [["auth-login", "#42", "failed", "<img src=x onerror=alert(1)>"], ["billing", "#44", "passed", "merge"]], tones: ["bad", "nope"] }));
@@ -685,6 +1076,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.equal(await p.$eval(".options a.option", a => getComputedStyle(a).textDecorationLine), "none");  // a button, not an underlined link
   assert.equal(await p.$eval(".options a.option", a => getComputedStyle(a).color), await p.$eval(".doc p", e => getComputedStyle(e).color));
   await p.evaluate(() => { document.querySelector("#s a:not(.option)")?.remove(); document.activeElement?.blur(); });
+  await p.click(".doc p");  // reset sequential focus navigation starting point before .options (blur() alone keeps it at #hist [data-go=back])
   await p.keyboard.press("Tab");  // keyboard focus shows the §10.2 ring
   assert.equal(await p.evaluate(() => document.activeElement.className), "option");
   assert.notEqual(await p.evaluate(() => getComputedStyle(document.activeElement).boxShadow), "none");
@@ -1198,6 +1590,56 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
       await sb.close();
     }
   }
+  // Review-fix regressions (#1308): strict numeric coercion, all-null legend, positive-min bars, >48 sparse line dots, expanded table/timeline
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Strict num", labels: ["A", "B", "C"],
+    series: [{ name: "BadInputs", values: ["  ", [], [5]] }] }));
+  assert.ok((await p.textContent("#s .foot")).includes("No measured observations (0 of 3)"), "whitespace/arrays stay Unknown");
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "All null series", labels: ["A", "B"],
+    series: [{ name: "Known", values: [10, 20] }, { name: "Missing", values: [null, null] }] }));
+  assert.ok((await p.textContent("#s .legend")).includes("Unknown Missing"), "all-null bar legend says Unknown, not 0");
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "Positive min", min: 50, max: 100, labels: ["A", "B"],
+    series: [{ name: "S1", values: [60, 90] }, { name: "S2", values: [70, 80] }] }));
+  const barBounds = await p.evaluate(() => {
+    const svg = document.querySelector("#s svg.chart");
+    const axisY = Number(svg.querySelector("line.axis:last-of-type").getAttribute("y1"));
+    const rects = [...svg.querySelectorAll("rect")].map(r => ({ y: Number(r.getAttribute("y")), h: Number(r.getAttribute("height")) }));
+    return { axisY, maxBottom: Math.max(...rects.map(r => r.y + r.h)), minH: Math.min(...rects.map(r => r.h)) };
+  });
+  assert.ok(barBounds.maxBottom <= barBounds.axisY + 1 && barBounds.minH > 0, "positive-min bars stay above axis: " + JSON.stringify(barBounds));
+  await p.evaluate(() => stage.chart({ chart: "line", title: "Sparse 60",
+    labels: Array.from({ length: 60 }, (_, i) => `t${i}`),
+    series: [{ name: "M", values: Array.from({ length: 60 }, (_, i) => i % 2 === 0 ? 50 + (i % 10) : null) }] }));
+  assert.equal(await p.locator("#s svg.chart circle").count(), 30, "all 30 isolated points in 60-point sparse line draw circles");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Wide table",
+    columns: ["C1", "C2", "C3", "C4", "C5", "C6", "C7"],
+    rows: Array.from({ length: 15 }, (_, i) => [`r${i}`, "a", "b", "c", "d", "e", "f"]),
+    tones: ["needs"] }));
+  assert.equal(await p.locator("#s table.grid thead th").count(), 7, "expanded table keeps >5 columns");
+  assert.equal(await p.locator("#s table.grid tbody tr").count(), 15, "expanded table keeps >10 rows");
+  assert.equal(await p.locator("#s table.grid tbody tr.needs").count(), 1, "expanded table renders needs tone");
+
+  // Round 2 review regressions (#1308): >8 series & pins preserved, timeline fmtDur rounds cleanly
+  await p.evaluate(() => stage.chart({ chart: "line", title: "12 Series + 10 Pins",
+    labels: Array.from({ length: 12 }, (_, i) => `t${i}`),
+    series: Array.from({ length: 12 }, (_, si) => ({ name: `S${si + 1}`, values: Array.from({ length: 12 }, (_, j) => (si + 1) * 2 + j) })),
+    pins: Array.from({ length: 10 }, (_, pi) => ({ index: pi, label: `P${pi + 1}` })) }));
+  assert.equal(await p.locator("#s svg.chart polyline").count(), 12, "expanded chart keeps 12 series (up to 16)");
+  assert.equal(await p.locator("#s svg.chart circle.pin-dot").count(), 10, "expanded chart keeps 10 pins (up to 16)");
+  await p.evaluate(() => stage.spec({ kind: "timeline", title: "Durations", items: [
+    { label: "Almost2h", duration_min: 119.7 },
+    { label: "Almost1h", duration_min: 59.7 },
+    { label: "Almost1m", duration_min: 0.995 },
+    { label: "Exact2h", duration_min: 120 },
+  ], observed_at: "2025-01-15T17:30:00Z" }));
+  assert.deepEqual(await p.locator("#s ol.timeline li time").allTextContents(), ["2h", "1h", "1m", "2h"], "fmtDur rounds before splitting h/m/s");
+  assert.match(await p.textContent("#s .foot"), /Observed Jan 1[456], \d\d:\d\d/, "timeline preserves date for historical observed_at");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Historical table",
+    columns: ["WS", "State"], rows: [["api", "ok"]], observed_at: "2025-01-15T17:30:00Z" }));
+  assert.match(await p.textContent("#s .foot"), /Observed Jan 1[456], \d\d:\d\d/, "table preserves date for historical observed_at");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Today table",
+    columns: ["WS", "State"], rows: [["api", "ok"]], observed_at: new Date().toISOString() }));
+  assert.match(await p.textContent("#s .foot"), /^Observed \d\d:\d\d$/, "table uses HH:mm for same-day observed_at");
+
   // polish regressions: Phosphor past-card WCAG AA contrast, narrow h1 + 5-col table containment, web link --ds-ring focus
   {
     const qp = await b.newPage({ viewport: { width: 440, height: 420 } });
@@ -1390,6 +1832,812 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.equal(linkFocus.outlineStyle, "none", "web link suppresses browser default focus outline");
     assert.equal(linkFocus.boxShadow, linkFocus.ring, "web link applies --ds-ring on :focus-visible");
     await qp.close();
+  }
+  { // Out-of-range chart bounds, chart provenance in Canvas, and flow metadata footer at 480x620
+    const bp = await b.newPage({ viewport: { width: 480, height: 620 } });
+    bp.on("pageerror", e => { throw e; });
+    await bp.goto("file://" + require("path").join(__dirname, "../app/stage.html"), { waitUntil: "load" });
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "CI minutes",
+        unit: "min",
+        min: 20,
+        max: 60,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "CI", values: [10, 50, 120] }],
+        source: "CI-Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Spike Wednesday",
+      });
+    });
+    const measureLineBounds = () => bp.evaluate(() => {
+      const h1 = document.querySelector("#s h1").getBoundingClientRect();
+      const svg = document.querySelector("svg.chart");
+      const svgR = svg.getBoundingClientRect();
+      const circles = [...svg.querySelectorAll("circle")].map(c => {
+        const r = c.getBoundingClientRect();
+        return { cy: Number(c.getAttribute("cy")), top: r.top, bottom: r.bottom };
+      });
+      const texts = [...svg.querySelectorAll("text")].map(t => {
+        const r = t.getBoundingClientRect();
+        return { text: t.textContent, top: r.top, bottom: r.bottom };
+      });
+      const foot = document.querySelector("#s .foot")?.textContent || "";
+      return { h1Bottom: h1.bottom, svgTop: svgR.top, svgBottom: svgR.bottom, circles, texts, foot };
+    });
+    const b1 = await measureLineBounds();
+    assert.equal(b1.circles.length, 3, "line chart plots all three points");
+    for (const c of b1.circles) {
+      assert.ok(c.cy >= 0, `line circle cy stays inside viewBox: ${JSON.stringify(b1)}`);
+      assert.ok(c.top >= b1.h1Bottom - 1 && c.top >= b1.svgTop - 1 && c.bottom <= b1.svgBottom + 1,
+        `line circle stays below title and inside SVG: ${JSON.stringify(b1)}`);
+    }
+    for (const t of b1.texts) {
+      assert.ok(t.top >= b1.h1Bottom - 1, `chart label stays below title: ${JSON.stringify(t)} vs h1=${b1.h1Bottom}`);
+    }
+    assert.ok(b1.foot.includes("CI-Runner") && b1.foot.includes("Observed ") && b1.foot.includes("Spike Wednesday"),
+      `line chart footer preserves source, observed_at, and note: ${b1.foot}`);
+
+    // Bar chart with provenance + note, then go Back to verify line chart bounds survive history navigation
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "CI duration",
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "CI", values: [12, 18, 9] }],
+        source: "Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Median run time",
+      });
+    });
+    const barFoot = await bp.evaluate(() => document.querySelector("#s .foot")?.textContent || "");
+    assert.ok(barFoot.includes("Runner") && barFoot.includes("Observed ") && barFoot.includes("Median run time") && barFoot.includes("avg "),
+      `bar chart footer preserves mean, note, source, and observed_at: ${barFoot}`);
+
+    await bp.click("#hist [data-go=back]");
+    const bBack = await measureLineBounds();
+    assert.equal(bBack.circles.length, 3, "line chart keeps all three points after Back");
+    for (const c of bBack.circles) {
+      assert.ok(c.cy >= 0 && c.top >= bBack.h1Bottom - 1, `line circle stays inside plot after Back: ${JSON.stringify(bBack)}`);
+    }
+
+    // Two-node flow with provenance and note keeps 2 items and shows metadata in footer
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "flow",
+        title: "Merge chain",
+        source: "Runner",
+        observed_at: "2027-01-01T00:00:00Z",
+        note: "Deployment pending",
+        items: [{ label: "Check", detail: "" }, { label: "Merge", detail: "" }],
+      });
+    });
+    const flowInfo = await bp.evaluate(() => ({
+      items: [...document.querySelectorAll("#s .items.flow li b")].map(e => e.textContent),
+      foot: document.querySelector("#s .foot")?.textContent || "",
+    }));
+    assert.deepEqual(flowInfo.items, ["Check", "Merge"], "flow renders only the two real steps");
+    assert.ok(flowInfo.foot.includes("Runner") && flowInfo.foot.includes("Observed ") && flowInfo.foot.includes("Deployment pending"),
+      `flow footer shows provenance and note: ${flowInfo.foot}`);
+
+    // Out-of-range upper and lower limits also widen bounds so limit lines stay inside the SVG plot
+    for (const [label, spec] of [
+      ["upper limit", { chart: "line", title: "Upper limit", min: 0, max: 60, limit: 150, labels: ["A", "B"], series: [{ name: "S", values: [20, 40] }] }],
+      ["lower limit", { chart: "line", title: "Lower limit", min: 20, max: 60, limit: -10, labels: ["A", "B"], series: [{ name: "S", values: [30, 50] }] }],
+    ]) {
+      await bp.evaluate(s => stage.chart(s), spec);
+      const limBox = await bp.evaluate(() => {
+        const svg = document.querySelector("svg.chart").getBoundingClientRect();
+        const lim = document.querySelector("svg.chart line.limit").getBoundingClientRect();
+        return { svgTop: svg.top, svgBottom: svg.bottom, limTop: lim.top, limBottom: lim.bottom };
+      });
+      assert.ok(limBox.limTop >= limBox.svgTop - 1 && limBox.limBottom <= limBox.svgBottom + 1,
+        `${label} stays inside SVG plot: ${JSON.stringify(limBox)}`);
+    }
+
+    // Negative limit on a positive stacked bar chart must not disable stacking
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Stacked with negative limit",
+        stacked: true,
+        limit: -10,
+        labels: ["Mon", "Tue"],
+        series: [{ name: "A", values: [10, 20] }, { name: "B", values: [5, 15] }],
+      });
+    });
+    const stackedRects = await bp.evaluate(() => [...document.querySelectorAll("svg.chart rect")].map(r => ({
+      x: Number(r.getAttribute("x")),
+      y: Number(r.getAttribute("y")),
+      h: Number(r.getAttribute("height")),
+    })));
+    assert.equal(stackedRects.length, 4, "stacked bar draws all four segments");
+    assert.ok(Math.abs(stackedRects[0].x - stackedRects[1].x) < 0.5 && Math.abs(stackedRects[2].x - stackedRects[3].x) < 0.5,
+      `negative limit keeps bar series stacked on shared x columns: ${JSON.stringify(stackedRects)}`);
+
+    // Positive limit on a multi-series bar chart still scales the upper bound to include the limit
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Bar with positive limit",
+        limit: 100,
+        labels: ["Mon", "Tue"],
+        series: [{ name: "A", values: [10, 20] }, { name: "B", values: [15, 25] }],
+      });
+    });
+    const barLim = await bp.evaluate(() => {
+      const svg = document.querySelector("svg.chart");
+      const maxH = Math.max(...[...svg.querySelectorAll("rect")].map(r => Number(r.getAttribute("height"))));
+      const vbH = Number(svg.getAttribute("viewBox").split(" ")[3]);
+      const plotH = vbH - 26 - 28;
+      return { maxH, plotH, ratio: maxH / plotH };
+    });
+    assert.ok(barLim.ratio > 0.2 && barLim.ratio < 0.35, `positive bar limit scales upper bound to 100 (25/100 ratio): ${JSON.stringify(barLim)}`);
+
+    // Incomplete or truncated timelines qualify measured subtotal and coverage (and keep it across Back navigation)
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases)");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Later reply", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases)",
+      "Back navigation preserves qualified subtotal on missing-duration timeline");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge zero",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 0 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
+      "measured 0m counts as complete total, distinct from null");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Merge complete",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "34 steps",
+        items: Array.from({ length: 34 }, (_, i) => ({ label: `Step ${i + 1}`, duration_min: 2 })),
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 4m (32 of 34 phases)",
+      "truncated 34-phase timeline announces 32-phase measured subtotal, not full total");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Another reply", items: ["done"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 4m (32 of 34 phases)",
+      "Back navigation preserves qualified subtotal on truncated timeline");
+    assert.match(await bp.textContent(".foot"), /Showing 32 of 34 items/);
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial timeline",
+        partial: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial missing timeline",
+        partial: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases, partial data)");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Explicit truncated timeline",
+        truncated: true,
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)",
+      "explicit truncated=true below 32 items qualifies subtotal");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Partial note only timeline",
+        partial_note: "Latest two phases only",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (partial data)",
+      "nonblank partial_note without partial=true qualifies subtotal");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Whitespace partial note timeline",
+        partial_note: "   \n ",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
+      "whitespace-only partial_note preserves complete total");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Truncated note only timeline",
+        truncated_note: "Earlier phases omitted",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 16m (partial data)",
+      "nonblank truncated_note without truncated=true qualifies subtotal");
+    assert.match(await bp.textContent(".foot"), /Earlier phases omitted/);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After truncated note", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 16m (partial data)",
+      "Back navigation preserves qualified subtotal on truncated_note timeline");
+    assert.match(await bp.textContent(".foot"), /Earlier phases omitted/);
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Truncated note missing timeline",
+        truncated_note: "Earlier phases omitted",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases, partial data)",
+      "nonblank truncated_note combines with missing phase duration");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Whitespace truncated note timeline",
+        truncated_note: "   \n ",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m",
+      "whitespace-only truncated_note preserves complete total");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After whitespace truncated note", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m",
+      "Back navigation preserves complete total on whitespace-only truncated_note timeline");
+
+    // Direct stage.chart separates upstream truncation from local display caps (including across Back)
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated CI",
+        unit: "min",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const upTruncDirect = await bp.textContent(".foot") || "";
+    assert.ok(upTruncDirect.includes("truncated data") && !upTruncDirect.includes("showing 3 of 3"),
+      `upstream truncated chart must warn instead of showing 3 of 3: ${upTruncDirect}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Next card", items: [{ label: "step" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const upTruncBack = await bp.textContent(".foot") || "";
+    assert.ok(upTruncBack.includes("truncated data") && !upTruncBack.includes("showing 3 of 3"),
+      `Back navigation preserves upstream truncation warning without showing 3 of 3: ${upTruncBack}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `P${i + 1}`);
+      const values = Array.from({ length: 289 }, (_, i) => (i % 10) + 1);
+      stage.chart({
+        chart: "line",
+        title: "Locally capped series",
+        unit: "min",
+        labels,
+        series: [{ name: "Build", values }],
+      });
+    });
+    const capOnlyFoot = await bp.textContent(".foot") || "";
+    assert.ok(capOnlyFoot.includes("showing 288 of 289") && !capOnlyFoot.includes("truncated data"),
+      `local cap reports showing 288 of 289: ${capOnlyFoot}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `P${i + 1}`);
+      const values = Array.from({ length: 289 }, (_, i) => (i % 10) + 1);
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated and locally capped",
+        unit: "min",
+        truncated: true,
+        labels,
+        series: [{ name: "Build", values }],
+      });
+    });
+    const bothTruncFoot = await bp.textContent(".foot") || "";
+    assert.ok(bothTruncFoot.includes("truncated data") && bothTruncFoot.includes("showing 288 of 289"),
+      `upstream truncated + local cap reports both: ${bothTruncFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Partial note plus upstream truncation",
+        unit: "min",
+        partial_note: "Estimated values",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const partialPlusTrunc = await bp.textContent(".foot") || "";
+    assert.ok(partialPlusTrunc.includes("Estimated values") && partialPlusTrunc.includes("truncated data") && !partialPlusTrunc.includes("showing 3 of 3"),
+      `partial_note must not suppress upstream truncation warning: ${partialPlusTrunc}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Both notes",
+        unit: "min",
+        partial_note: "Runner outage",
+        truncated_note: "Earlier days omitted",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const bothNotesBack = await bp.textContent(".foot") || "";
+    assert.ok(bothNotesBack.includes("Runner outage") && bothNotesBack.includes("Earlier days omitted") && !bothNotesBack.includes("showing 3 of 3"),
+      `both partial_note and truncated_note survive Back navigation: ${bothNotesBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Identical notes",
+        unit: "min",
+        partial_note: "Runner outage",
+        truncated_note: " Runner outage ",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const dupNotesFoot = await bp.textContent(".foot") || "";
+    assert.ok(dupNotesFoot.includes("Runner outage") && dupNotesFoot.includes("truncated data") && !dupNotesFoot.includes("showing 3 of 3"),
+      `identical partial_note and truncated_note still keep truncated data warning: ${dupNotesFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Duplicate truncated data note",
+        unit: "min",
+        partial_note: "truncated data",
+        truncated_note: "truncated data",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const dupTruncDataFoot = await bp.textContent(".foot") || "";
+    assert.equal(dupTruncDataFoot.split("truncated data").length - 1, 1,
+      `identical 'truncated data' notes must not duplicate warning: ${dupTruncDataFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Complete CI",
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    const completeLineFoot = await bp.textContent(".foot") || "";
+    assert.ok(!completeLineFoot.includes("truncated") && !completeLineFoot.includes("partial") && !completeLineFoot.includes("showing "),
+      `complete chart emits no truncation warning: ${completeLineFoot}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Complete stacked",
+        stacked: true,
+        unit: "min",
+        labels: ["Mon", "Tue", "Wed"],
+        series: [
+          { name: "Build", values: [10, 5, 0] },
+          { name: "Review", values: [2, 4, 0] },
+        ],
+      });
+    });
+    const completeStackFoot = await bp.textContent(".foot") || "";
+    assert.ok(completeStackFoot.includes("Build: total 15 min · avg 5 min") && completeStackFoot.includes("Review: total 6 min · avg 2 min")
+      && !completeStackFoot.includes("measured subtotal"),
+      `complete stacked bar keeps unqualified total: ${completeStackFoot}`);
+
+    // Lifecycle >12 stages keeps the 13th blocking stage, partial warning and provenance across Back navigation
+    await bp.evaluate(() => {
+      const stages = Array.from({ length: 12 }, (_, i) => ({ label: `Check ${i + 1}`, state: "done", detail: "passed" }));
+      stages.push({ label: "Blocked", state: "now", detail: "pending approval", tone: "needs" });
+      stage.spec({
+        kind: "lifecycle",
+        title: "Release pipeline",
+        stages,
+        partial: true,
+        partial_note: "Latest checks only",
+        source: "gitlab-ci",
+        observed_at: "2027-01-01T10:15:00Z",
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    assert.equal(await bp.locator("ol.life li").count(), 13, "lifecycle keeps 13th blocking stage");
+    assert.ok((await bp.textContent("ol.life li.now") || "").includes("Blocked") && (await bp.textContent("ol.life li.now") || "").includes("pending approval"),
+      "13th blocking stage survives Back navigation");
+    const lifeFoot = await bp.textContent(".foot") || "";
+    assert.ok(lifeFoot.includes("Latest checks only") && lifeFoot.includes("gitlab-ci") && lifeFoot.includes("Observed "),
+      `lifecycle preserves partial warning and provenance: ${lifeFoot}`);
+
+    // Lifecycle past the 64-stage cap labels the omission count
+    await bp.evaluate(() => {
+      const stages = Array.from({ length: 70 }, (_, i) => ({ label: `Stage ${i + 1}`, state: i < 69 ? "done" : "now" }));
+      stage.spec({ kind: "lifecycle", title: "Huge lifecycle", stages });
+    });
+    assert.equal(await bp.locator("ol.life li").count(), 64);
+    assert.ok((await bp.textContent(".foot") || "").includes("Showing 64 of 70 stages"), "lifecycle labels omission past cap");
+
+    // metaFoot preserves distinct and identical partial_note / truncated_note with truncated: true
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "lifecycle",
+        title: "Dup notes lifecycle",
+        stages: [{ label: "Check 1", state: "done" }],
+        partial_note: "Runner outage",
+        truncated_note: "Runner outage",
+        truncated: true,
+        source: "gitlab-ci",
+      });
+    });
+    const dupLifeFoot = await bp.textContent(".foot") || "";
+    assert.ok(dupLifeFoot.includes("Runner outage") && dupLifeFoot.includes("truncated data") && dupLifeFoot.includes("gitlab-ci"),
+      `identical partial_note and truncated_note keep truncated warning: ${dupLifeFoot}`);
+
+    // Diff past file/line caps labels omission counts and preserves provenance
+    await bp.evaluate(() => {
+      const files = Array.from({ length: 11 }, (_, i) => ({ path: `f${i + 1}.swift`, add: 2, del: 1 }));
+      const lines = Array.from({ length: 41 }, (_, i) => ({ t: "+", s: `line ${i + 1}` }));
+      stage.spec({ kind: "diff", title: "Large diff", files, lines, source: "git", truncated_note: "Earlier hunks omitted" });
+    });
+    const diffFoot = await bp.textContent(".foot") || "";
+    assert.ok(diffFoot.includes("Showing 10 of 11 files") && diffFoot.includes("showing 40 of 41 lines")
+      && diffFoot.includes("git") && diffFoot.includes("Earlier hunks omitted"),
+      `diff labels file/line omissions and provenance: ${diffFoot}`);
+
+    // Generic card (list) past the 64-item cap labels omission count and preserves provenance
+    await bp.evaluate(() => {
+      const items = Array.from({ length: 65 }, (_, i) => ({ label: `Item ${i + 1}` }));
+      stage.spec({ kind: "list", title: "Long list", items, source: "greenlight" });
+    });
+    assert.equal(await bp.locator("ul.items li").count(), 64);
+    const listFoot = await bp.textContent(".foot") || "";
+    assert.ok(listFoot.includes("Showing 64 of 65 items") && listFoot.includes("greenlight"),
+      `generic card labels omission past cap: ${listFoot}`);
+
+    // Four-backtick fenced code containing a triple-backtick shell fence and literal Markdown stays one exact <pre>
+    const nestedMd = "```sh\necho hi\n```\n# Literal heading\n- literal bullet";
+    await bp.evaluate(src => {
+      stage.text({ lead: "", md: "````markdown\n" + src + "\n````" });
+    }, nestedMd);
+    assert.equal(await bp.locator("#s pre").count(), 1, "nested fenced code renders as one pre block");
+    assert.equal(await bp.locator("#s h1, #s h2, #s ul, #s li").count(), 0, "literal markdown inside nested fence must not become prose");
+    assert.equal(await bp.textContent("#s pre"), nestedMd, "nested fenced code preserves bytes exactly");
+
+    // 289-point CI line ending [9, null]: keeps the latest 288 points (Run 2..Run 289), shifts pins, and announces Run 289 Unknown (not stale Run 288) across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 287 }, () => 4).concat([9, null]);
+      stage.chart({
+        chart: "line",
+        title: "CI",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+        pins: [
+          { index: 0, label: "Dropped early pin" },
+          { index: 287, label: "Spike on Run 288", at: "Run 288" },
+        ],
+      });
+    });
+    const cap289Aria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const cap289Foot = await bp.textContent(".foot") || "";
+    assert.ok(!cap289Aria.includes("latest Run 288 9 min"), `289-point line must not announce stale Run 288 as latest: ${cap289Aria}`);
+    assert.ok(cap289Aria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)"), `289-point line announces true latest Run 289 Unknown: ${cap289Aria}`);
+    assert.ok(cap289Foot.includes("showing 288 of 289"), `289-point line reports cap in footer: ${cap289Foot}`);
+    assert.equal(await bp.locator("ol.pins li").count(), 1, "only in-window pin survives tail cap");
+    assert.ok((await bp.textContent("ol.pins li") || "").includes("Spike on Run 288"), "shifted pin keeps Run 288 label");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const cap289BackAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const cap289BackFoot = await bp.textContent(".foot") || "";
+    assert.ok(cap289BackAria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)") && !cap289BackAria.includes("latest Run 288 9 min"),
+      `Back navigation preserves true latest Run 289 Unknown: ${cap289BackAria}`);
+    assert.ok(cap289BackFoot.includes("showing 288 of 289"), `Back navigation preserves showing 288 of 289: ${cap289BackFoot}`);
+
+    // Inline-expanded 289-point payload (already tail-sliced to Run 2..Run 289 with partial_note) announces Run 289 Unknown across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 288 }, (_, i) => `Run ${i + 2}`);
+      const values = Array.from({ length: 286 }, () => 4).concat([9, null]);
+      stage.chart({
+        chart: "line",
+        title: "CI",
+        unit: "min",
+        partial: true,
+        partial_note: "Showing 288 of 289 points",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Next card", items: [{ label: "y" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const exp289Aria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const exp289Foot = await bp.textContent(".foot") || "";
+    assert.ok(exp289Aria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)") && exp289Foot.includes("Showing 288 of 289 points"),
+      `inline-expanded 289-point payload preserves Run 289 Unknown across Back: ${exp289Aria} | ${exp289Foot}`);
+
+    // Upstream truncated line chart qualifies final point as "last displayed" instead of unqualified "latest" across Back
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated",
+        unit: "min",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After trunc", items: [{ label: "z" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const truncAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const truncFoot = await bp.textContent(".foot") || "";
+    assert.ok(truncAria.includes("Build last displayed Wed 15 min") && !truncAria.includes("Build latest Wed"),
+      `upstream truncated line qualifies last displayed point across Back: ${truncAria}`);
+    assert.ok(truncFoot.includes("displayed avg 12.3 min") && !/(^|· )avg 12\.3 min/.test(truncFoot),
+      `upstream truncated line qualifies displayed avg across Back: ${truncFoot}`);
+
+    // Capped 41-point bar chart with omitted 100 min outlier qualifies displayed subtotal/avg across Back (never "total 40 min")
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1).concat([100]);
+      stage.chart({
+        chart: "bar",
+        title: "CI",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    const cap41Direct = await bp.textContent(".foot") || "";
+    assert.ok(cap41Direct.includes("displayed subtotal 40 min · displayed avg 1 min") && cap41Direct.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(cap41Direct) && !/(^|· )avg 1 min/.test(cap41Direct),
+      `capped 41-point bar qualifies displayed subtotal and avg: ${cap41Direct}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After cap41", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const cap41Back = await bp.textContent(".foot") || "";
+    assert.ok(cap41Back.includes("displayed subtotal 40 min · displayed avg 1 min") && cap41Back.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(cap41Back) && !/(^|· )avg 1 min/.test(cap41Back),
+      `capped 41-point bar preserves displayed subtotal and avg across Back: ${cap41Back}`);
+
+    // Swift-shaped 40-point bar chart with partial=true and partial_note qualifies displayed subtotal/avg across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 40 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1);
+      stage.chart({
+        chart: "bar",
+        title: "CI",
+        unit: "min",
+        partial: true,
+        partial_note: "Showing 40 of 41 points",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After partial40", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const partial40Back = await bp.textContent(".foot") || "";
+    assert.ok(partial40Back.includes("displayed subtotal 40 min · displayed avg 1 min") && partial40Back.includes("Showing 40 of 41 points")
+      && !/\btotal 40 min/.test(partial40Back) && !/(^|· )avg 1 min/.test(partial40Back),
+      `Swift-shaped partial 40-point bar qualifies displayed subtotal and avg across Back: ${partial40Back}`);
+
+    // Complete 40-point bar control keeps unqualified total and avg across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 40 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 40 }, () => 1);
+      stage.chart({
+        chart: "bar",
+        title: "CI complete 40",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After complete40", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const complete40Back = await bp.textContent(".foot") || "";
+    assert.ok(complete40Back.includes("total 40 min · avg 1 min") && !complete40Back.includes("displayed subtotal") && !complete40Back.includes("displayed avg"),
+      `complete 40-point bar keeps unqualified total and avg across Back: ${complete40Back}`);
+
+    // Ledger bar (<=16 bars) marked partial/truncated/note qualifies displayed subtotal, avg, peak across Back; whitespace-only notes stay complete
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger truncated",
+        unit: "min",
+        truncated_note: "Earlier runs omitted",
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, 4, 6] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After ledger trunc", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const ledgerTruncBack = await bp.textContent(".foot") || "";
+    assert.ok(ledgerTruncBack.includes("displayed subtotal 12 min · displayed avg 4 min · displayed peak Run 3")
+      && ledgerTruncBack.includes("Earlier runs omitted") && !/\btotal 12 min/.test(ledgerTruncBack),
+      `ledger bar with truncated_note qualifies displayed subtotal, avg and peak across Back: ${ledgerTruncBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger partial missing",
+        unit: "min",
+        partial: true,
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, null, 6] }],
+      });
+    });
+    const ledgerPartialMiss = await bp.textContent(".foot") || "";
+    assert.ok(ledgerPartialMiss.includes("displayed subtotal 8 min · displayed avg 4 min (2 of 3 displayed) · displayed peak Run 3")
+      && !/\btotal 8 min/.test(ledgerPartialMiss),
+      `ledger bar with partial=true and missing value qualifies displayed coverage: ${ledgerPartialMiss}`);
+
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "bar",
+        title: "Ledger whitespace notes",
+        unit: "min",
+        partial_note: "  ",
+        truncated_note: "\n ",
+        labels: ["Run 1", "Run 2", "Run 3"],
+        series: [{ name: "CI", values: [2, 4, 6] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After ledger ws", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const ledgerWsBack = await bp.textContent(".foot") || "";
+    assert.ok(ledgerWsBack.includes("total 12 min · avg 4 min · peak Run 3") && !ledgerWsBack.includes("displayed "),
+      `ledger bar with whitespace-only notes keeps unqualified total across Back: ${ledgerWsBack}`);
+
+    // Stacked bar chart capped (>40 with omitted outlier) qualifies displayed subtotal/avg and marks legend sums with + ? across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const build = Array.from({ length: 40 }, () => 1).concat([100]);
+      const review = Array.from({ length: 40 }, () => 2).concat([200]);
+      stage.chart({
+        chart: "bar",
+        stacked: true,
+        title: "Stacked capped",
+        unit: "min",
+        labels,
+        series: [
+          { name: "Build", values: build },
+          { name: "Review", values: review },
+        ],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After stacked cap", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const stackCapFoot = await bp.textContent(".foot") || "";
+    const stackCapLegend = await bp.textContent(".legend") || "";
+    assert.ok(stackCapFoot.includes("Build: displayed subtotal 40 min · displayed avg 1 min")
+      && stackCapFoot.includes("Review: displayed subtotal 80 min · displayed avg 2 min")
+      && stackCapFoot.includes("showing 40 of 41")
+      && !/\btotal 40 min/.test(stackCapFoot) && !/\btotal 80 min/.test(stackCapFoot),
+      `capped stacked bar qualifies displayed subtotal and avg across Back: ${stackCapFoot}`);
+    assert.ok(stackCapLegend.includes("40 min + ? Build") && stackCapLegend.includes("80 min + ? Review"),
+      `capped stacked bar legend marks incomplete sums with + ?: ${stackCapLegend}`);
+
+    // Capped bar chart with missing values and all-null values qualifies displayed coverage
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = [null].concat(Array.from({ length: 39 }, () => 2), [100]);
+      stage.chart({ chart: "bar", title: "Capped missing", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capMissFoot = await bp.textContent(".foot") || "";
+    assert.ok(capMissFoot.includes("displayed subtotal 78 min · displayed avg 2 min (39 of 40 displayed)") && capMissFoot.includes("showing 40 of 41"),
+      `capped bar with missing value qualifies displayed coverage: ${capMissFoot}`);
+
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 41 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 41 }, () => null);
+      stage.chart({ chart: "bar", title: "Capped all null", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capNullFoot = await bp.textContent(".foot") || "";
+    assert.ok(capNullFoot.includes("No measured observations (0 of 40 displayed)") && capNullFoot.includes("showing 40 of 41"),
+      `capped all-null bar qualifies 0 of 40 displayed: ${capNullFoot}`);
+
+    // Capped 289-point line chart with omitted first outlier (100 min) and partial line chart qualify "displayed peak" across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `Run ${i + 1}`);
+      const values = [100].concat(Array.from({ length: 288 }, () => 4));
+      stage.chart({ chart: "line", title: "CI outlier first", unit: "min", labels, series: [{ name: "CI", values }] });
+    });
+    const capLinePeakDirect = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(capLinePeakDirect.includes("displayed peak 4 min") && !/, peak 4 min/.test(capLinePeakDirect),
+      `capped 289-point line qualifies displayed peak: ${capLinePeakDirect}`);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After cap line peak", items: [{ label: "next" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const capLinePeakBack = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(capLinePeakBack.includes("displayed peak 4 min") && !/, peak 4 min/.test(capLinePeakBack),
+      `capped 289-point line preserves displayed peak across Back: ${capLinePeakBack}`);
+
+    await bp.evaluate(() => {
+      stage.chart({ chart: "line", title: "Partial line", unit: "min", partial: true, labels: ["Mon", "Tue"], series: [{ name: "CI", values: [3, 5] }] });
+    });
+    const partialLineAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(partialLineAria.includes("displayed peak 5 min") && !/, peak 5 min/.test(partialLineAria),
+      `partial line chart qualifies displayed peak: ${partialLineAria}`);
+    await bp.close();
   }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

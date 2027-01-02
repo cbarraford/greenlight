@@ -285,13 +285,20 @@ struct RunCard: View, Looked {
         v.padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)
             .overlay(Rectangle().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
     }
-    /// The reply as it streams, with the look's cursor.
-    var liveText: some View {
-        let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
-        let rest = unmood(staged(r.live).shown)
-        // the size and frame MsgView's reply has, so the text doesn't jump when the run lands
-        return Text("\(mono ? Text("\(c.name.lowercased())> ").foregroundColor(dim) : Text(""))\(Text(mdStreaming(rest)))\(cur)")
-            .font(chatFace(size: DS.TypeRole.bodyCopy.size)).lineSpacing(DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3).textSelection(.enabled).foregroundColor(fg)
+    /// The reply as it streams, with the look's cursor. Renders completed inline tables/charts/code cleanly without raw flicker (#1308).
+    @ViewBuilder var liveText: some View {
+        let blocks = parseReplyBlocks(r.live, streaming: true, host: nil, observedAt: nil)
+        let hasStructured = blocks.contains(where: \.isStructured)
+        if hasStructured {
+            let view = ReplyBlocksView(blocks: blocks, c: c, host: r.runHost, observedAt: nil, failed: false, streaming: true, messageId: "live", copiedProseID: c.copiedProseID)
+            if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(c.name.lowercased())> ").font(chatFace(size: DS.TypeRole.bodyCopy.size)).foregroundColor(dim); view } } else { view }
+        } else {
+            let cur = Text(mono ? " █" : " ▍").foregroundColor(mono ? fg : link)
+            let rest = unmood(staged(r.live).shown)
+            // the size and frame MsgView's reply has, so the text doesn't jump when the run lands
+            Text("\(mono ? Text("\(c.name.lowercased())> ").foregroundColor(dim) : Text(""))\(Text(mdStreaming(rest)))\(cur)")
+                .font(chatFace(size: DS.TypeRole.bodyCopy.size)).lineSpacing(DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3).textSelection(.enabled).foregroundColor(fg)
+        }
     }
     /// The step count (unless the title has it), the plan, time left and what just finished, and the speed.
     func stats(counted: Bool) -> String {
@@ -310,6 +317,7 @@ struct MsgView: View, Looked {
     var ask: Question? = nil  // the inbox question this message asked, if any: open, or answered with which choice
     var busy: Bool = false  // passed in so MsgView re-renders when Core.run or Core.clearing changes
     var canApprove: Bool  // updates when switching harnesses
+    var copiedProseID: String? = nil  // passed in from ChatView so MsgView never subscribes to Core
     var body: some View {
         switch m.role {
         case .you: you
@@ -319,7 +327,7 @@ struct MsgView: View, Looked {
             let open = !m.options.isEmpty && ask != nil && ask?.answer == nil
             let (said, q) = open ? asked : (m.text, nil)
             VStack(alignment: .leading, spacing: DS.Space.s12) {
-                turn(said)  // the reply, then how the run went: above any choices the reply ends on
+                turn(said, splitQuestion: q)  // the reply, then how the run went: above any choices the reply ends on
                 if m.canvas && c.canvas.has {  // it drew the canvas above (#208): not after a relaunch or a new chat, when there's none
                     Label { Text("Updated the canvas") } icon: { Image(ds: "panel", size: iconSize(DS.TypeRole.caption.size)) }
                         .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
@@ -351,14 +359,40 @@ struct MsgView: View, Looked {
     }
 
     /// What was said and how the run went. Phosphor leads with the name's prompt.
-    @ViewBuilder func turn(_ said: String) -> some View {
+    @ViewBuilder func turn(_ said: String, splitQuestion: String? = nil) -> some View {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
             let answer = dotAnswer(said, count: mono ? nil : m.count)
             if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
-            if !answer.prose.isEmpty { MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
+            let blocks = Self.resolvedTurnBlocks(m.resolvedBlocks, splitQuestion: splitQuestion)
+            let replyHost = m.host ?? m.originHost
+            if shouldRenderReplyBlocksInline(blocks, prose: answer.prose) {
+                ReplyBlocksView(blocks: blocks, c: c, host: replyHost, observedAt: nil, failed: m.failed, messageId: m.id.uuidString, copiedProseID: copiedProseID)
+            } else if !answer.prose.isEmpty {
+                InlineProseBlockView(text: unmood(answer.prose), c: c, host: replyHost, observedAt: nil, failed: m.failed, sourceId: m.id.uuidString, copiedProseID: copiedProseID)
+            }
             work
         }
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
+    }
+
+    static func resolvedTurnBlocks(_ initialBlocks: [ReplyBlock], splitQuestion: String?) -> [ReplyBlock] {
+        var blocks = initialBlocks
+        guard let q = splitQuestion, !q.isEmpty else { return blocks }
+        let qTrim = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !qTrim.isEmpty else { return blocks }
+        for idx in blocks.indices.reversed() {
+            guard case .prose(let id, let text) = blocks[idx] else { continue }
+            let tTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if tTrim == qTrim {
+                blocks.remove(at: idx)
+                break
+            } else if tTrim.hasSuffix(qTrim) {
+                let trimmed = String(tTrim.dropLast(qTrim.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { blocks.remove(at: idx) } else { blocks[idx] = .prose(id: id, text: trimmed) }
+                break
+            }
+        }
+        return blocks
     }
 
     static func closedAnswerPresentation(_ answer: String) -> (icon: String, label: String, value: String?) {
@@ -674,7 +708,7 @@ struct ChatView: View, Looked {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; eager VStack avoids SwiftUI macOS LazyVStack stale row-height estimates (#722) and nested-LazyVStack blank rendering
                         ForEach(shown) { m in
-                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m), copiedProseID: c.copiedProseID).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
@@ -693,9 +727,9 @@ struct ChatView: View, Looked {
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
                 .showsPickedStep(c, sv)
-                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: c.offerShows) { if c.offerShows { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } } }
+                .onChange(of: c.run?.steps.count ?? -1) { if c.savedScroll == nil { sv.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: c.run?.live.count ?? -1) { if c.savedScroll == nil { sv.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: c.offerShows) { if c.offerShows && c.savedScroll == nil { DispatchQueue.main.async { if c.savedScroll == nil { sv.scrollTo("bottom", anchor: .bottom) } } } }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
             }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty && c.offer.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
@@ -876,18 +910,40 @@ struct ChatView: View, Looked {
 
     var footer: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if !c.attached.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: DS.Space.s8) {
-                        ForEach(c.attached) { a in
-                            chipBox(HStack(spacing: DS.Space.s4) {
-                                Image(ds: "hex-fill", size: iconSize(9)).foregroundColor(a.color)  // the MR's state colour, as on the board
-                                tag(a.label, DS.TypeRole.labelSm).lineLimit(1)
-                                Button { c.attached.removeAll { $0.id == a.id }; c.unattach?(a.id) } label: {
-                                    Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
-                                }.buttonStyle(.plain).accessibilityLabel("Remove \(a.label) from the chat")
-                            }).help(a.sent ? "Already sent to \(c.name)" : "Goes to \(c.name) with your next message")
+            if !c.attached.isEmpty || !c.visualContexts.isEmpty {
+                ScrollViewReader { chipSV in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: DS.Space.s8) {
+                            ForEach(c.attached) { a in
+                                chipBox(HStack(spacing: DS.Space.s4) {
+                                    Image(ds: "hex-fill", size: iconSize(9)).foregroundColor(a.color)  // the MR's state colour, as on the board
+                                    tag(a.label, DS.TypeRole.labelSm).lineLimit(1)
+                                    Button { c.attached.removeAll { $0.id == a.id }; c.unattach?(a.id) } label: {
+                                        Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
+                                    }.buttonStyle(.plain).accessibilityLabel("Remove \(a.label) from the chat")
+                                }).help(a.sent ? "Already sent to \(c.name)" : "Goes to \(c.name) with your next message")
+                                .id("att:\(a.id)")
+                            }
+                            ForEach(c.visualContexts) { vc in
+                                chipBox(HStack(spacing: DS.Space.s4) {
+                                    Image(ds: "chat-text", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(accent)
+                                    tag(vc.label, DS.TypeRole.labelSm).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
+                                    Button { c.removeVisualContext(vc.id) } label: {
+                                        Image(ds: "close", size: iconSize(9), medium: true).foregroundColor(dim).frame(width: 16, height: 16)
+                                    }.buttonStyle(.plain).accessibilityLabel("Remove \(vc.label) from follow-up")
+                                }).help("Selected \(vc.kind) — attached to your next message without sending automatically")
+                                .id("vc:\(vc.id)")
+                            }
                         }
+                    }
+                    .onAppear {
+                        if let id = c.visualContextRevealID {
+                            DispatchQueue.main.async { chipSV.scrollTo("vc:\(id)", anchor: .trailing) }
+                        }
+                    }
+                    .onChange(of: c.visualContextRevealTick) {
+                        guard let id = c.visualContextRevealID else { return }
+                        DispatchQueue.main.async { chipSV.scrollTo("vc:\(id)", anchor: .trailing) }
                     }
                 }
             }

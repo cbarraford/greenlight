@@ -230,7 +230,7 @@ final class Voice: NSObject, ObservableObject {
         let u = page("stage")
         let nav = StageNav(u); stageNav = nav
         nav.option = { [weak self] i in self?.pickOption(i) }
-        nav.ws = { [weak self] a, i in guard let self, self.on else { return }; self.core?.stageAct(a, self.targets.name(i)) }
+        nav.ws = { [weak self] a, i in guard let self, self.on, let t = self.targets.target(i) else { return }; self.core?.stageAct(a, t.name, host: t.host) }
         nav.loaded = { [weak self] in guard let self else { return }; self.lastStageTheme = ""; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
         return StageWebViewFactory.make(url: u, nav: nav, appearance: stageAppearance)
     }()

@@ -220,6 +220,110 @@ def verify_card_keys(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  workspace card by native keys: right-click focuses it, Tab walks its {n} actions and wraps, Space presses, Esc back to the row")
 
 
+def _wait_canvas_dom(ui1: uitest.UITestSession, js: str, pred, desc: str) -> object:
+    last = None
+    for _ in range(40):
+        r = ui1.eval("canvas", js)
+        val = r.get("result") if r.get("ok") else None
+        if isinstance(val, str) and val.startswith(("[", "{")):
+            with contextlib.suppress(json.JSONDecodeError):
+                val = json.loads(val)
+        last = val
+        if pred(val):
+            return val
+        time.sleep(0.25)
+    raise AssertionError(f"canvas DOM never matched {desc}: last={last!r}")
+
+
+def verify_inline_visuals(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Verify inline mixed blocks, nested fenced code expansion, 13-stage lifecycle provenance, CI chart [10, null, 0], and timeline."""
+    assert ui1.action("sendChat", text="Show uitest-inline-mixed")["ok"]
+    wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and s.get("lastChatBlockKinds") == ["prose", "table", "chart", "code"],
+        desc="mixed inline reply (prose, table, chart, code)",
+        timeout=20.0,
+    )
+    s_mixed = shot_dir / "chat-inline-mixed.png"
+    assert ui1.screenshot(s_mixed, window="dashboard")["ok"]
+    assert_png(s_mixed)
+    # Single-host untagged puck: expand the table into Canvas and click its workspace link to open the real dashboard page (#1318)
+    assert ui1.action("expandLastVisual", index=0)["ok"]
+    _wait_canvas_dom(
+        ui1,
+        "document.querySelector('#s table.grid a[href^=\"greenlight-ws:\"]')?.textContent || ''",
+        lambda v: isinstance(v, str) and "fix-auth" in v,
+        "fix-auth workspace link in canvas table",
+    )
+    assert ui1.native_click("canvas", "#s table.grid a[href^='greenlight-ws:']")["ok"]
+    ui1.wait_for(
+        "dashboard",
+        "Boolean(ui.page && ui.page.name === 'fix-auth' && document.querySelector('#main .wp') && !/deleted or archived/i.test(document.getElementById('main')?.textContent || ''))",
+        timeout=10,
+    )
+    ui1.eval("dashboard", "closePage()")
+    ui1.wait_for("dashboard", "!ui.page", timeout=5)
+    assert ui1.action("expandLastVisual", index=2)["ok"]
+    code_dom = _wait_canvas_dom(
+        ui1,
+        "JSON.stringify({pres:[...document.querySelectorAll('#s pre')].map(e=>e.textContent),bad:document.querySelectorAll('#s h1,#s h2,#s ul,#s li').length})",
+        lambda v: isinstance(v, dict) and len(v.get("pres", [])) == 1 and "# Literal heading" in v["pres"][0],
+        "nested fenced code in canvas",
+    )
+    assert code_dom["bad"] == 0 and "```sh\necho hi\n```" in code_dom["pres"][0], code_dom
+
+    assert ui1.action("sendChat", text="Show uitest-inline-lifecycle")["ok"]
+    wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "card:lifecycle" in s.get("lastChatBlockKinds", []),
+        desc="13-stage inline lifecycle reply",
+        timeout=20.0,
+    )
+    s_life = shot_dir / "chat-inline-lifecycle.png"
+    assert ui1.screenshot(s_life, window="dashboard")["ok"]
+    assert_png(s_life)
+    assert ui1.action("expandLastVisual", index=0)["ok"]
+    life_dom = _wait_canvas_dom(
+        ui1,
+        "JSON.stringify({n:document.querySelectorAll('#s ol.life li').length,now:document.querySelector('#s ol.life li.now')?.textContent||'',foot:document.querySelector('#s .foot')?.textContent||''})",
+        lambda v: isinstance(v, dict) and v.get("n") == 13 and "Blocked" in v.get("now", ""),
+        "13-stage lifecycle with provenance in canvas",
+    )
+    assert "Latest checks only" in life_dom["foot"] and "gitlab-ci" in life_dom["foot"], life_dom
+
+    assert ui1.action("sendChat", text="Show uitest-inline-ci-chart")["ok"]
+    wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "chart" in s.get("lastChatBlockKinds", []),
+        desc="inline CI chart [10, null, 0]",
+        timeout=20.0,
+    )
+    assert ui1.action("expandLastVisual", index=0)["ok"]
+    _wait_canvas_dom(
+        ui1,
+        "document.querySelector('#s .foot')?.textContent || ''",
+        lambda v: isinstance(v, str) and "avg 5 min" in v and "2 of 3" in v,
+        "CI chart [10, null, 0] summary in canvas",
+    )
+
+    assert ui1.action("sendChat", text="Show uitest-inline-timeline")["ok"]
+    wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "timeline" in s.get("lastChatBlockKinds", []),
+        desc="inline merge timeline",
+        timeout=20.0,
+    )
+    assert ui1.action("expandLastVisual", index=0)["ok"]
+    _wait_canvas_dom(
+        ui1,
+        "JSON.stringify({bar:document.querySelector('#s .phases')?.getAttribute('aria-label')||'',text:document.querySelector('#s ol.timeline')?.textContent||''})",
+        lambda v: isinstance(v, dict) and "1h 16m" in v.get("bar", "") and "Review wait" in v.get("text", ""),
+        "merge timeline 1h 16m in canvas",
+    )
+
+    print(f"ok  inline visuals: mixed order, nested code fence, 13-stage lifecycle, CI [10,null,0] chart, and 76m timeline ({s_mixed.stat().st_size} bytes)")
+
+
 def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Verify Chat send -> stub reply -> clear -> toggleChat, and full Inbox ping -> confirm -> clear -> close flow."""
     # Chat toggle hide -> show
@@ -244,13 +348,22 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert r_shot["ok"], r_shot
     assert_png(s_chat)
     verify_run_looks(ui1, shot_dir)
-    # the chat canvas (issue 208 phase 7): no canvas for prose; a typed reply with a table draws it above the transcript and says
-    # so under the reply; the header collapses it, and the choice is kept
+    # inline visuals & chat canvas (#1308 + #208 phase 7): a typed reply with a table renders inline without auto-opening
+    # the canvas above the transcript; expanding it draws the same table in the canvas, and collapsing toggles and is kept
     st = ui1.state()
     assert st["canvasShown"] is False and st["lastChatCanvas"] is False, st
     assert ui1.action("sendChat", text="Show the MRs as a uitest-table")["ok"]
-    st = wait_state(ui1, lambda s: not s["coreBusy"] and s.get("lastChatCanvas") is True, desc="a reply that draws the canvas", timeout=20.0)
-    assert st["canvasShown"] is True and "| !12 | passed |" in st["lastChatText"], st
+    st = wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "table" in s.get("lastChatBlockKinds", []),
+        desc="a reply with an inline table",
+        timeout=20.0,
+    )
+    assert st["canvasShown"] is False and st["lastChatCanvas"] is False, st
+    assert "| !12 | passed |" in st["lastChatText"], st
+    r_exp = ui1.action("expandLastVisual")
+    assert r_exp["ok"] and r_exp["canvasShown"] is True, r_exp
+    st = wait_state(ui1, lambda s: s.get("canvasShown") is True, desc="expanded inline table in canvas", timeout=10.0)
     drawn = None
     for _ in range(40):  # the canvas page loads, then draws the reply's table (its own web view, the stage's page): read its DOM
         r = ui1.eval("canvas", "JSON.stringify([...document.querySelectorAll('#s table.grid td')].map(t => t.textContent))")
@@ -270,7 +383,8 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     s_canvas_c = shot_dir / "chat-canvas-collapsed.png"
     assert ui1.screenshot(s_canvas_c, window="dashboard")["ok"]
     assert ui1.action("toggleCanvas")["collapsed"] is was
-    print(f"ok  chat canvas: a reply with a table draws it, marked under the reply; collapsing toggles and is kept ({s_canvas.stat().st_size} bytes)")
+    print(f"ok  chat canvas: a reply with a table renders inline and expands into canvas; collapsing toggles and is kept ({s_canvas.stat().st_size} bytes)")
+    verify_inline_visuals(ui1, shot_dir)
 
     assert ui1.action("sendChat", text="uitest-chat-question-one")["ok"]
     wait_state(ui1, lambda s: not s["coreBusy"] and any(q["text"] == "First run?" for q in s["chatQuestions"]), "first chat question", 20)
