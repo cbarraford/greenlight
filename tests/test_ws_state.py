@@ -348,3 +348,243 @@ def test_a_folder_name_too_long_for_a_file_name_keeps_its_card(gl_home):
         assert len(ws_state.path(n).name) <= 241
     assert [ws_state.load(n)["goal_contract"] for n in (one, two)] == [f"Goal of {n}" for n in (one, two)]
     assert ws_state.safe("dark mode/é") == "dark%20mode%2F%C3%A9" and ws_state.safe("a" * 236) == "a" * 236  # no other card moves
+
+
+def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
+    ws_state.set_steward("ws-idle", True)
+    before = len(ws_state.load("ws-idle")["activity"])
+    card, ping_key = ws_state.confirm_drift("ws-idle")
+    assert card["steward"] is True
+    assert card["steward_drift"] is None
+    assert ping_key is None
+    assert len(card["activity"]) == before
+
+    # Confirming an active drift records its ping_key in steward_confirmed_prev for idempotent re-confirms
+    with ws_state.lock():
+        c = ws_state.load("ws-idle")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "abcd1234", "old_value": "00001111", "ping_key": "@drift:ws-idle:abc", "ts": 10}
+        ws_state.save(c)
+    card2, pk2 = ws_state.confirm_drift("ws-idle")
+    assert pk2 == "@drift:ws-idle:abc"
+    assert card2["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
+    card3, pk3 = ws_state.confirm_drift("ws-idle")
+    assert pk3 is None and card3["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
+
+    # Expected drift guard refuses to confirm replacement drifts (newer ts, different old_value, or different kind)
+    stale = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 10}
+    recreated = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 25}
+    with ws_state.lock():
+        c = ws_state.load("ws-idle")
+        c["steward_drift"] = recreated
+        ws_state.save(c)
+    assert ws_state.confirm_drift("ws-idle", expected=stale)[1] is None
+    assert ws_state.confirm_drift("ws-idle", expected={**recreated, "old_value": "deadbeef"})[1] is None
+    assert ws_state.confirm_drift("ws-idle", expected={**recreated, "kind": "target_changed", "target": "release"})[1] is None
+    c_ok, pk_ok = ws_state.confirm_drift("ws-idle", expected=recreated)
+    assert pk_ok == "@drift:ws-idle:old" and c_ok["steward_drift"] is None
+
+
+def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
+    import decisions
+    import greenlight
+
+    now_f = 1_700_000_000.75
+    now_int = 1_700_000_000
+    monkeypatch.setattr(ws_state.time, "time", lambda: now_f)
+    ws_state.set_steward("repo", True)
+    with ws_state.lock():
+        c = ws_state.load("repo")
+        c["steward_drift"] = {"kind": "head_changed", "sha": "aaaa1111", "old_value": "00000000", "ping_key": "@drift:repo:p1", "ts": 10}
+        ws_state.save(c)
+    open_pings = {
+        "@drift:repo:p1": 10,
+        "@drift:repo:sub:other": 10,
+        "@rereview:repo:rr1": 10,
+        "@rereview:repo:sub:rr2": 10,
+    }
+    open_records: list[dict] = []
+    resolved: list[tuple[str, object]] = []
+    released: list[str] = []
+    monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
+    monkeypatch.setattr(decisions, "load", lambda: list(open_records))
+    monkeypatch.setattr(decisions, "is_open", lambda r: bool(r.get("open", True)))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why, only=None: (resolved.append((pk, only)), open_pings.pop(pk, None)))
+    monkeypatch.setattr(greenlight, "release_closed_key", lambda pk: (released.append(pk), open_pings.pop(pk, None), True)[2])
+
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == [("@drift:repo:p1", None)]
+    assert "@drift:repo:sub:other" in open_pings
+
+    # Idempotent CLI re-confirm resolves older open record via conditional `only=rec`
+    old_rec = {"id": "d1", "key": "@drift:repo:p1", "ts": 10, "last_ts": 10, "asked": 1, "open": True}
+    open_pings["@drift:repo:p1"] = 10
+    open_records[:] = [old_rec]
+    resolved.clear()
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == [("@drift:repo:p1", old_rec)]
+
+    # Conflicting or malformed timestamps fail closed: refreshed pinged ts, malformed last_ts, or sentinel -1 stay open
+    for bad_ping, bad_rec in (
+        (now_int, {"id": "d2", "key": "@drift:repo:p1", "ts": 10, "last_ts": 10, "asked": 1, "open": True}),
+        (10, {"id": "d3", "key": "@drift:repo:p1", "ts": 10, "last_ts": "bad", "asked": 1, "open": True}),
+        (10, {"id": "d4", "key": "@drift:repo:p1", "ts": -1, "last_ts": None, "asked": 1, "open": True}),
+    ):
+        open_pings["@drift:repo:p1"] = bad_ping
+        open_records[:] = [bad_rec]
+        resolved.clear()
+        released.clear()
+        ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+        capsys.readouterr()
+        assert resolved == [] and released == [] and "@drift:repo:p1" in open_pings
+
+    # Older orphan pinged entry with no open decision record uses atomic release_closed_key
+    open_pings["@drift:repo:p1"] = 10
+    open_records.clear()
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert released == ["@drift:repo:p1"] and resolved == []
+
+    # CLI off closes only exact card's @rereview ping, not repo:sub's
+    resolved.clear()
+    ws_state._cli_steward(["steward", "repo", "off", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == [("@rereview:repo:rr1", None)]
+    assert "@rereview:repo:sub:rr2" in open_pings
+
+
+def test_resolve_steward_pings_real_storage_preserves_concurrent_replacement(gl_home, monkeypatch):
+    import decisions
+    import greenlight
+
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    monkeypatch.setattr(decisions, "FILE", gl_home / "decisions.jsonl", raising=False)
+    ws_state.set_steward("repo", True)
+    card = ws_state.load("repo")
+
+    # 1. Real on-disk older drift decision is resolved and removed from pinged.json
+    pk_old = "@drift:repo:old1"
+    old_rec = {"id": "dec-old", "key": pk_old, "ts": 100, "last_ts": 100, "asked": 1, "status": "open", "text": "old drift"}
+    (gl_home / "decisions.jsonl").write_text(json.dumps(old_rec) + "\n")
+    greenlight.pinged({pk_old: 100})
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_old not in greenlight.pinged()
+    assert not any(decisions.is_open(r) and r.get("key") == pk_old for r in decisions.load())
+
+    # 2. Concurrent replacement re-asking pk_race between discovery and real greenlight.resolve(only=rec) stays open under ping.lock
+    pk_race = "@drift:repo:race1"
+    initial = {"id": "dec-1", "key": pk_race, "ts": 100, "last_ts": 100, "asked": 1, "status": "open", "text": "drift 1"}
+    reopened = {"id": "dec-1", "key": pk_race, "ts": 100, "last_ts": 1_700_000_001, "asked": 2, "status": "open", "text": "drift 2"}
+    (gl_home / "decisions.jsonl").write_text(json.dumps(initial) + "\n")
+    greenlight.pinged({pk_race: 100})
+    real_resolve = greenlight.resolve
+
+    def racing_resolve(k, why, only=None, **kw):
+        # Simulate concurrent _act_drift re-asking the same key before ping.lock is acquired
+        (gl_home / "decisions.jsonl").write_text(json.dumps(reopened) + "\n")
+        return real_resolve(k, why, only=only, **kw)
+
+    monkeypatch.setattr(greenlight, "resolve", racing_resolve)
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_race in greenlight.pinged()
+    assert any(decisions.is_open(r) and r.get("key") == pk_race and r.get("asked") == 2 for r in decisions.load())
+
+    # 3. Concurrent open decision created between orphan discovery and real release_closed_key stays open under ping.lock
+    pk_orphan = "@drift:repo:orph1"
+    (gl_home / "decisions.jsonl").write_text("")
+    greenlight.pinged({pk_orphan: 100})
+    real_release = greenlight.release_closed_key
+
+    def racing_release(k):
+        new_rec = {"id": "dec-new", "key": pk_orphan, "ts": 1_700_000_002, "last_ts": 1_700_000_002, "asked": 1, "status": "open", "text": "new"}
+        (gl_home / "decisions.jsonl").write_text(json.dumps(new_rec) + "\n")
+        return real_release(k)
+
+    monkeypatch.setattr(greenlight, "release_closed_key", racing_release)
+    ws_state.resolve_steward_pings("confirm", "repo", card, None, started=1_700_000_000)
+    assert pk_orphan in greenlight.pinged()
+
+
+def test_resolve_card_key_by_ws_path_disambiguates_duplicate_names(gl_home, tmp_path):
+    p_a = tmp_path / "repoA" / "fix-ci"
+    p_b = tmp_path / "repoB" / "fix-ci"
+    p_a.mkdir(parents=True)
+    p_b.mkdir(parents=True)
+    rows = [
+        {"id": "wt-a", "name": "fix-ci", "card": "repoA:fix-ci", "path": str(p_a), "forge": "github", "project": "acme/repoA", "mr": {"iid": 11}},
+        {"id": "wt-b", "name": "fix-ci", "card": "repoB:fix-ci", "path": str(p_b), "forge": "github", "project": "acme/repoB", "mr": {"iid": 22}},
+    ]
+    with pytest.raises(ValueError, match="ambiguous workspace"):
+        ws_state.resolve_card_key("fix-ci", rows=rows)
+    key, row = ws_state.resolve_card_key("fix-ci", rows=rows, ws_path=str(p_b))
+    assert key == "repoB:fix-ci"
+    assert row is not None and row["id"] == "wt-b"
+    # Card key, MR ref, and path arg match the row at ws_path
+    assert ws_state.resolve_card_key("repoB:fix-ci", rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    assert ws_state.resolve_card_key("#22", rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    assert ws_state.resolve_card_key(str(p_b), rows=rows, ws_path=str(p_b))[0] == "repoB:fix-ci"
+    # Stale or mismatched arg at a reused path must fail closed rather than mutating the replacement
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("other-ws", rows=rows, ws_path=str(p_b))
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("repoA:fix-ci", rows=rows, ws_path=str(p_b))
+    with pytest.raises(LookupError, match="not found at"):
+        ws_state.resolve_card_key("#11", rows=rows, ws_path=str(p_b))
+
+
+
+@pytest.mark.parametrize("field,value", [
+    ("branch", "other"), ("target_branch", "other"), ("touched_files", ["new"]),
+    ("touched_dirty", ["dirty"]), ("touched_committed", ["committed"]), ("noted_risks", ["risk"]),
+])
+def test_prefetch_compares_original_card_under_lock(gl_home, field, value):
+    row = {"id": "w", "name": "pr", "branch": "feat", "next": {"step": "verified", "owner": "agent"}}
+    with mock.patch.object(ws_state, "touched", return_value=None):
+        card, _ = ws_state.observe(row, recs=[])
+    with mock.patch.object(ws_state, "touched", return_value=(["computed"], [], [])) as touched:
+        result = ws_state._prefetch_touch(row)
+        card[field] = value
+        ws_state.save(card)
+        updated, _ = ws_state.observe(row, recs=[], _precomputed_touch=result)
+        touched.assert_called_once()
+    if field == "noted_risks":
+        assert updated[field] == value and updated["touched_files"] == ["computed"]
+    else:
+        for key in ("touched_files", "touched_dirty", "touched_committed"):
+            assert updated[key] == card[key]
+
+
+def test_prefetch_retry_policy_and_order(gl_home):
+    rows = [{"name": name, "id": name} for name in ("bad", "ok", "detached")]
+    rows[-1]["rebase"] = True
+
+    def compute(row, *args, **kwargs):
+        if row["name"] == "bad":
+            raise OSError("failed")
+        assert row["name"] == "ok"
+
+    with mock.patch.object(ws_state, "touched", side_effect=compute) as touched:
+        assert ws_state.prefetch_touches(rows[:1]) == [ws_state._UNSET]
+        touched.assert_not_called()
+        with pytest.raises(OSError):
+            ws_state.prefetch_touches(rows)
+        bad, ok, detached = ws_state.prefetch_touches(rows, best_effort=True)
+        assert bad is detached is ws_state._UNSET
+        touched.reset_mock()
+        ws_state.observe(rows[1], recs=[], _precomputed_touch=ok)
+        ws_state.observe(rows[2], recs=[], _precomputed_touch=detached)
+        touched.assert_not_called()
+        with pytest.raises(OSError):
+            ws_state.observe(rows[0], recs=[], _precomputed_touch=bad)
+        touched.assert_called_once()
+
+
+def test_prefetch_keeps_interleaved_assignment_during_goal_backfill(gl_home):
+    row = {"id": "w", "name": "pr", "branch": "feat", "goal": "generated", "_goal_backfill": True}
+    with mock.patch.object(ws_state, "touched", return_value=(["computed"], [], [])):
+        ws_state.observe(row | {"goal": "", "_goal_backfill": False}, recs=[])
+        result = ws_state._prefetch_touch(row)
+        ws_state.observe(row | {"goal": "original", "_goal_backfill": False}, recs=[])
+        card, _ = ws_state.observe(row, recs=[], _precomputed_touch=result)
+    assert card["assignment_goal_source"] == "original" and card["touched_files"] == ["computed"]

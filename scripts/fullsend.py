@@ -37,6 +37,7 @@ import ade_common  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 
+from _gl import config_store
 from _gl import paths as _paths
 from _gl import state_io
 
@@ -105,9 +106,9 @@ def _lock(name="fullsend.lock"):
         yield
 
 
-def _write(path, data, indent=1):
+def _write(path, data):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp:
-        json.dump(data, tmp, indent=indent)
+        json.dump(data, tmp, indent=1)
         tmp.write("\n")
     os.replace(tmp.name, path)
 
@@ -159,6 +160,8 @@ def peer_hold_reason(peer, state):
         return f"{peer} runs an older greenlight that can't say whether it drives this PR"
     if state == "incomplete":
         return f"{peer} has an incomplete workspace scan and can't confirm whether it drives this PR"
+    if state == "error":
+        return f"{peer} returned an error while checking whether it drives this PR"
     return f"Can't reach {peer} to check that it isn't driving this PR" if state else ""
 
 
@@ -214,7 +217,10 @@ def wake(row, at=None, *, joined=False):
 
 
 def _branch(row):
-    return ((row.get("mr") or {}).get("source_branch") or row.get("branch") or "").removeprefix("refs/heads/")
+    mr = row.get("mr")
+    sb = mr.get("source_branch") if isinstance(mr, dict) else None
+    b = sb if isinstance(sb, str) and sb else (row.get("branch") if isinstance(row.get("branch"), str) else "")
+    return b.removeprefix("refs/heads/")
 
 
 def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, joining=False):
@@ -610,6 +616,22 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
+def publish_spent(row, card, head):
+    """Non-quota publish dispatches counting toward MAX_AUTO_ATTEMPTS for `head` over the current PR head."""
+    import ws_state  # noqa: PLC0415
+    mr_sha = (row.get("mr") or {}).get("sha") or ""
+    if not (head and mr_sha):
+        return []
+    dispatches = (card or {}).get("dispatches") or []
+    prefix = f"publish@{head}:{mr_sha}:"
+    return [
+        d for d in dispatches
+        if (str(d.get("sig") or "").startswith(prefix)
+            or (d.get("one_turn") and len(parts := str(d.get("sig") or "").split(":")) > 1 and parts[1] == mr_sha))
+        and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, row, dispatches)))
+    ]
+
+
 def publication_identity_matches(row, rec):
     """Non-handoff identity of a publication question (worktree, goal, repo, forge, branch, MR, PR head, target)."""
     mr = row.get("mr") or {}
@@ -882,6 +904,7 @@ def conflict_target(row):
 
 def _github_integration_policy(project, target):
     """Read both classic protection and active rulesets at integration time."""
+    from gl_core.lifecycle import gh_rules_policy  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     owner, _, name = project.partition("/")
     query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
@@ -893,9 +916,18 @@ def _github_integration_policy(project, target):
         raise ValueError("Cannot confirm the default branch")
     classic = ref.get("branchProtectionRule", {})
     rules = greenlight.gh_branch_rules(project, target)
-    non_rebase = repo.get("mergeCommitAllowed") is not False or repo.get("squashMergeAllowed") is not False
-    allowed = (repo.get("viewerPermission") == "ADMIN" and non_rebase and (classic is None or classic.get("requiresLinearHistory") is False)
-               and rules is not None and all(isinstance(r, dict) and r.get("type") and r["type"] != "required_linear_history" for r in rules))
+    policy = gh_rules_policy(rules) if isinstance(rules, list) else None
+    repo_non_rebase = {m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed")) if repo.get(k) is not False}
+    rule_methods = policy["methods"] if policy else None
+    non_rebase = bool(repo_non_rebase if rule_methods is None else (repo_non_rebase & set(rule_methods)))
+    allowed = (
+        repo.get("viewerPermission") == "ADMIN"
+        and non_rebase
+        and (classic is None or classic.get("requiresLinearHistory") is False)
+        and policy is not None
+        and policy["valid"]
+        and not policy["linear"]
+    )
     return ref["name"], allowed
 
 
@@ -1064,6 +1096,10 @@ def conf():
         c = json.loads((_state() / "config.json").read_text()).get("full_send")
     except (OSError, ValueError, AttributeError):
         c = None
+    return _effective_conf(c)
+
+
+def _effective_conf(c):
     c = c if isinstance(c, dict) else {}
     out = {**DEFAULTS, **{k: v for k, v in c.items() if k in DEFAULTS and isinstance(v, str) and v.strip()}}
     if out["effort"] not in EFFORTS:
@@ -1239,21 +1275,18 @@ def confidence_info(threshold=None):
     return {"min_confidence": val, "zone": confidence_zone(val), "yolo": is_yolo(val)}
 
 
+def _update_section(section, patch):
+    def edit(raw):
+        current = raw.get(section)
+        raw[section] = (current if isinstance(current, dict) else {}) | patch
+
+    return config_store.update(edit, path=_state() / "config.json", propagate_read_errors=True)[section]
+
+
 def set_min_confidence(value):
     """Persist orchestrator.min_confidence in config.json under config.lock, preserving all other keys."""
     val = parse_confidence(value)
-    f = _state() / "config.json"
-    with _lock("config.lock"):
-        try:
-            d = json.loads(f.read_text())
-        except FileNotFoundError:
-            d = {}
-        if not isinstance(d, dict):
-            raise ValueError("config.json must be a JSON object")
-        orch = dict(d.get("orchestrator") or {}) if isinstance(d.get("orchestrator"), dict) else {}
-        orch["min_confidence"] = val
-        d["orchestrator"] = orch
-        _write(f, d, indent=2)
+    _update_section("orchestrator", {"min_confidence": val})
     info = confidence_info(val)
     diag.event("full_send", did="confidence", state=info["zone"], min_confidence=val)
     return info
@@ -1266,19 +1299,9 @@ def set_conf(model=None, effort=None):
         raise ValueError(f"not a model any harness takes: {model!r}")
     if effort is not None and effort not in EFFORTS:
         raise ValueError(f"effort is one of {', '.join(EFFORTS)}")
-    f = _state() / "config.json"
-    with _lock("config.lock"):
-        try:
-            d = json.loads(f.read_text())
-        except FileNotFoundError:
-            d = {}
-        if not isinstance(d, dict):
-            raise ValueError("config.json must be a JSON object")
-        cur = dict(d.get("full_send") or {}) if isinstance(d.get("full_send"), dict) else {}
-        cur.update({k: v for k, v in (("model", model), ("effort", effort)) if v is not None})
-        d["full_send"] = cur
-        _write(f, d, indent=2)  # as decide.set_conf writes it: the user's key order kept
-    return conf()
+
+    patch = {k: v for k, v in (("model", model), ("effort", effort)) if v is not None}
+    return _effective_conf(_update_section("full_send", patch))
 
 
 def main(argv=None):

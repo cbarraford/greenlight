@@ -398,17 +398,101 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
     }
     check("voice: you cutting in, not its own echo", isBargeIn("wait hold on a second", "Three MRs are ready") && !isBargeIn("three MRs are", "Three MRs are ready") && !isBargeIn("hold on", ""))
     if !AVSpeechSynthesisVoice.speechVoices().isEmpty {
-        let syn = AVSpeechSynthesizer(), pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
-        var bufs = 0, ended = false, sc: AVAudioConverter?
-        syn.write(AVSpeechUtterance(string: "One minute.")) { b in
-            guard let b = b as? AVAudioPCMBuffer else { return }
-            if b.frameLength == 0 { ended = true; return }
-            if sc?.inputFormat != b.format { sc = AVAudioConverter(from: b.format, to: pf) }
-            if sc.flatMap({ convert(b, $0, pf) }) != nil { bufs += 1 }
+        do {  // single line via Voice.apple: audio converts for the player and ends once on didFinish (not a 0-frame buffer)
+            let v = Voice(), g = v.gen
+            var bufs = 0, frames = 0, ends = 0, gensOk = true
+            v.appleSpeech.onOut = { b, end, eg in
+                if eg != g { gensOk = false }
+                if let b { bufs += 1; frames += Int(b.frameLength) }
+                if end { ends += 1 }
+            }
+            v.apple("One minute.", g)
+            let until = Date() + 15
+            while ends == 0 && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.1)
+            check("voice: speech converts for the player and ends on didFinish (\(bufs) buffers, \(frames) frames, \(ends) end)",
+                  bufs > 0 && frames > 2000 && ends == 1 && gensOk && v.appleSpeech.isIdle)
         }
-        let until = Date() + 15
-        while !ended && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
-        check("voice: speech converts for the player and ends with an empty buffer (\(bufs) buffers)", bufs > 0 && ended)
+        do {  // three lines at once: serialized one at a time, full audio for every line, in order, one end each
+            let v = Voice(), g = v.gen, batch = ["First line.", "Second line.", "Third line."]
+            var order = [String](), curFrames = 0, framesPerLine = [Int](), ends = 0, gensOk = true
+            v.appleSpeech.onOut = { [unowned v] b, end, eg in
+                if eg != g { gensOk = false }
+                if let b {
+                    if let cur = v.appleSpeech.active?.utterance.speechString, order.last != cur { order.append(cur) }
+                    curFrames += Int(b.frameLength)
+                }
+                if end { ends += 1; framesPerLine.append(curFrames); curFrames = 0 }
+            }
+            for line in batch { v.apple(line, g) }
+            let until = Date() + 20
+            while ends < batch.count && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.1)
+            check("voice: three Apple lines at once arrive whole, in order, with one end each (\(framesPerLine) frames, order \(order))",
+                  ends == batch.count && order == batch && framesPerLine.count == batch.count
+                  && framesPerLine.allSatisfy { $0 > 2000 } && curFrames == 0 && gensOk && v.appleSpeech.isIdle)
+        }
+        do {  // barge-in: silence() drops waiting lines; late callbacks from cut-off line never touch the next reply
+            let v = Voice(), g1 = v.gen
+            var midLine = false, cut = false, leakedOld = false, newFrames = 0, newEnds = 0, seenLines = [String]()
+            v.appleSpeech.onOut = { [unowned v] b, end, eg in
+                if cut && eg == g1 { leakedOld = true; return }
+                if !cut && eg == g1 && b != nil {  // cut in on the first audio, so the line is always still being said
+                    midLine = v.appleSpeech.active?.utterance.speechString.hasPrefix("One two three") == true
+                    cut = true
+                    return v.silence()
+                }
+                if cut && eg == v.gen {
+                    if let b {
+                        if let cur = v.appleSpeech.active?.utterance.speechString, seenLines.last != cur { seenLines.append(cur) }
+                        newFrames += Int(b.frameLength)
+                    }
+                    if end { newEnds += 1 }
+                }
+            }
+            v.apple("One two three four five six seven eight nine ten.", g1)
+            v.apple("Waiting line one.", g1)
+            v.apple("Waiting line two.", g1)
+            let waitStart = Date() + 10
+            while !cut && Date() < waitStart { RunLoop.main.run(until: Date() + 0.02) }
+            v.apple("Stale line.", g1)  // stale gen must be ignored
+            v.apple("Fresh reply.", v.gen)
+            v.appleSpeech.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "late cut-off"))
+            let waitNew = Date() + 15
+            while newEnds == 0 && Date() < waitNew { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.3)
+            check("voice: barge-in drops waiting Apple lines and lets the next reply finish cleanly (\(newFrames) frames, \(newEnds) end, seen \(seenLines))",
+                  midLine && !leakedOld && newFrames > 2000 && newEnds == 1 && seenLines == ["Fresh reply."] && v.appleSpeech.isIdle)
+        }
+        do {  // cut in the moment a line starts, before any audio: a synthesizer reused after that loses about one next line in five
+            let v = Voice()
+            var frames = [Int: Int](), ends = [Int: Int]()
+            v.appleSpeech.onOut = { b, end, eg in
+                if let b { frames[eg, default: 0] += Int(b.frameLength) }
+                if end { ends[eg, default: 0] += 1 }
+            }
+            var whole = 0
+            let rounds = 20
+            for _ in 0..<rounds {
+                v.apple("One two three four five six seven eight nine ten.", v.gen)
+                v.silence()
+                let g = v.gen
+                v.apple("Fresh reply.", g)
+                let until = Date() + 5
+                while ends[g] == nil && Date() < until { RunLoop.main.run(until: Date() + 0.02) }
+                if frames[g, default: 0] > 2000 && ends[g] == 1 { whole += 1 }
+            }
+            check("voice: a line said right after an instant cut-in is whole (\(whole) of \(rounds))", whole == rounds && ends.count == rounds)
+        }
+        do {  // a line the system cancels still ends, once, so the queue can't stick
+            let v = Voice(), g = v.gen
+            var ends = 0
+            v.appleSpeech.onOut = { _, end, _ in if end { ends += 1 } }
+            v.apple("One two three four five six seven eight nine ten.", g)
+            if let u = v.appleSpeech.active?.utterance { v.appleSpeech.speechSynthesizer(AVSpeechSynthesizer(), didCancel: u) }
+            RunLoop.main.run(until: Date() + 1)
+            check("voice: a cancelled Apple line ends once (\(ends))", ends == 1 && v.appleSpeech.isIdle)
+        }
     } else {
         print("skip voice: no AVSpeechSynthesisVoice installed in this headless environment")
     }
@@ -847,6 +931,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: Speech.kokoro reads length-prefixed PCM and recovers cleanly on EOF",
               gotPCM == pcm && afterEOF == nil)
     }
+    runVoicePipelineReliabilityTests(check: check)
 
     // 6. LivePreview full playback & refusal paths against loopback fake WebSocket server
     do {
@@ -1588,31 +1673,42 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     w.pendingRestart?.perform(); w.pendingRestart?.cancel(); w.on = false; v.on = false; AudioPick.input.set(nil)
     check("audio devices: two reasons to restart within the debounce come as one restart that asks both", asked == ["first", "second"])
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
+    AudioPick.output.set(nil)
+    check("audio devices: no output unit follows the default when nothing is picked", pinAudio(nil, .output) == .system)
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+    check("audio devices: a picked output without an audio unit is missing", pinAudio(nil, .output) == .missing)
+    AudioPick.output.set(nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
-    let e = AVAudioEngine(), def = systemAudioDevice(.output)
-    AudioPick.output.set(nil)
-    let none = e.outputNode.pin(.output)
-    ud.set("unplugged-uid", forKey: "audioOut")
-    let gone = e.outputNode.pin(.output)
-    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-    let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
-    check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
-          none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    // Release each engine and its output node before Core Audio reconfigures the next route or aggregate.
+    let def = systemAudioDevice(.output)
+    autoreleasepool {
+        let e = AVAudioEngine()
+        AudioPick.output.set(nil)
+        let none = e.outputNode.pin(.output)
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let gone = e.outputNode.pin(.output)
+        AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+        let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+        check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+              none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    }
     // With a second real output (not on a CI Mac over SSH): pin to it, check the unit moved, clear the pick, check it's back
     let fake = AudioDevices.fake
     AudioDevices.fake = nil
     defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
-    if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
-        let e2 = AVAudioEngine()
-        AudioPick.output.set(other.1)
-        let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
-        AudioPick.output.set(nil)
-        let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
-        AudioPick.output.set(other.1); e2.outputNode.pin(.output)
-        ud.set("unplugged-uid", forKey: "audioOut")
-        let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
-        check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+    autoreleasepool {
+        if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+            let e2 = AVAudioEngine()
+            AudioPick.output.set(other.1)
+            let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+            AudioPick.output.set(nil)
+            let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+            AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+            ud.set("unplugged-uid", forKey: "audioOut")
+            let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
+            check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+        }
     }
     // Voice mode without voice processing runs mic and output on one unit: a private aggregate joins a separate mic and output
     if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
@@ -1624,6 +1720,482 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
         agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
         check("audio devices: a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
               both == true && listed == false)
+    }
+}
+
+/// Regression tests for Kokoro stop deadlock, stale async TTS callbacks, Gemini Live speaking wedges, and quick-type liveDrop.
+func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
+    func spin(_ secs: Double, until: () -> Bool = { false }) {
+        let end = Date() + secs
+        while !until() && Date() < end { RunLoop.main.run(until: min(end, Date() + 0.005)) }
+    }
+    func waitReady(_ fh: FileHandle, timeout: Double = 10.0) -> Bool {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let ms = max(1, Int32((deadline.timeIntervalSinceNow * 1000).rounded(.up)))
+            let rc = poll(&pfd, 1, ms)
+            if rc < 0 && errno == EINTR { continue }
+            guard rc > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return false }
+            return (try? fh.read(upToCount: 1)) == Data("R".utf8)
+        }
+        return false
+    }
+    let tone = (0..<2400).map { Int16(10000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
+
+    // 1. voice-1: Speech.stop() must terminate a stalled Kokoro process immediately and unblock Speech.q
+    do {
+        let s = Speech()
+        let p = Process(), inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-c", "import sys, time; sys.stdin.readline(); sys.stderr.write('R'); sys.stderr.flush(); time.sleep(30)"]
+        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
+        try? p.run()
+        defer {
+            if p.isRunning { p.terminate(); p.waitUntilExit() }
+            try? inPipe.fileHandleForWriting.close(); try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
+        s.proc = p; s.kin = inPipe.fileHandleForWriting; s.kout = outPipe.fileHandleForReading; s.ready = true; s.status = ""
+        let kokoroDone = DispatchSemaphore(value: 0), nextDone = DispatchSemaphore(value: 0)
+        s.q.async { _ = s.kokoro("stalled synthesis"); kokoroDone.signal() }
+        let childReady = waitReady(errPipe.fileHandleForReading)  // bounded: child consumed stdin and is stalled in sleep
+        s.stop()
+        s.q.async { nextDone.signal() }
+        let unblocked = kokoroDone.wait(timeout: .now() + 1.5) == .success && nextDone.wait(timeout: .now() + 1.5) == .success
+        if unblocked && p.isRunning { p.waitUntilExit() }
+        check("voice: Speech.stop() terminates a stalled Kokoro process and unblocks Speech.q (ready \(childReady), unblocked \(unblocked), running \(p.isRunning), speechReady \(s.ready), status \(s.status))",
+              childReady && unblocked && !p.isRunning && !s.ready && s.proc == nil && s.status.isEmpty)
+    }
+
+    // 1b. Speech.warm() generation guards, stop during startup, stale completion after stop+warm, TOCTOU after stop, and no respawn on stop
+    do {
+        let savedKind = ud.string(forKey: "speech")
+        ud.set("kokoro", forKey: "speech")
+        let s = Speech()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("gl-kokoro-warm-\(UUID().uuidString)")
+        defer {
+            s.kokoroLaunch = nil
+            s.beforeKokoroRestart = nil
+            s.stop()
+            s.q.sync {}
+            ud.set(savedKind, forKey: "speech")
+            try? FileManager.default.removeItem(at: marker)
+        }
+
+        // Stop during warm() while kokoroRead("Ready.") is blocked
+        let stallScript = """
+        import pathlib, sys, time
+        sys.stdin.readline()
+        pathlib.Path(sys.argv[1]).write_text("R")
+        time.sleep(30)
+        """
+        s.kokoroLaunch = { ("/usr/bin/python3", ["-c", stallScript, marker.path], nil) }
+        s.warm()
+        spin(10.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
+        let stalledProc = s.proc
+        s.stop()
+        s.q.sync {}
+        if let stalledProc, stalledProc.isRunning { stalledProc.waitUntilExit() }
+        let stoppedWarm = stalledProc != nil && !(stalledProc?.isRunning ?? true) && s.proc == nil && !s.ready && s.kin == nil && s.kout == nil && s.status.isEmpty
+
+        // Stale warm() completion (ok == true on SIGTERM) after stop() + newer warm() must not clobber newer proc/handles.
+        // After flushing PCM on first SIGTERM, p1 waits for EOF on stdin, which only happens once warm()'s stale completion closes wIn on s.q.
+        try? FileManager.default.removeItem(at: marker)
+        let staleScript = """
+        import pathlib, select, signal, struct, sys
+        pcm = b"\\x01\\x00" * 4
+        class GotTerm(Exception): pass
+        def on_term(_s, _f):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            sys.stdout.buffer.write(struct.pack("<I", len(pcm)) + pcm)
+            sys.stdout.buffer.flush()
+            raise GotTerm()
+        signal.signal(signal.SIGTERM, on_term)
+        sys.stdin.readline()
+        try:
+            pathlib.Path(sys.argv[1]).write_text("R")
+            select.select([], [], [], 10)
+        except GotTerm:
+            sys.exit(0 if select.select([sys.stdin], [], [], 3)[0] and sys.stdin.read(1) == "" else 2)
+        """
+        let freshScript = """
+        import struct, sys
+        ready_pcm = b"\\x02\\x00" * 4
+        reply_pcm = b"\\x09\\x00\\x08\\x00"
+        if sys.stdin.readline():
+            sys.stdout.buffer.write(struct.pack("<I", len(ready_pcm)) + ready_pcm)
+            sys.stdout.buffer.flush()
+        if sys.stdin.readline():
+            sys.stdout.buffer.write(struct.pack("<I", len(reply_pcm)) + reply_pcm)
+            sys.stdout.buffer.flush()
+        """
+        var launchCount = 0
+        s.kokoroLaunch = {
+            launchCount += 1
+            if launchCount == 1 { return ("/usr/bin/python3", ["-c", staleScript, marker.path], nil) }
+            return ("/usr/bin/python3", ["-c", freshScript], nil)
+        }
+        s.warm()
+        spin(10.0) { FileManager.default.fileExists(atPath: marker.path) && s.proc != nil }
+        let p1 = s.proc
+        s.stop()
+        s.warm()
+        spin(10.0) { s.ready && s.proc !== p1 }
+        spin(5.0) { !(p1?.isRunning ?? true) }  // p1 exits only after stale completion closes wIn on s.q
+        s.q.sync {}
+        let p2 = s.proc
+        let freshPCM = s.q.sync { s.kokoro("second") }
+        let staleIgnored = p1 != nil && !(p1?.isRunning ?? true) && p1?.terminationReason == .exit && p1?.terminationStatus == 0 && p2 != nil && p2 !== p1 && s.ready && freshPCM == Data([9, 0, 8, 0]) && s.status.isEmpty
+
+        // TOCTOU: kokoro() running on q after stop() already cleared _ready/_proc (before stop's q.async clears kin/kout) must not corrupt status
+        let inT = Pipe(), outT = Pipe()
+        try? outT.fileHandleForWriting.close()
+        defer { try? inT.fileHandleForWriting.close(); try? outT.fileHandleForReading.close() }
+        let entered = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+        var toctouData: Data? = Data([1])
+        var toctouStatus = "unset"
+        s.stop()
+        s.q.sync {}
+        s.kin = inT.fileHandleForWriting; s.kout = outT.fileHandleForReading; s.ready = true; s.status = ""
+        s.q.async {
+            entered.signal()
+            _ = stopped.wait(timeout: .now() + 1.5)
+            toctouData = s.kokoro("after stop")
+            toctouStatus = s.status
+        }
+        _ = entered.wait(timeout: .now() + 1.5)
+        s.stop()
+        stopped.signal()
+        s.q.sync {}
+        let toctouClean = toctouData == nil && toctouStatus.isEmpty
+
+        // Superseded warm(expectedGen:) and failed kokoro() interleaved with stop() must not respawn Kokoro or mutate stuck
+        var respawnLaunches = 0
+        s.kokoroLaunch = {
+            respawnLaunches += 1
+            return ("/usr/bin/python3", ["-c", "import time; time.sleep(10)"], nil)
+        }
+        let staleGen = s.stopGen
+        s.stuck = "keep-stuck"
+        s.stop()
+        s.warm(expectedGen: staleGen)
+        s.q.sync {}
+        let noStaleWarm = respawnLaunches == 0 && s.proc == nil && s.stuck == "keep-stuck"
+        s.stuck = nil
+
+        let inE = Pipe(), outE = Pipe()
+        try? outE.fileHandleForWriting.close()
+        defer { try? inE.fileHandleForWriting.close(); try? outE.fileHandleForReading.close() }
+        s.kin = inE.fileHandleForWriting; s.kout = outE.fileHandleForReading; s.ready = true; s.status = ""
+        // Force stop() right between kokoro()'s failure ownership check and warm(expectedGen: g)
+        s.beforeKokoroRestart = { s.stop() }
+        s.q.sync { _ = s.kokoro("eof before stop") }
+        s.beforeKokoroRestart = nil
+        s.q.sync {}  // drain queued stop() cleanup and warm(expectedGen: g)
+        let noRespawnAfterStop = respawnLaunches == 0 && s.proc == nil && !s.ready && s.status.isEmpty
+
+        check("voice: Speech.warm() stop/stale/TOCTOU/respawn guards hold (stoppedWarm \(stoppedWarm), staleIgnored \(staleIgnored), toctou \(toctouClean), noStaleWarm \(noStaleWarm), noRespawn \(noRespawnAfterStop))",
+              stoppedWarm && staleIgnored && toctouClean && noStaleWarm && noRespawnAfterStop)
+    }
+
+    // 2. voice-2: stale Kokoro/ElevenLabs async callbacks after stopAll() / hush() must not emit fallback notes or wipe a new turn's banner
+    do {
+        let sp = Speech.shared
+        let savedKind = ud.string(forKey: "speech")
+        let c = Core(session: -9013)
+        let v = c.voice
+        defer {
+            sp.stop()
+            sp.q.sync {}
+            ud.set(savedKind, forKey: "speech")
+            sp.status = ""
+            v.stopAll()
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        ud.set("kokoro", forKey: "speech")
+
+        // 2a: late failure after stopAll() must not post a chat fallback message or set fallback
+        let pFail = Process(), inFail = Pipe(), outFail = Pipe(), errFail = Pipe()
+        pFail.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        pFail.arguments = ["-c", "import sys, time, struct; sys.stdin.readline(); sys.stderr.write('R'); sys.stderr.flush(); time.sleep(0.15); sys.stdout.buffer.write(struct.pack('<I', 0)); sys.stdout.buffer.flush()"]
+        pFail.standardInput = inFail; pFail.standardOutput = outFail; pFail.standardError = errFail
+        try? pFail.run()
+        defer {
+            if pFail.isRunning { pFail.terminate(); pFail.waitUntilExit() }
+            try? errFail.fileHandleForReading.close()
+        }
+        sp.proc = pFail; sp.kin = inFail.fileHandleForWriting; sp.kout = outFail.fileHandleForReading; sp.ready = true; sp.status = ""
+        v.on = true; v.isLive = false; v.muted = false; v.fallback = ""; v.toldFallback = ""
+        let msgsBefore = c.msgs.count
+        v.say("Stale failing line.")
+        let failReady = waitReady(errFail.fileHandleForReading)  // bounded: Speech.q is inside kokoroRead
+        v.stopAll()
+        sp.q.sync {}
+        spin(0.1)
+        let noSpuriousFallback = failReady && !v.on && v.fallback.isEmpty && v.toldFallback.isEmpty && c.msgs.count == msgsBefore
+
+        // 2b: late success after hush() must not wipe a newer turn's fallback banner
+        let pOk = Process(), inOk = Pipe(), outOk = Pipe(), errOk = Pipe()
+        pOk.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        pOk.arguments = ["-c", "import sys, time, struct; sys.stdin.readline(); sys.stderr.write('R'); sys.stderr.flush(); time.sleep(0.15); pcm = b'\\x01\\x00' * 8; sys.stdout.buffer.write(struct.pack('<I', len(pcm)) + pcm); sys.stdout.buffer.flush()"]
+        pOk.standardInput = inOk; pOk.standardOutput = outOk; pOk.standardError = errOk
+        try? pOk.run()
+        defer {
+            if pOk.isRunning { pOk.terminate(); pOk.waitUntilExit() }
+            try? errOk.fileHandleForReading.close()
+        }
+        sp.proc = pOk; sp.kin = inOk.fileHandleForWriting; sp.kout = outOk.fileHandleForReading; sp.ready = true; sp.status = ""
+        v.on = true; v.isLive = false; v.muted = false; v.fallback = ""
+        v.say("Stale succeeding line.")
+        let okReady = waitReady(errOk.fileHandleForReading)  // bounded: Speech.q is inside kokoroRead
+        v.hush()
+        v.fallback = "New turn fallback reason"
+        sp.q.sync {}
+        spin(0.1)
+        let keptNewBanner = okReady && v.fallback == "New turn fallback reason"
+        check("voice: stale Kokoro callbacks after stopAll() or hush() do not post fallback messages or wipe a new turn's banner (failReady \(failReady), stopClean \(noSpuriousFallback), okReady \(okReady), keptBanner \(keptNewBanner))",
+              noSpuriousFallback && keptNewBanner)
+    }
+
+    // 3. voice-3: Gemini Live speaking must clear when !engine.isRunning or when trailing quiet PCM arrives after liveTurnDone()
+    do {
+        let v3a = Voice()
+        defer { v3a.stopAll(); v3a.freshEngine() }
+        v3a.on = true; v3a.isLive = true; v3a.live.api = .gemini
+        v3a.engine.attach(v3a.player)
+        try? v3a.engine.link(v3a.player, to: v3a.engine.mainMixerNode, format: v3a.speechFormat)
+        v3a.liveAudio(tone)
+        v3a.liveTurnDone()
+        spin(0.1)
+        let stoppedEngineClear = !v3a.engine.isRunning && v3a.speaking == 0 && !v3a.holdsFloor
+        v3a.speaking = 1
+        v3a.liveTurnDone()
+        spin(0.05)
+        let manualSpeakingClear = v3a.speaking == 0 && !v3a.holdsFloor
+
+        let v3b = Voice()
+        defer { v3b.stopAll(); v3b.freshEngine() }
+        v3b.on = true; v3b.isLive = true; v3b.live.api = .gemini; v3b.vp = false
+        v3b.engine.attach(v3b.player)
+        try? v3b.engine.link(v3b.player, to: v3b.engine.mainMixerNode, format: v3b.speechFormat)
+        v3b.engine.mainMixerNode.outputVolume = 0
+        try? v3b.engine.start()
+        var trailingQuietClear = false
+        var nextAudibleKept = false
+        if v3b.engine.isRunning {
+            v3b.liveAudio(tone)
+            let started = v3b.speaking == 1
+            v3b.liveTurnDone()
+            v3b.liveAudio(Data(count: 1920))  // trailing 960-frame silent chunk after turnComplete
+            spin(1.2) { v3b.speaking == 0 }
+            trailingQuietClear = started && v3b.speaking == 0 && !v3b.holdsFloor
+
+            // Positive case: genuinely audible next turn during the 0.5s tail keeps speaking active until its own turnDone
+            v3b.liveAudio(tone)
+            v3b.liveTurnDone()
+            spin(0.20)
+            v3b.liveAudio(tone)
+            spin(0.85)
+            let stayedForAudible = v3b.speaking == 1
+            v3b.liveTurnDone()
+            spin(1.2) { v3b.speaking == 0 }
+            nextAudibleKept = stayedForAudible && v3b.speaking == 0
+        }
+        check("voice: Gemini Live speaking clears on stopped engine and after trailing silent PCM past liveTurnDone (running \(v3b.engine.isRunning), stopped \(stoppedEngineClear), manual \(manualSpeakingClear), trailing \(trailingQuietClear), audibleKept \(nextAudibleKept))",
+              stoppedEngineClear && manualSpeakingClear && trailingQuietClear && nextAudibleKept)
+    }
+
+    // 4. voice-4: quick-type while Gemini Live is speaking keeps dropping residual audio until a real turn boundary, then clears liveDrop
+    do {
+        let c4 = Core(session: -9014)
+        let v4 = c4.voice
+        let savedSSH = sshOverride
+        var finishTurn: ((Int32) -> Void)?
+        sshOverride = { _, _, _, _, onExit in finishTurn = onExit; return Process() }
+        geminiEnv.lock.lock()
+        let savedGeminiEnvRead = geminiEnv.read, savedGeminiEnvUnanswered = geminiEnv.unanswered
+        geminiEnv.read = (true, nil); geminiEnv.unanswered = false
+        geminiEnv.lock.unlock()
+        keyLock.lock(); let savedGeminiKey = keys["gemini"]; keys["gemini"] = .some(nil); keyLock.unlock()
+        defer {
+            finishTurn?(0)
+            sshOverride = savedSSH
+            v4.awaitTimeout = 8.0
+            v4.stopAll(); v4.freshEngine()
+            geminiEnv.lock.lock()
+            geminiEnv.read = savedGeminiEnvRead; geminiEnv.unanswered = savedGeminiEnvUnanswered
+            geminiEnv.lock.unlock()
+            keyLock.lock(); keys["gemini"] = savedGeminiKey; keyLock.unlock()
+            try? FileManager.default.removeItem(at: c4.transcriptFile)
+            try? FileManager.default.removeItem(at: c4.questionsURL)
+        }
+        v4.on = true; v4.isLive = true; v4.live.api = .gemini; v4.vp = false
+        v4.engine.attach(v4.player)
+        try? v4.engine.link(v4.player, to: v4.engine.mainMixerNode, format: v4.speechFormat)
+        v4.engine.mainMixerNode.outputVolume = 0
+        try? v4.engine.start()
+        var droppedOld = false
+        var stayedDroppedOnTypedSay = false
+        var spokeAfterTurnDone = false
+        var spokeAfterInterrupted = false
+        var postTurnDoneTypedPlaysNext = false
+        var saidBeforeAudioStopped = false
+        var multiBatchPendingKept = false
+        var cancelledWhileOpenClean = false
+        var timeoutCleanupWorks = false
+        var clearedOnHandedSay = false
+        if v4.engine.isRunning {
+            // 4a: Mid-turn quick-type (before .turnDone) drops old speech and keeps liveDrop true across a typed say() (readCall == nil)
+            v4.liveAudio(tone)
+            v4.typed("check PR 42")
+            droppedOld = v4.liveDrop && v4.speaking == 0
+            v4.say("PR 42 has green CI.")
+            v4.liveAudio(tone)
+            stayedDroppedOnTypedSay = v4.liveDrop && v4.speaking == 0
+            // .turnDone ends the hushed turn and clears liveDrop so subsequent audio plays
+            v4.onLive(.turnDone)
+            let clearedOnTurnDone = !v4.liveDrop && !v4.liveTurnOpen
+            v4.liveAudio(tone)
+            spokeAfterTurnDone = clearedOnTurnDone && v4.speaking == 1
+            // 4b: .interrupted clears liveDrop after a mid-turn hush() so subsequent audio plays
+            v4.hush()
+            let droppedOnHush = v4.liveDrop && v4.speaking == 0
+            v4.onLive(.interrupted)
+            let clearedOnInterrupted = !v4.liveDrop && !v4.liveTurnOpen
+            v4.liveAudio(tone)
+            spokeAfterInterrupted = droppedOnHush && clearedOnInterrupted && v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4c: Quick-type AFTER .turnDone while a pending cue (awaiting != nil, trailing transcript) and 0.5s tail still hold speaking == 1 must NOT strand liveDrop == true
+            let tailRun = Run("status?"); tailRun.handOff = "call_tail_4"
+            c4.run = tailRun; v4.calls.insert("call_tail_4"); v4.muted = false
+            v4.say("Build is green.")
+            v4.flushLive()
+            let pendingQueued = v4.awaiting != nil && v4.livePendingReads.count == 1
+            v4.liveAudio(tone)
+            v4.onLive(.turnDone)  // transcript hasn't arrived yet, so awaiting stays non-nil during playback tail
+            let stillDrainingWithAwaiting = pendingQueued && v4.awaiting != nil && v4.speaking == 1 && !v4.liveTurnOpen && v4.livePendingReads.isEmpty
+            c4.run = nil; v4.calls.remove("call_tail_4")
+            v4.typed("follow up during tail")
+            let tailClearedCleanly = v4.speaking == 0 && !v4.liveDrop && v4.awaiting == nil
+            v4.onLive(.said("Build is green."))  // trailing transcript after turnDone
+            v4.say("Typed tail reply.")
+            v4.liveAudio(tone)
+            postTurnDoneTypedPlaysNext = stillDrainingWithAwaiting && tailClearedCleanly && !v4.liveDrop && v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4d: .said arriving before the first audible chunk clears awaiting while livePendingReads stays non-empty, so hush() still drops the cancelled reply's audio until .turnDone
+            let preRun = Run("pre-audio?"); preRun.handOff = "call_pre_4"
+            c4.run = preRun; v4.calls.insert("call_pre_4"); v4.muted = false
+            v4.say("Deploy finished.")
+            v4.flushLive()
+            v4.onLive(.said("Deploy finished."))
+            let cueClearedBeforeAudio = v4.awaiting == nil && !v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.hush()
+            let hushedPreAudio = v4.liveDrop && v4.livePendingReads.isEmpty
+            v4.liveAudio(tone)
+            let droppedCancelledAudio = v4.speaking == 0 && v4.liveDrop
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            saidBeforeAudioStopped = cueClearedBeforeAudio && hushedPreAudio && droppedCancelledAudio && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_pre_4")
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4e: Multi-batch: A's .said before A's audio flushes B (2 pending); A's first audio pops only A so B remains hushable after A's .turnDone
+            let runA = Run("first?"); runA.handOff = "call_A4"
+            c4.run = runA; v4.calls.insert("call_A4"); v4.calls.insert("call_B4"); v4.muted = false
+            v4.say("Alpha done.")
+            v4.flushLive()
+            v4.queueRead("call_B4", ["Beta done."])
+            v4.onLive(.said("Alpha done."))  // flushes B before A's audio arrives
+            let twoPending = v4.livePendingReads.count == 2
+            v4.liveAudio(tone)  // opens A, pops only A
+            let oneLeftAfterA = v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.turnDone)  // closes A, keeps B pending
+            v4.silence()
+            let bStillPending = !v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.hush()
+            let hushedB = v4.liveDrop && v4.livePendingReads.isEmpty
+            v4.liveAudio(tone)  // B's audio must be dropped
+            let droppedB = v4.speaking == 0 && v4.liveDrop
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            multiBatchPendingKept = twoPending && oneLeftAfterA && bStillPending && hushedB && droppedB && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_A4"); v4.calls.remove("call_B4")
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4f: Cancelling queued batch B while batch A is speaking removes B's pending entry so A's tail quick-type does not strand liveDrop
+            let runC1 = Run("one?"); runC1.handOff = "call_C1"
+            c4.run = runC1; v4.calls.insert("call_C1"); v4.calls.insert("call_C2"); v4.muted = false
+            v4.say("One ready.")
+            v4.flushLive()
+            v4.liveAudio(tone)  // A speaking (liveTurnOpen == true, pending empty)
+            v4.queueRead("call_C2", ["Two ready."])
+            v4.onLive(.said("One ready."))  // flushes B while A is speaking
+            let bQueuedWhileOpen = v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.cancelled("call_C2"))  // cancels B while A is still open
+            let bRemovedWhileOpen = v4.liveTurnOpen && v4.livePendingReads.isEmpty
+            v4.onLive(.turnDone)  // A finishes, draining tail with speaking == 1
+            c4.run = nil; v4.calls.remove("call_C1"); v4.calls.remove("call_C2")
+            v4.typed("follow up after cancel")
+            let cancelTailClean = v4.speaking == 0 && !v4.liveDrop
+            v4.say("Typed reply after cancel.")
+            v4.liveAudio(tone)
+            cancelledWhileOpenClean = bQueuedWhileOpen && bRemovedWhileOpen && cancelTailClean && !v4.liveDrop && v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4g: awaitTimeout clears stale pending reads when idle (!liveTurnOpen) and preserves them when another turn is open (liveTurnOpen)
+            v4.awaitTimeout = 0.05
+            let runT1 = Run("t1?"); runT1.handOff = "call_T1"
+            c4.run = runT1; v4.calls.insert("call_T1"); v4.muted = false
+            v4.say("Idle timeout batch.")
+            v4.flushLive()
+            spin(0.25) { v4.awaiting == nil }
+            let idleTimeoutCleared = v4.awaiting == nil && v4.livePendingReads.isEmpty
+            v4.hush()
+            let idleHushClean = !v4.liveDrop
+            v4.liveAudio(tone)
+            let idlePlaysAfter = v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // Timeout while another turn is open must preserve pending B until B starts or is hushed
+            v4.liveAudio(tone)  // open turn A
+            let runT2 = Run("t2?"); runT2.handOff = "call_T2"
+            c4.run = runT2; v4.calls.insert("call_T2"); v4.muted = false
+            v4.say("Open timeout batch.")
+            v4.flushLive()
+            spin(0.25) { v4.awaiting == nil }
+            let openTimeoutPreserved = v4.awaiting == nil && v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.turnDone)  // close turn A
+            v4.silence()
+            v4.hush()
+            let openHushDropped = v4.liveDrop && v4.livePendingReads.isEmpty
+            v4.liveAudio(tone)
+            let openDroppedB = v4.speaking == 0
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            timeoutCleanupWorks = idleTimeoutCleared && idleHushClean && idlePlaysAfter && openTimeoutPreserved && openHushDropped && openDroppedB && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_T1"); v4.calls.remove("call_T2")
+            v4.awaitTimeout = 8.0
+            // 4h: say() WITH an active readCall clears liveDrop when handing a spoken reply to Live
+            v4.hush()
+            let droppedBeforeHanded = v4.liveDrop
+            let spokenRun = Run("spoken question"); spokenRun.handOff = "call_live_4"
+            c4.run = spokenRun; v4.calls.insert("call_live_4"); v4.muted = false
+            v4.say("Spoken reply.")
+            clearedOnHandedSay = droppedBeforeHanded && !v4.liveDrop
+            c4.run = nil; v4.calls.remove("call_live_4")
+        }
+        // 4i: stopAll() + openLive() starts with liveDrop == false, liveTurnOpen == false, and livePendingReads empty
+        v4.liveTurnOpen = true; v4.livePendingReads = [(1, "stale")]
+        v4.stopAll()
+        v4.on = true; v4.isLive = true; v4.openLive()
+        let clearedOnReopen = !v4.liveDrop && !v4.liveTurnOpen && v4.livePendingReads.isEmpty
+        spin(0.5) { !v4.on }  // wait for stubbed openLive() key lookup to finish before restoring geminiEnv
+        check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), multiBatch \(multiBatchPendingKept), cancelWhileOpen \(cancelledWhileOpenClean), timeout \(timeoutCleanupWorks), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
+              droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && multiBatchPendingKept && cancelledWhileOpenClean && timeoutCleanupWorks && clearedOnHandedSay && clearedOnReopen)
     }
 }
 

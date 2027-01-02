@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -440,6 +441,57 @@ def test_the_mac_and_a_phone_dont_both_win(srv):
         assert "device" not in rec
 
 
+def test_phone_reply_tracks_the_open_occurrence(srv):
+    q, token = ask(), paired(srv)
+    original = shown = listed(srv, token)[0]
+    text = q["question"] + "\nOptions: Retry it | Leave it"
+    assert decisions.match_ping(text, q["key"], kind=q["kind"])["open"]
+    assert decisions.asked(text, key=q["key"], kind=q["kind"], extra={"deadline": {"at": 123}}) == q["id"]
+    assert listed(srv, token)[0]["seen"] == shown["seen"]
+    assert send(srv, token, shown, "Retry it").code == 200
+    with decisions.book() as recs:
+        decisions.undo_answer(recs[0])
+    for action in ("undo", "situation", "manual", "manual"):
+        if action != "undo":
+            decisions.resolve(q["key"], "done")
+            if action == "situation":
+                assert decisions.match_ping(text, q["key"], kind=q["kind"])["reopened"]
+            else:
+                assert decisions.reopen_record(q["id"])["ok"]
+        stale = send(srv, token, shown, "Retry it")
+        assert (stale.code, stale.doc["did"]) == (409, "changed")
+        shown = listed(srv, token)[0]
+        assert shown["id"] == q["id"]
+    first = send(srv, token, shown, "Retry it")
+    assert first.code == 200
+    stale = send(srv, token, original, "Retry it")
+    assert (stale.code, stale.doc["did"]) == (409, "stale")
+    with decisions.book() as recs:
+        recs[0]["goal"] = "backfilled after settlement"
+    assert send(srv, token, shown, "Retry it").doc == first.doc
+
+
+def test_phone_reply_upgrade_compatibility(srv):
+    q, token = ask(), paired(srv)
+    shown = listed(srv, token)[0]
+    rec = rec_of(q["id"])
+    assert "answer_gen" not in rec
+    pre_upgrade_fields = tuple(f for f in phone_answers.SEEN_FIELDS if f != "answer_gen")
+    pre_upgrade_raw = json.dumps({f: rec.get(f) for f in pre_upgrade_fields}, sort_keys=True, separators=(",", ":"))
+    pre_upgrade_seen = hashlib.sha256(pre_upgrade_raw.encode()).hexdigest()[:32]
+    assert pre_upgrade_seen != shown["seen"]
+    rejected = send(srv, token, {**shown, "seen": pre_upgrade_seen}, "Retry it")
+    assert (rejected.code, rejected.doc["did"]) == (409, "changed")
+    assert decisions.is_open(rec_of(q["id"]))
+    first = send(srv, token, shown, "Retry it")
+    assert first.code == 200
+    with decisions.book() as recs:
+        assert recs[0].pop("answer_seen", None) == shown["seen"]
+    retried = send(srv, token, shown, "Retry it")
+    assert (retried.code, retried.doc) == (200, first.doc)
+    assert send(srv, token, shown, "Leave it").code == 409
+
+
 def test_a_retry_gets_the_first_result_and_runs_once(srv):
     q, token = ask(), paired(srv)
     shown = listed(srv, token)[0]
@@ -808,6 +860,56 @@ def test_the_background_service(home, monkeypatch, platform, name):
     with pytest.raises(ValueError):
         phone_api._unit_text(["a\nb"], {})
     assert 'ExecStart="a b" "100%%" "$$x"' in phone_api._unit_text(["a b", "100%", "$x"], {})
+
+
+@pytest.mark.parametrize("platform,name", [("linux", "greenlight-phone.service"), ("darwin", "greenlight-phone.plist")])
+def test_uninstall_tolerates_missing_service_manager(home, monkeypatch, platform, name):
+    calls: list[list[str]] = []
+
+    def fail_missing(argv, **_kw):
+        calls.append(list(argv))
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(phone_api.sys, "platform", platform)
+    monkeypatch.setattr(phone_api.Path, "home", lambda: home)
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)
+    monkeypatch.setattr(phone_api.subprocess, "run", fail_missing)
+    f = phone_api._service_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("service\n")
+    assert f.name == name
+    assert phone_api.uninstall() == 0
+    assert not f.exists()
+    if platform == "linux":
+        assert calls == [
+            ["systemctl", "--user", "disable", "--now", phone_api.UNIT],
+            ["systemctl", "--user", "daemon-reload"],
+        ]
+    else:
+        assert calls == [["launchctl", "unload", str(f)]]
+
+
+def test_uninstall_tolerates_daemon_reload_oserror(home, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fail_reload(argv, **_kw):
+        calls.append(list(argv))
+        if "daemon-reload" in argv:
+            raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(phone_api.sys, "platform", "linux")
+    monkeypatch.setattr(phone_api.Path, "home", lambda: home)
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)
+    monkeypatch.setattr(phone_api.subprocess, "run", fail_reload)
+    f = phone_api._service_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("service\n")
+    assert phone_api.uninstall() == 0
+    assert not f.exists()
+    assert calls == [
+        ["systemctl", "--user", "disable", "--now", phone_api.UNIT],
+        ["systemctl", "--user", "daemon-reload"],
+    ]
 
 
 def _load_ios_fixture(name: str):
@@ -1184,6 +1286,23 @@ def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
     assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
+def test_ios_fixture_xctestrun_skips_xcodegen_and_forwards_flag(tmp_path):
+    co, env = _fixture_checkout(
+        tmp_path, RUN_ENDS="1", PASSES="1", GL_ENV=str(tmp_path / "env"), RESULT=json.dumps({"tests": {"passed": 1}}),
+    )
+    (co / "bin/xcodegen").write_text("#!/bin/sh\necho 'xcodegen must not run with --xctestrun' >&2\nexit 99\n")
+    (co / "bin/xcodegen").chmod(0o755)
+    run_file = tmp_path / "Greenlight Tests.xctestrun"
+    run_file.write_text("<plist/>")
+    p = subprocess.run(
+        [sys.executable, "tests/ios_fixture.py", "--xctestrun", str(run_file), "--only", "GreenlightTests"],
+        cwd=co, env=env, capture_output=True, text=True, check=False,
+    )
+    assert p.returncode == 0, p.stderr
+    argv, *_ = json.loads((tmp_path / "env").read_text())
+    assert argv[1] == "test" and "--xctestrun" in argv and argv[argv.index("--xctestrun") + 1] == str(run_file)
 
 
 @pytest.mark.parametrize("counts", [{"passed": 0}, {"passed": 1, "skipped": 1}])

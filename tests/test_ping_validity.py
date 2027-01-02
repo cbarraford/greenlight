@@ -1766,3 +1766,54 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert wid in greenlight.pinged()
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == open_failed_run))
     greenlight.resolve(wid, "test cleanup")
+
+
+def test_automation_removed_and_disabled_invalidate_auto_fail_ping(isolated_home: Path) -> None:
+    d = isolated_home
+    (d / "automations.json").write_text(
+        json.dumps({
+            "active_job": {"schedule": "*/30 * * * *", "prompt": "hi", "enabled": True},
+            "off_job": {"schedule": "*/30 * * * *", "prompt": "hi", "enabled": False},
+            "corrupt_job": ["not-a-dict"],
+        }),
+        encoding="utf-8",
+    )
+    # Active automation keeps @auto-fail open
+    assert ping_validity.evaluate({"automation": "active_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == ("", "")
+    # Removed automation invalidates @auto-fail
+    assert ping_validity.evaluate({"automation": "gone_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == (
+        "automation gone_job removed", "auto_removed",
+    )
+    # Disabled automation invalidates @auto-fail
+    assert ping_validity.evaluate({"automation": "off_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == (
+        "automation off_job disabled", "auto_disabled",
+    )
+    # Corrupt entry or user-reopened record fails open
+    assert ping_validity.evaluate({"automation": "corrupt_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == ("", "")
+    assert ping_validity.evaluate(
+        {"automation": "gone_job", "failed_ts": 1000}, {"ts": 1000, "user_reopened": True}, by_key={}, scan_started=1200,
+    ) == ("", "")
+
+    # End-to-end self-heal through greenlight.close_stale() for pre-existing stale @auto-fail pings
+    for name in ("active_job", "gone_job", "off_job"):
+        key = f"@auto-fail:{name}"
+        greenlight.pinged(greenlight.pinged() | {key: 1000})
+        decisions.asked(
+            f"Automation {name} failed", "ping", key, [], "automation-failed",
+            extra={"valid_while": {"automation": name, "failed_ts": 1000}},
+        )
+    greenlight.close_stale([], scan_started=time.time() + 10)
+    remaining = greenlight.pinged()
+    assert "@auto-fail:active_job" in remaining
+    assert "@auto-fail:gone_job" not in remaining
+    assert "@auto-fail:off_job" not in remaining
+    by_key = {r["key"]: r for r in decisions.load() if r.get("key")}
+    assert decisions.is_open(by_key["@auto-fail:active_job"])
+    assert by_key["@auto-fail:gone_job"]["closed"] == "resolved: automation gone_job removed"
+    assert by_key["@auto-fail:off_job"]["closed"] == "resolved: automation off_job disabled"
+    clear_reasons = {e.get("reason") for e in _diag_events(d) if e.get("kind") == "ping_clear"}
+    assert {"auto_removed", "auto_disabled"} <= clear_reasons
+
+    # Corrupt automations.json fails open
+    (d / "automations.json").write_text("{not json", encoding="utf-8")
+    assert ping_validity.evaluate({"automation": "gone_job", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == ("", "")

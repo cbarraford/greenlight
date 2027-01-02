@@ -1,6 +1,92 @@
 import AppKit
 import SwiftUI
 
+/// Local edit buffer for assistant-name text fields (`AssistantNameField` in Settings and `ChatNameField` in Chat).
+/// Lets the user clear the field or type spaces while keeping `AppSettings.name` normalized and non-empty,
+/// and reconciles external renames from other windows so a stale draft never overwrites a newer name.
+final class AssistantNameDraft: ObservableObject {
+    @Published var text: String
+    private var lastSyncedName: String
+    private var appliedText: String
+
+    init(_ initialName: String) {
+        let clean = AppSettings.normalizedAssistantName(initialName)
+        self.text = clean
+        self.lastSyncedName = clean
+        self.appliedText = clean
+    }
+
+    /// Called when the text field's `text` changes. Ignores programmatic sync writes.
+    func handleTextChange(_ newText: String, updateName: (String) -> Void) {
+        guard newText != appliedText else { return }
+        appliedText = newText
+        let clean = AppSettings.normalizedAssistantName(newText)
+        lastSyncedName = clean
+        updateName(clean)
+    }
+
+    /// Called when the shared `name` binding changes. Accepts external renames (even while focused)
+    /// while ignoring echoes of our own live writes so cleared text or trailing spaces stay intact.
+    func handleExternalNameChange(_ newName: String) {
+        let clean = AppSettings.normalizedAssistantName(newName)
+        guard clean != lastSyncedName else { return }
+        lastSyncedName = clean
+        appliedText = clean
+        if text != clean { text = clean }
+    }
+
+    /// Commits on Return, focus loss, or view disappearance. Never overwrites a newer external `name`
+    /// when this field has no unapplied local keystroke; snaps cleared/whitespace drafts back to `"Greenlight"`.
+    func commit(currentName: String, updateName: (String) -> Void) {
+        let cleanCurrent = AppSettings.normalizedAssistantName(currentName)
+        let target = text != appliedText ? AppSettings.normalizedAssistantName(text) : cleanCurrent
+        lastSyncedName = target
+        appliedText = target
+        if target != cleanCurrent { updateName(target) }
+        if text != target { text = target }
+    }
+}
+
+/// Settings › General › Assistant name: keeps a local draft while typing (so clearing the field or typing spaces works)
+/// while ensuring `AppSettings.name` and persisted preferences fall back to `"Greenlight"` instead of storing `""`.
+struct AssistantNameField: View {
+    @Binding var name: String
+    let look: Int
+    @StateObject private var draft: AssistantNameDraft  // not @State: see Config.swift
+    @FocusState private var focused: Bool
+
+    init(name: Binding<String>, look: Int) {
+        self._name = name
+        self.look = look
+        self._draft = StateObject(wrappedValue: AssistantNameDraft(name.wrappedValue))
+    }
+
+    private func commit() {
+        draft.commit(currentName: name) { if name != $0 { name = $0 } }
+    }
+
+    var body: some View {
+        let _ = look  // DSField snapshots isDark/accentSet on init; re-ink on live theme/appearance flips
+        TextField(AppSettings.defaultAssistantName, text: $draft.text)
+            .textFieldStyle(DSField())
+            .frame(width: 208)
+            .focused($focused)
+            .accessibilityLabel("Assistant name")
+            .onAppear { draft.handleExternalNameChange(name) }
+            .onSubmit(commit)
+            .onChange(of: draft.text) { _, val in
+                draft.handleTextChange(val) { if name != $0 { name = $0 } }
+            }
+            .onChange(of: focused) { _, isFocused in
+                if !isFocused { commit() }
+            }
+            .onChange(of: name) { _, newName in
+                draft.handleExternalNameChange(newName)
+            }
+            .onDisappear(perform: commit)
+    }
+}
+
 extension SettingsView {
     // MARK: This Mac
 
@@ -31,18 +117,21 @@ extension SettingsView {
             }
         }
         box("Editor") {
-            let editors = actions.editors()
-            row("Open files and workspaces in", editors.isEmpty ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
-                                          : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code.") {
-                Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
-                    Text("Automatic").tag("")
-                    ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
-                }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+            SettingsEditorsLoader(peek: actions.peekEditors) { editors, loaded in
+                let hint = loaded && editors.isEmpty
+                    ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                    : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
+                row("Open files and workspaces in", hint) {
+                    Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
+                        Text("Automatic").tag("")
+                        ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
+                    }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+                }
             }
         }
         box("Chat") {
             row("Assistant name", "The name shown in chat and voice mode.") {
-                TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 208).accessibilityLabel("Assistant name")
+                AssistantNameField(name: $c.name, look: settings.look)
             }
             row("Show or hide the assistant", "Works from any app.") { keycaps("⌃⌥M") }
         }
@@ -263,9 +352,11 @@ extension SettingsView {
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
         }
-        box("Microphone & speakers") {
-            devicePicker("Microphone", .input, "What dictation and voice mode hear.")
-            devicePicker("Speakers", .output, "Where voice mode and voice previews play.")
+        ScopedObserver(AudioDevices.shared) { audio in
+            box("Microphone & speakers") {
+                devicePicker("Microphone", .input, "What dictation and voice mode hear.", audio: audio)
+                devicePicker("Speakers", .output, "Where voice mode and voice previews play.", audio: audio)
+            }
         }
         let status = engineStatus  // "Ready · …" or "Not ready · …": the hint says it, no dot
         box("Dictation") {
@@ -278,7 +369,7 @@ extension SettingsView {
         }
         box("Voice mode") {
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
-                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
+                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); LivePreview.existing?.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().fixedSize().background(UITestTag(id: "speakingVoicePicker"))
             }
@@ -290,18 +381,20 @@ extension SettingsView {
             if let api = LiveAPI.of(Speech.shared.kind) { dependent(off: false) {
                 if api.kind == "live" { row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { actions.setKey() } } }
                 else { row("Gemini key", geminiKeySource()) { Button("Set key…") { actions.askKey("gemini", "Gemini API key", "Gemini Live voice mode") } } }
-                row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
-                    if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
-                    Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
-                        Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
-                    }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
-                    Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
-                        guard $0 != api.voice else { return }
-                        ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
-                        preview.play($0, voiceOn: c.voice.on, api: api)
-                    })) {
-                        ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
-                    }.labelsHidden().fixedSize()
+                ScopedObserver(LivePreview.shared) { preview in
+                    row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
+                        if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
+                        Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
+                            Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
+                        }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
+                        Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
+                            guard $0 != api.voice else { return }
+                            ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
+                            preview.play($0, voiceOn: c.voice.on, api: api)
+                        })) {
+                            ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }
                 }
             } }
             if Speech.shared.kind == "eleven" { dependent(off: false) {
@@ -348,9 +441,10 @@ extension SettingsView {
 
     /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
     /// dictation uses it from its next recording, voice mode from its next start.
-    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
-        let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
-        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
+    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String, audio: AudioDevices) -> some View {
+        let list = audio.currentList(p), uid = p.uid, loaded = audio.loaded
+        let route = loaded ? audioRoute(uid, list) : (uid.isEmpty ? .system : .picked)
+        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on, loaded: loaded)) {
             if route == .missing {  // the state in a shape too, not only the words (§13)
                 Image(ds: "alert", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim).help("Not connected").accessibilityLabel("Not connected")
             }
@@ -359,9 +453,10 @@ extension SettingsView {
                 p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
             })) {
                 Text("System default").tag("")
+                if !loaded, !uid.isEmpty { Text(Self.pickName(p.name.isEmpty ? uid : p.name)).tag(uid) }
                 if route == .missing { Text("\(Self.pickName(p.name, max: 20)) (not connected)").tag(uid) }  // the suffix counts toward the width too
                 ForEach(list, id: \.uid) { Text(Self.pickName($0.name)).tag($0.uid) }
-            }.labelsHidden().fixedSize()
+            }.labelsHidden().fixedSize().disabled(!loaded)
         }
     }
 
@@ -396,8 +491,8 @@ extension SettingsView {
     }
 
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
-    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
-        let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
+    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool, loaded: Bool = true) -> String {
+        let why = loaded && audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
         return voiceOn ? why + " Voice mode switches when it next starts." : why
     }
 
@@ -513,7 +608,9 @@ extension SettingsView {
                 if c.hostPending { Button("Relaunch") { c.relaunch() } }
             }.padding(.top, -DS.Space.s16)
         }
-        testHostBox
+        ScopedObserver(TestHostWorker.shared) { testHost in
+            testHostBox(testHost)
+        }
         box("The Basement's hosts", aside: "From ~/.ssh/config") {
             row("This Mac's name", "Shown in the Basement's sidebar. Empty: its hostname.") { TextField(localDefault, text: $c.localName).textFieldStyle(DSField()).frame(width: 240) }
             pathRow("laptop", c.localShown) { Text("local").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
@@ -526,7 +623,7 @@ extension SettingsView {
         }
     }
 
-    @ViewBuilder var testHostBox: some View {
+    @ViewBuilder func testHostBox(_ testHost: TestHostWorker) -> some View {
         let errorNote = !testHost.policyWriteError.isEmpty ? testHost.policyWriteError : testHost.lastError
         let summary = TestHostWorker.statusSummary(
             enabled: c.testHostEnabled,
@@ -575,4 +672,47 @@ extension SettingsView {
             }
     }
 
+}
+
+/// Subscribes to a shared `ObservableObject` only while the pane or row that renders it is active,
+/// avoiding eager singleton initialization and unrelated Settings re-renders on other tabs.
+private struct ScopedObserver<Object: ObservableObject, Content: View>: View {
+    @ObservedObject private var object: Object
+    @ViewBuilder let content: (Object) -> Content
+    init(_ object: Object, @ViewBuilder content: @escaping (Object) -> Content) {
+        self._object = ObservedObject(wrappedValue: object)
+        self.content = content
+    }
+    var body: some View { content(object) }
+}
+
+/// Holds non-blocking editor discovery state for Settings › General › Editor.
+private final class SettingsEditorsStore: ObservableObject, @unchecked Sendable {
+    @Published var editors: [TermMetadataCache.EditorInfo] = []
+    @Published var loaded = false
+
+    init(peek: SettingsActions.EditorPeek) {
+        let initial = peek { [weak self] found in
+            guard let target = self else { return }
+            DispatchQueue.main.async {
+                target.editors = found
+                target.loaded = true
+            }
+        }
+        editors = initial.editors
+        loaded = initial.loaded
+    }
+}
+
+private struct SettingsEditorsLoader<Content: View>: View {
+    @StateObject private var store: SettingsEditorsStore
+    @ViewBuilder let content: ([TermMetadataCache.EditorInfo], Bool) -> Content
+
+    init(peek: @escaping SettingsActions.EditorPeek,
+         @ViewBuilder content: @escaping ([TermMetadataCache.EditorInfo], Bool) -> Content) {
+        _store = StateObject(wrappedValue: SettingsEditorsStore(peek: peek))
+        self.content = content
+    }
+
+    var body: some View { content(store.editors, store.loaded) }
 }

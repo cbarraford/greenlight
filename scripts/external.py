@@ -14,11 +14,14 @@ agents inside one server process whose cwd isn't the worktree (the Codex desktop
 """
 import contextlib
 import contextvars
+import ctypes
+import errno
 import functools
 import json
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -44,10 +47,28 @@ _TMUX_SNAP: dict = {"at": 0.0, "sock": None, "roots": None}
 _SCOPE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("external_snap_scope", default=None)
 
 
+def replay_ps_error(exc: Exception) -> Exception:
+    """Return a fresh copy of a cached process-lookup exception so concurrent callers never share one traceback."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return subprocess.TimeoutExpired(exc.cmd, exc.timeout)
+    if isinstance(exc, subprocess.CalledProcessError):
+        return subprocess.CalledProcessError(exc.returncode, exc.cmd)
+    if isinstance(exc, subprocess.SubprocessError):
+        return subprocess.SubprocessError(str(exc))
+    if isinstance(exc, OSError):
+        return OSError(exc.errno, exc.strerror) if exc.errno is not None else OSError(str(exc))
+    if isinstance(exc, ValueError):
+        return ValueError(str(exc))
+    return OSError(str(exc))
+
+
 @contextlib.contextmanager
 def snapshot_scope():
     """Share one fresh ps + tmux snapshot across concurrent calls (e.g. tree_info's ports() + outside_agent())."""
-    box: dict = {"ps_lock": threading.Lock(), "ps": None, "tmux_lock": threading.Lock(), "tmux": None}
+    if (existing := _SCOPE.get()) is not None:
+        yield existing
+        return
+    box: dict = {"ps_lock": threading.Lock(), "ps": None, "ps_err": None, "tmux_lock": threading.Lock(), "tmux": None}
     tok = _SCOPE.set(box)
     try:
         yield box
@@ -198,8 +219,227 @@ def _tty_of(tdev, names):
     return names.get(os.makedev(int(major), int(minor)))
 
 
-def _read_ps_mac():
-    """Run macOS `ps` once and build (procs, kids, pairs) for external._proc_mac, ade_basement._kids, and trees.ports."""
+_CTL_KERN = 1
+_KERN_ARGMAX = 8
+_KERN_PROCARGS2 = 49
+_PROC_PIDVNODEPATHINFO = 9
+_PROC_PIDT_SHORTBSDINFO = 13
+_VNODE_PATH_SIZE = 2352
+_VNODE_CWD_OFF = 152
+_MAXPATHLEN = 1024
+_MAX_ARG_BUF = 1048576
+_NODEV = 0xFFFFFFFF
+_SZOMB = 5
+_NATIVE_FAIL = object()
+_MAC_NATIVE: tuple | None = None
+_MAC_NATIVE_LOCK = threading.Lock()
+
+
+class _ProcBsdShortInfo(ctypes.Structure):
+    """XNU struct proc_bsdshortinfo (64 bytes, NO_CHECK_SAME_USER in proc_pidinfo)."""
+
+    _fields_ = [
+        ("pbsi_pid", ctypes.c_uint32),
+        ("pbsi_ppid", ctypes.c_uint32),
+        ("pbsi_pgid", ctypes.c_uint32),
+        ("pbsi_status", ctypes.c_uint32),
+        ("pbsi_comm", ctypes.c_char * 16),
+        ("pbsi_flags", ctypes.c_uint32),
+        ("pbsi_uid", ctypes.c_uint32),
+        ("pbsi_gid", ctypes.c_uint32),
+        ("pbsi_ruid", ctypes.c_uint32),
+        ("pbsi_rgid", ctypes.c_uint32),
+        ("pbsi_svuid", ctypes.c_uint32),
+        ("pbsi_svgid", ctypes.c_uint32),
+        ("pbsi_rfu", ctypes.c_uint32),
+    ]
+
+
+def _init_mac_native():
+    global _MAC_NATIVE
+    if sys.platform != "darwin":
+        return None
+    if _MAC_NATIVE is not None:
+        return _MAC_NATIVE
+    with _MAC_NATIVE_LOCK:
+        if _MAC_NATIVE is not None:
+            return _MAC_NATIVE
+        from _gl.proc import _PROC_PIDTBSDINFO, _init_darwin_proc  # noqa: PLC0415
+
+        _, bsd_cls = _init_darwin_proc()
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listallpids.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.sysctl.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.sysctl.restype = ctypes.c_int
+        argmax = ctypes.c_int(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(argmax))
+        mib = (ctypes.c_int * 2)(_CTL_KERN, _KERN_ARGMAX)
+        buf_size = 262144
+        if lib.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(sz), None, 0) == 0 and argmax.value > 0:
+            buf_size = max(65536, min(int(argmax.value), _MAX_ARG_BUF))
+        _MAC_NATIVE = (lib, bsd_cls, _PROC_PIDTBSDINFO, buf_size)
+        return _MAC_NATIVE
+
+
+def _parse_procargs2(raw: bytes) -> tuple[str, list[str]]:
+    if len(raw) < 4:
+        return "", []
+    argc = struct.unpack_from("=i", raw, 0)[0]
+    end_exec = raw.find(b"\x00", 4)
+    if end_exec < 0:
+        return "", []
+    exec_path = raw[4:end_exec].decode("utf-8", errors="replace")
+    if argc <= 0:
+        return exec_path, []
+    i, n = end_exec, len(raw)
+    while i < n and raw[i] == 0:
+        i += 1
+    argv: list[str] = []
+    for _ in range(min(argc, 4096)):
+        if i >= n:
+            break
+        j = raw.find(b"\x00", i)
+        if j < 0:
+            argv.append(raw[i:].decode("utf-8", errors="replace"))
+            break
+        argv.append(raw[i:j].decode("utf-8", errors="replace"))
+        i = j + 1
+    return exec_path, argv
+
+
+def _fmt_etime(secs: int) -> str:
+    up = max(0, secs)
+    days, rem = divmod(up, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, sec = divmod(rem, 60)
+    return f"{days}-{hours:02d}:{mins:02d}:{sec:02d}" if days else f"{hours:02d}:{mins:02d}:{sec:02d}"
+
+
+def _mac_all_pids(lib) -> list[int]:
+    n = lib.proc_listallpids(None, 0)
+    if n <= 0:
+        return []
+    cap = max(n + 256, 2048)
+    for _ in range(2):
+        arr = (ctypes.c_int * cap)()
+        got = lib.proc_listallpids(arr, ctypes.sizeof(arr))
+        if got <= 0:
+            return []
+        if got < cap:
+            return [arr[i] for i in range(got) if arr[i] > 0]
+        cap *= 2
+    return []
+
+
+def _sysctl_procargs2(lib, mib, argbuf, buf_size: int, pid: int) -> tuple[bytes | None, int]:
+    mib[2] = pid
+    asz = ctypes.c_size_t(buf_size)
+    ctypes.set_errno(0)
+    if lib.sysctl(mib, 3, argbuf, ctypes.byref(asz), None, 0) == 0 and asz.value >= 4:
+        return memoryview(argbuf)[:asz.value].tobytes(), 0
+    err = ctypes.get_errno()
+    if err == errno.ENOMEM and buf_size < _MAX_ARG_BUF:
+        big = ctypes.create_string_buffer(_MAX_ARG_BUF)
+        asz = ctypes.c_size_t(_MAX_ARG_BUF)
+        ctypes.set_errno(0)
+        if lib.sysctl(mib, 3, big, ctypes.byref(asz), None, 0) == 0 and asz.value >= 4:
+            return memoryview(big)[:asz.value].tobytes(), 0
+        err = ctypes.get_errno()
+    return None, err
+
+
+def _mac_proc_argv(lib, mib, argbuf, buf_size: int, pid: int, info, me: int) -> tuple[list[str], str] | None | object:
+    uid = int(info.pbi_uid)
+    name = (info.pbi_name or info.pbi_comm).decode("utf-8", errors="replace")
+    if uid != me:
+        return ([f"({name})"] if name else []), name
+    if int(info.pbi_status) == _SZOMB or int(info.pbi_ruid) != uid or int(info.pbi_svuid) != uid:
+        tag = f"({name})" if name else ""
+        return ([tag] if tag else []), tag
+    raw, err = _sysctl_procargs2(lib, mib, argbuf, buf_size, pid)
+    if raw is None:
+        return None if (err == errno.ESRCH or not _alive(pid)) else _NATIVE_FAIL
+    exec_path, argv = _parse_procargs2(raw)
+    if not argv:
+        if not exec_path:
+            return _NATIVE_FAIL
+        argv = [exec_path]
+    elif exec_path and APP_RE.search(exec_path) and not APP_RE.search(argv[0]):
+        argv = [exec_path, *argv[1:]]
+    return argv, " ".join(argv)
+
+
+def _mac_proc_short(lib, pid: int, short, short_sz: int, me: int) -> tuple[int, str] | None | object:
+    """Classify a live PID whose PROC_PIDTBSDINFO failed: None if gone, (ppid, comm) if other-UID, else _NATIVE_FAIL."""
+    ctypes.set_errno(0)
+    if lib.proc_pidinfo(pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(short), short_sz) != short_sz:
+        return None if (ctypes.get_errno() == errno.ESRCH or not _alive(pid)) else _NATIVE_FAIL
+    if int(short.pbsi_uid) == me:
+        return _NATIVE_FAIL
+    return int(short.pbsi_ppid), short.pbsi_comm.decode("utf-8", errors="replace")
+
+
+def _read_mac_native():
+    """Fast macOS process snapshot via libproc + sysctl(KERN_PROCARGS2) (~11 ms, zero `ps` forks)."""
+    try:
+        native = _init_mac_native()
+        if native is None:
+            return None
+        lib, bsd_cls, bsd_flavor, buf_size = native
+        all_pids = _mac_all_pids(lib)
+        if not all_pids:
+            return None
+        ttys = _tty_names()
+        info, short = bsd_cls(), _ProcBsdShortInfo()
+        sz, short_sz = ctypes.sizeof(info), ctypes.sizeof(short)
+        argbuf = ctypes.create_string_buffer(buf_size)
+        mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, 0)
+        me, now = os.getuid(), int(time.time())
+        procs: dict[int, dict] = {}
+        kids: dict[int, list[tuple[int, str, str]]] = {}
+        pairs: list[tuple[int, int]] = []
+        for pid in all_pids:
+            ctypes.set_errno(0)
+            if lib.proc_pidinfo(pid, bsd_flavor, 0, ctypes.byref(info), sz) != sz:
+                if ctypes.get_errno() == errno.ESRCH or not _alive(pid):
+                    continue
+                other = _mac_proc_short(lib, pid, short, short_sz, me)
+                if other is _NATIVE_FAIL:
+                    return None
+                if isinstance(other, tuple):
+                    ppid, name = other
+                    procs[pid] = {"ppid": ppid, "argv": [f"({name})"] if name else [], "start": None, "other": True, "tty": None}
+                    kids.setdefault(ppid, []).append((pid, _fmt_etime(0), name))
+                    pairs.append((pid, ppid))
+                continue
+            res = _mac_proc_argv(lib, mib, argbuf, buf_size, pid, info, me)
+            if res is _NATIVE_FAIL:
+                return None
+            if not isinstance(res, tuple):
+                continue
+            argv, raw_args = res
+            ppid, uid = int(info.pbi_ppid), int(info.pbi_uid)
+            start = int(info.pbi_start_tvsec) or None
+            tdev = int(info.e_tdev)
+            procs[pid] = {"ppid": ppid, "argv": argv, "start": start, "other": uid != me,
+                          "tty": None if tdev == _NODEV else ttys.get(tdev)}
+            kids.setdefault(ppid, []).append((pid, _fmt_etime(now - start if start else 0), raw_args))
+            pairs.append((pid, ppid))
+        if os.getpid() not in procs:
+            return None
+        return procs, kids, pairs
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _read_ps_mac_subproc():
+    """Fallback macOS `ps` reader when libproc/sysctl is unavailable."""
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_args = ex.submit(_ps, "pid=,args=")
         f_stat = ex.submit(_ps, "pid=,ppid=,etime=,uid=,tdev=,comm=")
@@ -224,6 +464,13 @@ def _read_ps_mac():
             kids.setdefault(ppid, []).append((pid, parts[2], raw_args or comm))
             pairs.append((pid, ppid))
     return procs, kids, pairs
+
+
+def _read_ps_mac():
+    """Build (procs, kids, pairs) on macOS via libproc+sysctl, falling back to `ps` if unavailable."""
+    if (native := _read_mac_native()) is not None:
+        return native
+    return _read_ps_mac_subproc()
 
 
 def _proc_mac():
@@ -259,8 +506,14 @@ def ps_snapshot(fresh=False):
     mac = platform.system() == "Darwin"
     if (scope := _SCOPE.get()) is not None:
         with scope["ps_lock"]:
+            if scope.get("ps_err") is not None:
+                raise replay_ps_error(scope["ps_err"])
             if scope["ps"] is None:
-                scope["ps"] = _read_ps_snapshot(mac)
+                try:
+                    scope["ps"] = _read_ps_snapshot(mac)
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    scope["ps_err"] = exc
+                    raise
             return scope["ps"]
     use_cache = not fresh and TTL > 0
     with _PS_LOCK:
@@ -283,9 +536,28 @@ def ps_pairs(fresh=False):
     return ps_snapshot(fresh=fresh)["pairs"]
 
 
-def _cwds_mac(pids):
-    if not pids:
-        return {}
+def _cwds_mac_native(pids):
+    """Fast macOS cwd lookup via proc_pidinfo(PROC_PIDVNODEPATHINFO) (~10 us/pid, zero `lsof` forks)."""
+    try:
+        native = _init_mac_native()
+        if native is None:
+            return None
+        lib = native[0]
+        buf = ctypes.create_string_buffer(_VNODE_PATH_SIZE)
+        out: dict[int, str] = {}
+        for pid in pids:
+            if lib.proc_pidinfo(int(pid), _PROC_PIDVNODEPATHINFO, 0, buf, _VNODE_PATH_SIZE) == _VNODE_PATH_SIZE:
+                raw = memoryview(buf)[_VNODE_CWD_OFF : _VNODE_CWD_OFF + _MAXPATHLEN].tobytes()
+                nul = raw.find(b"\x00")
+                path = raw[: nul if nul >= 0 else _MAXPATHLEN].decode("utf-8", errors="replace")
+                if path.startswith("/"):
+                    out[int(pid)] = path
+        return out
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _cwds_mac_lsof(pids):
     lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof"  # -b: never block on a hung mount
     p = subprocess.run([lsof, "-b", "-w", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, pids))],
                        capture_output=True, text=True, errors="replace", timeout=10)
@@ -297,6 +569,17 @@ def _cwds_mac(pids):
         elif line[:1] == "n" and cur is not None:
             out[cur] = line[1:]
     return out
+
+
+def _cwds_mac(pids):
+    if not pids:
+        return {}
+    if (native := _cwds_mac_native(pids)) is not None:
+        missing = [pid for pid in pids if pid not in native and _alive(pid)]
+        if not missing:
+            return native
+        return {**native, **_cwds_mac_lsof(missing)}
+    return _cwds_mac_lsof(pids)
 
 
 def _alive(pid):
@@ -480,6 +763,9 @@ def by_worktree(paths, found=None):
 
 
 if __name__ == "__main__":
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import diag
     diag.install("external")

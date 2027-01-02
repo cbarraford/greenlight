@@ -151,6 +151,130 @@ func checkSetup(check: (String, Bool) -> Void) {
     let strippedApt = facts("os Linux\napt yes\ngit /usr/bin/git\ntmux /usr/bin/tmux\ngh /usr/bin/gh\nauth gh\nclaude /x/claude\nwt /x/wt")
     check("setup: a stripped apt host with no initial Python still installs 3.13 via uv: \(strippedApt.command)",
           strippedApt.command.contains("~/.local/bin/uv python install 3.13 --default") && !strippedApt.command.contains("apt-get install -y curl xz-utils python3"))
+    // Clean apt Linux host installs gh from GitHub's official apt repo, never bare `apt-get install -y ... gh`
+    let cleanApt = facts("os Linux\napt yes")
+    let cleanSteps = cleanApt.command.components(separatedBy: " &&\n")
+    check("setup: clean apt Linux host adds GitHub's official apt repo before installing gh instead of bare apt-get install gh: \(cleanApt.command)",
+          cleanSteps.contains("sudo apt-get install -y curl xz-utils tmux git")
+          && !cleanSteps.contains(where: { $0.contains("curl xz-utils") && $0.contains(" gh") })
+          && cleanApt.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && cleanApt.command.contains("https://cli.github.com/packages stable main")
+          && cleanSteps.contains("sudo apt-get install -y gh")
+          && cleanSteps.last == "gh auth login")
+    // Version checks via real probe(): old gh (< 2.48), old wt (< 0.35 on stderr), old glab (< 1.37) are flagged as Too old
+    tool("\(home)/.local/bin/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.45.0 (2024-03-04)'; exit 0; fi; exit 0")
+    tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.34.1' >&2; exit 0; fi; exit 0")
+    tool("\(dir)/first/glab", "if [ \"$1\" = --version ]; then echo 'glab version 1.36.0 (2024-01-01)'; exit 0; fi; exit 1")
+    let oldProbed = probe()
+    let oldAuthRow = oldProbed?.rows.first(where: { $0.id == "auth" })
+    let oldWtRow = oldProbed?.rows.first(where: { $0.id == "wt" })
+    check("setup: probe catches old gh (< 2.48) and old wt (< 0.35 on stderr) as Too old instead of green Ready: \(String(describing: oldProbed))",
+          oldAuthRow?.ok == false && oldAuthRow?.lack == "Too old" && (oldAuthRow?.detail.hasPrefix("gh 2.45.0 is older than 2.48") == true)
+          && oldWtRow?.ok == false && oldWtRow?.lack == "Too old" && (oldWtRow?.detail.hasPrefix("wt 0.34.1 is older than 0.35") == true))
+    // Current versions (>= 2.48, >= 0.35, >= 1.37) pass probe cleanly
+    tool("\(home)/.local/bin/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.48.0 (2024-04-17)'; exit 0; fi; exit 0")
+    tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.35.0'; exit 0; fi; exit 0")
+    tool("\(dir)/first/glab", "if [ \"$1\" = --version ]; then echo 'glab version 1.37.0'; exit 0; fi; exit 1")
+    let okProbed = probe()
+    check("setup: probe accepts current gh (2.48.0) and wt (0.35.0) as Ready: \(String(describing: okProbed))",
+          okProbed?.rows.first(where: { $0.id == "auth" })?.ok == true
+          && okProbed?.rows.first(where: { $0.id == "wt" })?.ok == true)
+    // Print-then-hang --version is bounded by watchdog AND still catches an outdated version instead of reporting Ready
+    tool("\(home)/.local/bin/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.34.1' >&2; sleep 30; fi; exit 0")
+    let tHangVer = Date()
+    let hangVerProbed = probe(authTimeout: 1)
+    let hangWtRow = hangVerProbed?.rows.first(where: { $0.id == "wt" })
+    check("setup: --version print-then-hang is bounded and still flags Too old: \(String(describing: hangWtRow))",
+          Date().timeIntervalSince(tHangVer) < 8 && hangWtRow?.ok == false && hangWtRow?.lack == "Too old" && (hangWtRow?.detail.contains("0.34.1") == true))
+    // Real Cellar symlink probe distinguishes Homebrew-owned binaries from manual ones in the same directory on Darwin
+    let fakeBrewBin = dir + "/fakebrew/bin", fakeCellar = dir + "/fakebrew/Cellar/gh/2.45.0/bin"
+    tool("\(fakeCellar)/gh", "if [ \"$1\" = --version ]; then echo 'gh version 2.45.0'; exit 0; fi; exit 0")
+    try? fm.createDirectory(atPath: fakeBrewBin, withIntermediateDirectories: true)
+    try? fm.createSymbolicLink(atPath: "\(fakeBrewBin)/gh", withDestinationPath: "../Cellar/gh/2.45.0/bin/gh")
+    tool("\(fakeBrewBin)/wt", "if [ \"$1\" = --version ]; then echo 'wt 0.34.0'; exit 0; fi; exit 0")
+    let brewProbeRes = Subprocess.runBounded(exe: "/usr/bin/env", args: ["-i", "HOME=\(home)", "PATH=\(fakeBrewBin):\(dir)/first:/usr/bin:/bin", "/bin/sh", "-c",
+        SetupFacts.script(code: "~/.claude/skills/greenlight", home: "~/.greenlight", authTimeout: 2)], timeout: 20)
+    let brewProbed = brewProbeRes.exitCode == 0 ? SetupFacts(brewProbeRes.stdout) : nil
+    check("setup: probe marks Cellar-symlinked binaries brewOwned and leaves manual binaries in the same bin dir unowned: \(String(describing: brewProbed?.brewOwned))",
+          brewProbed?.os != "Darwin" || (brewProbed?.brewOwned.contains("gh") == true && brewProbed?.brewOwned.contains("wt") == false))
+    // Executable shell check of generated apt keyring subshell (cleans up mktemp on failure) and github-cli.list chmod under umask 077
+    do {
+        let aptDir = dir + "/apt-exec", stubBin = aptDir + "/bin", tmpExec = aptDir + "/tmp"
+        try? fm.createDirectory(atPath: stubBin, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: tmpExec, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: aptDir + "/keyrings", withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: aptDir + "/sources.list.d", withIntermediateDirectories: true)
+        tool("\(stubBin)/sudo", "exec \"$@\"")
+        tool("\(stubBin)/dpkg", "echo amd64")
+        let cleanStepsList = cleanApt.command.components(separatedBy: " &&\n")
+        let rawKeyringStep = cleanStepsList.first { $0.contains("githubcli-archive-keyring.gpg") && $0.contains("mktemp") } ?? ""
+        let rawListStep = cleanStepsList.first { $0.contains("github-cli.list") } ?? ""
+        let keyringStep = rawKeyringStep.replacingOccurrences(of: "/etc/apt", with: aptDir)
+        let listStep = rawListStep.replacingOccurrences(of: "/etc/apt", with: aptDir)
+        // Failure path: curl exits 22 -> step exits non-zero and trap deletes mktemp file
+        tool("\(stubBin)/curl", "exit 22")
+        let failRes = Subprocess.runBounded(exe: "/usr/bin/env", args: ["-i", "PATH=\(stubBin):/usr/bin:/bin", "TMPDIR=\(tmpExec)", "/bin/sh", "-c", keyringStep], timeout: 10)
+        let leftoverFail = (try? fm.contentsOfDirectory(atPath: tmpExec)) ?? ["err"]
+        // Success path under umask 077: keyring is 0644 and github-cli.list is world-readable (go+r)
+        tool("\(stubBin)/curl", "out=''; while [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then out=$2; shift 2; else shift; fi; done; printf 'KEY' > \"$out\"")
+        let okRes = Subprocess.runBounded(exe: "/usr/bin/env", args: ["-i", "PATH=\(stubBin):/usr/bin:/bin", "TMPDIR=\(tmpExec)", "/bin/sh", "-c", "umask 077 && \(keyringStep) && \(listStep)"], timeout: 10)
+        let leftoverOk = (try? fm.contentsOfDirectory(atPath: tmpExec)) ?? ["err"]
+        let listPerms = ((try? fm.attributesOfItem(atPath: aptDir + "/sources.list.d/github-cli.list")[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        let keyPerms = ((try? fm.attributesOfItem(atPath: aptDir + "/keyrings/githubcli-archive-keyring.gpg")[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        check("setup: generated apt keyring subshell cleans mktemp on failure and sets readable permissions under umask 077: fail=\(failRes.exitCode) leftover=\(leftoverFail) ok=\(okRes.exitCode) key=\(String(keyPerms, radix: 8)) list=\(String(listPerms, radix: 8))",
+              !rawKeyringStep.isEmpty && !rawListStep.isEmpty
+              && failRes.exitCode != 0 && leftoverFail.isEmpty
+              && okRes.exitCode == 0 && leftoverOk.isEmpty
+              && keyPerms == 0o644 && (listPerms & 0o044) == 0o044)
+    }
+    // Outdated apt /usr/bin/gh on Ubuntu 24.04 (signed in or not) upgrades via GitHub's official apt repo; skips auth login if already signed in
+    let aptReady = "python3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /usr/bin/gh\nclaude /x/claude"
+    let oldAptGhSigned = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0\nauth gh")
+    let oldAptGhUnsigned = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0")
+    check("setup: apt host with old /usr/bin/gh 2.45.0 flags Too old and emits GitHub apt repo upgrade (omitting auth login when signed in): \(oldAptGhSigned.command) | \(oldAptGhUnsigned.command)",
+          oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.ok == false
+          && oldAptGhSigned.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldAptGhSigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && oldAptGhSigned.command.contains("sudo chmod go+r /etc/apt/sources.list.d/github-cli.list")
+          && oldAptGhSigned.command.contains("sudo apt-get install -y gh")
+          && !oldAptGhSigned.command.contains("auth login")
+          && oldAptGhSigned.manualUpgrades.isEmpty
+          && oldAptGhUnsigned.command.contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg")
+          && oldAptGhUnsigned.command.hasSuffix("/usr/bin/gh auth login"))
+    // Apt host with only old glab (< 1.37), shadowed ~/.local/bin/gh, cargo wt, or multiple manual tools guides cleanly without dead-ends
+    let oldAptGlabOnly = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\nglab /usr/bin/glab\nver glab 1.36.0\nauth glab\nclaude /x/claude")
+    let oldAptShadowGh = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /h/.local/bin/gh\nver gh 2.45.0\nauth gh\nclaude /x/claude")
+    let oldAptLocalWt = facts("os Linux\napt yes\n\(aptReady)\nver wt 0.34.1\nauth gh")
+    let oldAptCargoWt = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.cargo/bin/wt\ngh /usr/bin/gh\nver wt 0.34.1\nauth gh\nclaude /x/claude")
+    let oldAptMultiManual = facts("os Linux\napt yes\npython3 /usr/bin/python3\ntmux /usr/bin/tmux\ngit /usr/bin/git\nwt /h/.cargo/bin/wt\ngh /h/.local/bin/gh\nglab /usr/bin/glab\nver wt 0.34.1\nver gh 2.45.0\nver glab 1.36.0\nclaude /x/claude")
+    check("setup: apt host handles old glab, shadowed gh, local wt, cargo wt, and multi-tool guidance cleanly: glab=\(oldAptGlabOnly.manualUpgradeNote) multi=\(oldAptMultiManual.manualUpgradeNote)",
+          oldAptGlabOnly.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldAptGlabOnly.command.isEmpty && oldAptGlabOnly.manualUpgrades == ["glab"] && oldAptGlabOnly.manualUpgradeNote.contains("/usr/bin/glab")
+          && oldAptShadowGh.command.isEmpty && oldAptShadowGh.manualUpgrades == ["gh"] && oldAptShadowGh.manualUpgradeNote.contains("/h/.local/bin/gh")
+          && oldAptLocalWt.command.contains("worktrunk-installer.sh") && oldAptLocalWt.manualUpgrades.isEmpty
+          && oldAptCargoWt.command.isEmpty && oldAptCargoWt.manualUpgrades == ["wt"] && oldAptCargoWt.manualUpgradeNote.contains("/h/.cargo/bin/wt")
+          && oldAptMultiManual.manualUpgradeNote.contains(" or ") && oldAptMultiManual.manualUpgradeNote.contains("them"))
+    // Outdated gh/wt/glab on macOS emit brew upgrade only when brewOwned; manual binaries in brew's bin dir (e.g. Intel /usr/local/bin) never emit failing brew upgrade
+    let oldMacTools = facts("os Darwin\nbrew /opt/homebrew/bin/brew\n\(ready)\nbrewowned gh\nbrewowned wt\nver gh 2.45.0\nver wt 0.34.0\nauth gh")
+    let oldMacGlab = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /opt/homebrew/bin/wt\nglab /opt/homebrew/bin/glab\nbrewowned glab\nver glab 1.36.0\nauth glab\nclaude /x/claude")
+    let oldMacNoBrewCargoWt = facts("os Darwin\narch arm64\nwt /h/.cargo/bin/wt\nver wt 0.34.0")
+    let oldMacLocalWt = facts("os Darwin\nbrew /opt/homebrew/bin/brew\npython3 /opt/homebrew/bin/python3\ntmux /opt/homebrew/bin/tmux\ngit /usr/bin/git\nwt /h/.local/bin/wt\ngh /opt/homebrew/bin/gh\nver wt 0.34.0\nauth gh\nclaude /x/claude")
+    let oldMacNonBrewGh = facts("os Darwin\narch x86_64\nbrew /usr/local/bin/brew\npython3 /usr/local/bin/python3\ntmux /usr/local/bin/tmux\ngit /usr/bin/git\nwt /usr/local/bin/wt\ngh /usr/local/bin/gh\nver gh 2.45.0\nauth gh\nclaude /x/claude")
+    let oldGhGoodGlab = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.45.0\nglab /usr/bin/glab\nver glab 1.37.0\nauth glab")
+    let numericVer = facts("os Linux\napt yes\n\(aptReady)\nver gh 2.100.0\nver wt 0.100.0\nauth gh")
+    check("setup: macOS upgrades only brewOwned tools via brew upgrade, updates ~/.local/bin/wt in place, flags non-brew Intel /usr/local/bin/gh for manual upgrade, and handles 2.100 >= 2.48: \(oldMacTools.command) | \(oldMacNoBrewCargoWt.command)",
+          oldMacTools.command == "/opt/homebrew/bin/brew upgrade worktrunk gh" && oldMacTools.manualUpgrades.isEmpty
+          && oldMacGlab.rows.first(where: { $0.id == "auth" })?.ok == false
+          && oldMacGlab.rows.first(where: { $0.id == "auth" })?.lack == "Too old"
+          && oldMacGlab.command == "/opt/homebrew/bin/brew upgrade glab" && oldMacGlab.manualUpgrades.isEmpty
+          && !oldMacNoBrewCargoWt.command.contains("brew upgrade") && oldMacNoBrewCargoWt.manualUpgrades == ["wt"] && oldMacNoBrewCargoWt.manualUpgradeNote.contains("/h/.cargo/bin/wt")
+          && oldMacLocalWt.command.contains("worktrunk-installer.sh") && !oldMacLocalWt.command.contains("brew upgrade") && oldMacLocalWt.manualUpgrades.isEmpty
+          && oldMacNonBrewGh.command.isEmpty && oldMacNonBrewGh.manualUpgrades == ["gh"] && oldMacNonBrewGh.manualUpgradeNote.contains("/usr/local/bin/gh")
+          && oldGhGoodGlab.rows.first(where: { $0.id == "auth" })?.ok == true
+          && oldGhGoodGlab.command.isEmpty && oldGhGoodGlab.manualUpgrades.isEmpty
+          && numericVer.rows.allSatisfy(\.ok) && numericVer.command.isEmpty)
+    // Restore simple stubs for subsequent tests
+    tool("\(home)/.local/bin/gh", "exit 0"); tool("\(home)/.local/bin/wt", "exit 0"); tool("\(dir)/first/glab", "exit 1")
     check("setup: no commands for a package manager we don't know", facts("os Linux").command.isEmpty && facts("os Linux").unknownManager)
     let linuxSlow = facts("os Linux\n\(ready)\nslowauth gh")
     let linuxNoTmux = facts("os Linux\npython3 /usr/bin/python3\ngit /usr/bin/git\nwt /usr/bin/wt\ngh /usr/bin/gh\nclaude /x/claude\nslowauth gh")
@@ -175,6 +299,28 @@ func checkSetup(check: (String, Bool) -> Void) {
     let apple = "/usr/bin/python3"
     check("setup: Apple's stand-in python3 is never this Mac's Python",
           localPython(exists: [apple].contains) == nil && localPython(exists: [apple, "/var/db/xcode_select_link"].contains) == apple)
+    check("setup: localPython checks SetupFacts.dirs (uv, MacPorts, Nix, ~/bin) before /usr/bin/python3",
+          localPython(home: "/h", exists: ["/h/.local/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.local/bin/python3"
+          && localPython(home: "/h", exists: ["/opt/local/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/opt/local/bin/python3"
+          && localPython(home: "/h", exists: ["/h/.nix-profile/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.nix-profile/bin/python3"
+          && localPython(home: "/h", exists: ["/nix/var/nix/profiles/default/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/nix/var/nix/profiles/default/bin/python3"
+          && localPython(home: "/h", exists: ["/h/bin/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/bin/python3"
+          && localPython(home: "/h", exists: ["/h/.local/bin/python3", "/opt/homebrew/bin/python3", "/opt/local/bin/python3"].contains) == "/h/.local/bin/python3")
+    let pyHome = dir + "/py-home"
+    tool("\(pyHome)/.local/bin/python3", "exit 0")
+    let fakePorts = dir + "/fake-macports/bin", fakeNix = dir + "/fake-nix/bin", fakeNonExec = dir + "/fake-nonexec/bin"
+    try? fm.createDirectory(atPath: fakeNonExec, withIntermediateDirectories: true)
+    fm.createFile(atPath: "\(fakeNonExec)/python3", contents: Data("#!/bin/sh\nexit 0\n".utf8), attributes: [.posixPermissions: 0o644])
+    tool("\(fakePorts)/python3", "exit 0")
+    tool("\(fakeNix)/python3", "exit 0")
+    setPythonDir(fakeNix, on: "local")
+    let savedDirWins = localPython(home: pyHome, dirs: [fakeNonExec, fakePorts, fakeNix])
+    setPythonDir("", on: "local")
+    check("setup: localPython finds real executables across uv, MacPorts, and Nix dirs, skips non-executables, and prefers configured pythonDir",
+          localPython(home: pyHome) == "\(pyHome)/.local/bin/python3"
+          && localPython(home: pyHome, dirs: [fakeNonExec, fakePorts, fakeNix]) == "\(fakePorts)/python3"
+          && localPython(home: pyHome, dirs: [fakeNonExec, fakeNix]) == "\(fakeNix)/python3"
+          && savedDirWins == "\(fakeNix)/python3")
     // A bare local Python outside Homebrew/SetupFacts.dirs is persisted for localPython() and waitsForSetup()
     let nonExec = dir + "/nonexec-python3"
     fm.createFile(atPath: nonExec, contents: Data("not executable".utf8), attributes: [.posixPermissions: 0o644])

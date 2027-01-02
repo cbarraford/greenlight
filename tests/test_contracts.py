@@ -504,7 +504,6 @@ def test_harness_list_ignores_comments():
 def test_every_harness_list_names_every_harness():
     import ade_basement
     import ade_common
-    import bughunt_quality
     import external
     import greenlight
     import harness
@@ -531,9 +530,21 @@ def test_every_harness_list_names_every_harness():
         assert m, f"{rel}: anchor {pattern!r} no longer matches; point _HARNESS_LIST_SITES at the list's new spot"
         missing += [f"{rel} /{pattern}/: {h}" for h in sorted(names - set(skip) - _listed_harnesses(m.group(1), names))]
     assert not missing, "harness lists missing a harness:\n  " + "\n  ".join(missing)
-    # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
-    hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
-    assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
+
+
+def test_harness_checklist_trigger() -> None:
+    import bughunt_quality
+
+    # Each path alone must survive bughunt's cap (first 15 entries, 320 chars each).
+    skill = ".claude/skills/harness/SKILL.md"
+    for path in (
+        "app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py",
+        "contracts/harnesses.json", "scripts/contracts.py", "scripts/web_build.py",
+        "scripts/harness_models.py", "scripts/harnesses/__init__.py", "scripts/harnesses/claude.py",
+    ):
+        hits = bughunt_quality._match_lifecycle_checklist(ROOT, {path})
+        assert any(skill in hit for hit in hits), (path, hits)
+    assert all(skill not in hit for hit in bughunt_quality._match_lifecycle_checklist(ROOT, {"scripts/away.py"}))
 
 
 def _keychain_accounts(src: str) -> tuple[set[str], set[str]]:
@@ -602,3 +613,19 @@ def test_the_apps_button_note_is_the_one_python_looks_for():
     note = re.search(r'^let buttonNote = "(.*)\\n"$', _read("app/Sources/StageProtocol.swift"), re.M)
     assert note
     assert decisions.button_prompt(note[1] + "\nWhy is lamp stuck?") and decisions.reply_of(note[1] + "\nWhy?") == "Why?"
+
+
+def test_secondary_host_metrics_thresholds_match_python():
+    """SecondaryHostMetrics.Thresholds in Swift must stay in sync with scripts/host_metrics.py DEFAULT_THRESHOLDS."""
+    import host_metrics
+    swift_src = _read("app/Sources/SecondaryHostMetrics.swift")
+    m = re.search(r"\bstruct\s+Thresholds\b[^{]*\{(.*?)\}", swift_src, re.S)
+    assert m, "Could not find SecondaryHostMetrics.Thresholds"
+    swift_vals = {
+        re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower(): float(val)
+        for name, val in re.findall(r"\b(?:let|var)\s+(\w+)\s*:\s*Double\s*=\s*([0-9.]+)", m.group(1))
+    }
+    assert swift_vals == host_metrics.DEFAULT_THRESHOLDS, (
+        f"Swift SecondaryHostMetrics.Thresholds drifted from host_metrics.DEFAULT_THRESHOLDS: "
+        f"{swift_vals} != {host_metrics.DEFAULT_THRESHOLDS}"
+    )

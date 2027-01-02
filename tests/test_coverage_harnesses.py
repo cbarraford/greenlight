@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import random
+import shlex
 import signal
 import subprocess
 import sys
@@ -142,7 +143,50 @@ def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):
         assert js_coverage.main([]) == 1
 
 
+def test_swift_sample_on_stall(capsys):
+    with mock.patch.object(swift_coverage.subprocess, "Popen") as popen, mock.patch.object(swift_coverage.subprocess, "run") as run:
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.side_effect = [subprocess.TimeoutExpired("swift", 240), 1]
+        run.return_value.stdout = (
+            "Path: /var/tmp/private/Greenlight-cov\n"
+            "Call graph:\n"
+            "    756 Thread_1 DispatchQueue_1: com.apple.main-thread (serial)\n"
+            "    + 756 AudioHardwareCreateAggregateDevice  (in CoreAudio) + 120  [0x19234abcd]  (/tmp/private/My File.swift:9)\n"
+            "    +   756 pinAudio  (in Greenlight-cov) + 44  [0x100001234]  /opt/First Last/file.swift:12\n"
+            "Total number in stack:\n"
+            "Sort by top of stack\n"
+            "    __psynch_mutexwait  (in libsystem_kernel.dylib)        756\n"
+            "Binary Images: hidden /var/tmp/private/bin"
+        )
+        assert not swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        out = capsys.readouterr().out
+        assert "AudioHardwareCreateAggregateDevice (in CoreAudio)" in out
+        assert "pinAudio (in Greenlight-cov)" in out
+        assert "__psynch_mutexwait (in libsystem_kernel.dylib) 756" in out
+        for forbidden in ("private", "hidden", "0x19234abcd", "My File", "First", "Last", "file.swift"):
+            assert forbidden not in out
+        # A large top-of-stack section must never starve the Call graph section within the output budget.
+        many_leaves = "\n".join(f"    leaf_symbol_{i:03d}  (in libsystem_kernel.dylib)        {i + 5}" for i in range(100))
+        oversized = (
+            "Call graph:\n"
+            "    756 Thread_1 DispatchQueue_1: com.apple.main-thread\n"
+            "    + 756 duplexDevice  (in Greenlight-cov) + 8  [0x1000]  /tmp/secret/AudioCore.swift:161\n"
+            "Sort by top of stack\n"
+            f"{many_leaves}\n"
+            "Binary Images:\n"
+        )
+        bounded = swift_coverage._format_sample_summary(oversized, limit=2000)
+        assert len(bounded) <= 2000
+        assert "Sort by top of stack" in bounded and "Call graph:" in bounded and "duplexDevice (in Greenlight-cov)" in bounded
+        assert "secret" not in bounded
+        assert swift_coverage._format_sample_summary("nothing useful") == "No sample available"
+        proc.wait.side_effect = [0]
+        assert swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        assert run.call_count == 1
+
+
 def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     sample = {
         "data": [{
             "files": [
@@ -216,21 +260,102 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
         assert swift_coverage.main(["--skip-attach", "--fail-under", "90", "--fail-under-logic", "90"]) == 1
 
 
-def test_coverage_summary_cli(tmp_path, monkeypatch, capsys):
-    def fake_run_json(cmd, json_path):
-        s = " ".join(str(x) for x in cmd)
-        if "run_py_tests.py" in s:
-            return True, {"line_pct": 86.0, "branch_pct": 80.5, "lines_covered": 860, "lines_valid": 1000}
-        if "js_coverage.py" in s:
-            return True, {"line_pct": 91.2, "lines_covered": 2900, "lines_valid": 3178}
-        return True, {"core_logic_pct": 52.4, "core_logic_covered": 2486, "core_logic_valid": 4744, "line_pct": 39.4, "lines_covered": 6234, "lines_valid": 15818}
+def _flag_value(tokens: list[str], flag: str) -> str:
+    return tokens[tokens.index(flag) + 1]
+
+
+def _cobertura_xml(total: int, lowest: int) -> str:
+    lines = "".join(f'<line number="{i + 1}" hits="{1 if i < lowest else 0}"/>' for i in range(100))
+    return (
+        f'<coverage line-rate="{total / 100:.4f}" branch-rate="0.805" lines-covered="{total * 10}" lines-valid="1000" '
+        f'branches-covered="805" branches-valid="1000"><packages><package><classes>'
+        f'<class filename="scripts/sample.py"><lines>{lines}</lines></class></classes></package></packages></coverage>'
+    )
+
+
+def test_make_python_coverage_matches_pr_gate(tmp_path):
+    make = subprocess.check_output(["make", "-n", "coverage", "coverage-all"], cwd=ROOT, text=True)
+    assert "scripts/coverage_summary.py --python-only" in make
+    assert any(line.endswith("scripts/coverage_summary.py") for line in make.splitlines())
+
+    wf_lines = [ln.strip() for ln in (ROOT / ".github/workflows/tests.yml").read_text().splitlines() if "scripts/run_py_tests.py" in ln]
+    assert len(wf_lines) == 1
+    wf_tokens = shlex.split(wf_lines[0])
+    pr_floors = (_flag_value(wf_tokens, "--fail-under"), _flag_value(wf_tokens, "--min-file"))
+    assert pr_floors == ("85", "80")
+
+    with mock.patch.object(run_py_tests, "main", side_effect=[0, 1, KeyboardInterrupt()]) as py_main:
+        assert [coverage_summary.main(["--python-only"]) for _ in range(3)] == [0, 1, 130]
+    argv = py_main.call_args_list[0].args[0]
+    assert _flag_value(argv, "--coverage") == str(ROOT / "coverage.xml")
+    assert (_flag_value(argv, "--fail-under"), _flag_value(argv, "--min-file")) == pr_floors
+
+    # --python-only runs run_py_tests in-process so SIGTERM stops worker trees and exits 143 cleanly.
+    slow, jobpid = tmp_path / "slow", tmp_path / "job.pid"
+    slow.mkdir()
+    (slow / "test_slow.py").write_text(
+        f"import os, time; from pathlib import Path\nPath({str(jobpid)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    code = (
+        f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import coverage_summary, run_py_tests; "
+        f"run_py_tests._collect_suites = lambda *a, **kw: ([run_py_tests.Path({str(slow / 'test_slow.py')!r})], [], []); "
+        f"sys.exit(coverage_summary.main(['--python-only']))"
+    )
+    runner = subprocess.Popen(
+        [sys.executable, "-c", code], env={**os.environ, run_py_tests.LOCK_ENV: "held"},
+        start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        job = _pid_in(jobpid)
+        runner.send_signal(signal.SIGTERM)
+        _, err = runner.communicate(timeout=15)
+        assert runner.returncode == 143, (runner.returncode, err)
+        assert _gone(job), "worker outlived SIGTERM to coverage_summary --python-only"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(runner.pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("total,lowest,rc,reason", [
+    (86, 82, 0, ""), (85, 80, 0, ""), (84, 80, 1, "line coverage"), (85, 79, 1, "per-file floor"),
+])
+def test_coverage_summary_cli(monkeypatch, capsys, total, lowest, rc, reason):
+    seen: list[tuple[list[str], Path]] = []
+
+    def fake_cov_tool(cmd, **kw):
+        if "xml" in cmd and "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).write_text(_cobertura_xml(total, lowest))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def fake_summary_run(cmd, cwd=None):
+        seen.append((list(cmd), cwd))
+        script = Path(cmd[1]).name
+        if script == "run_py_tests.py":
+            with (
+                mock.patch.object(run_py_tests, "_collect_suites", return_value=([], [], [])),
+                mock.patch.object(run_py_tests, "run_jobs", return_value=[]),
+                mock.patch.object(run_py_tests, "host_test_lock", return_value=contextlib.nullcontext()),
+                mock.patch.object(run_py_tests.subprocess, "run", side_effect=fake_cov_tool),
+            ):
+                return subprocess.CompletedProcess(cmd, run_py_tests.main(cmd[2:]))
+        payload = (
+            {"line_pct": 91.2, "lines_covered": 2900, "lines_valid": 3178}
+            if script == "js_coverage.py" else
+            {"core_logic_pct": 52.4, "core_logic_covered": 2486, "core_logic_valid": 4744,
+             "line_pct": 39.4, "lines_covered": 6234, "lines_valid": 15818}
+        )
+        Path(_flag_value(cmd, "--json")).write_text(json.dumps(payload))
+        return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(coverage_summary.sys, "platform", "darwin")
-    with mock.patch.object(coverage_summary, "_run_json", side_effect=fake_run_json):
-        assert coverage_summary.main(["--include-ui"]) == 0
-    out = capsys.readouterr().out
-    assert "UNIFIED COVERAGE SUMMARY" in out
-    assert "86.00% line" in out and "91.20% line" in out and "52.40% line" in out
+    with mock.patch.object(coverage_summary.subprocess, "run", side_effect=fake_summary_run):
+        assert coverage_summary.main(["--include-ui"]) == rc
+    captured = capsys.readouterr()
+    assert "UNIFIED COVERAGE SUMMARY" in captured.out
+    assert f"{total:.2f}% line" in captured.out and "91.20% line" in captured.out and "52.40% line" in captured.out
+    assert ("COVERAGE FAIL:" in captured.err) == (rc == 1) and (not reason or reason in captured.err)
+    assert all(cwd == ROOT for _, cwd in seen) and Path(seen[0][0][1]) == ROOT / "scripts/run_py_tests.py"
+    assert (_flag_value(seen[0][0], "--fail-under"), _flag_value(seen[0][0], "--min-file")) == ("85", "80")
 
 
 def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, monkeypatch, capsys):
@@ -255,6 +380,50 @@ def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, 
     monkeypatch.setenv("CI", "true")
     with run_py_tests.host_test_lock("ci"):
         assert run_py_tests.LOCK_ENV not in os.environ  # CI jobs never queue on each other
+
+
+def test_js_discovery_requires_suites(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+    monkeypatch.setattr(js_coverage, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    args = ["--tests-dir", str(tests), "--node", sys.executable]
+    with mock.patch.object(run_js_tests, "run_jobs", return_value=[]) as run:
+        for directory in (tests, tmp_path):
+            assert run_js_tests.main(["--tests-dir", str(directory)]) == 1
+            assert "no test_*.cjs" in capsys.readouterr().err
+        assert js_coverage._run_js_suites("node", "", tmp_path)
+        run.assert_not_called()
+    tests.mkdir()
+    (tests / "test_one.cjs").write_text("1 + 1")
+    assert run_js_tests.main(args) == 0
+    (tests / "test_terminal.cjs").write_text("")
+    labels = [label for label, _, _ in run_js_tests.js_jobs("node", tests)]
+    assert labels == [str(tests / "test_one.cjs"), *(f"{tests}/test_terminal.cjs [{i}/3]" for i in range(1, 4))]
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+@pytest.mark.parametrize("gh", ["true", "false"])
+def test_closed_stdout_preserves_suite_result(tmp_path, rc, gh):
+    # js_jobs runs the largest file first.
+    (tmp_path / "test_first.cjs").write_text("print('first passed')\n" * 5)
+    (tmp_path / "test_next.cjs").write_text(f"from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\nraise SystemExit({rc})")
+    env = dict(os.environ, GREENLIGHT_HOME=str(tmp_path), GITHUB_ACTIONS=gh)
+    env[run_py_tests.LOCK_ENV] = "held"
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        result = subprocess.run(
+            [sys.executable, run_js_tests.__file__, "--node", sys.executable, "--tests-dir", tmp_path, "--jobs", "1"],
+            env=env, stdout=pipe, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+    assert result.returncode == rc, result.stderr
+    assert (tmp_path / "test_next.ran").exists()
+    assert "BrokenPipeError" not in result.stderr
+    assert "Traceback" not in result.stderr and "Exception ignored" not in result.stderr
+    if rc:
+        assert "FAILED 1" in result.stderr and "test_next.cjs" in result.stderr
+        if gh == "false":
+            assert "FAIL " in result.stderr
 
 
 def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypatch, capsys):

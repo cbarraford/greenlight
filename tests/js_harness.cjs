@@ -5,23 +5,51 @@
 // automatically collects V8 JS coverage and writes raw JSON chunks to JS_COV_DIR on close.
 const fs = require("fs"), path = require("path"), os = require("os");
 
-function loadPlaywright() {
-  try { return require("playwright-core"); } catch {}
-  try { return require("playwright"); } catch {}
-  const candidates = [
+const ENGINE = (process.env.BROWSER || "chromium").toLowerCase();
+
+function _glPwDirs(home, engine = ENGINE) {
+  const cacheDir = path.join(home, ".cache");
+  let entries;
+  try { entries = fs.readdirSync(cacheDir); } catch { return []; }
+  const parseVer = name => {
+    const m = /^gl-pw-(\d+)\.(\d+)\.(\d+)/.exec(name);
+    return m ? [+m[1], +m[2], +m[3]] : [0, 0, 0];
+  };
+  return entries
+    .filter(d => d.startsWith("gl-pw-"))
+    .sort((a, b) => {
+      const aMatch = a.endsWith(`-${engine}`) ? 1 : 0;
+      const bMatch = b.endsWith(`-${engine}`) ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      const av = parseVer(a), bv = parseVer(b);
+      for (let i = 0; i < 3; i++) if (av[i] !== bv[i]) return bv[i] - av[i];
+      return b.localeCompare(a);
+    })
+    .map(d => path.join(cacheDir, d, "node_modules/playwright-core"));
+}
+
+function loadPlaywright(opts = {}) {
+  const req = opts.requireFn || require;
+  const home = opts.home || os.homedir();
+  const engine = (opts.engine || ENGINE).toLowerCase();
+  const base = opts.baseCandidates || [
     "/tmp/pw/node_modules/playwright-core",
-    path.join(os.homedir(), ".cache/ms-playwright/node_modules/playwright-core"),
+    path.join(home, ".cache/ms-playwright/node_modules/playwright-core"),
   ];
+  try { return req("playwright-core"); } catch {}
+  try { return req("playwright"); } catch {}
+  const candidates = [...base, ..._glPwDirs(home, engine)];
   for (const c of candidates) {
-    if (fs.existsSync(c)) return require(c);
+    if (!fs.existsSync(c)) continue;
+    try { return req(c); } catch {}
   }
+  if (opts.noExit) throw new Error("playwright-core not found");
   console.error("needs playwright-core: npm i playwright-core, then run with NODE_PATH=<that>/node_modules");
   process.exit(2);
 }
 
 const pw = loadPlaywright();
 const { chromium, webkit } = pw;
-const ENGINE = (process.env.BROWSER || "chromium").toLowerCase();
 
 function browserPath() {
   if (process.env.CHROME) return process.env.CHROME;
@@ -154,14 +182,30 @@ function strayNull() {
   }
 }
 
+// Open Center's Full send view as a person does: "Go to Full send" when that's where everything is, else search for one Chief
+// drives, click the note's "N in Full send", and clear the field.
+async function openFullSend(page) {
+  if (await page.isVisible("#none-fs")) await page.click("#none-fs");
+  else {
+    const name = await page.evaluate(() => fsPucks()[0]?.name);
+    if (!name) throw new Error("nothing is in full send, so no control opens its view");
+    await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type(name);
+    await page.click("#qn-other");
+    await page.click("#q"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");  // clears the field, then leaves it
+  }
+  const at = await page.evaluate(() => [ui.view, ui.q]);
+  if (at.join() !== "fullsend,") throw new Error(`Full send didn't open: ${at}`);
+}
+
 module.exports = {
-  strayNull,
+  openFullSend, strayNull,
   pw,
   chromium,
   webkit,
   ENGINE,
   browserPath,
   launchBrowser,
+  loadPlaywright,
   shard,
   emulatedMediaQueries,
   wrapEmulateMedia,

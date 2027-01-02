@@ -5,17 +5,38 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import os
 import re
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 NAME_RE = re.compile(r"^[\w .@+~(),/#=%-]{1,200}\Z")  # a workspace, spaces and all; the app's isValidWorkspaceName
-TREE_PATH_RE = re.compile(r"^/[\w ./@+~(),#=%-]{1,300}\Z")  # its folder; the app's isValidPosixPath
+_TREE_PATH_PUNCT = " ./@+~(),#=%'&[]-"
+_TREE_PATH_EXTRA = frozenset(_TREE_PATH_PUNCT + "\u200c\u200d")
+TREE_PATH_RE = re.compile(rf"^/[\w\u0300-\u036f{re.escape(_TREE_PATH_PUNCT)}]{{1,300}}\Z")  # its folder; the app's isValidPosixPath
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")  # a Basement pane's tmux session (the page names them mc-…)
 TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
+
+
+def valid_tree_path(path: str) -> bool:
+    """Return True when ``path`` is a safe absolute POSIX tree path (matches Swift ``isValidPosixPath``)."""
+    if not isinstance(path, str) or len(path) < 2 or len(path) > 301 or not path.startswith("/"):
+        return False
+    if ".." in path.split("/"):
+        return False
+    if TREE_PATH_RE.match(path):
+        return True
+    for ch in path[1:]:
+        if ch in _TREE_PATH_EXTRA:
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] not in ("L", "M", "N") and cat != "Pc":
+            return False
+    return True
 
 _CACHE_LOCK = threading.Lock()
 _LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any]]] = {}
@@ -114,6 +135,18 @@ def safe(name: str) -> str:
     return re.sub(r"[^\w.@+-]", "_", name)
 
 
+def same_path(a: str | None, b: str | None) -> bool:
+    """True when two non-empty paths refer to the same location (exact or realpath match)."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+    except (OSError, ValueError):
+        return False
+
+
 def dash_dir(*, source: DashDataSource | None = None) -> Path:
     from _gl.paths import state_path  # noqa: PLC0415
 
@@ -153,9 +186,8 @@ def _clone_last_json(data: dict[str, Any]) -> dict[str, Any]:
             **({"agent": dict(r["agent"])} if isinstance(r.get("agent"), dict) else {}),
             **({"next": dict(r["next"])} if isinstance(r.get("next"), dict) else {}),
         }
-        if isinstance(r, dict)
-        else r
         for r in raw_rows
+        if isinstance(r, dict)
     ]
     return {**data, "rows": rows}
 
@@ -179,11 +211,24 @@ def _load_last_json(*, copy_data: bool = True) -> dict[str, Any]:
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
         raise FileNotFoundError(f"{p} is damaged; the next scan writes it again")  # as if no scan had run yet
+    data = {**data, "rows": [r for r in data["rows"] if isinstance(r, dict)]}
     with _CACHE_LOCK:
         if len(_LAST_JSON_CACHE) >= 8:
             _LAST_JSON_CACHE.clear()
         _LAST_JSON_CACHE[pk] = (skey, data)
     return _clone_last_json(data) if copy_data else data
+
+
+def _last_rows() -> list[dict[str, Any]]:
+    """Read valid dict rows from ``$GREENLIGHT_HOME/last.json``, or [] when missing or damaged."""
+    import greenlight  # noqa: PLC0415
+
+    try:
+        snap = json.loads((greenlight.STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return []
+    rows = snap.get("rows") if isinstance(snap, dict) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
 def _read_cached_json_file(
@@ -216,16 +261,16 @@ def _read_cached_json_file(
     return raw
 
 
+def _is_keyable_row(r: Any) -> bool:
+    """True when ``r`` has the string id/name and optional string card needed by ``ws_state.keyed``."""
+    return isinstance(r, dict) and isinstance(r.get("id"), str) and bool(r["id"]) and isinstance(r.get("name"), str) and bool(r["name"]) and (r.get("card") is None or isinstance(r.get("card"), str))
+
+
 def _scanned_row_for(*, worktree_id: str | None = None, path: str | None = None) -> dict[str, Any]:
     """Look up a keyed row from last.json by worktree id or path (empty dict if unavailable)."""
-    import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows") or []
-    except (OSError, ValueError):
-        return {}
-    valid = [r for r in rows if isinstance(r, dict) and r.get("id") and r.get("name")]
+    valid = [r for r in _last_rows() if _is_keyable_row(r)]
     keyed = ws_state.keyed(valid, migrate=False) if valid else []
     if worktree_id:
         return next((r for r in keyed if r.get("id") == worktree_id), {})

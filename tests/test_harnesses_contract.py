@@ -79,6 +79,27 @@ def test_contracts_load_validation_errors(tmp_path: Path) -> None:
         contracts.load_contract(tmp_path)
 
 
+@pytest.mark.parametrize("args,template", [
+    (["--resume", "{id}"], "claude --other {id}"),
+    (["--resume"], "claude --resume"),
+    (["--resume={id}"], "claude --resume={id}"),
+    (["--resume extra", "{id}"], "claude --resume extra {id}"),
+])
+def test_rejects_resume_drift(tmp_path, args, template):
+    path = _copy_contract_root(tmp_path) / contracts.CONTRACT_REL
+    data = contracts.load_contract(tmp_path)
+    entry = next(h for h in data["harnesses"] if h["id"] == "claude")
+    entry.update(resume_args=args, resume_template=template)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="resume"):
+        contracts.load_contract(tmp_path)
+
+
+def test_resume_uses_generated_tokens(monkeypatch):
+    monkeypatch.setitem(harnesses_gen.RESUME_ARGS, "agy", ("open", "{id}", "--existing"))
+    assert harness.resume_cmd("antigravity", "session-1", "/my cli") == ["/my cli", "open", "session-1", "--existing"]
+
+
 def test_harnesses_gen_parity_with_python_swift_and_js() -> None:
     data = contracts.load_contract(ROOT)
     assert tuple(h["id"] for h in data["harnesses"]) == harnesses_gen.HARNESS_IDS
@@ -107,6 +128,7 @@ def test_harnesses_gen_parity_with_python_swift_and_js() -> None:
 def test_adapter_protocol_registry_and_identify_agent() -> None:
     adapters = harnesses.all_adapters()
     assert len(adapters) == len(harnesses_gen.HARNESS_IDS)
+    assert {adapter.name for adapter in adapters} == set(harnesses_gen.HARNESS_IDS)
     for adapter in adapters:
         assert isinstance(adapter, protocol.HarnessAdapter)
 
@@ -134,12 +156,94 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     assert harnesses.identify_agent("", "pi") == "pi"
     assert harnesses.identify_agent("bash", "zsh") is None
 
+    # Gemini CLI 0.74.1 runs under `node` and communicates state via its title glyph or static prefix
+    for title in (
+        "◇  Ready (repo)",
+        "◇  Ready (repo (copy))",
+        "◇ Ready (repo)",
+        "◇  Ready",
+        "◇  Ready (very-long-workspace-name…",
+        "✦  Working… (repo)",
+        "✦  Working… (repo (copy))",
+        "✦  Working... (repo)",
+        "✦  Working… (repo)   ",
+        "✦  Analyzing tests (repo)",
+        "✦  Analyzing tests (repo (copy))",
+        "✦  Analyzing tests (repo(1))",
+        "✦  Analyzing (foo) tests (repo)",
+        "✦  Analyzing (foo) tests (repo (copy))",
+        "✋  Action Required (repo)",
+        "✋  Action Required",
+        "⏲  Working… (repo)",
+        "⏲  Thinking deeply (repo)",
+        "⏲  Thinking deeply (repo (copy))",
+        "Gemini CLI (repo)",
+        "Gemini CLI (repo (copy))",
+        "Gemini CLI (very-long-workspace…",
+    ):
+        assert harnesses.identify_agent(title, "node") == "gemini", title
+        assert harnesses.identify_agent(title) == "gemini", title
+    # Explicit harness command wins over a stale title from another harness
+    assert harnesses.identify_agent("◇  Ready (repo)", "codex") == "codex"
+    # Exited panes sitting at a bare shell must never match a stale agent title
+    for title, cmd in (
+        ("✦  Working… (repo)", "zsh"),
+        ("✋  Action Required (repo)", "-bash"),
+        ("◇  Ready (repo)", "/bin/zsh"),
+        ("Gemini CLI (repo)", "fish"),
+        ("✳ Working", "zsh"),
+        ("⠋ Spinning", "-zsh"),
+    ):
+        assert harnesses.identify_agent(title, cmd) is None, (title, cmd)
+    # Plain node processes and unrelated glyph-prefixed titles must never be misidentified as Gemini
+    for title in (
+        "",
+        "   ",
+        "node",
+        "vite",
+        "npm run dev",
+        "host.local",
+        "Gemini notes",
+        "Gemini CLI ()",
+        "Gemini CLI (",
+        "◇",
+        "◇ Dashboard",
+        "◇  Dashboard (repo)",
+        "◇  Ready ()",
+        "✦ Build",
+        "✦  Build",
+        "✦ Build (dev)",
+        "✦  (repo)",
+        "✦  Analyzing tests ()",
+        "✦  Analyzing tests (repo))",
+        "✦  Analyzing tests(repo)",
+        "✦  Analyzing tests ((repo)",
+        "✋ Stop",
+        "⏲ 05:00",
+    ):
+        assert harnesses.identify_agent(title, "node") is None, title
+        assert harnesses.identify_agent(title) is None, title
+
     # All prompts aggregated
     prompts = harnesses.all_prompts()
+    assert list(dict.fromkeys(h for h, _, _ in prompts)) == ["codex", "agy", "claude", "gemini"]
     assert any(h == "claude" for h, _, _ in prompts)
     assert any(h == "codex" for h, _, _ in prompts)
     assert any(h == "agy" for h, _, _ in prompts)
     assert any(h == "gemini" for h, _, _ in prompts)
+
+
+def test_prompt_ask_prefers_later_registered_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    import ade_common
+
+    shared = re.compile(r"^\s*Proceed with shared prompt\?", re.I)
+    monkeypatch.setattr(ade_common, "PROMPT_RES", [("codex", "command", shared), ("claude", "permission", shared)])
+    ask = ade_common.prompt_ask(["Proceed with shared prompt?", "1. Yes", "2. No"])
+    assert ask is not None
+    assert ask["agent"] == "claude"
+    assert ask["kind"] == "permission"
 
 
 def test_screen_parse_primitives() -> None:
@@ -160,6 +264,32 @@ def test_screen_parse_primitives() -> None:
     assert screen_parse.is_empty_prompt("│ > Type your message │")
     assert screen_parse.is_empty_prompt("┃")
     assert not screen_parse.is_empty_prompt("❯ run tests")
+    assert screen_parse.is_placeholder("Type your message or\n@path/to/file", wrapped_gemini=True)
+    assert not screen_parse.is_placeholder("Type your message or\n@path/to/file")
+    assert not screen_parse.is_placeholder("Type your message or\nfix the bug", wrapped_gemini=True)
+    assert not screen_parse.is_placeholder("Ask  anything")
+    assert not screen_parse.is_placeholder("Ask\nanything")
+    assert not screen_parse.is_placeholder('Try "run\ntests"')
+    assert screen_parse.empty_prompt_spans(['❯ Try "run', '  tests"']) == []
+    assert screen_parse.empty_prompt_spans(["❯ Type your message or", "  @path/to/file"]) == []
+    assert screen_parse.empty_prompt_spans([
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+    ]) == [(1, 2)]
+    assert screen_parse.empty_prompt_spans([
+        "> old shell prompt",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+    ]) == [(1, 2)]
+    assert screen_parse.empty_prompt_spans([
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "│   extra draft          │",
+        "╰────────────────────────╯",
+    ]) == []
 
     rows = screen_parse.prompt_rows(["", "┃", "| boxed |", "───────", "│ inner │"])
     assert rows == ["›", "boxed", "inner"]

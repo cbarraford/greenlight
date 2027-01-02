@@ -30,6 +30,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `ping_open {ping_kind, via, age_s}` (first open of a ping from a `banner`, `glance`, `queue`, `inbox` or `board`),
   `round {n, settled, answered, secs}` (a Desk decision round finished or closed),
   `canvas_reset {page, reason, scale}` (a terminal pane repaired its canvas: `restored` after WebKit's GPU process restarted, `scale` when only its transform was lost),
+  `page_hang {page, secs}` (a terminal page answered nothing for that long with the app in front, so its process was ended and WebKit reloaded it),
   `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
   answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;
   no `op`: stuck outside every wrapped handler; `last`… the last actions/RPC exits/floor moves before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
@@ -76,6 +77,7 @@ make test-py     # all Python test suites (auto-routes script tests and pytest t
 make test-js     # Playwright Chromium UI & security tests (add `make test-webkit` for WKWebView parity)
 make typecheck   # mypy ratchet on all of scripts/ and app/kokoro.py (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (off a Mac: on tryout.host, and only when the branch changes Swift, `app/sdk.sh` or the Makefile)
 make check-diff  # diff-scoped quality ratchet (stricter ruff, mypy, function size, Swift evalJS)
+make check-fast  # fast inner-loop check: diff-scoped lint/mypy + affected Python and JS tests (see also lint-fast, test-affected, test-py-affected, test-js-affected, typecheck-fast)
 make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 80% diff coverage)
 make perf-gate   # benchmarks' operation counts against tests/perf_baseline.json, when scripts/ or app/*.html changed (PR CI)
 make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz (PR CI)
@@ -90,11 +92,13 @@ make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz
 
 ## Working on the code & Security Hygiene
 
+- **GitHub issues & PR labels:** When opening a new GitHub issue or PR, check the repository's existing labels (`gh label list`) and apply the ones that fit (for example `ci`, `bug`, `enhancement`, `performance`, `security`, `refactor`, `polish`, `testing`, `documentation`, `priority::*`) instead of leaving items unlabeled or creating duplicate labels.
 - **Adding a harness or model:** follow [`.claude/skills/harness/SKILL.md`](.claude/skills/harness/SKILL.md); `tests/test_contracts.py` names every list a new harness is missing from.
 - **Python stdlib only (`scripts/`):** New scripts call `diag.install("<name>")` in `__main__` and wrap slow/failing work in `diag.span(...)`. Tests set `GREENLIGHT_HOME` to a tempdir before importing: never touch the real `~/.greenlight`.
 - **Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn):** Build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 - **Swift ↔ JS bridge:** Never use raw string interpolation inside `evaluateJavaScript(...)`. Always use `WKWebView.callJS(_:_:)` (`app/Sources/Config.swift`), or document genuinely raw expressions with `// safety-ok`.
 - **Swift preferences & shell paths:** Always use `ud` instead of `UserDefaults.standard` (so `--uitest` stays isolated), `shellPath(_:)` for paths that may start with `~`, and `shellQuote(_:)` for arbitrary arguments.
+- **Pure core:** every module in `scripts/_gl/`, `scripts/gl_core/` and `scripts/orch/` is pure unless `EFFECT_MODULES` (`scripts/check_safety.py`) lists it: no process, network or lock imports, and no importing an effect module or a top-level script. Take what it needs as an argument, or as a Protocol from `scripts/gl_core/capabilities.py`.
 - **Python subprocesses:** Use argv lists; never add `shell=True` without owner-config justification and `# noqa: S602`.
 - **HTML/CSP:** Keep `<meta http-equiv="Content-Security-Policy">` intact on `app/dashboard.html`, `app/terminal.html`, and `app/stage.html`. Never add inline event handlers (`onclick=`, etc.), and keep `stageWeb` free of `WKScriptMessageHandler`.
 - **Modularity & tests:** Keep newly added Python functions in `scripts/` at or under **100 lines** and low complexity (`C901 <= 15`, enforced by `make check-diff`). Use `with open(...)` (`SIM115`), never leave `breakpoint()`/`pdb` (`T10`), and add tests in `tests/test_<module>.py` (script or `pytest` style — `scripts/run_py_tests.py` runs both and fails on empty files). Never weaken or skip existing assertions. `make typecheck-py` runs strict zero-error mypy across all of `scripts/` and `app/kokoro.py`.

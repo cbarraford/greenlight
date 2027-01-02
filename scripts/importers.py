@@ -28,7 +28,7 @@ import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
 from _gl import repo_config  # noqa: E402
-from dash_rpc.source import TREE_PATH_RE  # noqa: E402
+from dash_rpc.source import valid_tree_path  # noqa: E402
 
 SOURCES = ("orca", "t3", "cmux", "herdr", "folder")
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")  # an old status line, not a goal (greenlight.STATUS_LINE_RE)
@@ -149,7 +149,7 @@ def gather(sources, paths=()):
     return out
 
 
-_REPO_NAME_RE = re.compile(r"[\w.-]{1,100}")
+_REPO_NAME_RE = re.compile(r"[\w-][\w.-]{0,99}")
 
 
 def plan(found):
@@ -164,7 +164,7 @@ def plan(found):
             main = ade_basement.main_checkout(r)
             if not main:
                 continue
-            can_open = bool(TREE_PATH_RE.match(main) and ".." not in main)
+            can_open = valid_tree_path(main)
             if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)) or (not can_open and main not in have_repos):
                 if main not in invalid_repos:
                     invalid_repos.append(main)
@@ -312,6 +312,23 @@ def run(argv):
     return apply(p) if op == "apply" else p
 
 
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    op = argv[0] if not argv[0].startswith("-") else "preview"
+    value_flags = ("--from", "--path") if op in ("preview", "apply") else ()
+    it = iter(argv)
+    for a in it:
+        if a in value_flags:
+            next(it, None)
+        elif a in ("-h", "--help"):
+            return True
+    return False
+
+
 if __name__ == "__main__":
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     diag.install("importers")
     print(json.dumps(run(sys.argv[1:]), indent=1))

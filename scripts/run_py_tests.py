@@ -461,7 +461,7 @@ def run_jobs(jobs, workers, gh, budget=None, left_out=None):
             return None
         if timed_out and left < JOB_TIMEOUT:
             left_out.append(label)
-            print("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]), flush=True)
+            report_output("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]))
             return None
         return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
@@ -502,9 +502,18 @@ def _drain(jobs, one, workers, gh, failed, live, stop, tell):
     ex.shutdown(wait=True)
 
 
+def report_output(text: str, *, end: str = "\n") -> None:
+    try:
+        print(text, end=end, flush=True)
+    except BrokenPipeError:
+        # Keep running tests and prevent a second failure on Python's shutdown flush.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
 def _report(label, rc, out, secs, gh, failed):
-    print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
-    print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
+    report_output(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)")
+    report_output(out, end="" if out.endswith("\n") or not out else "\n")
     if rc != 0:
         # WebKit tryouts only retain a short tail, often many successes after the failing case.
         if not gh and ".cjs" in label:
@@ -513,11 +522,11 @@ def _report(label, rc, out, secs, gh, failed):
                 label = f"{label} ({case[:70]})"
         failed.append(label)
         if gh:
-            print(f"::error::{label} failed", flush=True)
+            report_output(f"::error::{label} failed")
         else:  # stderr is all a try-out gate keeps: the end of the failure, not just its name
             print("\n".join([f"FAIL {label}:", *out.rstrip().splitlines()[-6:]]), file=sys.stderr, flush=True)
     if gh:
-        print("::endgroup::", flush=True)
+        report_output("::endgroup::")
 
 
 def _child_env(env, n):
@@ -627,9 +636,72 @@ def _emit_coverage(xml_path, env, json_path=None, fail_under=None, min_file=None
     return errs
 
 
+AFFECTED_UNQUEUED_MAX = 25  # small inner-loop slices skip host_test_lock; UI and large hub slices serialize
+
+
+def _print_affected(selection, tests_dir: str, include_ui: bool) -> int:
+    import affected_tests  # noqa: PLC0415
+
+    all_suites = [_rel(p) for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
+    for line in affected_tests.format_selection_lines(selection, all_suites):
+        report_output(line)
+    return 0
+
+
+def _print_suite_list(tests_dir: str, include_ui: bool) -> int:
+    suites = [p for p in sorted(Path(tests_dir).glob("test_*.py")) if include_ui or not is_ui_suite(p.name)]
+    for p in suites:
+        report_output(_rel(p))
+    report_output(f"total: {len(suites)} suite(s)")
+    return 0
+
+
+def _resolve_affected_mode(args, ap):
+    """Validate and resolve `--affected` / `--list-affected` / `--list` flags.
+
+    Returns `(selected, unqueued_mode, dry_run_rc)`.
+    """
+    want_affected = bool(args.affected or args.list_affected)
+    if (args.files or args.direct or args.base) and not want_affected:
+        ap.error("--base, --files, and --direct require --affected or --list-affected")
+    if args.failfast and not args.affected:
+        ap.error("-x / --failfast requires --affected")
+    if want_affected:
+        import affected_tests  # noqa: PLC0415
+        sel = affected_tests.select_affected_tests(
+            ROOT,
+            base=args.base,
+            tests_dir=Path(args.tests_dir),
+            include_ui=args.include_ui,
+            changed=args.files,
+            direct=args.direct,
+        )
+        if args.list_affected or args.list:
+            return None, None, _print_affected(sel, args.tests_dir, args.include_ui)
+        if sel.fallback:
+            print(f"note: --affected falling back to full suite ({sel.fallback_reason})", file=sys.stderr, flush=True)
+            return None, None, None
+        if not sel.tests:
+            report_output(f"ok  0 affected Python test suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
+            return set(), "affected", 0
+        report_output(f"affected: running {len(sel.tests)} suite(s) (base: {sel.base_label}, changed: {len(sel.changed)} file(s))")
+        unqueued = None if (args.include_ui or len(sel.tests) > AFFECTED_UNQUEUED_MAX) else "affected"
+        return {Path(rel).name for rel in sel.tests}, unqueued, None
+    if args.list:
+        return None, None, _print_suite_list(args.tests_dir, args.include_ui)
+    return None, None, None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run all Greenlight Python test suites (scripts + pytest).")
     ap.add_argument("--changed", action="store_true", help=f"Only changed tests and tests named after changed scripts, for at most {FOCUS_SECS} s")
+    ap.add_argument("--affected", action="store_true", help="Only suites affected by git changes via AST reverse-import graph (falls back to full suite on config/runner/git uncertainty)")
+    ap.add_argument("--list", action="store_true", help="Dry-run: print selected suites (and reasons with --affected) without running them")
+    ap.add_argument("--list-affected", action="store_true", help="Dry-run: print suites selected by --affected and why, without running them")
+    ap.add_argument("--base", default=None, help="Base git ref for --affected / --list-affected (default: origin/main or main)")
+    ap.add_argument("--files", nargs="+", default=None, help="Explicit changed paths for --affected (skips git diff)")
+    ap.add_argument("--direct", action="store_true", help="With --affected, only direct importers and named counterparts (no transitive script hops)")
+    ap.add_argument("-x", "--failfast", action="store_true", help="With --affected, stop each pytest worker on its first failure")
     ap.add_argument("--include-ui", action="store_true", help="Also run the app-launching tests/test_uitest*.py suites")
     ap.add_argument("--tests-dir", default=str(ROOT / "tests"), help="Directory containing test_*.py files")
     ap.add_argument("--coverage", default=None, help="Write combined Cobertura XML coverage report to this path")
@@ -644,15 +716,23 @@ def main(argv=None):
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     use_cov = bool(args.coverage)
     files, selected = [], None
+    unqueued_mode: str | None = None
     if args.changed:
+        if args.affected or args.list_affected or args.base or args.list or args.files or args.direct or args.failfast:
+            ap.error("--changed cannot be combined with --affected, --list-affected, --list, --base, --files, --direct, or --failfast")
         import local_gates  # noqa: PLC0415
         files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
         if files is None:
             ap.error("cannot determine changed files")
         selected = _focused_tests(files)
+        unqueued_mode = "focused"
+    else:
+        selected, unqueued_mode, early_rc = _resolve_affected_mode(args, ap)
+        if early_rc is not None:
+            return early_rc
     scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui, selected)
     if args.changed and not (scripts or pytests or bad):
-        print("left to CI: every test, none is named after this diff's files")
+        report_output("left to CI: every test, none is named after this diff's files")
         return 0
     ran = {p.name for p in (*scripts, *pytests, *(p for p, _ in bad))}
     untested = [f for f in files if (names := _focused_tests([f])) and not names & ran]
@@ -664,14 +744,16 @@ def main(argv=None):
         failed.append(rel)
 
     cov_errs: list[str] = []
-    # A focused run is a few suites inside a gate's timeout: queued behind a whole `make test-py`, it would time out unrun.
-    lock = contextlib.nullcontext() if args.changed else host_test_lock("make test-py", slots=default_lock_slots("make test-py"))
-    unqueued = {LOCK_ENV: "focused"} if args.changed else {}
+    # Focused / affected runs are small inner-loop slices: queuing behind a whole `make test-py` would stall them.
+    lock = contextlib.nullcontext() if unqueued_mode else host_test_lock("make test-py", slots=default_lock_slots("make test-py"))
+    unqueued = {LOCK_ENV: unqueued_mode} if unqueued_mode else {}
     with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, lock:
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
         if args.changed:  # on a budget: the short ones first, and pytest stops at a failure, so a slow test after it never hides one
             jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in reversed(jobs)]
+        elif args.affected and args.failfast:
+            jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in jobs]
         # script suites leave their mkdtemp folders behind (hundreds a run): they go with ours. pytest keeps its own last few.
         script_tmp = Path(cov_dir) / "t"
         script_tmp.mkdir()
@@ -679,12 +761,12 @@ def main(argv=None):
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
             [(lbl, cmd, _child_env(env, i) | ({} if lbl.startswith("pytest ") else {"TMPDIR": str(script_tmp)}) | unqueued)
              for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh, FOCUS_SECS if args.changed else None, left_out)]
-        print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
+        report_output(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s")
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 
     for label in [*left_out, *(f"{f}, none of its tests ran here" for f in untested)]:  # local_gates.py counts these lines, at the end of our output
-        print(f"left to CI: {label}", flush=True)
+        report_output(f"left to CI: {label}")
     if failed:
         print(f"FAILED {len(failed)} test suite(s): {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -693,9 +775,9 @@ def main(argv=None):
             print(f"COVERAGE FAIL: {e}", file=sys.stderr)
         return 1
     if left_out:
-        print(f"ok  {len(jobs) - len(left_out)} of {len(jobs)} job(s) passed, the rest ran out of time")
+        report_output(f"ok  {len(jobs) - len(left_out)} of {len(jobs)} job(s) passed, the rest ran out of time")
         return 0
-    print(f"ok  {len(scripts)} script suite(s) + {len(pytests)} pytest suite(s) passed")
+    report_output(f"ok  {len(scripts)} script suite(s) + {len(pytests)} pytest suite(s) passed")
     return 0
 
 

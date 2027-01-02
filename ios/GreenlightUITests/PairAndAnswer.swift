@@ -463,4 +463,32 @@ import XCTest
         }
         XCTAssertEqual(found, [])
     }
+
+    /// The links a widget opens. Any web page can open one too, so none of them answers.
+    func testALinkOpensAScreenAndNeverAnswers() throws {
+        _ = try host.ask("job", mins: 20)
+        let q2 = try host.ask("long", mins: 5)
+        try host("ask_first")
+        launch()
+        try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        let device = try XCTUnwrap((try host("allow")["allowed"] as? [String])?.first)
+        title("Two answers needed")
+        func open(_ link: String) throws { XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: "greenlight://" + link))) }  // `app.open` would start the app again
+
+        try open("question?host=\(device)&id=\(q2)&answer=Retry+it")  // not the oldest
+        see(app.buttons["send"])
+        see(app.staticTexts["2 of 2"])
+        try open("question?host=gone&id=\(q2)&answer=Retry+it")  // a host this phone hasn't paired
+        title("Two answers needed")
+        XCTAssertEqual(try host.answers, [])
+
+        try host("answer", ["id": q2, "text": "Throw it away and start again"])
+        title("One answer needed")
+        try open("question?host=\(device)&id=\(q2)")
+        see(app.staticTexts["This one is settled"])
+        try open("loft")
+        title("One answer needed")
+        XCTAssertEqual(try host.answers, ["Throw it away and start again, mac"])
+    }
 }

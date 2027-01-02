@@ -83,7 +83,7 @@ def rig(gl_home, tmp_path, monkeypatch):
     monkeypatch.setattr(auto, "drain_microticks", lambda *a: drained.append(1))
     ws = tmp_path / "ws-a"
     (ws / ".git").mkdir(parents=True)
-    (gl_home / "automations.json").write_text(json.dumps({"greenlight": {"kind": "orchestrator", "enabled": True}}))
+    (gl_home / "automations.json").write_text(json.dumps({"greenlight": {"kind": "orchestrator", "enabled": True, "schedule": "*/30 * * * *"}}))
     agent = {"state": "waiting", "type": "claude", "pane_key": "basement:%9", "created": 1000, "said": ASK, "last": ASK,
              "asking": {"agent": "claude", "kind": "reply", "text": ASK, "cmd": "", "said_h": H}}
     row = {"id": str(ws), "name": "ws-a", "path": str(ws), "project": "acme/w", "agent": agent, "mr": {},

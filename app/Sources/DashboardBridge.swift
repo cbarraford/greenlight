@@ -40,6 +40,28 @@ extension App {
         if let b = m.body as? [String: Any], let from = m.webView { dashMessage(b, from: from) }
     }
 
+    /// Runs `go` once every earlier one with this key has called its `next`.
+    func inOrder(_ key: String, _ go: @escaping (@escaping () -> Void) -> Void) {
+        let start = { [weak self] in
+            go {
+                guard let self, var rest = self.fsRuns[key] else { return }
+                if rest.isEmpty { self.fsRuns[key] = nil } else { let n = rest.removeFirst(); self.fsRuns[key] = rest; n() }
+            }
+        }
+        if fsRuns[key] == nil { fsRuns[key] = []; start() } else { fsRuns[key]?.append(start) }
+    }
+
+    /// Where a full send on or off goes: a twin's own host when the page names one (both hosts have the workspace), else where the name lives.
+    /// An Undo that names none goes where that page's send went. Nil once the send it takes back failed or was taken back: another window's may have gone since.
+    func fullSendTo(_ op: String, _ name: String, named: String?, path: String? = nil, undo: Bool, page: ObjectIdentifier, fallback: String) -> SentTo? {
+        let key = "\(UInt(bitPattern: page))\n\(name)\n\(named ?? "")\n\(path ?? "")"
+        if undo, let to = fsSentTo[key] { return to.over ? nil : to }
+        if undo, named == nil { return nil }
+        let to = SentTo(name, named ?? workspaceHost(name: name, path: path, fallback: fallback), path: path)
+        if op == "on" { fsSentTo[key] = to }
+        return to
+    }
+
     func dashMessage(_ b: [String: Any], from: WKWebView) {
         guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
@@ -55,6 +77,16 @@ extension App {
         let badNameErr = "Unsupported characters in workspace name."
         let resolvePageHost: (String?) -> String? = { raw in
             raw.flatMap { $0 == host || $0 == "local" ? $0 : nil }
+        }
+        let targetError: (String, String?, String?) -> String? = { name, rawHost, path in
+            if !isValidWorkspaceName(name) { return badNameErr }
+            if let path, path.contains("\0") || path.utf8.count > 4096 { return "invalid workspace path" }
+            if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil { return "target host changed" }
+            return nil
+        }
+        let attachTarget: (inout [String: Any], String?, String?) -> Void = { obj, h, path in
+            if let h, !h.isEmpty { obj["host"] = h }
+            if let path { obj["path"] = path }
         }
 
         switch command {
@@ -75,6 +107,9 @@ extension App {
                 if treesProc == nil { pushTrees() }
             }
             pushBuilds(); pushPicks(from)
+            for c in target.isPrimary ? [greenlight] : [greenlight, target.core] {
+                for a in c.answersOut { c.sendingWord(a.q.id.uuidString).map { from.dashboardJS.answerState($0) } }
+            }
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
             dashSync.resetSurface()  // tick sends the code font and the bell
             dashStream.webPaused.removeValue(forKey: ObjectIdentifier(from))
@@ -159,8 +194,8 @@ extension App {
                 greenlight.recordPingOpen(q, via: "board")
                 dismiss ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text, replyTo: target.isPrimary ? nil : target.core)
             } else {  // closed or answered elsewhere first: the queue hears it now, not after its give-up timer (not counted as answered)
-                let stale: [String: Any] = ["id": id, "ws": [String](), "state": "stale", "why": "already closed"]
-                webs.forEach { $0.dashboardJS.answerState(stale) }
+                let said = greenlight.sendingWord(id) ?? target.core.sendingWord(id) ?? ["id": id, "ws": [String](), "state": "stale", "why": "already closed"]
+                webs.forEach { $0.dashboardJS.answerState(said) }
             }
             invalidateScopedSurfaces(); tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
 
@@ -188,6 +223,12 @@ extension App {
                 guard let k = i["key"] as? String, let label = i["label"] as? String, let t = i["text"] as? String else { return nil }
                 return Attached(id: k, label: label, color: hexColor(i["color"] as? String ?? ""), mrs: i["mrs"] as? Int ?? 1, text: String(t.prefix(20000)), sent: was[k] ?? false)
             }
+
+        case .offer(let items):
+            if from === chief.board?()?.web { chief.offered(items) }  // the window's own board: a detached view may show other workspaces
+
+        case .sendBack(let id):
+            chief.sentBack(id)
 
         case .rescan:
             rescan()
@@ -227,47 +268,58 @@ extension App {
             })
             trackCancelableRPC(slotKey, token: token, proc: proc)
 
-        case .transcript(let name, let before):
+        case .transcript(let name, let before, let rawHost, let path):
             // The agent card's All output: a page of the workspace's agent conversation (newest, or the one before a cursor), polled while it's open.
             let badBefore = !before.isEmpty && !isValidTranscriptCursor(before)
-            guard isValidWorkspaceName(name), !badBefore else {
-                let err: [String: Any] = ["name": name, "before": before.isEmpty ? NSNull() : before, "error": badNameErr]
+            if let why = targetError(name, rawHost, path) ?? (badBefore ? badNameErr : nil) {
+                var err: [String: Any] = ["name": name, "before": before.isEmpty ? NSNull() : before, "error": why]
+                attachTarget(&err, rawHost, path)
                 from.dashboardJS.transcript(err)
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost)
-            let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(before.isEmpty ? "new" : "older:\(name):\(before)")"
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
+            let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(before.isEmpty ? "new" : "older:\(h):\(path ?? ""):\(name):\(before)")"
             let token = beginCancelableRPC(slotKey)
-            let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onFinish: { [weak self, weak from] result in
+            let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(pathFlag)\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onFinish: { [weak self, weak from] result in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                 self.finishCancelableRPC(slotKey, token: token)
-                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(host: h, result: result)])
-                from?.dashboardJS.transcript(js)
+                var obj = result.jsonObject() ?? ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(host: h, result: result)]
+                attachTarget(&obj, h, path)
+                from?.dashboardJS.transcript(obj)
             })
             trackCancelableRPC(slotKey, token: token, proc: proc)
 
-        case .logextras(let name, let text, let req):
+        case .logextras(let name, let text, let req, let rawHost, let path):
             // All output's extras: the sessions' tokens and cost, the files touched.
-            guard isValidWorkspaceName(name) else {
-                from.dashboardJS.logextras(["name": name, "error": badNameErr])
+            if let why = targetError(name, rawHost, path) {
+                var err: [String: Any] = ["name": name, "req": req, "error": why]
+                attachTarget(&err, rawHost, path)
+                from.dashboardJS.logextras(err)
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost)
-            defaultExecutor.run("\(pyCmd(on: h))/dash.py logextras \(shellQuote(name)) --req \(req)", on: h, stdin: text, onFinish: { result in
-                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "req": req, "error": noAnswer(host: h, result: result)])
-                from.dashboardJS.logextras(js)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py logextras \(shellQuote(name))\(pathFlag) --req \(req)", on: h, stdin: text, onFinish: { result in
+                var obj = result.jsonObject() ?? ["name": name, "req": req, "error": noAnswer(host: h, result: result)]
+                attachTarget(&obj, h, path)
+                from.dashboardJS.logextras(obj)
             })
 
-        case .logshare(let name, let text, let req):
+        case .logshare(let name, let text, let req, let rawHost, let path):
             // All output's share: a redacted copy of the log to share.
-            guard isValidWorkspaceName(name) else {
-                from.dashboardJS.logshared(["name": name, "error": badNameErr])
+            if let why = targetError(name, rawHost, path) {
+                var err: [String: Any] = ["name": name, "req": req, "error": why]
+                attachTarget(&err, rawHost, path)
+                from.dashboardJS.logshared(err)
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost)
-            defaultExecutor.run("\(pyCmd(on: h))/dash.py logshare \(shellQuote(name)) --req \(req)", on: h, stdin: text, onFinish: { result in
-                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "req": req, "error": noAnswer(host: h, result: result)])
-                from.dashboardJS.logshared(js)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py logshare \(shellQuote(name))\(pathFlag) --req \(req)", on: h, stdin: text, onFinish: { result in
+                var obj = result.jsonObject() ?? ["name": name, "req": req, "error": noAnswer(host: h, result: result)]
+                attachTarget(&obj, h, path)
+                from.dashboardJS.logshared(obj)
             })
 
         case .stats(let window):
@@ -349,17 +401,20 @@ extension App {
                 from.dashboardJS.answered(obj)
             })
 
-        case .park(let name, let on, let rawHost):
-            guard isValidWorkspaceName(name) else {
-                from.dashboardJS.parked(["name": name, "error": badNameErr])
+        case .park(let name, let on, let rawHost, let path):
+            if let why = targetError(name, rawHost, path) {
+                var err: [String: Any] = ["name": name, "error": why]
+                attachTarget(&err, rawHost, path)
+                from.dashboardJS.parked(err)
                 return
             }
-            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)  // each host's copy is parked on its own
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)  // each host's copy is parked on its own
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
             greenlight.log(.greenlight, name, .action, on ? "parking" : "unparking")
-            defaultExecutor.run("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")", on: h, onFinish: { result in
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")\(pathFlag)", on: h, onFinish: { result in
                 chief.acted(name, on ? "park" : "unpark", result.exitCode, result.stdout)
                 var obj = result.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: result)]
-                obj["host"] = h  // which copy
+                attachTarget(&obj, h, path)  // which copy
                 from.dashboardJS.parked(obj)
             })
 
@@ -375,17 +430,21 @@ extension App {
                 self?.wantTrees(.action, only: treesSide(of: h))
             })
 
-        case .steward(let op, let name):
-            // Steward mode & drift confirmation on a workspace card: dash.py steward on|off|confirm <name>
-            guard isValidWorkspaceName(name) else {
-                from.dashboardJS.steward(["name": name, "error": badNameErr])
+        case .steward(let op, let name, let rawHost, let path):
+            // Steward mode & drift confirmation on a workspace card: dash.py steward on|off|confirm <name> [--path <path>]
+            if let why = targetError(name, rawHost, path) {
+                var err: [String: Any] = ["op": op, "name": name, "error": why]
+                attachTarget(&err, rawHost, path)
+                from.dashboardJS.steward(err)
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
             greenlight.log(.greenlight, name, .action, "steward \(op)")
-            defaultExecutor.run("\(pyCmd(on: h))/dash.py steward \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py steward \(op) \(shellQuote(name))\(pathFlag)", on: h, onFinish: { [weak self] result in
                 chief.acted(name, "steward \(op)", result.exitCode, result.stdout)
-                let obj = result.jsonObject() ?? ["op": op, "name": name, "error": noAnswer(host: h, result: result)]
+                var obj = result.jsonObject() ?? ["op": op, "name": name, "error": noAnswer(host: h, result: result)]
+                attachTarget(&obj, h, path)
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.dashboardJS.steward(obj)
                 }
@@ -409,34 +468,68 @@ extension App {
                 if let item = fsConfQueue.enqueue(valStr: valStr, seq: seq, originID: originID) {
                     runFullSendConfSave(item)
                 }
-            case .toggle(let op, let name, let rawHost):
-                guard isValidWorkspaceName(name) else {
-                    from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
+            case .toggle(let op, let name, let rawHost, let path, let undo, let seq):
+                let attachSeq: (inout [String: Any]) -> Void = { obj in
+                    if let seq { obj["seq"] = seq }
+                }
+                if let why = targetError(name, rawHost, path) {
+                    var err: [String: Any] = ["ok": false, "op": op, "name": name, "error": why]
+                    attachTarget(&err, rawHost, path)
+                    attachSeq(&err)
+                    from.dashboardJS.fullsend(err)
                     return
                 }
-                // a twin's own host when the page names one (both hosts have the workspace), else where the name lives
-                let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
+                let notGone = { (h: String) in
+                    var err: [String: Any] = ["ok": false, "op": op, "name": name, "error": "there was nothing to undo: it hadn't gone, or it came back since"]
+                    attachTarget(&err, h, path)
+                    attachSeq(&err)
+                    from.dashboardJS.fullsend(err)
+                }
+                guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), path: path, undo: undo, page: ObjectIdentifier(from), fallback: winHost) else {
+                    return notGone(resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost))
+                }
+                let h = to.host
+                let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
-                defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
-                    chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
-                    var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
-                    obj["host"] = h  // which twin changed
-                    guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                        from.dashboardJS.fullsend(obj)
-                        return  // only the asker's toast
-                    }
-                    for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
-                        w.dashboardJS.fullsend(obj)
-                    }
-                })
+                inOrder("\(h)\n\(name)") { [weak self] next in
+                    if undo, to.over { next(); return notGone(h) }  // while this waited
+                    to.ran = true
+                    defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))\(pathFlag)", on: h, onFinish: { [weak self] result in
+                        defer { next() }
+                        chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
+                        var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
+                        attachTarget(&obj, h, path)  // which twin changed
+                        guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
+                            if op == "on" { to.over = true }
+                            attachSeq(&obj)
+                            from.dashboardJS.fullsend(obj)
+                            return  // only the asker's toast
+                        }
+                        if op == "off" {
+                            for s in (self?.fsSentTo ?? [:]).values where s.ran && s.host == h && s.name == name && (path == nil || s.path == nil || s.path == path) {
+                                s.over = true
+                            }
+                        }  // not one waiting behind this
+                        var originObj = obj
+                        attachSeq(&originObj)
+                        var peerObj = obj
+                        peerObj["peer"] = true
+                        for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
+                            w.dashboardJS.fullsend(w === from ? originObj : peerObj)
+                        }
+                    })
+                }
             }
 
-        case .suggest(let name, let retry):
-            guard isValidWorkspaceName(name) else {
-                from.dashboardJS.suggest(["name": name, "error": badNameErr])
+        case .suggest(let name, let retry, let rawHost, let path):
+            if let why = targetError(name, rawHost, path) {
+                var err: [String: Any] = ["name": name, "error": why]
+                attachTarget(&err, rawHost, path)
+                from.dashboardJS.suggest(err, ticket: retry)
                 return
             }
-            suggest(name, retry: retry)  // already in flight (the background queue): its answer reaches this page too
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, path: path, fallback: winHost)
+            suggest(name, retry: retry, host: h, path: path)  // already in flight (the background queue): its answer reaches this page too
 
         case .merge(let path, let rawHost, let expected):
             // The hex card's, workspace page's or Decision Queue's Merge (confirmed): dash.py tree merge, answered with mc.merged

@@ -3317,9 +3317,14 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   assert.match((await posts(page, "in")).pop().d, /^codex resume abababab-abab-abab-abab-abababababab\r?$/);
   // a second Connect before trees list that pane's agent attaches to the pane it resumed in: never two copies of one session
   const resumedIn = await page.evaluate(() => cur.focus.session), nIn = (await posts(page, "in")).length;
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: {bad: "mc-other"}}));
   await open(); await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === resumedIn).length, 2, "the second tab attaches to the first's session");
   assert.equal((await posts(page, "in")).length, nIn, "nothing resumed again");
+  await page.evaluate(() => closeTab(cur));
+  assert.equal((await posts(page, "close")).pop().keep, true, "a malformed listing cannot confirm the agent quit");
+  assert.equal(await page.evaluate(ws => resolveOpen({ws}), resumedIn), true, "the original pane still opens by session");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: []}));
   // a minute on, trees list it if it still runs: the pane's own mark lapses, so a quit agent's shell is resumed past, not attached to
   await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
   await open(); await page.click("#card .acts .conn");
@@ -3421,7 +3426,7 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
     ["Open a new tab on its agent's running session", "Connect to fresh's agent session in a new tab", null], "no harness known: never Claude, no mark");
   await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === "mc-11223344").length, 1, "attached the agentSessions one");
-  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-5e6f7a8b"]}));
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-other", "mc-5e6f7a8b"]}));
   await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Codex session/, "the resume record's own session: its harness");
   assert.ok(await page.$("#card .acts .conn [data-icon=openai]")); await page.keyboard.press("Escape");
   for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
@@ -5031,6 +5036,54 @@ test("⌘V of text: one block, newlines as ↵, a stray end-of-paste stripped; t
   assert.equal((await ins(page, id)).length, 2);
 });
 
+test("bracketed paste: nested ESC[200~/201~ and C1 0x9b 200~/201~ escapes are stripped to fixed point", async page => {
+  const id = await page.evaluate(() => {
+    cur.focus.t.write("\x1b[?2004h");
+    return cur.focus.id;
+  });
+  await page.waitForFunction(() => cur.focus.t.wasmTerm.hasBracketedPaste());
+  const rawPaste = async text => {
+    await page.evaluate(() => { window.__posts = []; });
+    assert.equal(await paste(page, {text}), true);
+    const msgs = (await posts(page, "in")).filter(m => m.id === id).map(m => m.d);
+    assert.equal(msgs.length, 1, "one bracketed paste payload");
+    const raw = msgs[0];
+    assert.ok(raw.startsWith("\x1b[200~") && raw.endsWith("\x1b[201~"), `outer bracketed paste wrapper intact: ${JSON.stringify(raw)}`);
+    const inner = raw.slice("\x1b[200~".length, -"\x1b[201~".length);
+    assert.doesNotMatch(inner, /(?:\x1b\[|\x9b)20[01]~/, `inner payload must contain zero bracketed-paste escapes: ${JSON.stringify(inner)}`);
+    return raw;
+  };
+  assert.equal(await rawPaste("a\x1b[201~b\x1b[200~c"), "\x1b[200~abc\x1b[201~", "single 7-bit CSI 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x1b[\x1b[201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested ESC[ESC[201~201~ stripped to fixed point");
+  assert.equal(await rawPaste("pre\x1b[\x1b[\x1b[201~201~201~post"), "\x1b[200~prepost\x1b[201~", "doubly-nested ESC[201~ stripped to fixed point");
+  assert.equal(await rawPaste("x\x1b[20\x1b[200~1~y"), "\x1b[200~xy\x1b[201~", "mixed 200~/201~ nesting stripped to fixed point");
+  assert.equal(await rawPaste("a\x9b201~b\x9b200~c"), "\x1b[200~abc\x1b[201~", "C1 CSI 0x9b 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x9b\x9b201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested C1 CSI 0x9b stripped to fixed point");
+  assert.equal(await rawPaste("cross\x1b[\x9b201~201~\x9b\x1b[200~201~end"), "\x1b[200~crossend\x1b[201~", "cross-nested 7-bit/C1 CSI stripped to fixed point");
+  assert.equal(await rawPaste("hi 🚀\x1b[\x1b[201~201~✨"), "\x1b[200~hi 🚀✨\x1b[201~", "surrogate pairs preserved around stripped nested escapes");
+  assert.equal(await rawPaste("line1\nline2\r\nline3"), "\x1b[200~line1\rline2\rline3\x1b[201~", "normal multi-line paste wrapped cleanly");
+
+  // Deeply nested escapes and >65k payloads strip in linear time without UI stall or stack overflow
+  const deep7 = "pre" + "\x1b[".repeat(30000) + "201~".repeat(30000) + "post";
+  const deepC1 = "a" + "\x9b".repeat(30000) + "200~".repeat(30000) + "b";
+  const t0 = Date.now();
+  assert.equal(await rawPaste(deep7), "\x1b[200~prepost\x1b[201~", "30k-deep nested 7-bit CSI stripped to fixed point");
+  assert.equal(await rawPaste(deepC1), "\x1b[200~ab\x1b[201~", "30k-deep nested C1 CSI stripped to fixed point");
+  assert.ok(Date.now() - t0 < 1500, `deeply nested bracketed paste must strip in linear time (took ${Date.now() - t0}ms)`);
+  const large = "A".repeat(70000) + "\x1b[\x1b[201~201~B";
+  assert.equal(await rawPaste(large), `\x1b[200~${"A".repeat(70000)}B\x1b[201~`, ">65k payload with nested escape stripped without stack overflow");
+
+  // Agent-targeted paste (toAgent) and dropped-file path paste (term.filed) also strip to fixed point
+  await page.evaluate(([id, d]) => term.feed(id, d), [id, Buffer.from("\x1b]0;✳ Claude Code\x07").toString("base64")]);
+  const ws = await page.evaluate(() => cur.focus.tab.ws);
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([ws]) => toAgent(ws, "review\x1b[\x1b[201~201~ \x9b\x9b201~201~this\nplease"), [ws]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~review this\rplease\x1b[201~"], "toAgent strips nested 7-bit and C1 bracketed-paste escapes cleanly");
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([id]) => term.filed(id, "/tmp/a\x1b[\x1b[201~201~b\x9b201~c"), [id]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~'/tmp/abc' \x1b[201~"], "filed strips nested bracketed-paste escapes from pasted path");
+});
+
 test("drop: files over a pane show where they'll land; dropped, each goes for the pane under the pointer (issue 128)", async page => {
   const first = await page.evaluate(() => cur.focus.id); await page.evaluate(() => split(cur.focus));
   const second = await page.evaluate(() => cur.focus.id); assert.notEqual(first, second);
@@ -5314,12 +5367,21 @@ test("the standby follows the focused session within a workspace, including spli
   };
   await page.evaluate(() => newTab("@local"));
   const first = await hint();
+  assert.match(first.nextSession || "", /^mc-/, "focusWs carries pre-assigned nextSession");
   await page.click("#newtab");
   const second = await hint();
   assert.equal(second.ws, first.ws);
+  assert.equal(second.session, first.nextSession, "new plain tab claims the pre-announced nextSession");
   assert.notEqual(second.session, first.session);
+  assert.match(second.nextSession || "", /^mc-/);
+  assert.notEqual(second.nextSession, first.nextSession, "nextSession rotates after being claimed");
+  const openMsgs = await posts(page, "open");
+  const secondOpen = openMsgs.find(m => m.session === second.session);
+  assert.equal(secondOpen?.nextSession, second.nextSession, "open message carries rotated nextSession for replenishment");
   await page.evaluate(() => split(cur.focus, false));
-  assert.notEqual((await hint()).session, second.session);
+  const splitHint = await hint();
+  assert.equal(splitHint.session, second.nextSession, "split pane claims the pre-announced nextSession");
+  assert.notEqual(splitHint.session, second.session);
   await page.evaluate(() => focusPane(cur._panes[0]));
   assert.equal((await hint()).session, second.session);
   await page.evaluate(() => { __posts.length = 0; cur.focus.t.input("cd ..\r", true) });
@@ -5331,6 +5393,11 @@ test("the standby follows the focused session within a workspace, including spli
   const moved = await hint();
   assert.equal(moved.ws, "@local");
   assert.ok(!JSON.stringify(moved).includes("/untrusted"), "tmux resolves the folder from the session");
+  await page.evaluate(() => newTab("@local", "echo " + "x".repeat(1020)));
+  const runOpen = (await posts(page, "open")).at(-1);
+  assert.ok(runOpen?.run && runOpen.run.length > 1000, "long command sets open.run");
+  assert.notEqual(runOpen?.session, splitHint.nextSession, "run command does not consume nextSession");
+  assert.equal(runOpen?.nextSession, splitHint.nextSession, "run command preserves nextSession for next plain tab");
 });
 
 test("show() debounces focusWs hints and avoids standby thrash on synchronous background tab bounce", async page => {
@@ -5344,6 +5411,33 @@ test("show() debounces focusWs hints and avoids standby thrash on synchronous ba
   assert.equal(countAfter, countBefore, "synchronous A -> B -> A bounce must not thrash focusWs");
   await page.evaluate(() => { newTab("/w/sidebar") });
   await page.waitForFunction(() => window.__posts.filter(m => m.cmd === "focusWs").pop()?.ws === "/w/sidebar", null, {timeout: 2000});
+});
+
+test("narrow pane controls fit beside the sidebar and App Preview", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 801, height: 520});
+  await page.evaluate(() => window.__rz);
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#pvbtn");
+  assert.ok(await page.isVisible("#side") && await page.isVisible("#preview"));
+  const panes = page.locator(".root:not([hidden]) .pane");
+  assert.equal(await panes.count(), 3);
+  for (const pane of await panes.all()) {
+    await pane.hover();
+    const box = await pane.boundingBox();
+    for (const name of ["Split right", "Split down", "Close pane"]) {
+      const button = pane.getByRole("button", {name, exact: true});
+      const b = await button.boundingBox();
+      assert.ok(b && b.x >= box.x && b.x + b.width <= box.x + box.width, name + " clipped in " + box.width + "px");
+      await button.click({trial: true, timeout: 2000});
+    }
+  }
+  await panes.nth(1).hover();
+  await panes.nth(1).getByRole("button", {name: "Split down"}).click();
+  assert.equal(await panes.count(), 4);
+  await panes.nth(2).getByRole("button", {name: "Close pane"}).click();
+  assert.equal(await panes.count(), 3);
 });
 
 test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs actions, and renders screenshots", async page => {
@@ -5985,6 +6079,124 @@ test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘
   assert.equal(await page.evaluate(() => $("lnk").hidden || $("lnkDest").textContent !== "HTTP/1.1"), true, "HTTP/1.1 not treated as file link");
 }, "?editor=Zed");
 
+test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output and reject unsafe file URIs", async page => {
+  await page.evaluate(() => openWs("/w/fix-login"));
+  const id = (await posts(page, "open")).pop().id;
+  // Direct unit checks on parseFileTarget for valid RFC 8089 hostnames and unsafe inputs
+  const parsed = await page.evaluate(() => ({
+    localEmpty: parseFileTarget("file:///srv/gl/README.md"),
+    localhost: parseFileTarget("file://localhost/srv/gl/README.md"),
+    hostname: parseFileTarget("file://workbox.local/srv/gl/README.md"),
+    shortHost: parseFileTarget("file://devbox/srv/gl/my%20file.py:42:5"),
+    encodedHash: parseFileTarget("file://workbox.local/srv/gl/fix-%231.md"),
+    encodedColon: parseFileTarget("file://devbox/srv/report%3A42"),
+    encodedParen: parseFileTarget("file://devbox/srv/report%29"),
+    proseDot: parseFileTarget("file://workbox.local/srv/gl/README.md.", true),
+    proseLineDot: parseFileTarget("file://workbox.local/srv/gl/foo.py:42:5.", true),
+    fragment: parseFileTarget("file://workbox.local/srv/gl/README.md#L10"),
+    trailingDotHost: parseFileTarget("file://workbox.local./srv/gl/README.md"),
+    rejected: [
+      parseFileTarget("file://workbox.local/srv/gl/../etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/%2e%2e/etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/..:10"),
+      parseFileTarget("file://localhost/srv/gl/..", true),
+      parseFileTarget("file://localhost/srv/gl/..;", true),
+      parseFileTarget("file://localhost/srv/gl/..?", true),
+      parseFileTarget("file://localhost/srv/gl/...", true),
+      parseFileTarget("file://localhost/srv/gl/%2e.", true),
+      parseFileTarget("file://localhost/srv/gl/..:10.", true),
+      parseFileTarget("file://workbox.local/srv/gl/foo%00bar"),
+      parseFileTarget("file://workbox.local/srv/gl/foo%0abar"),
+      parseFileTarget("file://workbox.local/srv/gl/a%2fb"),
+      parseFileTarget("file://workbox.local/srv/gl/a%5cb"),
+      parseFileTarget("file:////server/share/file.txt"),
+      parseFileTarget("file://workbox.local\\srv\\gl\\README.md"),
+      parseFileTarget("file://workbox.local"),
+      parseFileTarget("file://acct@devbox/srv/gl/README.md"),
+      parseFileTarget("file://workbox.local:8080/srv/gl/README.md"),
+      parseFileTarget("file://a..b/srv/gl/README.md"),
+      parseFileTarget("file://_devbox/srv/gl/README.md"),
+      parseFileTarget("file://devbox_/srv/gl/README.md"),
+      parseFileTarget("file://256.0.0.1/srv/gl/README.md"),
+      parseFileTarget("file://bad host/srv/gl/README.md"),
+      parseFileTarget("smb://server/share/file.txt"),
+      parseFileTarget("javascript:alert(1)"),
+    ],
+  }));
+  assert.deepEqual(parsed.localEmpty, {path: "/srv/gl/README.md", line: null, col: null, uri: "file:///srv/gl/README.md"});
+  assert.deepEqual(parsed.localhost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://localhost/srv/gl/README.md"});
+  assert.deepEqual(parsed.hostname, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.shortHost, {path: "/srv/gl/my file.py", line: 42, col: 5, uri: "file://devbox/srv/gl/my%20file.py"});
+  assert.deepEqual(parsed.encodedHash, {path: "/srv/gl/fix-#1.md", line: null, col: null, uri: "file://workbox.local/srv/gl/fix-%231.md"});
+  assert.deepEqual(parsed.encodedColon, {path: "/srv/report:42", line: null, col: null, uri: "file://devbox/srv/report%3A42"});
+  assert.deepEqual(parsed.encodedParen, {path: "/srv/report)", line: null, col: null, uri: "file://devbox/srv/report)"});
+  assert.deepEqual(parsed.proseDot, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.proseLineDot, {path: "/srv/gl/foo.py", line: 42, col: 5, uri: "file://workbox.local/srv/gl/foo.py"});
+  assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local./srv/gl/README.md"});
+  assert.equal(parsed.rejected.every(v => v === null), true, "all malformed/unsafe file URIs rejected");
+  // End-to-end OSC 8 rendering, hover preview, ⌘-click, and Open button for file://<hostname>/path
+  const seq = [
+    `\x1b]8;;file://workbox.local/srv/gl/README.md\x07README.md\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/gl/my%20file.py:42:5\x07my file.py\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%3A42\x07report:42\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%29\x07report)\x1b]8;;\x07`,
+    `\x1b]8;;file://other.example/srv/gl/config.json\x07foreign\x1b]8;;\x07`,
+    `\x1b]8;;file://workbox.local/srv/gl/%2e%2e/etc/passwd\x07badlink\x1b]8;;\x07`,
+    `\x1b]8;;file:////server/share/secret.txt\x07unclink\x1b]8;;\x07`,
+    `file://localhost/srv/gl/..`,
+  ].join("\r\n") + "\r\n";
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, seq]);
+  await page.waitForTimeout(100);
+  const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
+  const {cw, ch} = await page.evaluate(() => { const t = cur.focus.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
+  // Row 0: file://workbox.local/srv/gl/README.md — hover preview + ⌘-click preserves file://<host> URI for Swift validation
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 0.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://workbox.local/srv/gl/README.md");
+  assert.match(await page.textContent("#lnkOpen"), /Open in Zed/);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 0.5);
+  await page.keyboard.up("Meta");
+  let opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://workbox.local/srv/gl/README.md", line: undefined, col: undefined});
+  // Row 1: file://devbox/srv/gl/my%20file.py:42:5 — hover preview + Open button preserves host URI and passes line/col separately
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 1.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://devbox/srv/gl/my%20file.py:42:5");
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/gl/my%20file.py", line: 42, col: 5});
+  // Row 2 & Row 3: encoded colon and paren survive without bogus :line extraction or punctuation stripping
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report%3A42", line: undefined, col: undefined});
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 3.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report)", line: undefined, col: undefined});
+  // Row 4: foreign hostname is preserved across the bridge so TerminalBridge.parseOpenFileURI rejects it against paneHost
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 4.5); await page.waitForTimeout(80);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 4.5);
+  await page.keyboard.up("Meta");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://other.example/srv/gl/config.json", line: undefined, col: undefined});
+  // Row 5, Row 6, Row 7: unsafe OSC 8 and plain-text traversal file URIs must NOT register as links
+  const openCountBefore = (await posts(page, "openFile")).length;
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 5.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 6.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("secret.txt")), true, "UNC OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 7.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("/srv/gl/..")), true, "plain-text terminal .. ignored");
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 5.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 6.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 7.5);
+  await page.keyboard.up("Meta");
+  assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 and plain-text traversal links never emit openFile");
+}, "?editor=Zed");
+
 test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {
   await page.clock.install();
   await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
@@ -6210,6 +6422,197 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("gpu"));
   await p.evaluate(() => term.setHostMetrics({devbox: {level: "critical", reasons: ["cpu"], ts: 999, cpu: {pct: 98, load1: 28, cores: 8, level: "critical"}}}));
   assert.equal(await p.$eval("#shead .host", el => el.classList.contains("k-r") && el.querySelector("svg")?.dataset.icon === "crashed-fill"), true);
+
+  // Open a shell on secondary host without metrics yet -> card must show "Reading metrics…" (not "Open a shell to read metrics"),
+  // show "Unavailable" + Retry on probe failure, show double-encoded "Unreachable" + Retry on disconnect, refresh on reconnect,
+  // show live metrics, mark stale on subsequent failure, override cached "Healthy" on post-sample disconnect, and refresh on clean close (#1307)
+  await p.click('#tree .hchip[data-host="idlebox"]');
+  await p.hover('#tree .hc > .ws[data-host="idlebox"]');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Open a shell to read metrics")), false);
+
+  // Probe failure before any reading -> double-encoded Unavailable pill + Retry that posts probeMetrics and flips back to Reading metrics…
+  await p.evaluate(() => term.setHostMetrics({idlebox: {error: true, ts: 998}}));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Couldn't read metrics"));
+  assert.equal(await p.$eval("#card", el => el.querySelector(".pill.k-o svg")?.dataset.icon === "needs-fill" && el.textContent.includes("Unavailable")), true);
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
+
+  // All panes disconnect before metrics -> double-encoded Unreachable pill (k-r + crashed-fill) + Can't reach + Retry button
+  await p.evaluate(() => {
+    RECONN_BASE = 0;
+    const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0];
+    term.exited(idlePane.id, 255);
+  });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Can't reach idlebox"));
+  assert.equal(await p.$eval("#card", el => el.querySelector(".pill.k-r svg")?.dataset.icon === "crashed-fill" && el.textContent.includes("Unreachable") && !!el.querySelector(".hm-err.k-r button")), true);
+
+  // Clicking Retry inside #card triggers reconnect() and transitions card back to "Reading metrics…"
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+
+  // Live metrics arrive -> Healthy + RAM values
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1000,
+      cpu: {pct: 25.0, load1: 1.0, cores: 4, level: "ok"},
+      mem: {used_gb: 8.0, total_gb: 16.0, pct: 50.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("8.0 / 16.0 GB"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), true);
+
+  // Subsequent probe failure marks cached readings Stale (not Healthy) and Stale Retry button posts probeMetrics
+  await p.evaluate(() => {
+    window.__posts.length = 0;
+    term.setHostMetrics({
+      idlebox: {
+        level: "ok", reasons: [], ts: 1000, stale: true,
+        cpu: {pct: 25.0, load1: 1.0, cores: 4, level: "ok"},
+        mem: {used_gb: 8.0, total_gb: 16.0, pct: 50.0, level: "ok"},
+        disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+      },
+    });
+  });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Stale") && document.querySelector("#card")?.textContent?.includes("Couldn't refresh metrics"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), false);
+  await p.click('#card .hm-why button');
+  assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
+
+  // Same-timestamp identical rebroadcast (even with reordered top-level & nested keys) and strictly older snapshot must NOT wipe local stale flag or regress readings
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      ts: 1000, reasons: [], level: "ok",
+      disk: {level: "ok", pct: 52.0, total_gb: 250.0, free_gb: 120.0},
+      mem: {pct: 50.0, level: "ok", total_gb: 16.0, used_gb: 8.0},
+      cpu: {level: "ok", cores: 4, load1: 1.0, pct: 25.0},
+    },
+  }));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && !el.textContent.includes("Healthy")), true);
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 900,
+      cpu: {pct: 5.0, load1: 0.1, cores: 4, level: "ok"},
+      mem: {used_gb: 2.0, total_gb: 16.0, pct: 12.5, level: "ok"},
+      disk: {free_gb: 200.0, total_gb: 250.0, pct: 20.0, level: "ok"},
+    },
+  }));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Stale") && el.textContent.includes("8.0 / 16.0 GB")), true);
+
+  // Same-timestamp recovery with changed readings arriving via term.workspaces (hidden-window flush, redraw=false) clears Stale back to Healthy
+  await p.evaluate(() => term.workspaces({
+    ...window.__T,
+    hostMetrics: {
+      idlebox: {
+        level: "ok", reasons: [], ts: 1000,
+        cpu: {pct: 30.0, load1: 1.2, cores: 4, level: "ok"},
+        mem: {used_gb: 6.0, total_gb: 16.0, pct: 37.5, level: "ok"},
+        disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+      },
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Healthy") && document.querySelector("#card")?.textContent?.includes("6.0 / 16.0 GB"));
+
+  // Disconnecting all panes AFTER metrics arrived must show Unreachable (NOT stale Healthy), and Retry resumes Stale
+  await p.evaluate(() => {
+    const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0];
+    term.exited(idlePane.id, 255);
+  });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Can't reach idlebox"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), false);
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Stale"));
+
+  // Keyboard accessibility: Shift+F10 -> Host metrics…, Tab stays inside #card, live redraw preserves focus in #card, Enter activates Retry, Escape restores focus to host row
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.focus('#tree .hc > .ws[data-host="idlebox"]');
+  await p.keyboard.press("Shift+F10");
+  await p.waitForFunction(() => !document.querySelector("#menu")?.hidden && document.querySelector("#menu")?.textContent?.includes("Host metrics…"));
+  await p.keyboard.press("ArrowDown");
+  await p.evaluate(() => { window.__posts.length = 0; });
+  await p.keyboard.press("Enter");
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.contains(document.activeElement));
+  assert.equal(await p.evaluate(() => document.activeElement?.textContent), "Retry");
+  await p.keyboard.press("Tab");
+  assert.equal(await p.evaluate(() => document.querySelector("#card")?.contains(document.activeElement) && document.activeElement?.textContent === "Retry"), true);
+  await p.keyboard.press("Enter");
+  assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
+  // Live redraw removing the Retry button while focused must keep focus on #card (never drop to body)
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1001,
+      cpu: {pct: 20.0, load1: 0.8, cores: 4, level: "ok"},
+      mem: {used_gb: 4.0, total_gb: 16.0, pct: 25.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Healthy"));
+  assert.equal(await p.evaluate(() => document.querySelector("#card")?.contains(document.activeElement)), true);
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  assert.equal(await p.evaluate(() => document.activeElement?.dataset?.host), "idlebox");
+
+  // Closing the last shell on a secondary host with stale metrics replaces dead Retry with "Open shell" guidance, and clicking "Open shell" dismisses #card and opens a shell
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1001, stale: true,
+      cpu: {pct: 20.0, load1: 0.8, cores: 4, level: "ok"},
+      mem: {used_gb: 4.0, total_gb: 16.0, pct: 25.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.hover('#tree .hc > .ws[data-host="idlebox"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Stale"));
+  await p.hover("#card");
+  await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to refresh metrics") && document.querySelector("#card .hm-why button")?.textContent === "Open shell");
+  await p.click('#card .hm-why button');
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true && wsTabs("@idlebox").length === 1);
+
+  // Clean pane exit while #card is open on a host without metrics refreshes card back to "Open a shell to read metrics"
+  await p.evaluate(() => { delete hostMetrics.idlebox; });
+  await p.hover('#tree .hc > .ws[data-host="idlebox"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  await p.hover("#card");
+  await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
+
+  // Narrow viewport (#card overlaps #side): entering #card over the host row and pressing Escape must keep #card closed even on a 1px nudge, then moving away and back reopens it
+  const prevVp = p.viewportSize();
+  await p.setViewportSize({width: 480, height: 700});
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  const overlap = await p.evaluate(() => {
+    const rb = document.querySelector('#tree .hc > .ws[data-host="gpu"]').getBoundingClientRect();
+    const cb = document.querySelector("#card").getBoundingClientRect();
+    const x1 = Math.max(rb.left, cb.left), x2 = Math.min(rb.right, cb.right);
+    const y1 = Math.max(rb.top, cb.top), y2 = Math.min(rb.bottom, cb.bottom);
+    return x2 > x1 + 4 && y2 > y1 + 4 ? {x: (x1 + x2) / 2, y: (y1 + y2) / 2} : null;
+  });
+  assert.ok(overlap, "expected #card to overlap host row at 480px viewport");
+  await p.mouse.move(overlap.x, overlap.y);
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.querySelector("#card")?.hidden === true);
+  await p.mouse.move(overlap.x + 1, overlap.y);
+  await p.waitForTimeout(450);
+  assert.equal(await p.$eval("#card", el => el.hidden), true);
+  await p.mouse.move(10, 680);
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => !document.querySelector("#card")?.hidden && document.querySelector("#card")?.dataset?.kind === "host");
+  if (prevVp) await p.setViewportSize(prevVp);
+
+  // Closing the window's final tab via real keyboard shortcut (⌥⌘W) while a host #card is open hides #card, clears cardHost, and posts hide
+  await p.evaluate(() => { window.__posts.length = 0; });
+  for (let i = 0; i < 6 && await p.evaluate(() => tabs.length > 0); i++) {
+    await p.keyboard.press("Meta+Alt+w");
+  }
+  assert.equal(await p.evaluate(() => tabs.length === 0 && document.querySelector("#card")?.hidden === true && cardHost === null && window.__posts.some(m => m.cmd === "hide")), true);
 
   // Verify light and dark themes both compute distinct status colors (no broken token references)
   for (const mode of ["dark", "light"]) {

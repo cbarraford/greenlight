@@ -111,7 +111,8 @@ You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
-With an enabled `--orchestrator` automation, every minute the timer runs `microtick.py poll`, which queues one when
+Hand-edited `--orchestrator` entries need a valid name, cron schedule and timeout (if set) for polls and answers to trigger work.
+With a valid enabled entry, the timer runs `microtick.py poll` every minute. It queues a micro-tick when
 a scanned workspace's agent stops working (any harness, any ADE; once it has stayed stopped for `settle` seconds,
 default 120, so a pause isn't taken for the end) or a pipeline it was waiting on finishes, then drains the queue.
 Answering one of greenlight's questions queues one too, and so does a step or dispatch the orchestrator left because
@@ -218,9 +219,9 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 
 **Goal tags.** Words in a goal that change what Greenlight does: `(hold)` / `don't merge` (never auto-merge), `(stay draft)`, `(parked)` (ignored and hidden, until it needs you for something new: then Greenlight takes the mark off and works on it again), `(revisit YYYY-MM-DD)` (ignored until then), `(automation)` (driven by an automation, Greenlight leaves it alone).
 
-**Trusted in-repo playbooks.** A repo can commit `.greenlight/lifecycle.md`, `.greenlight/prompts/<step>.md` (between yours in `~/.greenlight/prompts/` and the bundled ones) and, in `.greenlight/config.json` (or the legacy `.greenlight.json`), a `setup` and a `teardown` shell command and the `lifecycle`, `prompts` and `automation` sections. Each is code the repo hands your machine (a lifecycle's `Run:` commands and `automerge`, the hooks), so, as with direnv, none is used until you approve its exact bytes: `scripts/trust.py status <repo>` shows what the main checkout holds and its SHA-256, `trust.py allow <repo> [--sha HEX]` approves it, `revoke` and `list` the rest (`~/.greenlight/trusted_playbooks.json`). Any changed, added or removed byte blocks it again at once, and Greenlight pings you to review it. Approved hooks run headless too: `setup` when Greenlight makes a workspace (adopt, the CLI; a failure starts no agent), `teardown` before it removes one (cleanup; a failure only warns), each killed after 10 minutes. A symlink out of the checkout or a file over its cap (64 KB, 16 KB for the config files) is never read; Greenlight pings you about it, and `diag.py doctor` counts such files under `playbook_files`. The New workspace and Delete dialogs still show the command and run it only on your say-so.
+**Trusted in-repo playbooks.** A repo can commit `.greenlight/lifecycle.md`, `.greenlight/prompts/<step>.md` (between yours in `~/.greenlight/prompts/` and the bundled ones) and, in `.greenlight/config.json` (or the legacy `.greenlight.json`), a `setup` and a `teardown` shell command and the `lifecycle`, `prompts`, `automation`, `web`, `ios` and `macos` sections. Each is code the repo hands your machine (a lifecycle's `Run:` commands and `automerge`, the hooks), so, as with direnv, none is used until you approve its exact bytes: `scripts/trust.py status <repo>` shows what the main checkout holds and its SHA-256, `trust.py allow <repo> [--sha HEX]` approves it, `revoke` and `list` the rest (`~/.greenlight/trusted_playbooks.json`). Any changed, added or removed byte blocks it again at once, and Greenlight pings you to review it. Approved hooks run headless too: `setup` when Greenlight makes a workspace (adopt, the CLI; a failure starts no agent), `teardown` before it removes one (cleanup; a failure only warns), each killed after 10 minutes. A symlink out of the checkout or a file over its cap (64 KB, 16 KB for the config files) is never read; Greenlight pings you about it, and `diag.py doctor` counts such files under `playbook_files`. The New workspace and Delete dialogs still show the command and run it only on your say-so.
 
-**`.greenlight/config.json`: a repo's shared defaults.** A repo can commit `.greenlight/config.json` (next to `.greenlight/lifecycle.md`) to give every developer of it the same starting point: its look, dev cycle, prompts, automation and the keys below. The legacy `.greenlight.json` still works beneath it, key by key. Each value is only a default: **your settings win**. Precedence, lowest to highest: built-in < the repo's `.greenlight.json` < its `.greenlight/config.json` < your `~/.greenlight/config.json` (only the keys you set, and only these: `web`, `ios`, `macos`, `merge_method`, `review_bot`, `auto_ready`, `auto_merge`, `auto_stack`, `require_human_approval`) < your per-repo override `~/.greenlight/repos/<org>__<repo>.json` (and `repos/by-host/<host>__<org>__<repo>.json` for hooks/host-specific overrides) < env (`GREENLIGHT_IOS_HOST`, …). Every other key, `appearance.theme` and `name` included, has no global setting: override it per repo. `setup` and `teardown` are kept per forge, port included (a remote URL that names a port gets a file name ending in a digest), so one repository's never run or reset in another; the other keys are shared by every checkout of that `<org>/<repo>`, whatever its forge, unless a `by-host/` file sets them. The lifecycle knobs slot in with your lifecycle document: the repo's `lifecycle` section < your config.json key < the lifecycle's own `Options:` line (yours or the repo's) < your per-repo override. Once you edit the Options yourself (more than picking where agents run), they're yours whole: the repo's knobs are off, and an option you leave out stays off (Options that match the base's again follow it, and the repo's knobs, as before). `web`, `ios` and `macos` read the main checkout's files, then the worktree's, then yours (`macos` inherits all `ios` layers beneath all `macos` layers, so set `macos.mac_host` to override a repo's `macos.mac_host`). **Settings › Repositories › Config** shows every key's effective value and where it came from (Greenlight, the repo, you), overrides one for you or resets it to the repo's. When connected to a server, the Mac mirrors Config saves and resets only when both checkouts identify the same forge and full project path. If the remotes differ, or either one is missing or uses an explicit port, the server keeps the change, the Mac copy stays as it was, and Settings says why. Files are read from the main checkout only (never through a symlink, at most 16 KB); unknown keys and wrong types are dropped and listed there. Its `lifecycle`, `prompts` and `automation` sections steer or run agents, so they apply only once you approve the repo's playbook (`trust.py`, above); a repo that holds none of them keeps the approval digest it had.
+**`.greenlight/config.json`: a repo's shared defaults.** A repo can commit `.greenlight/config.json` (next to `.greenlight/lifecycle.md`) to give every developer of it the same starting point: its look, dev cycle, prompts, automation and the keys below. The legacy `.greenlight.json` still works beneath it, key by key. Each value is only a default: **your settings win**. Precedence, lowest to highest: built-in < the repo's `.greenlight.json` < its `.greenlight/config.json` < your `~/.greenlight/config.json` (only the keys you set, and only these: `web`, `ios`, `macos`, `merge_method`, `review_bot`, `auto_ready`, `auto_merge`, `auto_stack`, `require_human_approval`) < your per-repo override `~/.greenlight/repos/<org>__<repo>.json` (and `repos/by-host/<host>__<org>__<repo>.json` for hooks/host-specific overrides) < env (`GREENLIGHT_IOS_HOST`, …). Every other key, `appearance.theme` and `name` included, has no global setting: override it per repo. `setup` and `teardown` are kept per forge, port included (a remote URL that names a port gets a file name ending in a digest), so one repository's never run or reset in another; the other keys are shared by every checkout of that `<org>/<repo>`, whatever its forge, unless a `by-host/` file sets them. The lifecycle knobs slot in with your lifecycle document: the repo's `lifecycle` section < your config.json key < the lifecycle's own `Options:` line (yours or the repo's) < your per-repo override. Once you edit the Options yourself (more than picking where agents run), they're yours whole: the repo's knobs are off, and an option you leave out stays off (Options that match the base's again follow it, and the repo's knobs, as before). `web`, `ios` and `macos` read the main checkout's approved files (never a linked worktree's branch), then yours (`macos` inherits all `ios` layers beneath all `macos` layers, so set `macos.mac_host` to override a repo's `macos.mac_host`). **Settings › Repositories › Config** shows every key's effective value and where it came from (Greenlight, the repo, you), overrides one for you or resets it to the repo's. When connected to a server, the Mac mirrors Config saves and resets only when both checkouts identify the same forge and full project path. If the remotes differ, or either one is missing or uses an explicit port, the server keeps the change, the Mac copy stays as it was, and Settings says why. Files are read from the main checkout only (never through a symlink, at most 16 KB); unknown keys and wrong types are dropped and listed there. Its `lifecycle`, `prompts`, `automation`, `web`, `ios` and `macos` sections steer agents, start dev servers, or direct SSH/build bridges, so they apply only once you approve the repo's playbook (`trust.py`, above); a repo that holds none of them keeps the approval digest it had.
 
 | Key | Type | What it does |
 |---|---|---|
@@ -478,9 +479,16 @@ clear them, or press **Hide** to keep them folded to a count until **Show** (sea
 
 ## Full send
 
-Start dragging a workspace to reveal the **Full send** box at the bottom right. Drop it there to hand it to
-Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
-The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
+Send a workspace to the Runway and Chief takes it from there. In Center you can:
+
+- ⌘-click it, or press **R** on it.
+- Drag it up. The board slides down to uncover a landing strip; drop it there.
+- Type "send" and its name in the chat, or "send everything in review". What you name lights up as you type.
+- Take Chief's offer. When work needs nothing from you, one card in the chat lists it. Untick any you want to keep. **Not now** keeps it quiet until something new is ready.
+
+It lands on the strip at the stage it has reached, with an **Undo**. One that is asking you something shows its question first and goes once you answer.
+
+The workspace moves from the Overview and List into the **Full send** view: open it from a goal's **Show in Center**, or from the search note that counts what's there. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
 Chief's once it passes the semantic audit, as `automerge` would take it: only with a step of your own before merge, a lifecycle
 you trust, and into the default branch. It still stops for a sign-off, a merge you held, a stacked MR, a forge or repo that
@@ -638,7 +646,32 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
-On `main`, GitHub Actions runs every job; a newer push replaces Mac jobs that haven't started. A pull request always runs the Python tests. It runs the Mac jobs and the browser page tests only when it changes `app/`, those tests or what runs them (`app_paths` in [`tests.yml`](.github/workflows/tests.yml)). So a script change that breaks the app shows up on `main`, right after the merge: run `make test-js` and the UI suites yourself when you change a script the app calls.
+Every PR runs Python checks. [GitHub Actions](.github/workflows/tests.yml) also selects browser, desktop and iPhone checks by changed path.
+Each iPhone matrix waits for Python and uses at most two hosted Macs at a time. A new revision cancels the old PR run.
+The required `ci-gate` checks the selected jobs. Local verification still needs every shard before reusing a full UI suite.
+
+**After merge**, Linux and desktop checks run on each main push. A newer push replaces pending desktop jobs.
+Set the repository variable `CI_SCHEDULE_MAC=true` to batch desktop checks on the latest main every three hours.
+Intermediate commits can go untested in this mode. Periodic sweeps skip a repeat only when the latest desktop attempt
+for that exact commit passed Swift and all three UI shards. Reruns and the daily sweep always run the desktop checks.
+The 05:17 UTC sweep includes desktop and all five simulator shards.
+Swift tests exercise real audio outputs and aggregate devices when available. Notification tests need a push token on the test Mac.
+
+**Measure throughput** with `uv run --no-project python scripts/ci_bench.py --hours 6` from a checkout with `gh` signed in.
+Use `--end 2026-12-30T16:50:00Z` to fix the UTC window. This reads one jobs page per attempt plus PR metadata and can
+use hundreds of API requests. It includes runs created up to 12 hours before the window. Older runs and other workflows
+can occupy slots outside this estimate. Unresolved PRs and truncated merge history are flagged. The first-gate counts
+separate cancellations from successes and failures. A cancelled run with a newer PR revision is a supersession candidate.
+
+`runner_minutes` splits Mac time by hosted, self-hosted and unknown runner labels. `five_slot_utilization` counts
+only hosted `xcode-27` minutes and is null when any Mac time cannot be classified. `retry_minutes_by_job` shows
+where reruns spent Mac time. A failed-shard retry that reuses a successful iPhone build adds no build minutes.
+
+**Evaluate proposed shards** in each PR’s workflow summary. All applicable suites still run.
+Compare `replay.complete_shadow` and `replay.missed_failures` across nonoverlapping windows.
+Historical diff estimates do not count toward the suggested 100 complete shadow runs per platform.
+Investigate missed failures before changing which checks run. Unmapped paths retain the full platform.
+Run local UI tests when editing scripts the app calls.
 
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits. `make perf-gate` fails when a change makes the key ones do more work, and `make fuzz-smoke` runs concurrent writers against the shared state files. CI runs both on pull requests and holds the Swift tests to a coverage floor (`make coverage-swift`).
 
@@ -651,16 +684,10 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+make check-fast    # fast inner-loop checks: diff-scoped lint/mypy + affected Python and page tests
+make test-affected # incremental Python and page tests affected by changes since main (pass BASE=<ref> to override)
 python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
-
-### Prioritize native Mac checks
-
-Apply the `ci-priority` label to a same-repository PR **before the next push**. That run can request a Mac immediately. Adding the label alone leaves existing runs in place. An active test always finishes its turn, and GitHub chooses among jobs already submitted to the runner.
-
-Ordinary PRs wait in a [GitHub concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) with up to 100 pending jobs. Only the first uses a hosted Linux runner to check capacity every 15 seconds. It counts queued and running native checks on the 100 most recent open same-repository PRs. After three consecutive API errors or an hour of waiting, it submits the native job normally. Forks, main pushes and hosted Swift checks keep their existing routes.
-
-The dispatcher assumes one Mac. Set the Actions repository variable `NATIVE_MAC_SLOTS` to the number of available native runners when adding capacity.
 
 ## Contributing & license
 

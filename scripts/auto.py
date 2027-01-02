@@ -112,6 +112,15 @@ def valid_timeout(minutes):
         return False
 
 
+def valid_provider(value):
+    """Unset, or a known coding-agent harness name (or alias, see harness.py)."""
+    if value is True or isinstance(value, list | dict):
+        return False
+    if not value:
+        return value in (None, False, "")
+    return _text(value) and harness.canonical(value) in harness.H
+
+
 def _unset_or_text(v, errors="strict"):
     """Text, or null or false for unset. An empty list or object is damage, not "unset"."""
     return v in (None, False) or _text(v, errors)
@@ -127,12 +136,17 @@ def faults(a):
         ("prompt", orch or bool(a.get("prompt")) and _text(a["prompt"])),
         ("cwd", _unset_or_text(a.get("cwd"), "surrogateescape")),  # a folder's name may not be UTF-8
         ("precheck", _unset_or_text(a.get("precheck"))),
-        *((k, orch or _unset_or_text(a.get(k))) for k in ("provider", "model", "effort")),
+        ("provider", orch or valid_provider(a.get("provider"))),
+        *((k, orch or _unset_or_text(a.get(k))) for k in ("model", "effort")),
         ("timeout", valid_timeout(a.get("timeout")))) if not ok]
 
 
 def runnable(a):
     return not faults(a)
+
+
+def eligible(name, entry):
+    return bool(NAME_RE.fullmatch(name)) and diag.automation_on(entry) and runnable(entry)
 
 
 def run_line(r):
@@ -351,22 +365,27 @@ def agent(a, engine, log):
     except (ValueError, OSError) as e:  # an unusable harness: unknown, pi without bypass, binary missing
         out, err, code = str(e), "", 127
         a["_never_ran_rc"] = 127 if isinstance(e, FileNotFoundError) else 1
-    out, tokens, failed = reply(engine, out)
-    code, err = code or int(failed), reply(engine, err)[0]  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    out, tokens, failed, out_detail = _reply_detail(engine, out)
+    err, _, _, err_detail = _reply_detail(engine, err)  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    code = code or int(failed)
+    if code:
+        detail = "\n".join(x for x in (out_detail, err_detail) if x)
+        if detail:
+            a["_error_detail"] = detail
     # the summary, ping and error class come from the end of the text: a failed run's error goes there, else its reply
     out = "\n".join(x.strip() for x in ((out, err) if code else (err, out)) if x.strip())
     log.write(f"$ {engine}\n{out}\n[exit {code}]\n")
     return out, code, tokens
 
 
-def reply(engine, raw):
-    """A stream-JSON run's output → (readable text, token fields). Non-JSON lines (stderr: auth, limits) stay as they are.
+def _reply_detail(engine, raw):
+    """A stream-JSON run's output → (readable text, token fields, failed, structured failure detail).
     Never raises: a parser that chokes leaves the raw output and no tokens."""
     try:
         import chat  # here, not at the top: chat imports auto
-        norm, lines, final = chat.Norm(), [], None
+        norm, lines, final, details = chat.Norm(), [], None, []
     except Exception:
-        return raw, {}, False
+        return raw, {}, False, ""
     failed = False
     for line in raw.splitlines():
         try:
@@ -380,12 +399,20 @@ def reply(engine, raw):
             for e in getattr(norm, engine)(d):
                 if e.get("e") == "step":
                     lines.append(f"› {e.get('title', '')}")
-                elif e.get("e") == "done" and final is None:  # the first, as chat.run(): codex's turn.failed repeats an error as a dict
-                    final, failed = e.get("text") or "", not e["ok"]
+                elif e.get("e") == "done":
+                    if not e["ok"] and norm.last_error and norm.last_error not in details:
+                        details.append(norm.last_error)
+                    if final is None:  # the first, as chat.run(): codex's turn.failed repeats an error as a dict
+                        final, failed = e.get("text") or "", not e["ok"]
         except Exception:
             continue
     return ("\n".join([*lines, final or norm.text or ""]).strip(),
-            {k: v for k, v in chat.tokens(norm).items() if v is not None}, failed)
+            {k: v for k, v in chat.tokens(norm).items() if v is not None}, failed, "\n".join(details))
+
+
+def reply(engine, raw):
+    """A stream-JSON run's output → (readable text, token fields, failed). Non-JSON lines (stderr: auth, limits) stay as they are."""
+    return _reply_detail(engine, raw)[:3]
 
 
 def orchestrator(a, log):
@@ -488,7 +515,7 @@ def _run_candidates(a, log):
     import subscriptions  # noqa: PLC0415 - fallback stays on the provider while another plan has quota
 
     chain = _auto_chain(a)
-    candidates, skips = harness.subscription_eligible(chain, record=True)
+    candidates, skips = harness.subscription_eligible(chain, record=True, headless=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
     rec = {"status": "failed", "engine": chain[0][0], "summary": harness.none_ready(skips)}
@@ -505,9 +532,10 @@ def _run_candidates(a, log):
         if code == 0:
             harness.clear_limit(keyed, model, started=started)
             break
-        why = harness.fallback_reason(out, returncode=args.get("_never_ran_rc"), stdout="")
+        err_text = "\n".join(x for x in (out, args.get("_error_detail") or "") if x)
+        why = harness.fallback_reason(err_text, returncode=args.get("_never_ran_rc"), stdout="")
         if why == "rate_limit":
-            harness.record_limit(keyed, out, model=model)
+            harness.record_limit(keyed, err_text, model=model)
             candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
         if not why or idx + 1 == len(candidates):
             break
@@ -585,8 +613,8 @@ def execute(name):
                     with contextlib.suppress(Exception), diag.span("attention", op="check"):
                         import attention  # noqa: PLC0415
                         attention.check()
-            elif rec["status"] == "ok" and fail_key in pinged():
-                resolve(fail_key, f"automation {name} succeeded")
+            elif rec["status"] == "ok":
+                _resolve_fail_ping(name, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
 
@@ -660,9 +688,7 @@ def tick(now=None):
         autos = {}
     for name, a in autos.items():
         try:
-            if not NAME_RE.fullmatch(name) or not runnable(a):
-                continue
-            if diag.automation_on(a) and any(due(a["schedule"], t) for t in minutes):
+            if eligible(name, a) and any(due(a["schedule"], t) for t in minutes):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -681,7 +707,7 @@ def deploy_copy(now=None):
         return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
-        if not (isinstance(conf, dict) and conf.get("source")):
+        if not update.has_self_update_source(conf):
             return False
         mark, t = _state() / "deploy.mark", time.time() if now is None else now
         if mark.exists() and t - mark.stat().st_mtime < DEPLOY_EVERY:
@@ -1005,6 +1031,47 @@ def _one_editor(fn):
     return run
 
 
+def _resolve_fail_ping(name: str, why: str) -> None:
+    fail_key = f"@auto-fail:{name}"
+    if fail_key in pinged():
+        resolve(fail_key, why)
+
+
+def _cmd_add_edit(cmd: str, name: str, args: list[str], autos: dict, opt) -> None:
+    try:
+        valid_name(name)
+    except ValueError as e:
+        sys.exit(str(e))
+    if (cmd == "add") == (name in autos):
+        sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
+    had = autos.get(name)
+    on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
+    a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
+    if "--enabled" in args or "--disabled" in args:
+        a["enabled"] = "--enabled" in args
+    if "--orchestrator" in args:
+        a["kind"] = "orchestrator"
+    elif "--agentic" in args:
+        a.pop("kind", None)
+    if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
+        sys.exit("--schedule and --prompt (or --orchestrator) are required")
+    if not valid_cron(a["schedule"]):
+        sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
+    if not valid_timeout(opt("timeout")):
+        sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
+    if not valid_provider(opt("provider")):
+        sys.exit(f"{name}: invalid provider {opt('provider')!r}: use one of {', '.join(harness.H)}")
+    autos[name] = a
+    save(autos)
+    if not a["enabled"]:
+        _resolve_fail_ping(name, f"automation {name} disabled")
+    print(json.dumps({name: a}, indent=2))
+    if bad := faults(a):
+        print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
+    elif cmd == "edit" and not runnable(had) and not a["enabled"]:
+        print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
+
+
 @_one_editor
 def main():
     args = sys.argv[1:]
@@ -1030,41 +1097,17 @@ def main():
             print(f"{n:24} {'on ' if diag.automation_on(a) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
                   f" {'running' if alive(n) else ''}\n    {'orchestrate.py tick' if orch else a['prompt'][:100]}")
     elif cmd in ("add", "edit"):
-        try:
-            valid_name(name)
-        except ValueError as e:
-            sys.exit(str(e))
-        if (cmd == "add") == (name in autos):
-            sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        had = autos.get(name)
-        on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
-        a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
-        if "--enabled" in args or "--disabled" in args:
-            a["enabled"] = "--enabled" in args
-        if "--orchestrator" in args:
-            a["kind"] = "orchestrator"
-        elif "--agentic" in args:
-            a.pop("kind", None)
-        if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
-            sys.exit("--schedule and --prompt (or --orchestrator) are required")
-        if not valid_cron(a["schedule"]):
-            sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
-        if not valid_timeout(opt("timeout")):
-            sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
-        autos[name] = a
-        save(autos)
-        print(json.dumps({name: a}, indent=2))
-        if bad := faults(a):
-            print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
-        elif cmd == "edit" and not runnable(had) and not a["enabled"]:
-            print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
+        assert name is not None
+        _cmd_add_edit(cmd, name, args, autos, opt)
     elif cmd == "show":
         a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
         # the app reads this: an odd "enabled" says what the tick makes of it
         print(json.dumps(a | {"enabled": diag.automation_on(a)} if isinstance(a, dict) and "enabled" in a else a))
     elif cmd == "rm":
+        assert name is not None
         autos.pop(name) if name in autos else sys.exit(f"{name}: no such automation")
         save(autos)
+        _resolve_fail_ping(name, f"automation {name} removed")
         print(f"removed {name}")
     elif cmd == "run":
         if name not in autos:

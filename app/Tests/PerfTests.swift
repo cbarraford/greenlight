@@ -1,5 +1,7 @@
 import AppKit
+import CoreAudio
 import Foundation
+import SwiftUI
 import WebKit
 
 // MARK: performance, caching, delta-stream, batching & cancellation unit tests
@@ -328,7 +330,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         var clock: TimeInterval = 10.0
         var batches = [[(Int, String)]]()
         batcher.now = { clock }
-        batcher.dispatch = { _, chunks in batches.append(chunks) }
+        batcher.dispatch = { _, chunks, done in batches.append(chunks); done() }
 
         // A wide pane's idle key echo dispatches immediately even when it spans several KiB.
         let redraw = Data(repeating: 0x61, count: 4096).base64EncodedString()
@@ -357,6 +359,167 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         batcher.clear(web: web)
         check("perf: TermFeedBatcher flushes idle echoes immediately, coalesces bursts, honors per-pane clear, and flushes at byte cap",
               immediateOk && coalescedOk && maxByteFlushOk)
+    }
+
+    // 2b. TermFeedBatcher: one batch with the page at a time, a pane that gets ahead is paused, a silent page is found
+    do {
+        let web = WKWebView(frame: .zero)
+        let batcher = TermFeedBatcher()
+        var clock: TimeInterval = 10.0
+        var batches = [[(Int, String)]](), answers = [() -> Void](), pauses = [String]()
+        batcher.now = { clock }
+        batcher.dispatch = { _, chunks, done in batches.append(chunks); answers.append(done) }
+        batcher.onPause = { _, tid, on in pauses.append("\(tid)\(on ? "+" : "-")") }
+        func answer() { if !answers.isEmpty { answers.removeFirst()() } }
+
+        let chunk = String(repeating: "A", count: TermFeedBatcher.maxBatchB64Bytes)
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        let n = TermFeedBatcher.pauseB64Bytes / chunk.count + 1
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        check("feed: a flood waits here, not in WebKit, and pauses only the pane that floods", batches.count == 1 && pauses == ["1+"])
+        while batches.count < 3 && !answers.isEmpty { answer() }
+        let stillPaused = pauses == ["1+"]
+        while !answers.isEmpty { answer() }
+        check("feed: each answer sends one more batch, all of it arrives, and the pane goes on once",
+              stillPaused && batches.count == n + 1 && batches.dropFirst().allSatisfy { $0.count == 1 } && pauses == ["1+", "1-"])
+
+        // Per-pane flush drains only the exiting pane without dumping or unpausing a flooding sibling
+        clock += 1; batches = []; pauses = []
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        batcher.flush(web: web, tid: 2)
+        let siblingIsolated = batches.count == 2 && batches[1].count == 1 && batches[1][0].0 == 2 && pauses == ["1+"]
+        while !answers.isEmpty { answer() }
+        check("feed: per-pane flush sends only the exiting pane and keeps a flooding sibling paused",
+              siblingIsolated && batches.count == n + 2 && pauses == ["1+", "1-"])
+
+        // Per-pane clear unpauses a closed paused pane while keeping siblings untouched
+        clock += 1; batches = []; pauses = []
+        batcher.enqueue(web: web, tid: 3, b64: "Mw==")
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.clear(web: web, tid: 1)
+        let clearUnpaused = pauses == ["1+", "1-"]
+        while !answers.isEmpty { answer() }
+        check("feed: per-pane clear unpauses a closed paused pane", clearUnpaused && batches.count == 1)
+
+        clock += 1; pauses = []
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.clear(web: web)
+        let late = answers; answers = []; batches = []
+        batcher.enqueue(web: web, tid: 1, b64: chunk)
+        batcher.enqueue(web: web, tid: 1, b64: chunk)
+        late.forEach { $0() }
+        check("feed: a reload lets a paused pane go on, and an answer from before it counts for nothing",
+              pauses == ["1+", "1-"] && batches.count == 1)
+
+        // Busy-page hang detection, idle-page hang detection, and silence reset when hidden/inactive
+        let quiet = (0..<4).map { _ in batcher.silent(ticks: 3).count }
+        while !answers.isEmpty { answer() }
+        batches = []
+        let idleQuiet = (0..<4).map { _ in batcher.silent(ticks: 3, watching: [web]).count }
+        let sentIdleProbe = batches.count == 1 && batches[0].isEmpty
+        while !answers.isEmpty { answer() }
+        let after = (0..<9).map { _ in let r = batcher.silent(ticks: 3, watching: [web]).count; answer(); return r }
+        // Hidden/inactive reset: 2 silent ticks, then hidden (watching: []) resets counter so return needs a full 3 ticks
+        _ = batcher.silent(ticks: 3, watching: [web])  // probes idle page (inFlight=1)
+        let beforeHide = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        let whileHidden = batcher.silent(ticks: 3, watching: []).count
+        let afterReturn = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        // Mid-interval resetSilent() (resign/sleep/wake between timer ticks) also requires a full 3 fresh ticks
+        let beforeReset = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        batcher.resetSilent()
+        let afterReset = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        // A never-enqueued page (or one just cleared on reload) is still probed when passed in `watching`
+        let freshWeb = WKWebView(frame: .zero)
+        batches = []
+        let freshQuiet = (0..<3).map { _ in batcher.silent(ticks: 2, watching: [freshWeb]).count }
+        let freshProbed = batches.count == 1 && batches[0].isEmpty
+        check("feed: silent detects busy, idle and fresh hung pages and resets across hidden/inactive/wake gaps",
+              quiet == [0, 0, 0, 1] && idleQuiet == [0, 0, 0, 1] && sentIdleProbe && after.allSatisfy { $0 == 0 }
+                && beforeHide == [0, 0] && whileHidden == 0 && afterReturn == [0, 0, 1]
+                && beforeReset == [0, 0] && afterReset == [0, 0, 1]
+                && freshQuiet == [0, 0, 1] && freshProbed)
+    }
+
+    // 2c. Real WKWebView.callJSTermFeedBatch(_:done:) and App pauseTermPane / checkTermPageHangs wiring
+    MainActor.assumeIsolated {
+        func pump(_ secs: Double, until done: () -> Bool) {
+            let end = Date() + secs
+            while !done(), Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+        }
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        web.loadHTMLString("<!doctype html><script>window.got=[];window.term={feed:(t,d)=>got.push([t,d]),feedBatch:b=>got.push(...b)};window.ready=1;</script>", baseURL: nil)
+        var loaded = false
+        pump(5) {
+            if !loaded { web.evaluateJavaScript("window.ready") { v, _ in if (v as? Int) == 1 { loaded = true } } }
+            return loaded
+        }
+        var doneCount = 0
+        web.callJSTermFeedBatch([]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(1, "!!!not-base64!!!")]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(1, "MQ==")]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(2, "Mg=="), (3, "Mw==")]) { doneCount += 1 }
+        pump(5) { doneCount == 4 }
+        var gotJSON: String?
+        web.evaluateJavaScript("JSON.stringify(window.got)") { v, _ in gotJSON = v as? String }
+        pump(5) { gotJSON != nil }
+        check("feed: real callJSTermFeedBatch always invokes done (including empty/invalid probes) and delivers valid chunks",
+              loaded && doneCount == 4 && gotJSON == #"[[1,"MQ=="],[2,"Mg=="],[3,"Mw=="]]"#)
+
+        // Production App wiring: onPause routes to termBridge first, falls back to local Pty; checkTermPageHangs gates and falls back to reload
+        let app = App()
+        var bridgeMsgs = [[String: Any]]()
+        app.termBridge.registerReadyBridgeForTesting(host: "local", primaryHost: "local") { bridgeMsgs.append($0) }
+        _ = app.termBridge.open(id: "7:1", host: "local", session: "mc-p1", cwd: "/tmp", cols: 80, rows: 24, run: "", from: "",
+                                hooks: TermBridgePool.PaneHooks(onOpened: { _ in }, onOutput: { _, _ in }, onExit: { _ in }))
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [], backing: .buffered, defer: false)
+        win.contentView = web
+        app.termWins[7] = win
+        let localPty = Pty(); localPty.start(cols: 80, rows: 24, cmd: "sleep 30")
+        app.ptys["7:2"] = localPty
+        bridgeMsgs = []
+        app.pauseTermPane(web: web, tid: 1, on: true)
+        app.pauseTermPane(web: web, tid: 1, on: false)
+        app.pauseTermPane(web: web, tid: 2, on: true)
+        let localPausedOn = localPty.paused
+        app.pauseTermPane(web: web, tid: 2, on: false)
+        let localPausedOff = !localPty.paused
+        localPty.stop()
+        app.termBridge.stopAll()
+        let bridgePausedOk = bridgeMsgs.count == 2
+            && bridgeMsgs[0]["op"] as? String == "pause" && bridgeMsgs[0]["id"] as? String == "7:1" && bridgeMsgs[0]["on"] as? Bool == true
+            && bridgeMsgs[1]["op"] as? String == "pause" && bridgeMsgs[1]["id"] as? String == "7:1" && bridgeMsgs[1]["on"] as? Bool == false
+        check("feed: App pauseTermPane routes bridged panes via termBridge and local panes via Pty",
+              bridgePausedOk && localPausedOn && localPausedOff)
+
+        var probes = 0, killed = [pid_t](), reloaded = 0
+        app.termFeedBatcher.dispatch = { _, _, _ in probes += 1 }
+        // Inactive / screen off / hidden window must neither probe nor restart
+        app.checkTermPageHangs(ticks: 2, active: false, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        app.checkTermPageHangs(ticks: 2, active: true, screenOn: false, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in false }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        let gatedQuiet = probes == 0 && killed.isEmpty && reloaded == 0
+        // Visible hung page: valid PID + kill==0 kills without reload
+        for _ in 0..<3 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        }
+        let killedOk = killed == [4242] && reloaded == 0
+        // Failed kill (-1) or self-PID falls back to web.reload() and never kills self
+        killed = []
+        for _ in 0..<2 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return -1 }, reload: { _ in reloaded += 1 })
+        }
+        let failedKillReloaded = killed == [4242] && reloaded == 1
+        killed = []
+        for _ in 0..<2 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in getpid() }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        }
+        let selfPidBlocked = killed.isEmpty && reloaded == 2
+        app.termFeedBatcher.clear(web: web)
+        check("feed: App checkTermPageHangs gates on visibility/screen/active and falls back to reload on kill failure or self-PID",
+              gatedQuiet && killedOk && failedKillReloaded && selfPidBlocked)
     }
 
     // 3. SshMux.rpcArgs shape for ControlMaster RPC reuse
@@ -709,9 +872,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let off = queue.startPages(limit: 0)
         let first = queue.startPages(limit: 1)
         let busy = queue.startPages(limit: 1)
-        queue.building.remove("ws-a")
+        first.forEach { queue.finishPage($0) }
         let second = queue.startPages(limit: 2)
-        queue.building.remove("ws-b")
+        second.forEach { queue.finishPage($0) }
         check("perf: page capacity, eligibility and signatures survive a quiet heartbeat",
               off.isEmpty && first.first?.path == "/w/a" && first.count == 1 && busy.isEmpty
                 && second.map(\.name) == ["ws-b"] && queue.startPages(limit: 2).isEmpty)
@@ -1224,16 +1387,47 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         pool.registerReadyBridgeForTesting(host: "devbox", primaryHost: "devbox") { sentMsgs.append($0) }
         let primedOnReady = sentMsgs.count == 1 && sentMsgs[0]["op"] as? String == "warm"
         let hooks = TermBridgePool.PaneHooks(onOpened: { _ in }, onOutput: { _, _ in }, onExit: { _ in })
-        let opened = pool.open(id: "0:1", host: "devbox", session: "mc-test01", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "mc-prev", hooks: hooks)
+        let opened = pool.open(id: "0:1", host: "devbox", session: "mc-test01", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "mc-prev", nextSession: "mc-next02", hooks: hooks)
         let replenishedAfterOpen = opened && sentMsgs.count == 3
             && sentMsgs[1]["op"] as? String == "open"
+            && sentMsgs[1]["next_session"] as? String == "mc-next02"
             && sentMsgs[2]["op"] as? String == "warm"
             && sentMsgs[2]["cwd"] as? String == "/w/repo"
             && sentMsgs[2]["from"] as? String == "mc-prev"
+            && sentMsgs[2]["next_session"] as? String == "mc-next02"
+        // Omitting nextSession preserves an unrelated cached reservation and clears it once that session is opened.
+        let openedUnrelated = pool.open(id: "0:2", host: "devbox", session: "mc-other", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "", hooks: hooks)
+        let preservedNext = openedUnrelated && sentMsgs.count == 5
+            && sentMsgs[4]["op"] as? String == "warm"
+            && sentMsgs[4]["next_session"] as? String == "mc-next02"
+        let openedConsumed = pool.open(id: "0:3", host: "devbox", session: "mc-next02", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "", hooks: hooks)
+        let clearedConsumedNext = openedConsumed && sentMsgs.count == 7
+            && sentMsgs[6]["op"] as? String == "warm"
+            && sentMsgs[6]["next_session"] == nil
+        let decodedOpenNext: Bool = {
+            if case .open(_, let s, _, _, _, _, _, _, let nxt) = TerminalCommand.decode(["cmd": "open", "id": 1, "session": "mc-test01", "ws": "/w/repo", "nextSession": "mc-next02"]) {
+                return s == "mc-test01" && nxt == "mc-next02"
+            }
+            return false
+        }()
+        let decodedFocusNext: Bool = {
+            if case .focusWs(let w, let s, let nxt) = TerminalCommand.decode(["cmd": "focusWs", "ws": "/w/repo", "session": "mc-test01", "nextSession": "mc-next02"]) {
+                return w == "/w/repo" && s == "mc-test01" && nxt == "mc-next02"
+            }
+            return false
+        }()
+        let pauseOn = pool.pause(id: "0:1", true)
+        let pauseOff = pool.pause(id: "0:1", false)
+        let pauseMissing = !pool.pause(id: "0:99", true)
+        let pauseSentOk = pauseOn && pauseOff && pauseMissing && sentMsgs.count == 9
+            && sentMsgs[7]["op"] as? String == "pause" && sentMsgs[7]["id"] as? String == "0:1" && sentMsgs[7]["on"] as? Bool == true
+            && sentMsgs[8]["op"] as? String == "pause" && sentMsgs[8]["id"] as? String == "0:1" && sentMsgs[8]["on"] as? Bool == false
         pool.stopAll()
-        check("perf: TermBridgePool primes warm shell on ready for local/primary and immediately replenishes after open()",
+        let pauseClosed = !pool.pause(id: "0:1", true)
+        check("perf: TermBridgePool primes warm shell on ready for local/primary, replenishes after open(), and routes pause()",
               readyLocal?["op"] == "warm" && readyPrimary?["op"] == "warm" && readyOther == nil
-                && primedOnReady && replenishedAfterOpen)
+                && primedOnReady && replenishedAfterOpen && preservedNext && clearedConsumedNext
+                && decodedOpenNext && decodedFocusNext && pauseSentOk && pauseClosed)
 
         // 14i. Diag screen-off hang suppression & 200-entry in-memory js_error ring buffer
         let hangFilterOk =
@@ -1286,5 +1480,560 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let r4 = tvApp.themeVarsRebuilds
         check("perf: App.themeVars caches behind themeRevision with zero steady-state rebuilds and invalidates on edits",
               v1 == v2 && v2 == v3 && r1 == r2 && v4 != v1 && r3 == r2 + 1 && r4 == r3 + 1 && !v5.isEmpty)
+    }
+
+    do {
+        // 14k. First open of Settings on General tab: no eager AudioDevices/LivePreview init,
+        // no synchronous LaunchServices editor lookup, no synchronous RulesStore RPCs during layout,
+        // fast CoreGraphics DSIcon rendering, and Chat & voice tab still initializes AudioDevices cleanly.
+        let savedExec = defaultExecutor
+        let savedFake = AudioDevices.fake
+        let savedAudioIn = ud.object(forKey: "audioIn")
+        let savedAudioInName = ud.object(forKey: "audioInName")
+        defer {
+            defaultExecutor = savedExec
+            AudioDevices.fake = savedFake
+            if let v = savedAudioIn { ud.set(v, forKey: "audioIn") } else { ud.removeObject(forKey: "audioIn") }
+            if let v = savedAudioInName { ud.set(v, forKey: "audioInName") } else { ud.removeObject(forKey: "audioInName") }
+            AudioDevices.resetForTesting()
+            LivePreview.resetForTesting()
+        }
+        func pollMain(timeout: TimeInterval = 2.0, until ready: () -> Bool) -> Bool {
+            let end = Date().addingTimeInterval(timeout)
+            while !ready() && Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            return ready()
+        }
+        final class DoneFlag: @unchecked Sendable {
+            let lock = NSLock()
+            var value = false
+        }
+        @discardableResult
+        func drainMainQueue() -> Bool {
+            let flag = DoneFlag()
+            DispatchQueue.main.async {
+                flag.lock.lock(); flag.value = true; flag.lock.unlock()
+            }
+            return pollMain {
+                flag.lock.lock(); let ok = flag.value; flag.lock.unlock()
+                return ok
+            }
+        }
+        let mockExec = MockExecutor { _, _, _ in
+            RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)
+        }
+        defaultExecutor = mockExec
+        AudioDevices.resetForTesting()
+        LivePreview.resetForTesting()
+        let audioInitBefore = AudioDevices.isInitialized
+        let previewInitBefore = LivePreview.isInitialized
+        // Verify LivePreview.existing guards never lazily instantiate LivePreview
+        LivePreview.existing?.stop()
+        LivePreview.existing?.voiceModeEnded()
+        LivePreview.existing?.keyChanged("openai", to: "sk-test")
+        let previewAfterExistingGuards = LivePreview.isInitialized
+        final class EditorProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var calledOnMain = false
+            var calls = 0
+            let sample = [TermMetadataCache.EditorInfo(bid: "dev.zed.Zed", url: URL(fileURLWithPath: "/Applications/Zed.app"), name: "Zed")]
+        }
+        let probe = EditorProbe()
+        let edCache = TermMetadataCache(editorResolver: {
+            let onMain = Thread.isMainThread
+            probe.lock.lock()
+            probe.calls += 1
+            if onMain { probe.calledOnMain = true }
+            probe.lock.unlock()
+            return probe.sample
+        })
+        let sCore = Core(session: -9041)
+        sCore.settingsTab = "General"
+        sCore.settingsOpen = true
+        var customActions = SettingsActions()
+        customActions.savedProjects = { [] }
+        customActions.peekEditors = { onUpdate in edCache.peekEditors(onUpdate: onUpdate) }
+        let sHost = NSHostingView(rootView: SettingsView(c: sCore, actions: customActions))
+        sHost.sizingOptions = []
+        let sWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        sWin.contentView = sHost
+        sWin.layoutIfNeeded()
+        sHost.layoutSubtreeIfNeeded()
+        let syncRPCsOnLayout = mockExec.calls.count
+        let audioInitAfterGeneral = AudioDevices.isInitialized
+        let previewInitAfterGeneral = LivePreview.isInitialized
+        // Verify General tab itself triggered both deferred RulesStore RPCs and off-main editor discovery
+        let generalSettled = pollMain {
+            probe.lock.lock()
+            let done = probe.calls == 1
+            probe.lock.unlock()
+            return done && mockExec.calls.count > 0 && edCache.peekEditors().loaded
+        }
+        let rpcsAfterTurn = mockExec.calls.count
+        let hasTaskRPC = mockExec.calls.contains { $0.remote.contains("/dash.py task 'repos' '-'") }
+        let thirdPeek = edCache.peekEditors()
+        probe.lock.lock()
+        let edCalls = probe.calls
+        let edOnMain = probe.calledOnMain
+        probe.lock.unlock()
+        // Verify RulesStore.closed() cancels a pending deferred load before the next runloop turn (isolated executor)
+        let cancelExec = MockExecutor { _, _, _ in
+            RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)
+        }
+        let noopHostSync = RepoHostSync(current: { [:] }, merge: { _ in }, update: { _, _, _ in }, remove: { _, _ in })
+        let cancelStore = RulesStore(hostSync: noopHostSync, executor: cancelExec)
+        cancelStore.scheduleLoad { true }
+        cancelStore.closed()
+        let cancelDrained = drainMainQueue()
+        let cancelWorked = cancelDrained && cancelExec.calls.isEmpty
+        // Verify background RulesStore reads (from deferred load) keep busy=true without blocking saving=false
+        // so Save prompt / Save buttons stay enabled once their own pane is loaded
+        final class SplitBusyExec: RemoteExecutor, @unchecked Sendable {
+            var held: [(op: String, done: (RPCResult) -> Void)] = []
+            var ops: [String] = []
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool,
+                     onFinish: @escaping (RPCResult) -> Void) -> Process {
+                let op = ["prompt-get", "prompt-agent-set", "prompt-set", "memory-list"].first { remote.contains("'\($0)'") } ?? "other"
+                ops.append(op)
+                if op == "prompt-get" {
+                    let body = #"{"kind":"review","text":"","default":"d","own":false,"vars":[],"model":"claude-opus-5-5","effort":"high"}"#
+                    onFinish(RPCResult(stdout: body, stderrTail: "", exitCode: 0))
+                } else if op == "memory-list" || op == "prompt-agent-set" || op == "prompt-set" {
+                    held.append((op, onFinish))
+                } else {
+                    onFinish(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0))
+                }
+                return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(RPCResult(stdout: "", stderrTail: "", exitCode: 0))
+                return Process()
+            }
+        }
+        let splitExec = SplitBusyExec()
+        let splitStore = RulesStore(hostSync: noopHostSync, executor: splitExec)
+        splitStore.open("widgets", kind: "review")
+        splitStore.scheduleLoad { true }
+        _ = drainMainQueue()
+        let busyNotSavingWhileLoading = splitStore.promptLoaded && splitStore.busy && !splitStore.saving
+        splitStore.promptModel = "claude-haiku-5-5"
+        splitStore.saveReview()
+        let savingDuringAgentSet = splitStore.saving && splitStore.busy
+        let agentCallbacks = splitExec.held.filter { $0.op == "prompt-agent-set" }
+        splitExec.held.removeAll { $0.op == "prompt-agent-set" }
+        agentCallbacks.forEach { $0.done(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0)) }
+        let savingDuringPromptSet = splitStore.saving && splitStore.busy
+        let promptCallbacks = splitExec.held.filter { $0.op == "prompt-set" }
+        splitExec.held.removeAll { $0.op == "prompt-set" }
+        let savedBody = #"{"kind":"review","text":"","default":"d","own":false,"vars":[],"model":"claude-haiku-5-5","effort":"high"}"#
+        promptCallbacks.forEach { $0.done(RPCResult(stdout: savedBody, stderrTail: "", exitCode: 0)) }
+        let doneSavingWhileStillBusy = !splitStore.saving && splitStore.busy && splitStore.promptModel == "claude-haiku-5-5"
+        // Also verify an error on prompt-agent-set clears saving cleanly while background reads remain in flight
+        splitStore.saveReview()
+        let savingBeforeErr = splitStore.saving
+        let errCallbacks = splitExec.held.filter { $0.op == "prompt-agent-set" }
+        splitExec.held.removeAll { $0.op == "prompt-agent-set" }
+        errCallbacks.forEach { $0.done(RPCResult(stdout: #"{"error":"boom"}"#, stderrTail: "", exitCode: 0)) }
+        let clearedAfterErr = savingBeforeErr && !splitStore.saving && splitStore.busy
+        let memCallbacks = splitExec.held
+        splitExec.held.removeAll()
+        memCallbacks.forEach { $0.done(RPCResult(stdout: #"{"notes":[]}"#, stderrTail: "", exitCode: 0)) }
+        let splitBusyOK = busyNotSavingWhileLoading && savingDuringAgentSet && savingDuringPromptSet
+            && doneSavingWhileStillBusy && clearedAfterErr && !splitStore.busy && !splitStore.saving && splitExec.ops.contains("prompt-agent-set")
+        // Verify devicePicker hint suppresses false "Not connected" flash while AudioDevices is still loading
+        AudioPick.input.set(AudioDevice(uid: "test-usb", name: "USB Headset"))
+        let loadingHintOK = SettingsView.pickHint(.input, [], "What it hears.", voiceOn: false, loaded: false) == "What it hears."
+            && SettingsView.pickHint(.input, [], "What it hears.", voiceOn: false, loaded: true).contains("isn't connected")
+        // Verify switching to Chat & voice initializes AudioDevices and populates currentList asynchronously via halQueue
+        sCore.settingsTab = "Chat & voice"
+        let audioLoadedAsync = pollMain {
+            sWin.layoutIfNeeded()
+            sHost.layoutSubtreeIfNeeded()
+            return AudioDevices.isInitialized && AudioDevices.shared.loaded
+        }
+        let asyncInputs = AudioDevices.shared.currentList(.input).map(\.uid)
+        let asyncOutputs = AudioDevices.shared.currentList(.output).map(\.uid)
+        // Verify LivePreview.shared / existing / resetForTesting lifecycle
+        let lp = LivePreview.shared
+        let previewLiveOK = LivePreview.isInitialized && LivePreview.existing === lp
+        LivePreview.resetForTesting()
+        let previewResetOK = !LivePreview.isInitialized && LivePreview.existing == nil
+        sCore.settingsOpen = false
+        sWin.orderOut(nil)
+        check("perf: first Settings open on General defers AudioDevices, LivePreview, editor discovery, and RulesStore RPCs off initial layout",
+              !audioInitBefore && !audioInitAfterGeneral && !previewInitBefore && !previewAfterExistingGuards && !previewInitAfterGeneral
+                && syncRPCsOnLayout == 0 && generalSettled && rpcsAfterTurn > 0 && hasTaskRPC && cancelWorked && splitBusyOK
+                && !edOnMain && edCalls == 1 && thirdPeek.loaded && thirdPeek.editors == probe.sample
+                && loadingHintOK && audioLoadedAsync && asyncInputs == ["test-mic", "test-usb"] && asyncOutputs.first == "test-spk"
+                && previewLiveOK && previewResetOK)
+
+        // 14l. TermMetadataCache.peekEditors coalesces concurrent waiters for both cold and stale-TTL caches
+        final class CoalesceProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var now = Date(timeIntervalSince1970: 1_000)
+            var calls = 0
+            var nextResult: [TermMetadataCache.EditorInfo] = []
+            var w1: [TermMetadataCache.EditorInfo]?
+            var w2: [TermMetadataCache.EditorInfo]?
+            var returning = true
+            var firedSync = false
+        }
+        let cp = CoalesceProbe()
+        cp.nextResult = probe.sample
+        let coldGate = DispatchSemaphore(value: 0)
+        let coalescedCache = TermMetadataCache(
+            editorResolver: {
+                cp.lock.lock()
+                cp.calls += 1
+                let out = cp.nextResult
+                cp.lock.unlock()
+                _ = coldGate.wait(timeout: .now() + 2.0)
+                return out
+            },
+            now: {
+                cp.lock.lock()
+                let t = cp.now
+                cp.lock.unlock()
+                return t
+            }
+        )
+        let sem1 = DispatchSemaphore(value: 0), sem2 = DispatchSemaphore(value: 0)
+        let p1 = coalescedCache.peekEditors { found in
+            cp.lock.lock(); if cp.returning { cp.firedSync = true }; cp.w1 = found; cp.lock.unlock()
+            sem1.signal()
+        }
+        let p2 = coalescedCache.peekEditors { found in
+            cp.lock.lock(); if cp.returning { cp.firedSync = true }; cp.w2 = found; cp.lock.unlock()
+            sem2.signal()
+        }
+        cp.lock.lock(); cp.returning = false; cp.lock.unlock()
+        coldGate.signal()
+        let coldWaitersDone = sem1.wait(timeout: .now() + 2.0) == .success && sem2.wait(timeout: .now() + 2.0) == .success
+        cp.lock.lock()
+        let coldCoalesceOK = !p1.loaded && !p2.loaded && coldWaitersDone && !cp.firedSync && cp.calls == 1
+            && cp.w1 == probe.sample && cp.w2 == probe.sample
+        // Advance clock past TTL and verify stale-cache branch coalesces two waiters and delivers refreshed (empty) result
+        cp.now = Date(timeIntervalSince1970: 1_000 + TermMetadataCache.editorTTL + 5)
+        cp.nextResult = []
+        cp.w1 = nil; cp.w2 = nil; cp.returning = true; cp.firedSync = false
+        cp.lock.unlock()
+        let sem3 = DispatchSemaphore(value: 0), sem4 = DispatchSemaphore(value: 0)
+        let s1 = coalescedCache.peekEditors { found in
+            cp.lock.lock(); if cp.returning { cp.firedSync = true }; cp.w1 = found; cp.lock.unlock()
+            sem3.signal()
+        }
+        let s2 = coalescedCache.peekEditors { found in
+            cp.lock.lock(); if cp.returning { cp.firedSync = true }; cp.w2 = found; cp.lock.unlock()
+            sem4.signal()
+        }
+        cp.lock.lock(); cp.returning = false; cp.lock.unlock()
+        coldGate.signal()
+        let staleWaitersDone = sem3.wait(timeout: .now() + 2.0) == .success && sem4.wait(timeout: .now() + 2.0) == .success
+        cp.lock.lock()
+        let staleCoalesceOK = s1.loaded && s1.editors == probe.sample && s2.loaded && s2.editors == probe.sample
+            && staleWaitersDone && !cp.firedSync && cp.calls == 2 && cp.w1 == [] && cp.w2 == []
+        cp.lock.unlock()
+        check("perf: TermMetadataCache.peekEditors coalesces cold and stale-TTL concurrent waiters off main thread",
+              coldCoalesceOK && staleCoalesceOK)
+
+        // 14m. AudioDevices HAL listener lifecycle: registration ordering, callbacks, superseded listChanged, stale-snapshot guard, and teardown
+        final class MockHALBox: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [String] = []
+            var inputs: [AudioDevice] = [AudioDevice(uid: "old-mic", name: "Old Mic")]
+            var outputs: [AudioDevice] = [AudioDevice(uid: "old-spk", name: "Old Speakers")]
+            var added: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+            var removedSelectors: [AudioObjectPropertySelector] = []
+            var pausedOnce = false
+        }
+        // (a) Deterministic stale-snapshot guard: pause initial HAL enum AFTER capturing old devices, run refresh() with fresh devices, release, drain
+        let staleBox = MockHALBox()
+        let initEnumCaptured = DispatchSemaphore(value: 0)
+        let pauseAfterInitEnum = DispatchSemaphore(value: 0)
+        let staleDev = AudioDevices(hal: AudioDevices.HALOps(
+            enumerate: { scope in
+                staleBox.lock.lock()
+                let isInitThread = !Thread.isMainThread
+                let list = scope == kAudioDevicePropertyScopeInput ? staleBox.inputs : staleBox.outputs
+                let shouldPause = isInitThread && scope == kAudioDevicePropertyScopeOutput && !staleBox.pausedOnce
+                if shouldPause { staleBox.pausedOnce = true }
+                staleBox.lock.unlock()
+                if shouldPause {
+                    initEnumCaptured.signal()
+                    _ = pauseAfterInitEnum.wait(timeout: .now() + 2.0)
+                }
+                return list
+            },
+            addListener: { _, _, _ in true },
+            removeListener: { _, _, _ in },
+            listen: { false }
+        ))
+        let oldCaptured = initEnumCaptured.wait(timeout: .now() + 2.0) == .success
+        staleBox.lock.lock()
+        staleBox.inputs = [AudioDevice(uid: "fresh-mic", name: "Fresh Mic")]
+        staleBox.outputs = [AudioDevice(uid: "fresh-spk", name: "Fresh Speakers")]
+        staleBox.lock.unlock()
+        staleDev.refresh()
+        pauseAfterInitEnum.signal()
+        staleDev.drainHALForTesting()
+        let staleDrained = drainMainQueue()
+        let staleGuardOK = oldCaptured && staleDrained
+            && staleDev.currentList(.input).map(\.uid) == ["fresh-mic"]
+            && staleDev.currentList(.output).map(\.uid) == ["fresh-spk"]
+        staleDev.invalidate()
+
+        // (b) Listener registration before enumeration, devBlock/defBlock callbacks, back-to-back coalescing, superseded listChanged, and invalidate() removal/suppression
+        let halBox = MockHALBox()
+        let halDev = AudioDevices(hal: AudioDevices.HALOps(
+            enumerate: { scope in
+                halBox.lock.lock()
+                halBox.events.append("enum:\(scope == kAudioDevicePropertyScopeInput ? "in" : "out")")
+                let list = scope == kAudioDevicePropertyScopeInput ? halBox.inputs : halBox.outputs
+                halBox.lock.unlock()
+                return list
+            },
+            addListener: { addr, _, block in
+                halBox.lock.lock()
+                halBox.events.append("add:\(addr.mSelector)")
+                halBox.added.append((addr, block))
+                halBox.lock.unlock()
+                return true
+            },
+            removeListener: { addr, _, _ in
+                halBox.lock.lock()
+                halBox.removedSelectors.append(addr.mSelector)
+                halBox.added.removeAll { $0.0.mSelector == addr.mSelector }
+                halBox.lock.unlock()
+            },
+            listen: { true }
+        ))
+        halDev.drainHALForTesting()
+        let halInitDrained = drainMainQueue()
+        halBox.lock.lock()
+        let firstEnumIdx = halBox.events.firstIndex { $0.hasPrefix("enum:") } ?? -1
+        let lastAddIdx = halBox.events.lastIndex { $0.hasPrefix("add:") } ?? Int.max
+        let addedListeners = halBox.added
+        halBox.lock.unlock()
+        let registeredBeforeEnum = halInitDrained && addedListeners.count == 3 && firstEnumIdx > lastAddIdx
+        final class NoteCounts: @unchecked Sendable {
+            let lock = NSLock()
+            var list = 0
+            var seenInputsOnListChanged: [[String]] = []
+            var defIn = 0
+            var defOut = 0
+        }
+        let counts = NoteCounts()
+        let listTok = NotificationCenter.default.addObserver(forName: AudioDevices.listChanged, object: nil, queue: nil) { _ in
+            let snap = halDev.currentList(.input).map(\.uid)
+            counts.lock.lock()
+            counts.list += 1
+            counts.seenInputsOnListChanged.append(snap)
+            counts.lock.unlock()
+        }
+        let defTok = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: nil) { note in
+            let isIn = (note.userInfo?["input"] as? Bool) == true
+            counts.lock.lock()
+            if isIn { counts.defIn += 1 } else { counts.defOut += 1 }
+            counts.lock.unlock()
+        }
+        defer {
+            NotificationCenter.default.removeObserver(listTok)
+            NotificationCenter.default.removeObserver(defTok)
+        }
+        // Trigger device change callback + verify list update & listChanged post
+        halBox.lock.lock()
+        halBox.inputs = [AudioDevice(uid: "usb-mic", name: "USB Mic")]
+        halBox.outputs = [AudioDevice(uid: "usb-spk", name: "USB Speakers")]
+        halBox.lock.unlock()
+        if let devEntry = addedListeners.first(where: { $0.0.mSelector == kAudioHardwarePropertyDevices }) {
+            var a = devEntry.0
+            devEntry.1(1, &a)
+            _ = drainMainQueue()
+        }
+        counts.lock.lock(); let listAfterDev = counts.list; counts.lock.unlock()
+        let devCallbackOK = halDev.currentList(.input).map(\.uid) == ["usb-mic"] && listAfterDev == 1
+        // Two back-to-back HAL callbacks before main drains: the superseded first callback must NOT post listChanged against stale arrays
+        if let devEntry = addedListeners.first(where: { $0.0.mSelector == kAudioHardwarePropertyDevices }) {
+            halBox.lock.lock(); halBox.inputs = [AudioDevice(uid: "dev-a", name: "Dev A")]; halBox.lock.unlock()
+            var a1 = devEntry.0
+            devEntry.1(1, &a1)
+            halBox.lock.lock(); halBox.inputs = [AudioDevice(uid: "dev-b", name: "Dev B")]; halBox.lock.unlock()
+            var a2 = devEntry.0
+            devEntry.1(1, &a2)
+        }
+        let burstDrained = drainMainQueue()
+        counts.lock.lock()
+        let listAfterBurst = counts.list
+        let lastSeenOnBurst = counts.seenInputsOnListChanged.last
+        counts.lock.unlock()
+        let backToBackOK = burstDrained && listAfterBurst == 2 && lastSeenOnBurst == ["dev-b"]
+            && halDev.currentList(.input).map(\.uid) == ["dev-b"]
+        // Trigger devBlock, immediately supersede with refresh(), verify newer refresh wins AND listChanged still posts
+        halBox.lock.lock()
+        halBox.inputs = [AudioDevice(uid: "older-hotplug", name: "Older")]
+        halBox.lock.unlock()
+        if let devEntry = addedListeners.first(where: { $0.0.mSelector == kAudioHardwarePropertyDevices }) {
+            var a = devEntry.0
+            devEntry.1(1, &a)  // queues main.async update with "older-hotplug"
+        }
+        halBox.lock.lock()
+        halBox.inputs = [AudioDevice(uid: "newer-refresh", name: "Newer")]
+        halBox.lock.unlock()
+        halDev.refresh()
+        let supersededDrained = drainMainQueue()
+        counts.lock.lock()
+        let listAfterSuperseded = counts.list
+        let lastSeenOnSuperseded = counts.seenInputsOnListChanged.last
+        counts.lock.unlock()
+        let supersededNotifiesOK = supersededDrained && halDev.currentList(.input).map(\.uid) == ["newer-refresh"]
+            && listAfterSuperseded == 3 && lastSeenOnSuperseded == ["newer-refresh"]
+        // Interleaving A -> refresh -> B before main drains: only B publishes and posts listChanged (no premature post from A)
+        if let devEntry = addedListeners.first(where: { $0.0.mSelector == kAudioHardwarePropertyDevices }) {
+            halBox.lock.lock(); halBox.inputs = [AudioDevice(uid: "seq-a", name: "Seq A")]; halBox.lock.unlock()
+            var a = devEntry.0
+            devEntry.1(1, &a)
+            halBox.lock.lock(); halBox.inputs = [AudioDevice(uid: "seq-refresh", name: "Seq Refresh")]; halBox.lock.unlock()
+            halDev.refresh()
+            halBox.lock.lock(); halBox.inputs = [AudioDevice(uid: "seq-b", name: "Seq B")]; halBox.lock.unlock()
+            var b = devEntry.0
+            devEntry.1(1, &b)
+        }
+        let seqDrained = drainMainQueue()
+        counts.lock.lock()
+        let listAfterSeq = counts.list
+        let lastSeenOnSeq = counts.seenInputsOnListChanged.last
+        counts.lock.unlock()
+        let seqInterleaveOK = seqDrained && listAfterSeq == 4 && lastSeenOnSeq == ["seq-b"]
+            && halDev.currentList(.input).map(\.uid) == ["seq-b"]
+        // Trigger default input & output callbacks
+        for entry in addedListeners where entry.0.mSelector != kAudioHardwarePropertyDevices {
+            var a = entry.0
+            entry.1(1, &a)
+        }
+        let defDrained = drainMainQueue()
+        counts.lock.lock()
+        let defaultsCallbackOK = defDrained && counts.defIn == 1 && counts.defOut == 1
+        counts.lock.unlock()
+        // Invalidate: removes all 3 listeners and suppresses subsequent callbacks
+        halDev.invalidate()
+        for entry in addedListeners {
+            var a = entry.0
+            entry.1(1, &a)
+        }
+        let teardownDrained = drainMainQueue()
+        halBox.lock.lock()
+        let removedCount = halBox.removedSelectors.count
+        let remainingAdded = halBox.added.count
+        halBox.lock.unlock()
+        counts.lock.lock()
+        let teardownOK = teardownDrained && removedCount == 3 && remainingAdded == 0
+            && counts.list == 4 && counts.defIn == 1 && counts.defOut == 1
+        counts.lock.unlock()
+
+        // (c) Mid-registration invalidation triggers removeNow rollback without leaking listeners
+        let raceBox = MockHALBox()
+        let secondAddReached = DispatchSemaphore(value: 0)
+        let pauseOnSecondAdd = DispatchSemaphore(value: 0)
+        let raceDev = AudioDevices(hal: AudioDevices.HALOps(
+            enumerate: { _ in [] },
+            addListener: { addr, _, block in
+                raceBox.lock.lock()
+                raceBox.added.append((addr, block))
+                let count = raceBox.added.count
+                raceBox.lock.unlock()
+                if count == 2 {
+                    secondAddReached.signal()
+                    _ = pauseOnSecondAdd.wait(timeout: .now() + 2.0)
+                }
+                return true
+            },
+            removeListener: { addr, _, _ in
+                raceBox.lock.lock()
+                raceBox.removedSelectors.append(addr.mSelector)
+                raceBox.added.removeAll { $0.0.mSelector == addr.mSelector }
+                raceBox.lock.unlock()
+            },
+            listen: { true }
+        ))
+        let reachedMidReg = secondAddReached.wait(timeout: .now() + 2.0) == .success
+        raceDev.invalidate()
+        pauseOnSecondAdd.signal()
+        raceDev.drainHALForTesting()
+        let raceDrained = drainMainQueue()
+        raceBox.lock.lock()
+        let raceRollbackOK = reachedMidReg && raceDrained && raceBox.removedSelectors.count == 3 && raceBox.added.isEmpty && !raceDev.loaded
+        raceBox.lock.unlock()
+        check("perf: AudioDevices HAL listener lifecycle, ordering, stale-snapshot guard, and teardown",
+              staleGuardOK && registeredBeforeEnum && devCallbackOK && backToBackOK && supersededNotifiesOK && seqInterleaveOK && defaultsCallbackOK && teardownOK && raceRollbackOK)
+
+        // 14n. CoreGraphics DSIcon rendering: memory-safe bitmap inspection across stroked, filled, even-odd, dashed, medium, scaled, invalid, and fallback icons
+        func iconInk(_ img: NSImage, px: Int = 32) -> (nonZero: Int, alphaSum: Int, total: Int, innerTransparent: Bool) {
+            let total = px * px
+            guard let ctx = CGContext(
+                data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: px * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return (0, 0, total, false) }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            img.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+            NSGraphicsContext.restoreGraphicsState()
+            return withExtendedLifetime(ctx) {
+                guard let raw = ctx.data else { return (0, 0, total, false) }
+                let bytes = UnsafeRawBufferPointer(start: raw, count: total * 4)
+                var nonZero = 0, alphaSum = 0, innerTransparent = false
+                let center = Double(px) / 2.0, innerR2 = pow(Double(px) * 0.25, 2)
+                for y in 0..<px {
+                    for x in 0..<px {
+                        let a = bytes[(y * px + x) * 4 + 3]
+                        if a > 0 {
+                            nonZero += 1
+                            alphaSum += Int(a)
+                        } else {
+                            let dx = Double(x) + 0.5 - center, dy = Double(y) + 0.5 - center
+                            if dx * dx + dy * dy <= innerR2 { innerTransparent = true }
+                        }
+                    }
+                }
+                return (nonZero, alphaSum, total, innerTransparent)
+            }
+        }
+        let sidebarIcons = (SettingsView.mac + SettingsView.gl).map(\.1) + ["search"]
+        let allIconsValid = sidebarIcons.allSatisfy { name in
+            let img = DSIcon.image(name, size: 16)
+            let ink = iconInk(img)
+            return img.isTemplate && ink.nonZero > 0 && ink.nonZero < ink.total
+        }
+        let filledInk = iconInk(DSIcon.image("claude", size: 16))
+        let evenOddInk = iconInk(DSIcon.image("done-fill", size: 16))
+        let ringInk = iconInk(DSIcon.image("ring", size: 16))
+        let dashedInk = iconInk(DSIcon.image("queued", size: 16))
+        let regularInk = iconInk(DSIcon.image("settings", size: 16, medium: false))
+        let mediumInk = iconInk(DSIcon.image("settings", size: 16, medium: true))
+        let smallInk = iconInk(DSIcon.image("sliders", size: 12), px: 24)
+        let largeInk = iconInk(DSIcon.image("sliders", size: 24), px: 48)
+        let zeroImg = DSIcon.image("settings", size: 0)
+        let nanImg = DSIcon.image("settings", size: .nan)
+        let fallbackInk = iconInk(DSIcon.image("no-such-icon-14k", size: 16))
+        let questionInk = iconInk(DSIcon.image("question", size: 16))
+        // Unsupported command must not close subpath; even-odd cutout leaves transparent interior inside done-fill; queued dash has less ink than solid ring
+        let openPath = DSIcon.path("M0 0L10 0L10 10X")
+        let closedPath = DSIcon.path("M0 0L10 0L10 10Z")
+        let pathNoImplicitClose = !openPath.isEmpty && openPath != closedPath
+        let iconVariantsOK = filledInk.nonZero > 0 && filledInk.nonZero < filledInk.total
+            && evenOddInk.nonZero > 0 && evenOddInk.nonZero < evenOddInk.total && evenOddInk.innerTransparent
+            && dashedInk.nonZero > 0 && dashedInk.alphaSum < ringInk.alphaSum
+            && mediumInk.alphaSum > regularInk.alphaSum
+            && smallInk.nonZero > 0 && largeInk.nonZero > 0
+            && zeroImg.isTemplate && zeroImg.size == .zero && nanImg.isTemplate && nanImg.size == .zero
+            && fallbackInk.nonZero == questionInk.nonZero && fallbackInk.alphaSum == questionInk.alphaSum
+            && pathNoImplicitClose
+        check("perf: DSIcon CoreGraphics template rendering covers stroked, filled, even-odd, dashed, medium, scaled, invalid, and fallback icons",
+              allIconsValid && iconVariantsOK)
     }
 }

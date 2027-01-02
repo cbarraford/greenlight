@@ -25,6 +25,7 @@ from dash_rpc.source import (
     dash_dir,
     resolve,
     safe,
+    same_path,
 )
 
 # Puck states, most urgent first. Size in the overview follows this order.
@@ -77,6 +78,15 @@ def _default_snapshot(*, full: bool = False, only_name: str | None = None) -> di
     from dash_rpc.snapshot import snapshot  # noqa: PLC0415
 
     return snapshot(full=full, only_name=only_name)
+
+
+def _quick_snapshot(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any] | None:
+    from dash_rpc import snapshot as snap_mod  # noqa: PLC0415
+
+    snap_fn = resolve("snapshot", _default_snapshot, source=source)
+    if snap_fn not in (_default_snapshot, snap_mod.snapshot):
+        return None
+    return snap_mod.quick_puck_snapshot(name, path=path, source=source)
 
 
 def _default_verify_thumbs(path: str, vs: dict[str, Any]) -> list[Any]:
@@ -132,15 +142,12 @@ def history(name: str, *, source: DashDataSource | None = None) -> list[dict[str
     return sorted(notes + moves, key=lambda e: e["ts"], reverse=True)[:60]
 
 
-def git_facts(path: str) -> dict[str, Any]:
+def git_facts(path: str, *, with_files: bool = True) -> dict[str, Any]:
+    cmd = ["git", "-C", path, "-c", "core.quotepath=false", "log", "-15", "--format=@%h\t%cI\t%s"]
+    if with_files:
+        cmd.append("--numstat")
     try:
-        out = subprocess.run(
-            ["git", "-C", path, "-c", "core.quotepath=false", "log", "-15", "--format=@%h\t%cI\t%s", "--numstat"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=10,
-        ).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}
     commits: list[dict[str, Any]] = []
@@ -149,12 +156,27 @@ def git_facts(path: str) -> dict[str, Any]:
         if line.startswith("@"):
             h, ts, subj = line[1:].split("\t", 2)
             commits.append({"sha": h, "ts": ts[:16].replace("T", " "), "subject": subj})
-        elif line.count("\t") == 2:
+        elif with_files and line.count("\t") == 2:
             a, d, p = line.split("\t")
             f = files.setdefault(p, {"path": p, "add": 0, "del": 0})
             f["add"] += int(a) if a.isdigit() else 0
             f["del"] += int(d) if d.isdigit() else 0
     return {"commits": commits, "files": sorted(files.values(), key=lambda f: -(f["add"] + f["del"]))[:12]}
+
+
+def _cached_mr_facts(mr: dict[str, Any]) -> dict[str, Any]:
+    """Cached projection of ``mr_facts()`` from ``last.json``'s MR summary, without a live forge call."""
+    return {
+        "pipeline": mr.get("pipeline"),
+        "pipeline_url": mr.get("pipeline_url"),
+        "jobs": [],
+        "unresolved": mr.get("threads"),
+        "approved_by": list(mr.get("approved_by") or []),
+        "conflicts": mr.get("conflicts"),
+        "milestone": mr.get("milestone"),
+        "updated": mr.get("updated_at"),
+        "labels": list(mr.get("labels") or []),
+    }
 
 
 def mr_facts(project: str, iid: Any, forge: str = "gitlab") -> dict[str, Any]:
@@ -199,29 +221,91 @@ def _failed_approaches(name: str, detail: dict[str, Any] | None = None) -> list[
     return failed if isinstance(failed, list) else None
 
 
-def facts(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
+def _verify_with_thumbs(p: dict[str, Any], *, source: DashDataSource | None = None) -> Any:
     import greenlight  # noqa: PLC0415
 
+    mr = p["mr"]
+    vs = greenlight.verify_status(p["project"], mr["iid"], mr.get("sha"))
+    if isinstance(vs, dict):
+        thumbs = resolve("_verify_thumbs", _default_verify_thumbs, source=source)(p.get("path") or "", vs)
+        if thumbs:
+            vs = {**vs, "thumbs": thumbs}
+    return vs
+
+
+def facts(
+    name: str,
+    *,
+    path: str | None = None,
+    quick: bool = False,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
+    hist_fn = resolve("history", history, source=source)
+    git_fn = resolve("git_facts", git_facts, source=source)
+    if quick:
+        return _quick_facts(name, path=path, hist_fn=hist_fn, git_fn=git_fn, source=source)
     snap = resolve("snapshot", _default_snapshot, source=source)(full=True, only_name=name)
     same = [p for p in snap["pucks"] if p["name"] == name]
     p = next((p for p in same if path and p["path"] == path), same[0] if len(same) == 1 or same and not path else None)
     if not p:
         raise SystemExit(json.dumps({"error": f"no workspace {name}"}))
-    hist_fn = resolve("history", history, source=source)
-    git_fn = resolve("git_facts", git_facts, source=source)
+    mr = p.get("mr") if isinstance(p.get("mr"), dict) else None
+    has_mr = bool(mr and mr.get("iid"))
+    want_mr = bool(has_mr and mr and mr.get("state") == "opened")
     mr_fn = resolve("mr_facts", mr_facts, source=source)
-    f: dict[str, Any] = {"puck": p, "history": hist_fn(name), "git": git_fn(p["path"])}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_hist = pool.submit(contextvars.copy_context().run, hist_fn, name)
+        f_git = pool.submit(contextvars.copy_context().run, git_fn, p["path"])
+        f_mr = (
+            pool.submit(contextvars.copy_context().run, mr_fn, p["project"], mr["iid"], mr.get("forge") or "gitlab")
+            if want_mr and mr is not None
+            else None
+        )
+        f_ver = pool.submit(contextvars.copy_context().run, _verify_with_thumbs, p, source=source) if has_mr else None
+        f: dict[str, Any] = {"puck": p, "history": f_hist.result(), "git": f_git.result()}
+        if failed := _failed_approaches(name, snap):
+            f["failed_approaches"] = failed[:5]
+        if f_mr is not None:
+            f["mr_live"] = f_mr.result()
+        if f_ver is not None:
+            f["verify"] = f_ver.result()
+    return f
+
+
+def _quick_facts(
+    name: str,
+    *,
+    path: str | None,
+    hist_fn: Any,
+    git_fn: Any,
+    source: DashDataSource | None,
+) -> dict[str, Any]:
+    prefetch_git = bool(path and git_fn is git_facts and os.path.isdir(path))
+    with ThreadPoolExecutor(max_workers=1) if prefetch_git else contextlib.nullcontext() as pool:
+        f_git = pool.submit(git_facts, path, with_files=False) if pool is not None and path else None
+        snap = _quick_snapshot(name, path=path, source=source)
+        if snap is None:
+            snap = resolve("snapshot", _default_snapshot, source=source)(full=True, only_name=name)
+        same = [p for p in snap["pucks"] if p["name"] == name]
+        p = next((p for p in same if path and p["path"] == path), same[0] if len(same) == 1 or same and not path else None)
+        if not p:
+            if f_git is not None:
+                f_git.result()
+            raise SystemExit(json.dumps({"error": f"no workspace {name}"}))
+        if f_git is not None and p["path"] == path:
+            git_data = f_git.result()
+        else:
+            if f_git is not None:
+                f_git.result()
+            git_data = git_facts(p["path"], with_files=False) if git_fn is git_facts else git_fn(p["path"])
+    f: dict[str, Any] = {"puck": p, "history": hist_fn(name), "git": git_data}
     if failed := _failed_approaches(name, snap):
         f["failed_approaches"] = failed[:5]
-    if p["mr"] and p["mr"].get("iid") and p["mr"].get("state") == "opened":
-        f["mr_live"] = mr_fn(p["project"], p["mr"]["iid"], p["mr"].get("forge") or "gitlab")
-    if p["mr"] and p["mr"].get("iid"):
-        vs = greenlight.verify_status(p["project"], p["mr"]["iid"], p["mr"].get("sha"))
-        if isinstance(vs, dict):
-            thumbs = resolve("_verify_thumbs", _default_verify_thumbs, source=source)(p.get("path") or "", vs)
-            if thumbs:
-                vs = {**vs, "thumbs": thumbs}
-        f["verify"] = vs
+    mr = p.get("mr") if isinstance(p.get("mr"), dict) else None
+    if mr and mr.get("iid") and mr.get("state") == "opened":
+        f["mr_live"] = _cached_mr_facts(mr)
+    if mr and mr.get("iid"):
+        f["verify"] = _verify_with_thumbs(p, source=source)
     return f
 
 
@@ -278,20 +362,23 @@ def ask(
     )
 
 
+def _suggest_cache_id(name: str, ws_path: str | None = None, *, shared: bool = False) -> str:
+    """Cache slot for a workspace suggestion: ``name@digest(path)`` when duplicate names share a host, else ``name``."""
+    if shared and ws_path:
+        import ws_state  # noqa: PLC0415
+
+        return f"{name}@{ws_state.digest(ws_path)}"
+    return name
+
+
 def _fast_cached_suggest(
     name: str,
-    cached: dict[str, Any],
+    cached: dict[str, Any] | None = None,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any] | None:
     """Validate a cached suggestion directly against last.json before running a live worktree/ps/tmux snapshot."""
-    if not isinstance(cached, dict) or "key" not in cached:
-        return None
-    prompt = cached.get("prompt")
-    if not (isinstance(prompt, str) and prompt.strip() and not cached.get("stale") and not cached.get("error")):
-        return None
-    if "label" not in cached or not (bool(cached["label"]) or cached.get("ok") is True):
-        return None
     import blocking  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     from dash_rpc.source import _load_last_json  # noqa: PLC0415
@@ -304,12 +391,25 @@ def _fast_cached_suggest(
     raw_rows = snap.get("rows") if isinstance(snap, dict) else None
     if not isinstance(raw_rows, list):
         return None
-    matches = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name]
+    all_same = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name]
+    matches = [r for r in all_same if not path or same_path(r.get("path"), path)]
     if len(matches) != 1:
         return None
     r = dict(matches[0])
     ws_path = r.get("path")
     if not isinstance(ws_path, str) or not ws_path or not os.path.exists(ws_path):
+        return None
+    cache_id = _suggest_cache_id(name, ws_path, shared=len(all_same) > 1)
+    if cached is None or cache_id != name:
+        cached = resolve("cached_suggest", cached_suggest, source=source)(cache_id)
+    if not isinstance(cached, dict) or "key" not in cached:
+        return None
+    if cached.get("path") and not same_path(cached.get("path"), ws_path):
+        return None
+    prompt = cached.get("prompt")
+    if not (isinstance(prompt, str) and prompt.strip() and not cached.get("stale") and not cached.get("error")):
+        return None
+    if "label" not in cached or not (bool(cached["label"]) or cached.get("ok") is True):
         return None
     _normalize_row(r)
     blk = blocking.cached()
@@ -321,14 +421,15 @@ def _fast_cached_suggest(
     att = ws_state.stage_attempts(card, r, check_local=True)
     adv = advice(r, attempts=att)
     key = suggest_key(r, att, adv, blk)
-    if cached.get("key") != key or (adv is None and "advice" not in cached):
+    if cached.get("key") != key or (adv is None and "advice" not in cached) or not _suggest_identity_matches(cached, r):
         return None
     st, _ = state_of(r, blk)
     sig_val = sig(
         {"state": st, "step": r["next"]["step"], "owner": r["next"]["owner"], "agent": r.get("agent") or {}, "mr": r.get("mr"), "attempts": att},
         source=source,
     )
-    return cached | {"sig": sig_val, "key": key}
+    out = {k: v for k, v in cached.items() if k != "path"} | {"sig": sig_val, "key": key}
+    return out | ({"path": ws_path} if path else {})
 
 
 def suggest(
@@ -337,6 +438,7 @@ def suggest(
     effort: str = "low",
     fallbacks: Any = None,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """The console drawer's ghost prompt: greenlight's next step, written as a task for an agent."""
@@ -349,24 +451,32 @@ def suggest(
         facts_fn = resolve("suggest_facts", suggest_facts, source=source)
         ask_fn = resolve("ask", ask, source=source)
         t = time.monotonic()
-        cached = cached_fn(name)
-        if (fast := _fast_cached_suggest(name, cached, source=source)) is not None:
+        if (fast := _fast_cached_suggest(name, None, path=path, source=source)) is not None:
             sp["snap_secs"] = time.monotonic() - t
             sp["op"] = "hit"
             return fast
         detail = snap_fn(full=True, only_name=name)
-        p = next((p for p in detail["pucks"] if p["name"] == name), None)
+        same_name = [p for p in detail["pucks"] if p["name"] == name]
+        matches = [p for p in same_name if not path or same_path(p.get("path"), path)]
         sp["snap_secs"] = time.monotonic() - t
+        if len(matches) > 1:
+            sp["op"] = "ambiguous"
+            return {"name": name, "error": f"ambiguous workspace {name!r}: pass --path"}
+        p = matches[0] if matches else None
         if not p:
             sp["op"] = "gone"
             return {"name": name, "error": f"no workspace {name}"}
-        cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        cache_id = p.get("page_id") or _suggest_cache_id(name, p.get("path"), shared=len(same_name) > 1)
+        cached = cached_fn(cache_id)
+        cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(cache_id)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        meta = {k: p[k] for k in ("path", "project") if p.get(k)}
         if usable_suggest(cached, p):
             sp["op"] = "hit"
             if "key" not in cached and p.get("suggest_key"):
                 with contextlib.suppress(OSError):
                     _write_json(cache, cached | {"key": key})
-            return cached | {"sig": s, "key": key}
+            hit = {k: v for k, v in cached.items() if k != "path"} | {"sig": s, "key": key}
+            return hit | ({"path": p["path"]} if path and p.get("path") else {})
         t = time.monotonic()
         prompt = suggest_prompt(p, facts_fn(p, detail))
         sp["facts_secs"], sp["prompt_chars"] = time.monotonic() - t, len(prompt)
@@ -384,8 +494,16 @@ def suggest(
             }
         sp["op"] = "asked"
         tip, text = split_advice(text)
-        out = {"name": name, "sig": s, "key": key, "prompt": text[:1000], "label": label, "advice": tip[:300]}
-        _write_json(cache, out | {"ok": True})
+        out = {
+            "name": name,
+            "sig": s,
+            "key": key,
+            "prompt": text[:1000],
+            "label": label,
+            "advice": tip[:300],
+            **({"path": p["path"]} if path and p.get("path") else {}),
+        }
+        _write_json(cache, out | meta | {"ok": True})
         return out
 
 
@@ -495,8 +613,20 @@ def cached_suggest(name: str, *, source: DashDataSource | None = None) -> dict[s
     return _read_cached_json_file(dash_dir(source=source) / "suggest" / f"{safe(name)}.json") or {}
 
 
+def _suggest_identity_matches(sg: dict[str, Any], p: dict[str, Any]) -> bool:
+    """Reject cached suggestions whose recorded path or project belongs to another workspace."""
+    sg_path, p_path = sg.get("path"), p.get("path")
+    if sg_path and p_path and not same_path(sg_path, p_path):
+        return False
+    sg_proj = sg.get("project") or sg.get("repo")
+    p_proj = p.get("project") or p.get("repo")
+    return not (sg_proj and p_proj and sg_proj != p_proj)
+
+
 def fresh_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
     """The cached suggestion is complete for this state."""
+    if not _suggest_identity_matches(sg, p):
+        return False
     key = p.get("suggest_key")
     same = sg.get("key") == key if key and "key" in sg else sg.get("sig") is not None and sg.get("sig") == p.get("sig")
     return (
@@ -509,6 +639,8 @@ def fresh_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
 
 def usable_suggest(sg: dict[str, Any], p: dict[str, Any]) -> bool:
     """Both the snapshot and a direct reply must have a current, runnable prompt."""
+    if sg.get("path") and p.get("path") and not same_path(sg.get("path"), p.get("path")):
+        return False
     prompt = sg.get("prompt")
     return isinstance(prompt, str) and bool(prompt.strip()) and not sg.get("stale") and not sg.get("error") and fresh_suggest(sg, p)
 
@@ -517,13 +649,16 @@ def suggest_key(r: dict[str, Any], att: dict[str, Any] | None = None, adv: Any =
     """Hash of the state inputs that determine a workspace's next-step suggestion."""
     import lifestage  # noqa: PLC0415
 
-    nx, mr, life, att = r.get("next") or {}, r.get("mr") or {}, r.get("life") or {}, att or {}
-    v, life = mr.get("verify") or {}, {**life, **(life.get("_was") or {})}
+    nx, mr = (r["next"] if isinstance(r.get("next"), dict) else {}), (r["mr"] if isinstance(r.get("mr"), dict) else {})
+    raw_life, att = (r["life"] if isinstance(r.get("life"), dict) else {}), (att if isinstance(att, dict) else {})
+    v, life = (mr["verify"] if isinstance(mr.get("verify"), dict) else {}), ({**raw_life, **was} if isinstance(was := raw_life.get("_was"), dict) else raw_life)
     failed = mr.get("pipeline") == "failed"
-    jobs = sorted(str(j.get("name")) for j in mr.get("failed_jobs") or [] if isinstance(j, dict)) if failed else None
+    jobs = sorted(str(j.get("name")) for j in fj if isinstance(j, dict)) if failed and isinstance(fj := mr.get("failed_jobs"), list) else ([] if failed else None)
     return hashlib.sha1(
         json.dumps(
             [
+                r.get("project") or r.get("repo"),
+                r.get("path"),
                 nx.get("step"),
                 nx.get("owner"),
                 "logged out" in (nx.get("action") or ""),
@@ -575,10 +710,13 @@ def suggestion_fields(
             frame.suggestions[name] = cached_fn(name)
         sg = frame.suggestions[name]
     out: dict[str, Any] = {"suggest_key": key, "suggestion": None}
-    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+    target = {"sig": s, "suggest_key": key, "advice": adv, "path": r.get("path"), "project": r.get("project") or r.get("repo")}
+    if usable_suggest(sg, target):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
     for old in _stale_candidates(name, sg, frame, source=source):
+        if not _suggest_identity_matches(old, target):
+            continue
         if isinstance(old.get("prompt"), str) and old["prompt"] and (old.get("label") or old.get("ok") is True):
             out["suggestion_stale"] = {"label": old.get("label") or "", "prompt": old["prompt"]}
             break
@@ -593,11 +731,24 @@ def _stale_candidates(name: str, current: dict[str, Any], frame: Any, *, source:
     yield previous[name]
 
 
-def _clear_suggest_cache(name: str, *, source: DashDataSource | None = None) -> None:
+def _clear_suggest_cache(name: str, path: str | None = None, *, source: DashDataSource | None = None) -> None:
     """Move a workspace's cached suggestion to ``suggest/prev/`` so cards show it greyed out."""
-    if name:
-        d = dash_dir(source=source)
-        f = d / "suggest" / f"{safe(name)}.json"
+    if not name:
+        return
+    d = dash_dir(source=source)
+    files: list[Any] = []
+    if path:
+        files.append(d / "suggest" / f"{safe(_suggest_cache_id(name, path, shared=True))}.json")
+        base_file = d / "suggest" / f"{safe(name)}.json"
+        base = _read_cached_json_file(base_file) or {}
+        if not base.get("path") or same_path(base.get("path"), path):
+            files.append(base_file)
+    else:
+        sdir = d / "suggest"
+        files.append(sdir / f"{safe(name)}.json")
+        with contextlib.suppress(OSError):
+            files.extend(sdir.glob(f"{safe(name)}@*.json"))
+    for f in dict.fromkeys(files):
         with contextlib.suppress(OSError):
             (d / "suggest" / "prev").mkdir(parents=True, exist_ok=True)
             os.replace(f, d / "suggest" / "prev" / f.name)
@@ -642,14 +793,15 @@ def validate(layout: dict[str, Any]) -> dict[str, Any]:
 
 
 def sig_parts(p: dict[str, Any]) -> list[Any]:
-    v = (p.get("mr") or {}).get("verify") or {}
-    att = p.get("attempts") or {}
+    mr = p["mr"] if isinstance(p.get("mr"), dict) else {}
+    v = mr["verify"] if isinstance(mr.get("verify"), dict) else {}
+    att = p["attempts"] if isinstance(p.get("attempts"), dict) else {}
     return [
         p["state"],
         p["step"],
         p["owner"],
         p["agent"]["state"],
-        (p["mr"] or {}).get("state"),
+        mr.get("state"),
         v.get("verdict"),
         v.get("stale"),
         v.get("round"),
@@ -829,7 +981,10 @@ def page(
         facts_fn = resolve("facts", facts, source=source)
         cached_fn = resolve("cached_page", cached_page, source=source)
         t, at = time.monotonic(), time.time()
-        f = facts_fn(name, path=path) if path else facts_fn(name)
+        if facts_fn is facts:
+            f = facts(name, path=path, quick=quick, source=source)
+        else:
+            f = facts_fn(name, path=path) if path else facts_fn(name)
         slot = f["puck"].get("page_id") or name
         sp["facts_secs"] = time.monotonic() - t
         cached = cached_fn(slot)

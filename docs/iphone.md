@@ -200,9 +200,16 @@ yourself. Messages to an agent or to Chief don't wait: the app says one didn't a
 
 ## The widget
 
-**Answers needed** goes on the Lock Screen or the Home Screen, and shows how many questions are waiting and what the oldest one holds up. It
-updates with each push and each time you use the app, and otherwise about every 15 minutes. When a host doesn't answer it shows the last count and when
-that was. iOS hides what it holds up while the phone is locked if you turn that off in Settings › Face ID & Passcode.
+**Answers needed** goes on the Lock Screen or the Home Screen, and shows how many questions are waiting and what the oldest one holds up.
+Tapping any size opens that question in Greenlight, or the Loft when nothing is waiting. In the medium size on the Home Screen, it shows the
+longest-waiting question and up to two answer buttons (with Chief's pick labelled); pressing one asks you to unlock the phone first, sends
+the answer with the question's fingerprint so a changed or settled question is refused instead of recorded, says it was sent, and moves on to
+the next question. A phone without a passcode can't answer this way. It updates with each push and each time you use the app, and otherwise
+about every 15 minutes. With nothing waiting it says **Nothing needs you** and when it last checked. When a host doesn't answer it shows the
+last count and when that was (and in the medium size, the last known question with its "As of" time and no working buttons). If that count
+was none, it says **Can't promise quiet** and names the host, or says how many aren't answering, because a question there wouldn't reach you.
+No notification comes with it. The smallest sizes show only the count or an icon, or only the first line. iOS hides what it holds up, the
+question and its answers while the phone is locked if you turn that off in Settings › Face ID & Passcode.
 
 ## Take a phone off
 

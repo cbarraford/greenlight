@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ from urllib.parse import unquote
 
 from _gl.tmux_screen import PathOwners
 from agent_sessions import _codex_day_dirs, _codex_rollout_head, _parse_ts_ms, _valid_session_id
-from dash_rpc.source import DashDataSource, bind_source, resolve
+from dash_rpc.source import DashDataSource, bind_source, resolve, same_path
 
 _AGY_ARG_KEYS = (
     "CommandLine", "Path", "AbsolutePath", "FilePath", "TargetFile", "Query", "Pattern", "Url", "Prompt",
@@ -217,18 +218,23 @@ def _entry_dict(stem: str, n: int, role: str, text: str, kind: str, ts: int | No
     return d
 
 
-def transcript_files(path: str) -> list[tuple[Path, str]]:
-    """Every agent session that ran in ``path``, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
+def _claude_transcript_files(path: str) -> list[tuple[float, Path, str]]:
     import ade_common  # noqa: PLC0415
-    import subscriptions  # noqa: PLC0415
 
     fs: list[tuple[float, Path, str]] = []
     for f in ade_common.claude_transcripts(path):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
-    cutoff = time.time() - 30 * 86400
+    return fs
+
+
+def _codex_transcript_files(path: str, cutoff: float, *, sid: str | None = None) -> list[tuple[float, Path, str]]:
+    import subscriptions  # noqa: PLC0415
+
+    fs: list[tuple[float, Path, str]] = []
     codex_days = [d for root in subscriptions.transcripts("codex") for d in _codex_day_dirs(root, cutoff, prune=False)]
     want_path = path.rstrip("/") or "/"
+    suffix = f"-{sid}.jsonl" if sid else None
     for day_dir in codex_days:  # by file mtime, below: a resumed rollout's day dir is old
         try:
             ents = list(os.scandir(day_dir))
@@ -237,6 +243,8 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
         for ent in ents:
             if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
                 continue
+            if suffix is not None and not ent.name.endswith(suffix):
+                continue
             try:
                 st = ent.stat()
             except OSError:
@@ -244,11 +252,55 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
             if st.st_mtime <= cutoff or st.st_size <= 0:
                 continue
             ep = Path(ent.path)
-            cwd, _, _ = _codex_rollout_head(ep, st.st_ino, st.st_size, subagents=True)
-            if cwd == want_path:
+            cwd, _, head_sid = _codex_rollout_head(ep, st.st_ino, st.st_size, subagents=True)
+            if cwd == want_path and (sid is None or head_sid == sid):
                 fs.append((st.st_mtime, ep, "codex"))
-    fs.extend(_agy_transcript_files(path, cutoff))
-    return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
+    return fs
+
+
+def _direct_session_files(path: str, kind: str, sid: str) -> list[tuple[Path, str]]:
+    """Look up a known session transcript directly without scanning other harnesses or unrelated sessions."""
+    sid_s = _valid_session_id(sid)
+    if not sid_s:
+        return []
+    if kind == "claude":
+        import ade_common  # noqa: PLC0415
+
+        folder = ade_common.project_folder(path)
+        found: list[tuple[float, Path]] = []
+        for root in ade_common.claude_projects():
+            cand = root / folder / f"{sid_s}.jsonl"
+            with contextlib.suppress(OSError):
+                st = cand.stat()
+                if stat.S_ISREG(st.st_mode):
+                    found.append((st.st_mtime, cand))
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [(f, "claude") for _, f in found]
+    if kind == "agy":
+        tr = _agy_transcript_path(sid_s)
+        with contextlib.suppress(OSError):
+            if tr.is_file():
+                return [(tr, "agy")]
+        return []
+    if kind == "codex":
+        cutoff = time.time() - 30 * 86400
+        found_codex = _codex_transcript_files(path, cutoff, sid=sid_s)
+        found_codex.sort(key=lambda x: x[0], reverse=True)
+        return [(f, k) for _, f, k in found_codex]
+    return []
+
+
+def transcript_files(path: str, kind: str | None = None) -> list[tuple[Path, str]]:
+    """Every agent session that ran in ``path``, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
+    fs: list[tuple[float, Path, str]] = []
+    if kind in (None, "claude"):
+        fs.extend(_claude_transcript_files(path))
+    cutoff = time.time() - 30 * 86400
+    if kind in (None, "codex"):
+        fs.extend(_codex_transcript_files(path, cutoff))
+    if kind in (None, "agy"):
+        fs.extend(_agy_transcript_files(path, cutoff))
+    return [(f, k) for _, f, k in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
 
 _STAMP = re.compile(rb'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[\d.]*(?:Z|\+00:00)"')
@@ -375,17 +427,32 @@ def _default_tree_diff(path: str, mode: str) -> dict[str, Any]:
     return tree_diff(path, mode)
 
 
+def _find_live_ws(agents_map: dict[str, Any], name: str, path: str | None = None) -> dict[str, Any] | None:
+    matches = [
+        w
+        for w, _ in agents_map.values()
+        if w["displayName"] == name and (not path or same_path(w.get("path"), path))
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous workspace {name!r}: pass --path")
+    return matches[0] if matches else None
+
+
 def transcript(
     name: str,
     before: str | None = None,
     limit: int = 60,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """A page of the agent's log in the workspace, oldest first, ending just before ``before`` ("<stem>:<index>")."""
     agents_map = resolve("live_agents", _default_live_agents, source=source)()
     files_fn = resolve("transcript_files", transcript_files, source=source)
-    w = next((w for w, _ in agents_map.values() if w["displayName"] == name), None)
+    try:
+        w = _find_live_ws(agents_map, name, path)
+    except ValueError as e:
+        return {"error": str(e), "before": before}
     if not w:
         return {"error": f"no workspace {name}", "before": before}
     all_paths = [ww["path"] for ww, _ in agents_map.values() if ww.get("path")]
@@ -402,9 +469,9 @@ def transcript(
     page: list[dict[str, Any]] = []
     last_ts = None
     while f < len(files) and len(page) < limit:
-        path, kind = files[f]
-        st = _transcript_stem(path, kind)
-        es = _entries_with_ts(path, kind, source=source)
+        fpath, kind = files[f]
+        st = _transcript_stem(fpath, kind)
+        es = _entries_with_ts(fpath, kind, source=source)
         i = len(es) if i is None else min(i, len(es))
         take = max(0, i - (limit - len(page)))
         page[:0] = [_entry_dict(st, n, r, t, kind, ts) for n, (r, t, ts) in enumerate(es[take:i], take)]
@@ -416,7 +483,7 @@ def transcript(
                 {
                     "id": f"{st}:start",
                     "role": "sep",
-                    "text": f"{kind} session · {time.strftime('%b %-d %H:%M', time.localtime(path.stat().st_ctime))}",
+                    "text": f"{kind} session · {time.strftime('%b %-d %H:%M', time.localtime(fpath.stat().st_ctime))}",
                 },
             )
             f, i = f + 1, None
@@ -425,10 +492,10 @@ def transcript(
             break
     more = f"{_transcript_stem(*files[f])}:{999999999 if i is None else i}" if f < len(files) else None
     recent = [] if before else [
-        _entry_dict(_transcript_stem(path, kind), n, r, t, kind, ts)
-        for path, kind in files[1:]
-        if time.time() - path.stat().st_mtime < RECENT
-        for es in [_entries_with_ts(path, kind, source=source)]
+        _entry_dict(_transcript_stem(fpath, kind), n, r, t, kind, ts)
+        for fpath, kind in files[1:]
+        if time.time() - fpath.stat().st_mtime < RECENT
+        for es in [_entries_with_ts(fpath, kind, source=source)]
         for n, (r, t, ts) in enumerate(es[-20:], max(0, len(es) - 20))
     ]
     if last_ts is None and files:
@@ -444,12 +511,13 @@ def transcript(
     }
 
 
-def _ws_path(name: str, *, source: DashDataSource | None = None) -> str | None:
+def _ws_path(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> str | None:
     agents_map = resolve("live_agents", _default_live_agents, source=source)()
-    return next((w.get("path") for w, _ in agents_map.values() if w["displayName"] == name), None)
+    w = _find_live_ws(agents_map, name, path)
+    return w.get("path") if w else None
 
 
-def log_extras(name: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def log_extras(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     """All output's side data: the sessions' usage and the files touched (what the branch changes, uncommitted included)."""
     import log_view  # noqa: PLC0415
 
@@ -457,16 +525,19 @@ def log_extras(name: str, *, source: DashDataSource | None = None) -> dict[str, 
         ws_path_fn = resolve("_ws_path", _ws_path, source=source)
         files_fn = resolve("transcript_files", transcript_files, source=source)
         diff_fn = resolve("tree_diff", _default_tree_diff, source=source)
-        path = ws_path_fn(name)
-        if not path:
+        try:
+            ws_path = ws_path_fn(name, path=path) if path else ws_path_fn(name)
+        except ValueError as e:
+            return {"error": str(e)}
+        if not ws_path:
             return {"error": f"no workspace {name}"}
-        files = files_fn(path)
+        files = files_fn(ws_path)
         subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (x.with_suffix("") / "subagents").glob("*.jsonl")]
         out: dict[str, Any] = {"usage": log_view.usage(files + subs)}
         try:
-            d = diff_fn(path, "branch")
+            d = diff_fn(ws_path, "branch")
             if d.get("error"):  # no trunk to compare with: what's uncommitted
-                d = diff_fn(path, "head")
+                d = diff_fn(ws_path, "head")
         except (OSError, subprocess.SubprocessError) as e:
             d = {"error": str(e)[:200]}
         out["files"] = d

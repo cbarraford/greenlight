@@ -96,12 +96,19 @@ def task(op: str, arg: str, stdin: str, *, source: DashDataSource | None = None)
 
 def _lifecycle_key(arg: str) -> str | None:
     """Validate a lifecycle repo or org/repo arg and return its safe filename stem, or None."""
-    if not arg or len(arg) > 100 or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", arg):
-        return None
+    import dash_settings  # noqa: PLC0415
+
+    return dash_settings._repo_key(arg)
+
+
+def _legacy_dot_repo(arg: str) -> bool:
+    """True for a non-traversal dot-prefixed repo name (e.g. '.dotfiles') that may already be in repos.json."""
+    import dash_settings  # noqa: PLC0415
+
+    if not arg or len(arg) > 100 or not dash_settings._REPO_KEY_RE.fullmatch(arg):
+        return False
     parts = arg.split("/")
-    if any(p.startswith(".") for p in parts):
-        return None
-    return "__".join(parts)
+    return any(p.startswith(".") for p in parts) and all(p not in (".", "..") for p in parts)
 
 
 def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str, str]:
@@ -249,8 +256,10 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
     picked, paths = o.get("from") or [], o.get("paths") or []
     if not isinstance(picked, list) or not isinstance(paths, list) or any(s not in importers.SOURCES for s in picked):
         return {"error": "bad source"}
-    if any(not isinstance(p, str) or not (p.startswith(("/", "~/")) or p == "~") or ".." in p.split("/") for p in paths):
+    if any(not isinstance(p, str) or not (p.startswith(("/", "~/")) or p == "~") for p in paths):
         return {"error": "a folder is a full path (/… or ~/…)"}
+    if any(".." in p.split("/") for p in paths):
+        return {"error": "paths with “..” aren’t supported"}
     if not picked:
         return {"error": "pick a source"}
     try:
@@ -337,15 +346,15 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
     removed: list[str] = []
     same_short = bool(forge_path and forge_path.rsplit("/", 1)[-1] == arg.rsplit("/", 1)[-1])
     forge_stem = _lifecycle_key(forge_path) if same_short and forge_path else None
-    for s in {s for s in (stem, forge_stem) if s}:
+    stems = {s for s in (stem, forge_stem) if s}
+    for s in stems:
         lf = greenlight.STATE / "lifecycles" / f"{s}.md"
         if lf.exists():
             lf.unlink(missing_ok=True)
             if "lifecycle" not in removed:
                 removed.append("lifecycle")
-    short = arg.rsplit("/", 1)[-1]
-    if re.fullmatch(r"[\w.-]{1,100}", short) and not short.startswith("."):
-        pdir = greenlight.STATE / "prompts" / short
+    for s in stems:
+        pdir = greenlight.STATE / "prompts" / s
         if pdir.is_dir():
             for kind in KINDS:
                 pf = pdir / f"{kind}.md"
@@ -353,7 +362,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
                     pf.unlink(missing_ok=True)
                     if "prompts" not in removed:
                         removed.append("prompts")
-            if (af := _agents_file(short)).exists():
+            if (af := _agents_file(s)).exists():
                 af.unlink(missing_ok=True)
                 if "prompts" not in removed:
                     removed.append("prompts")
@@ -366,8 +375,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
-    removed.extend(_purge_repo_overrides(arg, {s for s in (stem, forge_stem) if s},
-                                         forge_path if same_short else None, main))
+    removed.extend(_purge_repo_overrides(arg, stems, forge_path if same_short else None, main))
     return sorted(removed)
 
 
@@ -399,7 +407,7 @@ def _repo_still_in_ade(arg: str, forge_path: str | None, checkouts: list[str]) -
 def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
     """Validate repo-remove inputs; return ``(stem, forge_path, checkout)`` or an error string."""
     stem = _lifecycle_key(arg)
-    if not stem:
+    if not stem and not _legacy_dot_repo(arg):
         return "bad repo"
     try:
         o = json.loads(stdin or "{}")
@@ -408,12 +416,12 @@ def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
     if not isinstance(o, dict):
         return "bad request"
     forge_path = str(o.get("path") or "").strip()
-    if forge_path and not _lifecycle_key(forge_path):
+    if forge_path and not (_lifecycle_key(forge_path) or _legacy_dot_repo(forge_path)):
         return "bad repo path"
     checkout = str(o.get("checkout") or "").strip()
     if checkout and (not checkout.startswith(("/", "~/")) or ".." in checkout.split("/")):
         return "bad checkout path"
-    return stem, forge_path, checkout
+    return stem or "", forge_path, checkout
 
 
 def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
@@ -433,8 +441,25 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
         )
     except RuntimeError as e:
         return {"error": str(e)}
+    matched_fp = ade_basement._forge_path(match) if match else ""
+    if not stem:
+        from _gl import repo_config  # noqa: PLC0415
+
+        if not match or not (
+            ("/" not in arg and arg in (repo_config.repo_name(match), Path(match).name))
+            or _remote_matches_remove(matched_fp, arg, None)
+        ):
+            return {"error": "bad repo"}
     if not forge_path and match:
-        forge_path = ade_basement._forge_path(match)
+        forge_path = matched_fp
+    purge_arg, purge_stem = arg, stem
+    if not stem and match and arg == ".bare" and Path(match).name == ".bare":
+        from _gl import repo_config  # noqa: PLC0415
+
+        canonical = repo_config.repo_name(match)
+        if canonical_stem := _lifecycle_key(canonical):
+            purge_arg, purge_stem = canonical, canonical_stem
+        forge_path = matched_fp
     unregistered = []
     if match:
         ade_basement.forget(match)
@@ -442,12 +467,12 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
     purge_main = (
         match
         or (os.path.expanduser(checkout) if checkout else None)
-        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or arg)
+        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or purge_arg)
     )
-    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source, main=purge_main)
+    removed_config = _purge_repo_config(purge_arg, purge_stem, forge_path or None, source=source, main=purge_main)
     cur_ade = _ade_name()
     checkouts = unregistered or ([checkout] if checkout else [])
-    still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)
+    still_in_ade = _repo_still_in_ade(purge_arg, forge_path or None, checkouts)
     note = ""
     if still_in_ade:
         note = (
@@ -494,15 +519,16 @@ def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = N
     )
 
 
-def steward_op(op: str, arg: str) -> dict[str, Any]:
+def steward_op(op: str, arg: str, *, path: str | None = None) -> dict[str, Any]:
     """Toggle steward mode, confirm head/target drift, or read per-MR activity on a workspace card."""
-    import greenlight  # noqa: PLC0415
+    import time  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
     if op in ("on", "confirm") and phone_origin.here():
         return {"error": phone_origin.WHY}
-    key, row = ws_state.resolve_card_key(arg)
-    ping_key = None
+    key, row = ws_state.resolve_card_key(arg, ws_path=path)
+    started = int(time.time())
+    ping_key: str | None = None
     if op in ("on", "off"):
         c, ping_key = ws_state.set_steward(key, op == "on", row=row)
     elif op == "confirm":
@@ -511,18 +537,14 @@ def steward_op(op: str, arg: str) -> dict[str, Any]:
         c = ws_state.load(key)
     else:
         return {"error": f"unknown steward op: {op}"}
-    if ping_key or op == "off":
-        with contextlib.suppress(Exception):
-            open_pings = greenlight.pinged()
-            to_close = ([ping_key] if ping_key and ping_key in open_pings else []) + (
-                [k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else []
-            )
-            for pk in dict.fromkeys(to_close):
-                greenlight.resolve(pk, f"steward {op}")
+    if ping_key or op in ("off", "confirm"):
+        ws_state.resolve_steward_pings(op, key, c, ping_key, started)
+    resolved_path = (row or {}).get("path") or path
     return {
         "ok": True,
         "name": (row or {}).get("name") or arg,
         "card": key,
+        **({"path": resolved_path} if resolved_path else {}),
         "steward": bool(c.get("steward")),
         "steward_drift": c.get("steward_drift"),
         "activity": ws_state.activity_of(c, limit=40),
@@ -596,19 +618,19 @@ def _leave_gone(arg: str) -> dict[str, Any] | None:
         }
 
 
-def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def fullsend_op(op: str, arg: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     """Hand a workspace to Chief (on) or give it back (off)."""
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
     if op == "on" and phone_origin.here():
         return {"ok": False, "error": phone_origin.WHY}
-    if op == "off" and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
+    if op == "off" and not path and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
         return out  # a path first here too: another workspace may have the MR of that number
     try:
-        key, row = ws_state.resolve_card_key(arg)
+        key, row = ws_state.resolve_card_key(arg, ws_path=path)
     except LookupError:
-        if op != "off" or (out := _leave_gone(arg)) is None:
+        if op != "off" or (out := _leave_gone(path or arg)) is None:
             raise
         return out
     with fullsend._lock("fullsend-toggle.lock"):
@@ -664,6 +686,7 @@ def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source
         "ok": True,
         "name": name,
         "card": key,
+        **({"path": path} if path else {}),
         "full_send": bool(m),
         "full_send_since": (m or {}).get("since"),
         "steward": bool(c.get("steward")),

@@ -110,6 +110,97 @@ struct VoiceAudioPinState {
     }
 }
 
+/// Serializes `AVSpeechSynthesizer.write` one utterance at a time, converting each buffer to `format` and signalling
+/// each line's end once on `didFinish`. On macOS 27.3.1 `write` never sends a 0-frame closing buffer (a 1-frame buffer
+/// arrives instead) and concurrent `write` calls drop audio on all but one utterance; on older versions concurrent calls
+/// can also interleave out of order.
+final class AppleSpeech: NSObject, AVSpeechSynthesizerDelegate {
+    private var synth: AVSpeechSynthesizer?
+    private let format: AVAudioFormat
+    private let voice: () -> AVSpeechSynthesisVoice?
+    var onOut: (AVAudioPCMBuffer?, Bool, Int) -> Void
+    private let epoch = OSAllocatedUnfairLock(initialState: 0)
+    private var queue = [(text: String, gen: Int)]()
+    private(set) var active: (utterance: AVSpeechUtterance, gen: Int)?
+
+    var isIdle: Bool { active == nil && queue.isEmpty }
+
+    /// `voice` is looked up when a line starts: listing the installed voices takes about 75 ms, and `stop()` runs for every engine.
+    init(format: AVAudioFormat, voice: @autoclosure @escaping () -> AVSpeechSynthesisVoice?, onOut: @escaping (AVAudioPCMBuffer?, Bool, Int) -> Void) {
+        self.format = format
+        self.voice = voice
+        self.onOut = onOut
+        super.init()
+    }
+
+    deinit {
+        epoch.withLock { $0 &+= 1 }
+        synth?.delegate = nil
+        synth?.stopSpeaking(at: .immediate)
+    }
+
+    func speak(_ text: String, gen: Int = 0) {
+        queue.append((text, gen))
+        if active == nil { startNext() }
+    }
+
+    func stop() {
+        epoch.withLock { $0 &+= 1 }
+        queue.removeAll()
+        let wasActive = active != nil
+        active = nil
+        if wasActive, let old = synth {
+            old.delegate = nil
+            old.stopSpeaking(at: .immediate)
+            synth = nil  // never reused: one stopped right after `write` can finish the next line with no audio (macOS 27.3.1)
+        }
+    }
+
+    private func startNext() {
+        guard active == nil, !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        let ep = epoch.withLock { $0 }
+        let u = AVSpeechUtterance(string: next.text)
+        u.voice = voice()
+        active = (u, next.gen)
+        let s = synth ?? {
+            let created = AVSpeechSynthesizer()
+            created.delegate = self
+            synth = created
+            return created
+        }()
+        let fmt = format
+        let epLock = epoch
+        var conv: AVAudioConverter?
+        s.write(u) { [weak self] buf in
+            guard self != nil, epLock.withLock({ $0 }) == ep, let b = buf as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
+            if conv?.inputFormat != b.format { conv = AVAudioConverter(from: b.format, to: fmt) }
+            guard let out = conv.flatMap({ convert(b, $0, fmt) }) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, epLock.withLock({ $0 }) == ep else { return }
+                self.onOut(out, false, next.gen)
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        finish(utterance)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        finish(utterance)
+    }
+
+    private func finish(_ utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let cur = self.active, cur.utterance === utterance else { return }
+            self.active = nil
+            self.onOut(nil, true, cur.gen)
+            self.startNext()
+        }
+    }
+}
+
 extension Voice {
     /// The engine stopped itself (a headset in or out): start it again. If it won't, voice mode stops and says so, and the next start
     /// gets a new engine.
@@ -280,13 +371,13 @@ extension Voice {
             guard let out else {
                 let why = raw == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
                 return DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.gen == g, self.on else { return }
                     self.fellBack(why)
                     filler ? self.play(nil, end: true, g) : self.apple(t, g)
                 }
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.gen == g, self.on else { return }
                 self.fallback = ""
                 self.play(out, end: true, g)
             }
@@ -303,15 +394,8 @@ extension Voice {
     }
 
     func apple(_ t: String, _ g: Int) {
-        let u = AVSpeechUtterance(string: t)
-        u.voice = Voice.best
-        var over = false
-        synth.write(u) { [weak self] buf in
-            guard let self, let b = buf as? AVAudioPCMBuffer, !over else { return }
-            if b.frameLength == 0 { over = true; return self.play(nil, end: true, g) }  // the utterance is over (macOS 26 sends this twice: a second end would drop the next line's caption)
-            if self.synthConv?.inputFormat != b.format { self.synthConv = AVAudioConverter(from: b.format, to: self.speechFormat) }
-            self.synthConv.flatMap { convert(b, $0, self.speechFormat) }.map { self.play($0, end: false, g) }
-        }
+        guard g == gen else { return }
+        appleSpeech.speak(t, gen: g)
     }
 
     /// end: marks the line's end in the player (allocates a 1-frame sentinel only when buf is nil). Always touches AVAudioEngine/player on the main thread.
@@ -338,14 +422,17 @@ extension Voice {
     /// Stop talking (you cut in, or said stop); the turn itself goes on.
     func hush() {
         muted = true
-        if isLive { liveDrop = true; dropReads() }
+        if isLive {
+            if !live.api.holdsCalls || liveTurnOpen || !livePendingReads.isEmpty { liveDrop = true }
+            dropReads()
+        }
         silence()
     }
 
     /// Drops what's playing and queued to play. The reply isn't muted: its next line is said.
     func silence() {
         gen += 1
-        synth.stopSpeaking(at: .immediate)
+        appleSpeech.stop()
         player.stop()
         speaking = 0; lines = []
     }
@@ -359,7 +446,16 @@ extension Voice {
     /// Pre-decoded Live audio path (audible RMS + 24 kHz Float32 conversion already completed off the main thread on `live.q`).
     func liveAudioReady(byteCount: Int, isAudible: Bool, buf: AVAudioPCMBuffer?) {
         quietFor = isAudible ? 0 : quietFor + Double(byteCount) / 48000
-        guard !liveDrop, on, engine.attachedNodes.contains(player) else { if speaking > 0 { speaking = 0; newCaption = true }; return }
+        guard !liveDrop, on, engine.attachedNodes.contains(player), !live.api.holdsCalls || engine.isRunning else {
+            if speaking > 0 { speaking = 0; newCaption = true }
+            return
+        }
+        if live.api.holdsCalls && isAudible {
+            if !liveTurnOpen {
+                liveTurnOpen = true
+                if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
+            }
+        }
         if speaking == 0 {
             guard quietFor == 0 else { return }
             speaking = 1
@@ -367,7 +463,7 @@ extension Voice {
             cushion.frameLength = 960
             player.scheduleBuffer(cushion)
         }
-        liveAudioSeq += 1
+        if isAudible { liveAudioSeq += 1 }
         if let buf { player.scheduleBuffer(buf) }
         if !player.isPlaying && engine.isRunning { try? player.start() }
         if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
@@ -382,7 +478,13 @@ extension Voice {
     /// Gemini Live's turn is over: speaking ends immediately when hardware AEC (`vp`) is active, or 0.5 s after what it sent
     /// has played when echo cancellation is off (to cover room echo for the mic gate), unless more came meanwhile.
     func liveTurnDone() {
-        guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
+        liveDrop = false
+        if liveTurnOpen { liveTurnOpen = false } else if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
+        guard speaking > 0 else { return moveIfIdle() }
+        guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
+            if engine.attachedNodes.contains(player) { player.stop() }
+            return quiet()
+        }
         let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
         player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -399,8 +501,28 @@ extension Voice {
 /// Picking a GPT-Live or Gemini Live voice in Settings (or Test) says livePreviewLine in it (Gemini Live's once previewKick asks it to).
 /// One preview at a time: a new pick, Stop, closing Settings, changing the speaking voice or starting voice mode ends the last one.
 /// None while voice mode is on (that would talk over it) or while the Mac is muted. Its engine is output-only: the mic isn't touched.
-final class LivePreview: ObservableObject {
-    static let shared = LivePreview()
+final class LivePreview: ObservableObject, @unchecked Sendable {
+    private static let sharedLock = OSAllocatedUnfairLock<LivePreview?>(initialState: nil)
+    /// Whether the singleton has been initialized (used by tests to verify lazy Settings tabs).
+    static var isInitialized: Bool { sharedLock.withLock { $0 != nil } }
+    /// The existing singleton if already initialized, without lazily constructing it.
+    static var existing: LivePreview? { sharedLock.withLock { $0 } }
+    static func resetForTesting() {
+        let old = sharedLock.withLock { s -> LivePreview? in
+            let prev = s
+            s = nil
+            return prev
+        }
+        old?.stop()
+    }
+    static var shared: LivePreview {
+        sharedLock.withLock { s in
+            if let existing = s { return existing }
+            let created = LivePreview()
+            s = created
+            return created
+        }
+    }
     enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
     @Published private(set) var phase = Phase.idle
     private(set) var said = "", gen = 0, opened = 0

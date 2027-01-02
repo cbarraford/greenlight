@@ -10,7 +10,9 @@ Proves across real quit+relaunch AND SIGKILL crash+relaunch against the real mac
      L1 down on its own Basement), split focus, and composer drafts.
      The terminal's history comes back too: the wheel reaches a line printed 400 lines before the crash.
   5. Hidden main windows stay hidden after relaunch.
-  6. Full-screen + shared-Space guest window relaunch (when macOS lets the app activate).
+  6. A Basement page that hangs restarts only while you could be using it: in front, visible, on a lit screen. Busy just as
+     long behind another app or up in the Center (UITEST_DISPLAY_SLEEP=1: or with the display asleep), it's left alone.
+  7. Full-screen + shared-Space guest window relaunch (when macOS lets the app activate).
 """
 import json
 import os
@@ -206,6 +208,28 @@ def main():
         no_web_errors(ui, ("dashboard", f"l1:{a}", f"l1:{b}", f"term:{t1}"))
         print("ok  clean quit+relaunch restored frames, zoom, minimize, stacking order, Settings pane, Center views/diff, split focus, and per-window drafts")
 
+        # 2b. Immediate quit right after a real view click (no mc.flushState(), no sleep) preserves view and terminal session
+        dash_state_file = ui.home / "app-support" / "dash-state.json"
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'overview' && document.querySelector('#bar .seg button[data-view=overview]')?.getAttribute('aria-pressed') === 'true'", timeout=10)
+        wait(lambda: dash_state_file.is_file() and json.loads(dash_state_file.read_text()).get("main", {}).get("view") == "overview",
+             timeout=10.0, what="Overview settled in dash-state.json")
+        t_click = time.monotonic()
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        deadline = time.monotonic() + 5.0
+        while ui.eval("dashboard", "document.querySelector('#bar .seg button[data-view=list]')?.getAttribute('aria-pressed') === 'true'")["result"] is not True:
+            assert time.monotonic() < deadline, "List button never reached aria-pressed=true after native_click"
+            time.sleep(0.01)
+        elapsed = time.monotonic() - t_click
+        assert elapsed < 0.20, f"click-to-quit took {elapsed:.3f}s (>= 200 ms JS debounce)"
+        ui.relaunch(keep_tmux=True)
+        wait(lambda: l1_state(ui)["projectsLoaded"], what="projects loaded after immediate-quit relaunch")
+        saved_dash = json.loads(dash_state_file.read_text())
+        assert saved_dash.get("main", {}).get("view") == "list", saved_dash
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && document.querySelector('#bar .seg button[data-view=list]')?.getAttribute('aria-pressed') === 'true'", timeout=15)
+        ui.wait_for(f"term:{t1}", f"window.term && term.isRestored() && cur?.focus?.session === {focused_split!r}", timeout=15)
+        print("ok  immediate quit after real view click preserves List view on disk/UI and terminal session")
+
         # 3. Crash (SIGKILL) recovery: main on Basement with split focus, L1 A down on its own Basement
         assert ui.action("closeSettings")["ok"]
         assert ui.action("close", window=f"l1:{b}")["ok"]
@@ -263,8 +287,100 @@ def main():
             wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=15, what="exited full screen")
             print("ok  full-screen window and guest sharing its Space survived relaunch")
 
+    verify_page_hang_guards(binary)
     verify_watchdog_cleanup(binary)
     print("all relaunch state uitest checks passed")
+
+
+BUSY_SECS = 32  # past the hang check's 20 s, plus a 5 s tick either side and its slack
+
+
+def _guards(ui) -> dict:
+    r = ui.action("watchAsShipped")
+    assert r["ok"], r
+    return {k: r[k] for k in ("active", "screenOn", "visible")}
+
+
+def _keep_busy(ui) -> tuple[list[str], str]:
+    """The Basement page answers nothing for BUSY_SECS: the page_hang events that brought, and the loop's mark if the page outlived it."""
+    log = ui.home / "diag" / "app.jsonl"
+
+    def hangs() -> list[str]:
+        return [x for x in log.read_text().splitlines() if '"page_hang"' in x] if log.exists() else []
+    before = len(hangs())
+    assert ui.eval("terminal", f"setTimeout(() => {{ const t = Date.now(); while (Date.now() - t < {BUSY_SECS * 1000}); window.outlived = 'yes' }}, 50)")["ok"]
+    time.sleep(BUSY_SECS + 2)
+    ui.wait_for("terminal", "document.querySelectorAll('#tabs .tab').length > 0", timeout=30)
+    mark = ui.eval("terminal", "(() => { const m = window.outlived || ''; delete window.outlived; return m })()")["result"]
+    return hangs()[before:], mark
+
+
+def _shell_works(ui, word: str) -> None:
+    """Keys typed at the Basement still reach its shell, which writes a file."""
+    out = ui.home / word
+    for c in f"touch {out}":
+        assert ui.key("terminal", "space" if c == " " else c)["ok"]
+    assert ui.key("terminal", "return")["ok"]
+    wait(out.exists, what=f"the shell to run what was typed ({word})")
+
+
+def verify_page_hang_guards(binary: Path) -> None:
+    """The shipped hang check in a real app that takes the front, loses it, hides its Basement and comes back."""
+    up = {"active": True, "screenOn": True, "visible": True}
+
+    def front():
+        assert ui.action("floor", to="basement")["ok"]
+        act = ui.action("activate", window="terminal")
+        assert act.get("active") and act.get("key"), f"display refused activation: {act}"
+        wait(lambda: _guards(ui) == up, what="the Basement in front")
+
+    def behind():
+        subprocess.run(["open", "-a", "Finder"], check=True)
+
+    def center():
+        assert ui.action("floor", to="center")["ok"]
+        assert ui.action("activate", window="dashboard").get("active")
+
+    def asleep():
+        subprocess.run(["pmset", "displaysleepnow"], check=True)
+
+    # One guard false at a time, so each is what kept the page. Asleep is two: a page on a dark screen isn't visible either.
+    away = [("behind another app", behind, {**up, "active": False}), ("up in the Center", center, {**up, "visible": False})]
+    if os.environ.get("UITEST_DISPLAY_SLEEP") == "1":  # opt in: it puts the whole Mac's display to sleep
+        lock = subprocess.run(["sysadminctl", "-screenLock", "status"], capture_output=True, text=True)
+        assert "screenLock is off" in lock.stdout + lock.stderr, "this Mac locks when its display sleeps, and nothing here could unlock it"
+        away.append(("with the display asleep", asleep, {**up, "screenOn": False, "visible": False}))
+    with uitest.UITestSession(binary=binary, timeout=60, args=["-rideTime", "<real>0"]) as ui:
+        def shells() -> str:
+            return subprocess.run(["tmux", "-L", ui.tmux_socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], capture_output=True, text=True, check=True).stdout
+        front()
+        # Bigger than any window Finder opens, so another app in front leaves some of it in sight
+        assert ui.action("setFrame", window="terminal", x=0, y=0, width=2400, height=1500)["ok"]
+        ui.wait_for("terminal", "document.querySelector('#tabs .tab') !== null")
+        _shell_works(ui, "first")
+        for n, (what, leave, want) in enumerate(away):
+            front()
+            try:
+                leave()
+                wait(lambda want=want: _guards(ui) == want, what=f"the Basement {what}: {want}")
+                hung, mark = _keep_busy(ui)
+                assert not hung and mark == "yes", (what, hung, mark)
+                assert _guards(ui) == want, f"changed by itself: {what}, {_guards(ui)}"
+            finally:
+                if leave is asleep:
+                    subprocess.run(["caffeinate", "-u", "-t", "2"], check=True)
+            wait(lambda: _guards(ui)["screenOn"], what="the display awake")
+            front()
+            _shell_works(ui, f"back{n}")
+            print(f"ok  a Basement page busy for {BUSY_SECS}s {what} is left alone, and works on return")
+        # The same silence in front is a hang, so the quiet above was the guards' doing
+        was = shells()
+        hung, mark = _keep_busy(ui)
+        assert len(hung) == 1 and not mark, (hung, mark)
+        front()
+        _shell_works(ui, "restarted")
+        assert was and shells() == was, (was, shells())
+        print("ok  the same page busy as long in front is restarted, with its session")
 
 
 def _pid_alive(pid: int) -> bool:

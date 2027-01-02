@@ -332,14 +332,21 @@ extension SettingsView {
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = prompt
         return p.runModal() == .OK ? p.url?.path : nil
     }
-    func addDir() {
-        var d = rs.draftDir.trimmingCharacters(in: .whitespaces)
-        let here = isLocalHost(host)
-        if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
+    static func validateProjectDir(_ raw: String, local: Bool, hostLabel: String, homeDir: String = NSHomeDirectory()) -> (path: String?, error: String?) {
+        var d = raw.trimmingCharacters(in: .whitespaces)
+        if local && (d == "~" || d.hasPrefix("~/")) { d = homeDir + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
-        guard isValidPosixPath(d) else {
-            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % only)."; return
+        if hasParentTraversalSegment(d) {
+            return (nil, "\(d): paths with “..” aren’t supported.")
         }
+        guard isValidPosixPath(d) else {
+            return (nil, "\(d) isn't a full path" + (local ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % ' & [ ] only).")
+        }
+        return (d, nil)
+    }
+    func addDir() {
+        let res = Self.validateProjectDir(rs.draftDir, local: isLocalHost(host), hostLabel: hostLabel)
+        guard let d = res.path else { rs.projNote = res.error ?? ""; return }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
         rs.draftDir = ""
@@ -451,7 +458,7 @@ extension SettingsView {
     /// Already-registered repos inside a parent folder keep their existing project; only newly added repos,
     /// unassigned repos, or a single explicitly targeted repo (matched by host-resolved path) are assigned.
     static func resolveAddRepo(response j: [String: Any], typedPath path: String, hasProject: (String) -> Bool) -> AddRepoPlan {
-        let validName: (String) -> Bool = { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
+        let validName: (String) -> Bool = { !$0.hasPrefix(".") && $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
         var seen = Set<String>()
         let strList: (String) -> [String] = { (j[$0] as? [String]) ?? [] }
         let added = strList("repos").map(repoFolderName).filter { validName($0) && seen.insert($0).inserted }
@@ -641,8 +648,11 @@ extension SettingsView {
         }
     }
 
+    static func optBinding(_ k: String, in rs: RulesStore) -> Binding<Bool> {
+        Binding(get: { rs.flagOption(k) }, set: { rs.setFlagOption(k, $0) })
+    }
     func optBinding(_ k: String) -> Binding<Bool> {
-        Binding(get: { rs.options[k] != nil }, set: { v in if v { rs.options[k] = "" } else { rs.options[k] = nil } })
+        Self.optBinding(k, in: rs)
     }
     func optText(_ k: String) -> Binding<String> {
         Binding(get: { rs.options[k] ?? "" }, set: { v in
@@ -650,22 +660,17 @@ extension SettingsView {
             if s.isEmpty { rs.options[k] = nil } else { rs.options[k] = s }
         })
     }
+    static func optChoice(_ k: String, in rs: RulesStore) -> Binding<String> {
+        Binding(get: { rs.choiceOption(k) }, set: { rs.setChoiceOption(k, $0) })
+    }
     func optChoice(_ k: String) -> Binding<String> {
-        Binding(get: { (rs.options[k] ?? "").lowercased() }, set: { v in
-            if v.isEmpty { rs.options[k] = nil } else { rs.options[k] = v }
-        })
+        Self.optChoice(k, in: rs)
+    }
+    static func humanApprovalBinding(in rs: RulesStore) -> Binding<String> {
+        Binding(get: { rs.humanApprovalOption() }, set: { rs.setHumanApprovalOption($0) })
     }
     var humanApprovalBinding: Binding<String> {
-        Binding(
-            get: {
-                if let v = rs.options["human_approval"]?.lowercased(), v == "true" || v == "false" { return v }
-                return rs.options["no_human_approval"] != nil ? "false" : ""
-            },
-            set: { v in
-                rs.options["no_human_approval"] = nil
-                if v.isEmpty { rs.options["human_approval"] = nil } else { rs.options["human_approval"] = v }
-            }
-        )
+        Self.humanApprovalBinding(in: rs)
     }
 
     @ViewBuilder var lifecycle: some View {
@@ -927,14 +932,23 @@ extension SettingsView {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.horizontal, DS.Space.s12).padding(.vertical, 10)
             VStack(alignment: .leading, spacing: DS.Space.s8) {
-                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
+                let promptStem = rs.repo.replacingOccurrences(of: "/", with: "__")
+                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(promptStem)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
                 if rs.reviewOwn { editor($rs.review, "\(kindName) prompt for \(rs.repo)", height: 240) }
                 else {
-                    ScrollView { Text(rs.reviewDefault).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    if !rs.reviewInheritedFrom.isEmpty {
+                        note("Currently using the inherited prompt from \(rs.reviewInheritedFrom). Switch to Your own to override only \(rs.repo).")
+                    }
+                    let shownPrompt = rs.reviewInheritedFrom.isEmpty ? rs.reviewDefault : rs.reviewInheritedText
+                    ScrollView { Text(shownPrompt).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                         .padding(DS.Space.s8).frame(height: 240).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface)).overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
                 }
             }.padding(DS.Space.s12).overlay(alignment: .top) { Rectangle().fill(line).frame(height: 1) }
-            row("Agent", "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model.") {
+            let inheritedEffortSuffix = rs.promptInheritedEffort.isEmpty ? "" : " (\(rs.promptInheritedEffort))"
+            let agentHint = rs.promptModel.isEmpty && !rs.promptInheritedAgentFrom.isEmpty
+                ? "Currently using \(rs.promptInheritedModel)\(inheritedEffortSuffix) inherited from \(rs.promptInheritedAgentFrom). Choose overrides only \(rs.repo)."
+                : "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model."
+            row("Agent", agentHint) {
                 Picker("Agent", selection: Binding(get: { !rs.promptModel.isEmpty }, set: { on in
                     if on { rs.promptModel = c.model.isEmpty ? models[0].1 : c.model; rs.promptEffort = c.effort } else { rs.promptModel = ""; rs.promptEffort = "" }
                 })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(!rs.promptLoaded)

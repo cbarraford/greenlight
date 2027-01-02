@@ -72,7 +72,6 @@ struct StepRow: View, Looked {
     let s: Step
     let now: Date
     let current: Bool
-    var n = 0  // 1-based; unused by the two looks, kept for the callers
     var body: some View {
         let (tag, icon, tint): (String, String, Color) = switch s.state {
         case .done: ("[ok]", "done", dim)
@@ -233,7 +232,7 @@ struct RunCard: View, Looked {
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
-                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning, n: i + 1)
+                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning)
                 }
             }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
                 .padding(.top, DS.Space.s8)
@@ -501,7 +500,7 @@ struct MsgView: View, Looked {
         if !m.steps.isEmpty || m.duration > 0 {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain).background(UITestTag(id: "replyWorked"))
             if m.expanded && !m.steps.isEmpty {
-                VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
+                VStack(spacing: 0) { ForEach(m.steps) { s in StepRow(s: s, now: Date(), current: false) } }
                     .padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(card)).background(UITestTag(id: "replySteps"))
             }
         }
@@ -681,6 +680,7 @@ struct ChatView: View, Looked {
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
                             HStack { Spacer(minLength: DS.Space.s48); queued([q.display, q.files.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n"), i) }
                         }
+                        if c.offerShows { OfferCard(c: c).transition(.opacity) }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(DS.Space.s16)
                     .background(ChatScrollObserver(c: c))
@@ -695,8 +695,9 @@ struct ChatView: View, Looked {
                 .showsPickedStep(c, sv)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.offerShows) { if c.offerShows { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } } }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
-            }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
+            }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty && c.offer.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
             footer  // the composer's own border is its edge: no rule over it
             }.id(c.look)
@@ -768,7 +769,7 @@ struct ChatView: View, Looked {
     /// The name as the look prints it; double-click to rename (Return or click away saves). Only the display changes, never c.name.
     @ViewBuilder func nameView(_ shown: String, _ f: Font) -> some View {
         if c.editingName {
-            TextField("Name", text: $c.name, onEditingChanged: { if !$0 { c.doneNaming() } }).textFieldStyle(.plain).font(f).frame(width: 160).onSubmit(c.doneNaming)
+            ChatNameField(name: $c.name, font: f, onDone: c.doneNaming)
         } else {
             Text(shown).font(f).lineLimit(1).truncationMode(.tail).layoutPriority(1).onTapGesture(count: 2) { c.editingName = true }.help("Double-click to rename")
         }
@@ -1420,5 +1421,39 @@ struct ChatScrollObserver: NSViewRepresentable {
             let atBottom = (maxY - top) <= 24
             c.setChatScroll(top: top, maxY: maxY, atBottom: atBottom)
         }
+    }
+}
+
+/// Inline chat header rename field: allows clearing or typing multi-word names in a local draft
+/// while `Core.name` and persisted `ud` always hold a normalized non-empty assistant name.
+struct ChatNameField: View {
+    @Binding var name: String
+    let font: Font
+    let onDone: () -> Void
+    @StateObject private var draft: AssistantNameDraft  // not @State: see Config.swift
+
+    init(name: Binding<String>, font: Font, onDone: @escaping () -> Void) {
+        self._name = name
+        self.font = font
+        self.onDone = onDone
+        self._draft = StateObject(wrappedValue: AssistantNameDraft(name.wrappedValue))
+    }
+
+    private func commit() {
+        draft.commit(currentName: name) { if name != $0 { name = $0 } }
+        onDone()
+    }
+
+    var body: some View {
+        TextField("Name", text: $draft.text, onEditingChanged: { if !$0 { commit() } })
+            .textFieldStyle(.plain).font(font).frame(width: 160)
+            .onAppear { draft.handleExternalNameChange(name) }
+            .onSubmit(commit)
+            .onChange(of: draft.text) { _, val in
+                draft.handleTextChange(val) { if name != $0 { name = $0 } }
+            }
+            .onChange(of: name) { _, newName in
+                draft.handleExternalNameChange(newName)
+            }
     }
 }

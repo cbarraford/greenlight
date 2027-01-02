@@ -16,6 +16,8 @@ Modes:
                      plain-text question is sent back once to ask it with AskUserQuestion, which the app answers. In
                      Full send it's sent back to take its own recommendation and go on.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -265,7 +267,7 @@ def _full_send_reason(cwd):
         root = next((d for d in (here, *here.parents) if (d / ".git").exists()), here)  # the agent may have cd'd; its own checkout only
         if not any(fullsend.member(path=p, snapshot=joined) for p in {root, root.resolve()}):
             return ""
-    except Exception:  # noqa: BLE001 - a hook never breaks the turn: the plain reason still holds
+    except (Exception, SystemExit):  # noqa: BLE001 - a hook never breaks the turn: the plain reason still holds
         return ""
     if fullsend.is_yolo():
         import yolo  # noqa: PLC0415

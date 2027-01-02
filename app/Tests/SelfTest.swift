@@ -71,12 +71,39 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
                   && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
                   && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
                   && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
-            let odd = ["'", "\"", "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"]
+            let odd = ["\"", "$", "`", ";", "|", "\\", "\t", "\n", "*", "<", "\0", "\r", "\u{1f}", "\u{7f}"]
             check("InputValidation takes a folder with spaces, and nothing a shell reads",
                   isValidPosixPath("/v/My Projects/Dropbox (Personal)/com~apple~CloudDocs/a, b")
                   && isValidPosixPath("/w/app.fix-#123-a=b-50%") && isValidWorkspaceName("app.fix-#123-a=b-50%")
                   && isValidWorkspaceName("cool app.feat-a") && !isValidWorkspaceName("") && !isValidPosixPath("My Projects")
+                  && !isValidWorkspaceName("a'b") && !isValidWorkspaceName("a&b")
                   && odd.allSatisfy { !isValidPosixPath("/w/a\($0)b") && !isValidWorkspaceName("a\($0)b") })
+            let goodPaths = [
+                "/srv/gl/cafe\u{0301}/repo",
+                "/srv/gl/Alice's Projects/repo",
+                "/srv/gl/Alice'\u{0301}s/repo",
+                "/srv/gl/R&D/repo",
+                "/srv/gl/[team]/repo",
+                "/srv/gl/v1..v2/repo",
+                "/srv/gl/..hidden/repo",
+                "/x&\u{0301}/repo",
+                "/x/\u{0301}abc",
+                "/R&D\u{00b2}/app",
+                "/R&D\u{203f}lab/app",
+            ]
+            let badPaths = [
+                "/tmp/../etc",
+                "/tmp/../\u{0301}etc",
+                "../foo",
+                "/tmp/..",
+                "/..",
+                "-foo",
+                "",
+                "/",
+                "/" + String(repeating: "a", count: 301),
+            ]
+            check("InputValidation accepts NFD accents, apostrophes, ampersands, brackets, and non-traversal '..' in POSIX paths while rejecting traversal and control chars",
+                  goodPaths.allSatisfy(isValidPosixPath) && badPaths.allSatisfy { !isValidPosixPath($0) })
             check("parseCSSColor parses rgb() and color(srgb ...)",
                   parseCSSColor("rgb(255, 0, 128)") != nil
                   && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
@@ -168,11 +195,16 @@ func unitTest() {
         ("settings-accessibility", { runSettingsChoiceAccessibilityTest(check: check) }),
         ("theme-choice-render", { runThemeChoiceRenderTests(check: check) }),
         ("self-clearing-notifications", { runSelfClearingNotificationUnitTests(check: check) }),
+        ("secondary-host-metrics", { runSecondaryHostMetricsTests(check: check) }),
     ]
     let plan = selectUnitTestSuites(suites, filter: filter)
     filterChecks = plan.filterChecks
     for suite in plan.selected {
+        let start = Date()
+        print("Starting Swift suite \(suite.name)")
+        fflush(stdout)
         suite.run()
+        print("Finished Swift suite \(suite.name) in \(Date().timeIntervalSince(start))s")
     }
     check("interrupt: none of the questions asked through `asks` or `budgeted` notified before its host said it can't wait (\(Core.notifiedUnmarked.first ?? "-"))",
           Core.notifiedUnmarked.isEmpty)
@@ -208,7 +240,7 @@ func selfTest() {
         }
     }
     runOfflineUnitTests(check: check)
-    let syn = AVSpeechSynthesizer(), pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
+    let pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         // a real preview session (a fraction of a cent): it must speak the line, and its audio must play back through the output
         let lp = LivePreview(), t0 = Date()
@@ -243,13 +275,12 @@ func selfTest() {
     // would; it must hand the turn off, then read a line exactly under that hand-off, as audible audio, which plays through a player node.
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         let l = LiveVoice(), line = "Three merge requests are ready for review, and the CI on greenlight is green."
-        var q = [AVAudioPCMBuffer](), qc: AVAudioConverter?, qdone = false
-        syn.write(AVSpeechUtterance(string: "Hey, what is the status of my merge requests?")) { b in
-            guard let b = b as? AVAudioPCMBuffer else { return }
-            if b.frameLength == 0 { qdone = true; return }
-            if qc?.inputFormat != b.format { qc = AVAudioConverter(from: b.format, to: l.fmt) }
-            if let o = qc.flatMap({ convert(b, $0, l.fmt) }) { q.append(o) }
+        var q = [AVAudioPCMBuffer](), qdone = false
+        let syn = AppleSpeech(format: l.fmt, voice: nil) { b, end, _ in
+            if let b { q.append(b) }
+            if end { qdone = true }
         }
+        syn.speak("Hey, what is the status of my merge requests?")
         let qu = Date() + 15
         while !qdone && Date() < qu { RunLoop.main.run(until: Date() + 0.05) }
         var started = false, did: String?, heardT = "", saidT = "", got = Data(), errs = [String](), t0 = Date(), firstLoud: Double?

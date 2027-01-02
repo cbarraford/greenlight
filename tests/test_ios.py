@@ -1,10 +1,13 @@
 """Tests for scripts/ios.py and its Greenlight integrations (lifecycle, doctor, verify screenshots, cleanup, basement)."""
 from __future__ import annotations
 
+import http.client
 import json
 import plistlib
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +17,7 @@ import ade_basement
 import diag
 import greenlight
 import ios
+import trust
 
 
 def _cp(argv, rc=0, stdout="", stderr=""):
@@ -100,6 +104,8 @@ def test_inspect_xcodeproj_spm_and_greenlight_json(gl_home, tmp_path, monkeypatc
     (plain / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Custom", "mac_host": "my-mac"}}))
     assert ios.is_ios_project(plain) is True
     assert greenlight.needs_mac_reason(plain) == "iOS app"
+    assert ios.load_ios_config(plain) == {}  # unapproved repo ios config is held back
+    trust.allow(str(plain))  # approve fixture repo config (ios is now trust-gated)
     assert ios.load_ios_config(plain)["mac_host"] == "my-mac"
 
     # Global repo_hosts excludes bundled ios.md / macos.md templates
@@ -130,6 +136,7 @@ def test_a_bundle_id_that_is_a_build_setting_is_unknown_until_the_config_says_it
                                       "targets:\n  App:\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID)\n")
     assert ios.inspect_project(root)["bundle_id"] == ""  # so crashes are matched by the app's name, not by a wrong ID
     (root / ".greenlight.json").write_text('{"ios": {"bundle_id": "org.example.app"}}')
+    trust.allow(str(root))  # approve fixture repo config (ios is now trust-gated)
     assert ios.find_crashes(root)["bundle_id"] == "org.example.app"
 
 
@@ -168,6 +175,110 @@ def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_pa
         ios.test_app(tmp_path, scheme="App", suite_secs=0)
 
 
+def _http_call(url, method, path, body=None, headers=None):
+    port = int(url.rsplit(":", 1)[1])
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, resp.getheader("ETag") or "", (json.loads(raw) if raw else {})
+    finally:
+        conn.close()
+
+
+def _wait_parked(ctrl_url, want, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if _http_call(ctrl_url, "POST", "/state", {})[2]["parked"] == want:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"expected parked == {want}")
+
+
+def test_phone_fixture_holds_only_the_requested_reply(tmp_path):
+    import ios_fixture
+
+    worker, ctrl_url = ios_fixture._spawn_host_worker("studio", ios_fixture._make_owned_home(tmp_path, "studio"))
+
+    def ctrl(what, body=None):
+        code, _, doc = _http_call(ctrl_url, "POST", f"/{what}", body or {})
+        assert code == 200, doc
+        return doc
+
+    def pair():
+        c = ctrl("reset")
+        code, _, doc = _http_call(c["url"], "POST", "/v1/pair", {"code": c["code"], "name": "A"})
+        assert code == 200, doc
+        return c["url"], {"Authorization": f"Bearer {doc['token']}"}
+
+    def start_held(api_url, method, path, hdrs, body=None):
+        out: list[tuple[int, str, dict]] = []
+        t = threading.Thread(target=lambda: out.append(_http_call(api_url, method, path, body=body, headers=hdrs)), daemon=True)
+        t.start()
+        _wait_parked(ctrl_url, 1)
+        assert t.is_alive()
+        return t, out
+
+    try:
+        api_url, auth = pair()
+
+        # /v1/questions 200 held; unrelated /v1/chief 200 and /v1/questions 503 pass through.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth)
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("fail", {"path": "/v1/questions"})
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 503
+        assert t.is_alive()
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        q_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+
+        # /v1/questions 304 (real If-None-Match) is also held until released.
+        ctrl("late", {"path": "/v1/questions"})
+        t, out = start_held(api_url, "GET", "/v1/questions", auth | {"If-None-Match": q_etag})
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 304
+        _wait_parked(ctrl_url, 0)
+
+        # Default /v1/chief holds 200 (letting /v1/questions pass), does not hold 304, and reset clears it.
+        ctrl("late")
+        t, out = start_held(api_url, "GET", "/v1/chief", auth)
+        assert _http_call(api_url, "GET", "/v1/questions", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 200 and out[0][1]
+        c_etag = out[0][1]
+        _wait_parked(ctrl_url, 0)
+        ctrl("late")
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth | {"If-None-Match": c_etag})[0] == 304
+        api_url, auth = pair()
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+
+        # /v1/chief/send holds real fail_tell 500 (letting /v1/chief pass) and does not hold a 200 send.
+        ctrl("late", {"path": "/v1/chief/send"})
+        ctrl("fail_tell")
+        t, out = start_held(api_url, "POST", "/v1/chief/send", auth, {"id": "msg-0001", "text": "Look at search"})
+        assert _http_call(api_url, "GET", "/v1/chief", headers=auth)[0] == 200
+        ctrl("late", {"on": "no"})
+        t.join(timeout=5)
+        assert out[0][0] == 500
+        _wait_parked(ctrl_url, 0)
+        ctrl("late", {"path": "/v1/chief/send"})
+        assert _http_call(api_url, "POST", "/v1/chief/send", {"id": "msg-0002", "text": "Where are we?"}, headers=auth)[0] == 200
+        assert ctrl("state")["parked"] == 0
+    finally:
+        ios_fixture._stop_workers([worker])
+
+
 def test_the_whole_iphone_suite_fits_its_limits():
     """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac.
     The gate must outlast it, or a stuck run leaves no log."""
@@ -198,8 +309,11 @@ def test_only_the_push_tests_restart_springboard():
     """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
     uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
-    others = [line for name, line in uses if name != "Notifications.swift"]
-    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
+    home = "AnswersOnHome.swift"  # adds a widget to the Home Screen, so it presses SpringBoard's buttons
+    assert [line for name, line in uses if name == home] == ['private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")']
+    assert not re.search(r"\bphone\s*\.\s*(terminate|launch|activate)\b", (ui / home).read_text()), "it may not restart SpringBoard"
+    others = [line for name, line in uses if name not in ("Notifications.swift", home)]
+    assert any(name == "Notifications.swift" for name, _ in uses) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 
 def test_a_command_that_times_out_keeps_its_output():
@@ -215,6 +329,7 @@ def test_bootstrap_copies_files_safely_and_runs_generator(gl_home, git_repo, tmp
     (main / "Config" / "Secrets.xcconfig").write_text("API_KEY = test\n")
     subprocess.run(["git", "-C", str(main), "add", "project.yml", ".greenlight.json"], check=True)
     subprocess.run(["git", "-C", str(main), "commit", "-q", "-m", "init"], check=True)
+    trust.allow(str(main))  # approve main repo config (ios is now trust-gated)
 
     wt = tmp_path / "ios-wt"
     subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "feat/x", str(wt)], check=True)
@@ -238,8 +353,12 @@ def test_bootstrap_copies_files_safely_and_runs_generator(gl_home, git_repo, tmp
     assert res["generated"] == ["xcodegen"]
     assert (wt / "Config" / "Secrets.xcconfig").read_text() == "API_KEY = test\n"
 
-    # Path traversal is rejected
+    # Path traversal is rejected: wt's unapproved branch config is ignored (never copied), and an approved main config still raises ValueError
     (wt / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["../escape.txt"]}}))
+    wt_res = ios.bootstrap_worktree(wt, force=True)
+    assert wt_res["ok"] is True and "../escape.txt" not in wt_res["copied"] and not (wt / "escape.txt").exists()
+    (main / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["../escape.txt"]}}))
+    trust.allow(str(main))  # approve main repo config so copy_files traversal guard is exercised
     with pytest.raises(ValueError):
         ios.bootstrap_worktree(wt, force=True)
 
@@ -431,6 +550,9 @@ Test Suite 'All tests' passed at 2026-12-24 20:42:40.533.
 \u2718 Test "Named one" failed after 0.001 seconds with 1 issue.
 \u2718 Test run with 5 tests in 1 suite failed after 0.100 seconds with 2 issues.
 """
+    assert ios.xctest_seconds("Test Case '-[Phone.Chat testTalk]' passed (2.3 seconds)\n"
+                              "Test Case '-[Phone.Chat testStop]' failed (8 seconds)") == {
+        "Phone.Chat testTalk": 2.3, "Phone.Chat testStop": 8.0}
     got = ios.parse_xctest_output(out)
     assert {k: got[k] for k in ("executed", "passed", "failed", "skipped", "duration_secs")} == {
         "executed": 9, "passed": 5, "failed": 3, "skipped": 1, "duration_secs": 0.3}
@@ -499,6 +621,7 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
 
     dd = ios.derived_dir(ws)
     app_bundle = dd / "Build" / "Products" / "Debug-iphonesimulator" / "Demo.app"
@@ -563,6 +686,68 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
         ios.build_app(ws)
 
 
+def test_build_for_testing_and_xctestrun(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "swiftapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))
+
+    devices = [{"udid": "SIM-1", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Shutdown", "isAvailable": True}]
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        seen.append(argv)
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[0] == "xcodebuild" and "-list" in argv:
+            return _cp(argv, 0, json.dumps({"project": {"schemes": ["Demo"]}}))
+        if argv[0] == "xcodebuild" and "build-for-testing" in argv:
+            dd_path = Path(argv[argv.index("-derivedDataPath") + 1])
+            products = dd_path / "Build" / "Products"
+            products.mkdir(parents=True, exist_ok=True)
+            (products / "Demo_iphonesimulator.xctestrun").write_text("<plist/>")
+            return _cp(argv, 0, "** TEST BUILD SUCCEEDED **\n")
+        if argv[0] == "xcodebuild" and "test-without-building" in argv:
+            return _cp(argv, 0, "Executed 1 test, with 0 failures (0 unexpected) in 0.10 (0.12) seconds\n** TEST SUCCEEDED **\n")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    # Default build_for_testing preserves info["spm_cache"] when --derived-data is omitted.
+    custom_spm = str(tmp_path / "custom-spm")
+    orig_inspect = ios.inspect_project
+    monkeypatch.setattr(ios, "inspect_project", lambda p: {**orig_inspect(p), "spm_cache": custom_spm})
+    default_bft = ios.build_for_testing(ws)
+    assert default_bft["ok"] is True
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == custom_spm
+    monkeypatch.setattr(ios, "inspect_project", orig_inspect)
+
+    # Explicit --derived-data uses generic simulator destination and discovers the generated .xctestrun.
+    bft_dd = tmp_path / "bft-dd"
+    bft = ios.build_for_testing(ws, derived_data=str(bft_dd))
+    assert bft["ok"] is True and bft["xctestrun"].endswith("Demo_iphonesimulator.xctestrun")
+    assert "-destination" in seen[-1] and "generic/platform=iOS Simulator" in seen[-1]
+    assert seen[-1][seen[-1].index("-clonedSourcePackagesDirPath") + 1] == str(bft_dd / "SourcePackages")
+    assert seen[-1][-1] == "build-for-testing"
+
+    # test_app with xctestrun skips compilation and runs test-without-building.
+    twb = ios.test_app(ws, only="DemoTests/testA", xctestrun=bft["xctestrun"])
+    assert twb["ok"] is True and seen[-1][-1] == "test-without-building"
+    assert "-xctestrun" in seen[-1] and "-only-testing:DemoTests/testA" in seen[-1]
+    with pytest.raises(ValueError, match="xctestrun file not found"):
+        ios.test_app(ws, xctestrun=str(tmp_path / "missing.xctestrun"))
+
+    # parse_xcodebuild_output recognizes ** TEST BUILD FAILED ** as failure.
+    assert ios.parse_xcodebuild_output("** TEST BUILD FAILED **\n")["succeeded"] is False
+    assert ios.parse_xcodebuild_output("** TEST BUILD SUCCEEDED **\n** TEST BUILD FAILED **\n")["succeeded"] is False
+
+    # CLI parser does not accept --device on build-for-testing.
+    with pytest.raises(SystemExit):
+        ios._build_parser().parse_args(["build-for-testing", "--device", "iPhone 18 Pro"])
+
+
 # ---- UI driving, snap visual evidence, and physical devices
 
 
@@ -572,6 +757,7 @@ def test_ui_actions_snap_matrix_and_devices(gl_home, tmp_path, monkeypatch):
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
     devices = [{"udid": "SIM-UI", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Booted", "isAvailable": True}]
 
     def fake_run(argv, **_kw):
@@ -730,6 +916,7 @@ def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch
     ws = tmp_path / "err-app"
     ws.mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "ErrApp", "mac_host": "builder-mac"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
 
     # Linux remote delegation via ios_bridge
     monkeypatch.setattr(ios.sys, "platform", "linux")
@@ -987,6 +1174,7 @@ def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path
     ws.mkdir()
     (ws / "Demo.xcodeproj").mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    trust.allow(str(ws))  # approve fixture repo config (ios is now trust-gated)
     monkeypatch.setattr(ios, "ensure_simulator", lambda *_a, **_kw: {"udid": "SIM-1"})
 
     def fake_run(argv, **_kw):

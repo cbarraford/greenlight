@@ -67,6 +67,7 @@ try:
 except ImportError:
     decide = None
 
+from _gl import config_store
 from _gl import paths as _paths
 
 
@@ -431,13 +432,8 @@ def set_delivery(updates, *, state=None):
     base = state or _state()
     cfg_path = base / "config.json"
     normalized = _validate_delivery(updates)
-    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        if cfg_path.exists():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("config.json must contain a JSON object")
-        else:
-            data = {}
+
+    def edit(data):
         cur = data.get("delivery")
         delivery = dict(cur) if isinstance(cur, dict) else {}
         for slug, mode in normalized:
@@ -445,8 +441,8 @@ def set_delivery(updates, *, state=None):
                 del delivery[existing]
             delivery[slug] = mode
         data["delivery"] = delivery
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-    return delivery
+
+    return config_store.update(edit, path=cfg_path, propagate_read_errors=True)["delivery"]
 
 
 @contextlib.contextmanager
@@ -1973,24 +1969,103 @@ def _format_audit_what(e):
     return f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
 
 
-def main():
-    a = sys.argv[1:]
+_ONE_ARG_FLAGS = frozenset({"--kind", "--gate", "--key"})
+_OPT_ARG_FLAGS = frozenset({"--written-bar", "--repo", "--kinds", "--answers", "--round-times", "--tz"})
+_TWO_ARG_FLAGS = frozenset({"--auto", "--deadline", "--delivery"})
+_CMD_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "propose": frozenset({"--kind"}),
+    "gate": frozenset({"--kind"}),
+    "set": frozenset(SET_FLAGS),
+}
+
+
+def _parse_cli(argv: list[str]) -> tuple[dict[str, Any], list[str], list[tuple[str, tuple[Any, ...]]]]:
     flags: dict[str, Any] = {}
     pos: list[str] = []
-    it = iter(a)
+    consumed: list[tuple[str, tuple[Any, ...]]] = []
+    it = iter(argv)
     for x in it:
         if x == "--loop-limit":
-            flags[x] = next(it, "")
-        elif x in ("--kind", "--gate", "--key"):
-            flags[x] = next(it, None)
-        elif x in ("--written-bar", "--repo", "--kinds", "--answers", "--round-times", "--tz"):
-            flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
-        elif x in ("--auto", "--deadline", "--delivery"):  # repeatable two-arg flags
-            flags.setdefault(x, []).append((next(it, None), next(it, None)))
+            val: Any = next(it, "")
+            flags[x] = val
+            consumed.append((x, (val,)))
+        elif x in _ONE_ARG_FLAGS:
+            val = next(it, None)
+            flags[x] = val
+            consumed.append((x, (val,)))
+        elif x in _OPT_ARG_FLAGS:
+            val = next(it, True)  # True: given with no value, a usage error rather than "any"
+            flags[x] = val
+            consumed.append((x, (val,)))
+        elif x in _TWO_ARG_FLAGS:  # repeatable two-arg flags
+            pair = (next(it, None), next(it, None))
+            flags.setdefault(x, []).append(pair)
+            consumed.append((x, pair))
         elif x.startswith("--"):
             flags[x] = True
         else:
             pos.append(x)
+    return flags, pos, consumed
+
+
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    flags, pos, consumed = _parse_cli(argv)
+    if "--help" in flags:
+        return True
+    cmd, rest = (pos[0], pos[1:]) if pos else ("settings", [])
+    if cmd == "-h":
+        return True
+    accepted = _CMD_VALUE_FLAGS.get(cmd, frozenset())
+    if any(tok in ("-h", "--help") for flag, vals in consumed if flag not in accepted for tok in vals):
+        return True
+    if cmd in ("propose", "gate"):
+        return rest == ["-h"]
+    return "-h" in rest
+
+
+def _cmd_calibrate(opt):
+    cal = calibrate()
+    if opt("--json"):
+        print(json.dumps({"kinds": cal, "candidates": candidates(cal)}, indent=1))
+        return
+    for line in decisions.format_calibrate(cal):
+        print(line)
+    for c in candidates(cal):
+        print(f"graduate? {c['kind']}: {c['right']} of {c['n']} tier-1 proposals right; `autonomy.py set --auto {c['kind']} on`")
+
+
+def _cmd_log(opt):
+    log = audit_log()
+    if opt("--json"):
+        print(json.dumps(log, indent=1))
+        return
+    for e in log:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
+        print(f"{when}  {e['id']}  {_format_audit_what(e)}  {' '.join(str(e.get('text', '')).split())[:70]}")
+
+
+def _cmd_settings(opt):
+    r = report()
+    if opt("--json"):
+        print(json.dumps(r))
+        return
+    print(f"auto answers: {', '.join(r['auto']) or 'none'}   deadline defaults: {', '.join(r['deadline']) or 'none'}   "
+          f"ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
+    for k in r["kinds"]:
+        print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
+    print("ping delivery:")
+    for d in r["delivery"]:
+        print(f"  {d['kind']:18} {d['policy']}")
+
+
+def main():
+    a = sys.argv[1:]
+    if _wants_help(a):
+        print((__doc__ or "").strip())
+        return
+    flags, pos, _ = _parse_cli(a)
     cmd, pos = (pos[0], pos[1:]) if pos else ("settings", [])
     flags |= {"--given": [x for x in a if x.startswith("--")], "--pos": pos}  # set --written-bar refuses what it doesn't take
     opt, rest = flags.get, " ".join(pos)
@@ -2001,13 +2076,7 @@ def main():
         print(json.dumps(g))
         sys.exit(0 if g["ok"] else 1)
     elif cmd == "calibrate":
-        cal = calibrate()
-        if opt("--json"):
-            return print(json.dumps({"kinds": cal, "candidates": candidates(cal)}, indent=1))
-        for line in decisions.format_calibrate(cal):
-            print(line)
-        for c in candidates(cal):
-            print(f"graduate? {c['kind']}: {c['right']} of {c['n']} tier-1 proposals right; `autonomy.py set --auto {c['kind']} on`")
+        _cmd_calibrate(opt)
     elif cmd == "set":
         _cmd_set(opt)
     elif cmd == "undo":
@@ -2015,25 +2084,11 @@ def main():
             sys.exit("autonomy.py undo <audit id>")
         print(json.dumps(undo(pos[0])))
     elif cmd == "promotions":
-        return _cmd_promotions(opt)
+        _cmd_promotions(opt)
     elif cmd == "log":
-        log = audit_log()
-        if opt("--json"):
-            return print(json.dumps(log, indent=1))
-        for e in log:
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
-            print(f"{when}  {e['id']}  {_format_audit_what(e)}  {' '.join(str(e.get('text', '')).split())[:70]}")
+        _cmd_log(opt)
     else:  # settings
-        r = report()
-        if opt("--json"):
-            return print(json.dumps(r))
-        print(f"auto answers: {', '.join(r['auto']) or 'none'}   deadline defaults: {', '.join(r['deadline']) or 'none'}   "
-              f"ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
-        for k in r["kinds"]:
-            print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
-        print("ping delivery:")
-        for d in r["delivery"]:
-            print(f"  {d['kind']:18} {d['policy']}")
+        _cmd_settings(opt)
 
 
 decisions.register_hooks(
@@ -2045,5 +2100,6 @@ decisions.register_hooks(
 )
 
 if __name__ == "__main__":
-    diag.check_state()
+    if not _wants_help(sys.argv[1:]):
+        diag.check_state()
     main()

@@ -36,6 +36,10 @@ struct PayloadDecoder {
         return value
     }
 
+    func optionalPath(_ key: String = "path") -> String? {
+        string(key).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     func strictString(_ key: String, maxLength: Int) -> String? {
         guard let value = raw[key] as? String, value.count <= maxLength else { return nil }
         return value
@@ -144,7 +148,7 @@ struct PayloadDecoder {
 enum DashboardFullSendOp {
     case settings
     case confidence(rawValue: Any?, seq: Int?)
-    case toggle(op: String, name: String, host: String?)
+    case toggle(op: String, name: String, host: String?, path: String?, undo: Bool, seq: Int?)
 }
 
 struct MergeTarget: Equatable {
@@ -221,23 +225,25 @@ enum DashboardCommand {
     case approve(id: String, always: Bool)
     case deny(id: String, always: Bool)
     case context(items: [[String: Any]])
+    case offer(items: [RunwayOffer])  // ready for the Runway: Chief's card in the chat
+    case sendBack(id: String)  // Undo on what the chat sent
     case rescan
     case usageReset(raw: [String: Any])
     case page(name: String, path: String?, req: Int?, fresh: Bool, quick: Bool, host: String?)
-    case transcript(name: String, before: String)
-    case logextras(name: String, text: String, req: Int)
-    case logshare(name: String, text: String, req: Int)
+    case transcript(name: String, before: String, host: String?, path: String?)
+    case logextras(name: String, text: String, req: Int, host: String?, path: String?)
+    case logshare(name: String, text: String, req: Int, host: String?, path: String?)
     case stats(window: String)
     case bug(op: String, id: String, upto: Double, never: Bool, auto: Bool, form: Bool, ids: [String], shown: String)
     case copyText(text: String)
     case saveText(text: String, filename: String)
     case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?)
     case answer(name: String, text: String, chat: Bool, pick: Bool, batch: Bool, host: String?)
-    case park(name: String, on: Bool, host: String?)
+    case park(name: String, on: Bool, host: String?, path: String?)
     case goal(path: String, text: String)
-    case steward(op: String, name: String)
+    case steward(op: String, name: String, host: String?, path: String?)
     case fullsend(DashboardFullSendOp)
-    case suggest(name: String, retry: String)
+    case suggest(name: String, retry: String, host: String?, path: String?)
     case merge(path: String, host: String?, expected: MergeTarget?)
     case undraft(path: String, host: String?)
     case signoff(path: String, host: String?)
@@ -263,7 +269,7 @@ enum DashboardCommand {
     ]
 
     static let silentCommands: Set<String> = [
-        "ready", "error", "context", "pingOpen", "roundDone", "saveState", "bug", "floor",
+        "ready", "error", "context", "offer", "pingOpen", "roundDone", "saveState", "bug", "floor",
     ]
 
     static func decode(_ body: [String: Any]) -> DashboardCommand? {
@@ -346,6 +352,12 @@ enum DashboardCommand {
         case "context":
             guard let items = d.dictArray("items") else { return nil }
             return .context(items: items)
+        case "offer":
+            guard let items = d.dictArray("items") else { return nil }
+            return .offer(items: items.compactMap(RunwayOffer.init))
+        case "sendBack":
+            guard let id = d.string("id"), UUID(uuidString: id) != nil else { return nil }
+            return .sendBack(id: id)
         case "rescan":
             return .rescan
         case "usageReset":
@@ -355,15 +367,15 @@ enum DashboardCommand {
             return .page(name: name, path: d.string("path"), req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
         case "transcript":
             guard let name = d.string("name") else { return nil }
-            return .transcript(name: name, before: d.string("before") ?? "")
+            return .transcript(name: name, before: d.string("before") ?? "", host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "logextras":
             guard let name = d.string("name") else { return nil }
             let req = max(0, min(d.int("req", default: 0), 1_000_000_000))
-            return .logextras(name: name, text: d.string("text", maxLength: maxTextBytes) ?? "", req: req)
+            return .logextras(name: name, text: d.string("text", maxLength: maxTextBytes) ?? "", req: req, host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "logshare":
             guard let name = d.string("name") else { return nil }
             let req = max(0, min(d.int("req", default: 0), 1_000_000_000))
-            return .logshare(name: name, text: d.string("text", maxLength: maxTextBytes) ?? "", req: req)
+            return .logshare(name: name, text: d.string("text", maxLength: maxTextBytes) ?? "", req: req, host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "stats":
             return .stats(window: d.string("window") == "30d" ? "30d" : "7d")
         case "bug":
@@ -397,25 +409,25 @@ enum DashboardCommand {
             return .answer(name: name, text: text, chat: d.bool("chat"), pick: d.bool("pick"), batch: d.bool("batch"), host: d.string("host"))
         case "park":
             guard let name = d.string("name"), let on = d.optionalBool("on") else { return nil }
-            return .park(name: name, on: on, host: d.string("host"))
+            return .park(name: name, on: on, host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "goal":
             guard let path = d.posixPath("path"), let text = d.strictString("text", maxLength: maxGoalChars) else { return nil }
             return .goal(path: path, text: text)
         case "steward":
             guard let op = d.string("op"), ["on", "off", "confirm"].contains(op), let name = d.string("name") else { return nil }
-            return .steward(op: op, name: name)
+            return .steward(op: op, name: name, host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "fullsend":
             guard let op = d.string("op") else { return nil }
             if op == "settings" { return .fullsend(.settings) }
+            let seq = (d.raw["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
             if op == "confidence" {
-                let seq = (d.raw["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
                 return .fullsend(.confidence(rawValue: d.raw["value"], seq: seq))
             }
             guard ["on", "off"].contains(op), let name = d.string("name") else { return nil }
-            return .fullsend(.toggle(op: op, name: name, host: d.string("host")))
+            return .fullsend(.toggle(op: op, name: name, host: d.string("host", maxLength: 120), path: d.optionalPath(), undo: d.bool("undo"), seq: seq))
         case "suggest":
             guard let name = d.string("name") else { return nil }
-            return .suggest(name: name, retry: d.string("retry") ?? "")
+            return .suggest(name: name, retry: d.string("retry") ?? "", host: d.string("host", maxLength: 120), path: d.optionalPath())
         case "merge":
             guard let path = d.posixPath("path") else { return nil }
             let expected: MergeTarget?
@@ -476,8 +488,8 @@ enum DashboardCommand {
 enum TerminalCommand {
     case ready
     case painted
-    case open(tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String, checkFresh: Bool)
-    case focusWs(ws: String, session: String?)
+    case open(tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String, checkFresh: Bool, nextSession: String? = nil)
+    case focusWs(ws: String, session: String?, nextSession: String? = nil)
     case `in`(tid: Int, text: String, reply: Bool)
     case size(tid: Int, cols: Int, rows: Int)
     case close(tid: Int, session: String?, ws: String, raw: [String: Any])
@@ -489,6 +501,7 @@ enum TerminalCommand {
     case look(text: String)
     case band(color: String)
     case trees
+    case probeMetrics(host: String)
     case rescan
     case bug
     case usageReset(raw: [String: Any])
@@ -548,10 +561,11 @@ enum TerminalCommand {
                 rows: rows,
                 run: d.string("run") ?? "",
                 from: d.string("from") ?? "",
-                checkFresh: d.bool("checkFresh")
+                checkFresh: d.bool("checkFresh"),
+                nextSession: d.sessionName("nextSession")
             )
         case "focusWs":
-            return .focusWs(ws: d.string("ws") ?? "", session: session)
+            return .focusWs(ws: d.string("ws") ?? "", session: session, nextSession: d.sessionName("nextSession"))
         case "in":
             return .in(tid: tid, text: d.string("d") ?? "", reply: d.bool("reply"))
         case "size":
@@ -583,6 +597,9 @@ enum TerminalCommand {
             return .band(color: d.string("color") ?? "")
         case "trees":
             return .trees
+        case "probeMetrics":
+            guard let raw = d.strictString("host", maxLength: 64), let target = paneWhere("@" + raw) else { return nil }
+            return .probeMetrics(host: target.host)
         case "rescan":
             return .rescan
         case "bug":
@@ -692,6 +709,15 @@ struct DashboardJS {
     func openPage(_ name: String, target: [String: Any]) { web.callJS("window.mc && mc.openPage", [name, target]) }
     func dock(_ name: String) { web.callJS("window.mc && mc.dock", [name]) }
     func undock(_ key: String) { web.callJS("window.mc && mc.undock", [key]) }
+    func sendMatch(_ text: String) { web.callJS("window.mc && mc.sendMatch", [text]) }
+    func sendSay(_ text: String, id: String, by: Date, done: @escaping (String?) -> Void) {  // what Chief says about it; nil: not one the page can read, or it got there after `by`
+        web.callJS("window.mc && mc.sendSay", [text, id, by.timeIntervalSince1970 * 1000]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    }
+    func offerPick(_ keys: [String]) { web.callJS("window.mc && mc.offerPick", [keys]) }
+    func offerNo(_ shown: [String]) { web.callJS("window.mc && mc.offerNo", [shown]) }  // shown: every workspace on the card
+    func offerSend(_ keys: [String], id: String, shown: [String], done: @escaping (String?) -> Void) {
+        web.callJS("window.mc && mc.offerSend", [keys, id, shown]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    }
     func answerState(_ payload: [String: Any]) { web.callJS("window.mc && mc.answerState", [payload]) }
     func pick(_ names: [String], open: Bool) { web.callJS("window.mc && mc.pick", [names, open]) }
     func paths(paths: [String]?, repos: [String]?, dirs: [String]?) {
@@ -735,7 +761,9 @@ struct DashboardJS {
     func fullsendConf(_ payload: [String: Any]) { web.callJS("window.mc && mc.fullsendConf", [payload]) }
     func round(_ payload: [String: Any]) { web.callJS("window.mc && mc.round", [payload]) }
     func queue(_ open: Bool) { web.callJS("window.mc && mc.queue", [open]) }
-    func suggest(_ payload: [String: Any]) { web.callJS("window.mc && mc.suggest", [payload]) }
+    func suggest(_ payload: [String: Any], ticket: String = "", displaced: [String] = []) {
+        web.callJS("window.mc && mc.suggest", [payload, ticket, displaced])
+    }
     func merged(_ payload: [String: Any]) { web.callJS("window.mc && mc.merged", [payload]) }
     func merged(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.merged", payload) }
     func tree(_ payload: [String: Any]) { web.callJS("window.mc && mc.tree", [payload]) }

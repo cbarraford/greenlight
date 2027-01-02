@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bins
 import diag
 from update import stable_script
 
@@ -45,13 +46,12 @@ def agy_path() -> Path:
 
 def command(event: str) -> str:
     # fail open: these files outlive the checkout, and python exits 2 on a missing script, which stops the agent's tool call
-    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event]) + " || true"
+    return MARK + bins.python_script_cmd(str(stable_script("agent_hook.py", __file__)), "--relay", event) + " || true"
 
 
 def guard_command(flag: str) -> str:
     """Destructive-rm guard hook: skips silently if the checkout was removed, but preserves exit 2 denials when present."""
-    script = str(stable_script("agent_hook.py", __file__))
-    return MARK + shlex.join(["sh", "-c", f'if [ -f "$1" ]; then exec python3 "$1" {flag}; fi', "_", script])
+    return MARK + bins.python_script_cmd(str(stable_script("agent_hook.py", __file__)), flag)
 
 
 def _read(path: Path) -> dict[str, Any]:

@@ -39,6 +39,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import apple_common, repo_config, state_io  # noqa: E402
 import diag  # noqa: E402
+import trust  # noqa: E402
 
 DEFAULT_DEVICE = "iPhone 16"
 DEFAULT_MIN_IOS = "17.0"
@@ -180,20 +181,69 @@ def _git_main_checkout(path: Path) -> Path | None:
     return None
 
 
-def _read_greenlight_json(root: Path) -> dict[str, Any]:
-    """The repo's own config files in root (.greenlight/config.json over the legacy .greenlight.json), {} for none:
+_BRIDGE_SAFE_KEYS = frozenset({"workspace", "project", "scheme", "bundle_id", "deployment_target", "device"})
+
+
+def _is_bridged_mirror(root: Path) -> bool:
+    """True when running inside a `.git`-less remote Mac mirror invoked by ios_bridge."""
+    return "GREENLIGHT_BRIDGE_REPO_CONFIG" in os.environ and not trust._has_git_marker(root)
+
+
+def _filter_bridge_config(data: Any) -> dict[str, dict[str, str]]:
+    """Keep only allowlisted non-empty string keys from the `ios` and `macos` sections of a config mapping."""
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for sec in ("ios", "macos"):
+        obj = data.get(sec)
+        if isinstance(obj, dict):
+            clean = {k: v.strip() for k, v in obj.items() if k in _BRIDGE_SAFE_KEYS and isinstance(v, str) and v.strip()}
+            if clean:
+                out[sec] = clean
+    return out
+
+
+def _bridge_repo_config(root: Path) -> dict[str, dict[str, str]]:
+    """Allowlisted build/run keys forwarded from the originating host's approved repo config for a `.git`-less mirror."""
+    if not _is_bridged_mirror(root):
+        return {}
+    raw = os.environ.get("GREENLIGHT_BRIDGE_REPO_CONFIG", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return _filter_bridge_config(data)
+
+
+def _read_greenlight_json(root: Path, main: Path | None = None) -> dict[str, Any]:
+    """The repo's main-checkout config files (.greenlight/config.json over the legacy .greenlight.json), {} for none:
     _gl/repo_config.py. Detection reads this, never your global config, so a global ios section marks no repo."""
-    return repo_config.read_repo(root) or {}
+    root_p = Path(root).resolve()
+    if _is_bridged_mirror(root_p):
+        return _bridge_repo_config(root_p)
+    target = trust.section_trust_root(root_p, main if main is not None else _git_main_checkout(root_p))
+    return (repo_config.read_repo(target) or {}) if target is not None else {}
 
 
-def load_ios_config(ws_path: str | Path) -> dict[str, Any]:
-    """The `ios` section as it applies (_gl/repo_config.py section): the main checkout's files, the worktree's, your
-    config.json `ios` (only what you set), your per-repo override, then GREENLIGHT_IOS_HOST."""
-    root = Path(ws_path).resolve()
-    merged = repo_config.section("ios", root, _git_main_checkout(root))
+def _load_ios_config(root: Path, main: Path | None, *, warn_untrusted: bool = False) -> dict[str, Any]:
+    bridged = _is_bridged_mirror(root)
+    merged = trust.repo_section(
+        "ios", root, main,
+        warn_untrusted=warn_untrusted and not bridged,
+        repo_override=_bridge_repo_config(root) if bridged else None,
+    )
     if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
         merged["mac_host"] = env_host
     return merged
+
+
+def load_ios_config(ws_path: str | Path, *, warn_untrusted: bool = False) -> dict[str, Any]:
+    """The `ios` section as it applies (trust.repo_section): the main checkout's approved files (never a linked
+    worktree's branch), your config.json `ios` (only what you set), your per-repo override, then GREENLIGHT_IOS_HOST."""
+    root = Path(ws_path).resolve()
+    return _load_ios_config(root, _git_main_checkout(root), warn_untrusted=warn_untrusted)
 
 
 def _parse_project_yml(path: Path) -> dict[str, Any]:
@@ -365,12 +415,12 @@ def is_ios_project(ws_path: str | Path) -> bool:
     return False
 
 
-def _is_ios_from_parts(root: Path, local_gl: dict[str, Any], main_gl: dict[str, Any], found: dict[str, Any], pkg: Path) -> bool:
+def _is_ios_from_parts(root: Path, gl_cfg: dict[str, Any], found: dict[str, Any], pkg: Path) -> bool:
     if not root.is_dir():
         return False
-    if isinstance(local_gl.get("ios"), dict) or isinstance(main_gl.get("ios"), dict):
+    if isinstance(gl_cfg.get("ios"), dict):
         return True
-    if isinstance(local_gl.get("macos"), dict) and not isinstance(local_gl.get("ios"), dict):
+    if isinstance(gl_cfg.get("macos"), dict) and not isinstance(gl_cfg.get("ios"), dict):
         return False
     if _is_macos_only_yml(root):
         return False
@@ -384,12 +434,9 @@ def _is_ios_from_parts(root: Path, local_gl: dict[str, Any], main_gl: dict[str, 
 def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = True) -> dict[str, Any]:
     """Discover native Swift iOS project structure, schemes, bundle ID, config overrides, and isolation state."""
     root = Path(canonical_ws_path(ws_path))
-    local_gl = _read_greenlight_json(root)
     main = _git_main_checkout(root)
-    main_gl = _read_greenlight_json(main) if main and main.resolve() != root else {}
-    cfg = repo_config.section("ios", root, main)
-    if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
-        cfg["mac_host"] = env_host
+    gl_cfg = _read_greenlight_json(root, main)
+    cfg = _load_ios_config(root, main)
     found = _find_xcode_containers(root)
     workspace = cfg.get("workspace") or (found["workspaces"][0] if found["workspaces"] else None)
     project = cfg.get("project") or (found["projects"][0] if found["projects"] else None)
@@ -410,7 +457,7 @@ def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = Tr
     return {
         "path": str(root),
         "slug": workspace_slug(root),
-        "is_ios": _is_ios_from_parts(root, local_gl, main_gl, found, pkg),
+        "is_ios": _is_ios_from_parts(root, gl_cfg, found, pkg),
         "workspace": workspace,
         "project": project,
         "package_swift": str(pkg.relative_to(root)) if has_spm else None,
@@ -1079,8 +1126,17 @@ def parse_xcodebuild_output(text: str) -> dict[str, Any]:
             if key not in seen_err:
                 seen_err.add(key)
                 errors.append({"file": "", "line": 0, "col": 0, "message": line})
-    succeeded = "** BUILD SUCCEEDED **" in text or "** TEST SUCCEEDED **" in text
-    failed = "** BUILD FAILED **" in text or "** TEST FAILED **" in text or bool(errors)
+    succeeded = (
+        "** BUILD SUCCEEDED **" in text
+        or "** TEST BUILD SUCCEEDED **" in text
+        or "** TEST SUCCEEDED **" in text
+    )
+    failed = (
+        "** BUILD FAILED **" in text
+        or "** TEST BUILD FAILED **" in text
+        or "** TEST FAILED **" in text
+        or bool(errors)
+    )
     return {
         "succeeded": succeeded and not failed,
         "error_count": len(errors),
@@ -1088,6 +1144,12 @@ def parse_xcodebuild_output(text: str) -> dict[str, Any]:
         "errors": errors[:50],
         "warnings": warnings[:30],
     }
+
+
+def xctest_seconds(text: str) -> dict[str, float]:
+    """Keep only XCTest identifiers and durations, never assertion messages."""
+    pattern = r"Test Case '-\[([\w.]+ [\w]+)\]' (?:passed|failed) \(([0-9]+(?:\.[0-9]+)?) seconds\)"
+    return {name: float(seconds) for name, seconds in re.findall(pattern, text)}
 
 
 def parse_xctest_output(text: str) -> dict[str, Any]:
@@ -1275,9 +1337,13 @@ def _save_log(prefix: str, ws_path: Path, text: str) -> str:
     return str(log_path)
 
 
-def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configuration: str = "Debug") -> list[str]:
+def _xcodebuild_base_argv(
+    info: dict[str, Any], scheme: str, destination: str, configuration: str = "Debug", derived_data: str = ""
+) -> list[str]:
     if not _SCHEME_NAME_RE.fullmatch(scheme):
         raise ValueError(f"invalid scheme name: {scheme!r}")
+    dd = derived_data or str(info["derived_data"])
+    spm = str(Path(dd) / "SourcePackages") if derived_data else str(info["spm_cache"])
     argv = ["xcodebuild"]
     if info.get("workspace"):
         argv.extend(["-workspace", str(info["workspace"])])
@@ -1286,9 +1352,9 @@ def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configur
     argv.extend([
         "-scheme", scheme,
         "-configuration", configuration,
-        "-destination", f"id={udid}",
-        "-derivedDataPath", str(info["derived_data"]),
-        "-clonedSourcePackagesDirPath", str(info["spm_cache"]),
+        "-destination", destination,
+        "-derivedDataPath", dd,
+        "-clonedSourcePackagesDirPath", spm,
     ])
     return argv
 
@@ -1297,7 +1363,7 @@ def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configur
 
 
 def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], secs: int = 1200) -> dict[str, Any] | None:
-    cfg = load_ios_config(ws_path)
+    cfg = load_ios_config(ws_path, warn_untrusted=not mac_host.strip())
     host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
     if sys.platform == "darwin" and not mac_host.strip():
         return None
@@ -1336,7 +1402,7 @@ def build_app(
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
         sim = ensure_simulator(root, device=device, info=info)
-        argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"], configuration), "build"]
+        argv = [*_xcodebuild_base_argv(info, chosen_scheme, f"id={sim['udid']}", configuration), "build"]
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=900)
         secs = round(time.monotonic() - t0, 2)
@@ -1355,6 +1421,92 @@ def build_app(
         }
 
 
+def build_for_testing(
+    ws_path: str | Path = ".",
+    scheme: str = "",
+    configuration: str = "Debug",
+    derived_data: str = "",
+    mac_host: str = "",
+) -> dict[str, Any]:
+    """Compile the iOS app and test bundles once for simulator testing without booting a simulator."""
+    extra = [
+        *(["--scheme", scheme] if scheme else []),
+        *(["--configuration", configuration] if configuration != "Debug" else []),
+        *(["--derived-data", derived_data] if derived_data else []),
+    ]
+    if remote := _maybe_delegate_mac("build-for-testing", ws_path, mac_host, extra):
+        return remote
+    root = Path(ws_path).resolve()
+    with diag.span("ios", op="build"):
+        info = inspect_project(root)
+        if not info["workspace"] and not info["project"] and info["generator"]:
+            bootstrap_worktree(root)
+            info = inspect_project(root)
+        chosen_scheme = scheme.strip() or str(info["scheme"])
+        custom_dd = str(Path(derived_data).expanduser().resolve()) if derived_data.strip() else ""
+        dd = custom_dd or str(info["derived_data"])
+        argv = [
+            *_xcodebuild_base_argv(info, chosen_scheme, "generic/platform=iOS Simulator", configuration, derived_data=custom_dd),
+            "build-for-testing",
+        ]
+        t0 = time.monotonic()
+        p = _run(argv, cwd=root, timeout=900)
+        secs = round(time.monotonic() - t0, 2)
+        combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
+        parsed = parse_xcodebuild_output(combined)
+        log_path = _save_log("build-for-testing", root, combined)
+        products = Path(dd) / "Build" / "Products"
+        xctestruns = sorted(products.glob("*.xctestrun"), key=lambda x: x.stat().st_mtime, reverse=True) if products.is_dir() else []
+        xctestrun = str(xctestruns[0]) if xctestruns else ""
+        return {
+            "ok": p.returncode == 0 and bool(xctestrun),
+            "rc": p.returncode,
+            "secs": secs,
+            "scheme": chosen_scheme,
+            "derived_data": dd,
+            "products_dir": str(products),
+            "xctestrun": xctestrun,
+            "log": log_path,
+            **parsed,
+        }
+
+
+def _test_xcodebuild_argv(
+    info: dict[str, Any],
+    scheme: str,
+    udid: str,
+    result_bundle: Path,
+    *,
+    test_plan: str = "",
+    only: str = "",
+    skip: str = "",
+    each_test_secs: int = 0,
+    workers: int = 1,
+    xctestrun: str = "",
+) -> list[str]:
+    if xctestrun:
+        run_path = Path(xctestrun).expanduser().resolve()
+        if not run_path.is_file():
+            raise ValueError(f"xctestrun file not found: {xctestrun!r}")
+        argv = ["xcodebuild", "-xctestrun", str(run_path), "-destination", f"id={udid}"]
+    else:
+        argv = _xcodebuild_base_argv(info, scheme, f"id={udid}")
+    argv.extend(["-resultBundlePath", str(result_bundle), "-collect-test-diagnostics", "never"])
+    if test_plan:
+        argv.extend(["-testPlan", test_plan])
+    if only:
+        argv.extend(f"-only-testing:{t}" for t in only.split(","))
+    if each_test_secs:  # a test stuck this long fails by name, and the run goes on with the next
+        argv.extend(["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(each_test_secs),
+                     "-maximum-test-execution-time-allowance", str(each_test_secs)])
+    if skip:
+        argv.extend(f"-skip-testing:{t}" for t in skip.split(","))
+    if workers > 1:  # xcodebuild clones the simulator, and hands each clone a test class at a time
+        argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
+    argv.append("test-without-building" if xctestrun else "test")
+    return argv
+
+
 def test_app(
     ws_path: str | Path = ".",
     scheme: str = "",
@@ -1367,6 +1519,7 @@ def test_app(
     suite_secs: int = SUITE_SECS,
     skip: str = "",
     cold: bool = False,
+    xctestrun: str = "",
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
     if workers < 1:
@@ -1383,33 +1536,24 @@ def test_app(
         *(["--skip", skip] if skip else []),
         *(["--cold"] if cold else []),
         *(["--workers", str(workers)] if workers > 1 else []),
+        *(["--xctestrun", xctestrun] if xctestrun else []),
     ]
     if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra, secs=max(1200, suite_secs + 600)):
         return remote
     root = Path(ws_path).resolve()
     with diag.span("ios", op="test"):
         info = inspect_project(root)
-        if not info["workspace"] and not info["project"] and info["generator"]:
+        if not xctestrun and not info["workspace"] and not info["project"] and info["generator"]:
             bootstrap_worktree(root)
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
         sim = ensure_simulator(root, device=device, info=info, cold=cold)
         result_bundle = logs_dir() / f"{workspace_slug(root)}-{int(time.time())}.xcresult"
         result_bundle.parent.mkdir(parents=True, exist_ok=True)
-        argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"]), "-resultBundlePath", str(result_bundle),
-                "-collect-test-diagnostics", "never"]  # after a failure it runs a sysdiagnose in the simulator, for minutes; the bundle has the failure
-        if test_plan:
-            argv.extend(["-testPlan", test_plan])
-        if only:
-            argv.extend(f"-only-testing:{t}" for t in only.split(","))
-        if each_test_secs:  # a test stuck this long fails by name, and the run goes on with the next
-            argv.extend(["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(each_test_secs),
-                         "-maximum-test-execution-time-allowance", str(each_test_secs)])
-        if skip:
-            argv.extend(f"-skip-testing:{t}" for t in skip.split(","))
-        if workers > 1:  # xcodebuild clones the simulator, and hands each clone a test class at a time
-            argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
-        argv.append("test")
+        argv = _test_xcodebuild_argv(
+            info, chosen_scheme, sim["udid"], result_bundle,
+            test_plan=test_plan, only=only, skip=skip, each_test_secs=each_test_secs, workers=workers, xctestrun=xctestrun,
+        )
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=suite_secs)
         secs = round(time.monotonic() - t0, 2)
@@ -1417,6 +1561,7 @@ def test_app(
         build_info = parse_xcodebuild_output(combined)
         xc = parse_xcresult(result_bundle)
         tests = xc or parse_xctest_output(combined)
+        tests["case_seconds"] = xctest_seconds(combined)
         log_path = _save_log("test", root, combined)
         suite_setup_failures = tests.get("suite_setup_failures") or []
         ok = (
@@ -2032,12 +2177,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--json", action="store_true")
 
     for name, extra in (
-        ("build", (("--configuration", "Debug"),)),
-        ("test", (("--test-plan", ""), ("--only", ""), ("--skip", ""))),
-        ("run", ()),
+        ("build", (("--device", ""), ("--configuration", "Debug"))),
+        ("build-for-testing", (("--configuration", "Debug"), ("--derived-data", ""))),
+        ("test", (("--device", ""), ("--test-plan", ""), ("--only", ""), ("--skip", ""), ("--xctestrun", ""))),
+        ("run", (("--device", ""),)),
     ):
         p = sub.add_parser(name)
-        for flag, default in (("--cwd", "."), ("--scheme", ""), ("--device", ""), ("--mac", ""), *extra):
+        for flag, default in (("--cwd", "."), ("--scheme", ""), ("--mac", ""), *extra):
             p.add_argument(flag, default=default)
         if name == "run":
             p.add_argument("--launch-arg", action="append", default=[])
@@ -2061,7 +2207,8 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
         "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac, cold=a.cold),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, skip=a.skip, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers, cold=a.cold),
+        "build-for-testing": lambda: build_for_testing(a.cwd, scheme=a.scheme, configuration=a.configuration, derived_data=a.derived_data, mac_host=a.mac),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, skip=a.skip, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers, cold=a.cold, xctestrun=a.xctestrun),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),
@@ -2077,9 +2224,9 @@ def _print_human(cmd: str, res: dict[str, Any]) -> None:
         for k, v in sorted(res["env"].items()):
             print(f"export {k}={v}")
         return
-    if cmd == "build":
+    if cmd in ("build", "build-for-testing"):
         status = "ok" if res.get("ok") else "FAIL"
-        print(f"{status}: build {res.get('scheme', '')} in {res.get('secs', 0)}s ({res.get('error_count', 0)} errors, {res.get('warning_count', 0)} warnings)")
+        print(f"{status}: {cmd} {res.get('scheme', '')} in {res.get('secs', 0)}s ({res.get('error_count', 0)} errors, {res.get('warning_count', 0)} warnings)")
         for err in res.get("errors") or []:
             loc = f"{err['file']}:{err['line']}: " if err.get("file") else ""
             print(f"  error: {loc}{err['message']}")

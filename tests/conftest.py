@@ -76,7 +76,6 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(cfg_store, "_SHARED_CONFIG", cfg)
 
     bindings: dict[str, dict[str, object]] = {
-        "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one
         "autonomy": {"MEMORY": home / "MEMORY.md"},
         "chat": {"DIR": str(home / "chat"), "PIDFILE": str(home / "chat" / "pid"), "CODEX_SESSIONS": str(home / "codex")},
         "dash": {"MEMORY": home / "memory"},
@@ -87,6 +86,11 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         bindings["auto"] = {"CONFIG": cfg}
         bindings["harness"] = {"CONFIG": cfg}
         bindings["usage"] = {"CONFIG": cfg}
+
+    fs = sys.modules.get("fullsend")
+    if fs is not None:
+        monkeypatch.setitem(fs.__dict__, "STATE", home)
+        monkeypatch.setitem(fs.__dict__, "FILE", home / "fullsend.json")
 
     for mod_name, attrs in bindings.items():
         mod = sys.modules.get(mod_name)
@@ -105,6 +109,7 @@ def gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GREENLIGHT_HOME", str(home))
     monkeypatch.setenv("GREENLIGHT_ME", "octo")
     monkeypatch.delenv("GREENLIGHT_RUN", raising=False)
+    monkeypatch.setattr("asks._spent", [float("inf")])  # bind even on a cold import, after isolating home
     _patch_loaded_modules(monkeypatch, home)
     state_io = sys.modules.get("_gl.state_io")
     if state_io is not None and hasattr(state_io, "clear_json_cache"):
@@ -165,4 +170,4 @@ def synthetic_controls(monkeypatch):
 def signed_in_agents(monkeypatch):
     """Tests simulating agent launches need no local installations or sign-ins."""
     import harness
-    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None)
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default", **kw: None)

@@ -195,9 +195,21 @@ def test_reject_invalid_profiles_before_running(repo):
     home = repo.parent / "state"
     catalog = home / "run-profiles.json"
     main = repo.parent / "sample"
-    for invalid in ({"host": 1}, {"health_url": "file:///tmp/index"}, {"start": "false"}, {"start": []}):
+    for invalid in (
+        {"host": 1},
+        {"health_url": "file:///tmp/index"},
+        {"health_url": "http://169.254.169.254/latest/"},
+        {"health_url": "https://evil.example/"},
+        {"health_url": "http://localhost:{missing}/"},
+        {"health_url": "http://localhost:1{port}/"},
+        {"start": "false"},
+        {"start": []},
+    ):
         catalog.write_text(json.dumps({str(main): {"app": invalid}}))
         assert "error" in json.loads(cli(repo, "workbench", "inspect", "app", ok=False))
+    for valid_url in ("http://127.0.0.1:{port}/health", "http://[::1]:{port}/"):
+        catalog.write_text(json.dumps({str(main): {"app": {"health_url": valid_url, "start": ["true"]}}}))
+        assert json.loads(cli(repo, "workbench", "inspect", "app"))["health_url"] == valid_url
     catalog.write_text(json.dumps({str(main): {"app": {}}}))
     for op in ("check", "start"):
         assert "error" in json.loads(cli(repo, "workbench", op, "app", ok=False))

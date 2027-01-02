@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Carbon
+import Combine
 import Foundation
 import Security
 import SwiftUI
@@ -192,8 +193,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
         let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
         check("line map: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
-              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
-        check("line map: a clock behind a step's start gives no negative time", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
+              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1)
+              && stepBounds(st(10, nil), start: t0, now: t0 + 30) == (10, 30))
+        check("line map: a clock behind a step's start gives no negative time",
+              stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0)]
+              && stepBounds(st(5, nil), start: t0, now: t0 + 4) == (5, 5))
+        check("line map: exactly one second of overlap still shares a lane",
+              stepBars([st(0, 5), st(4, nil)], start: t0, now: t0 + 8).map(\.lane) == [0, 0])
         let same = stepBars((0..<5).map { _ in st(0, nil) }, start: t0, now: t0 + 40)
         check("line map: at most four lanes: \(same.map(\.lane))", same.map(\.lane) == [0, 1, 2, 3, 3])
         var named = [st(0, 1), st(1, nil)]; named[1].title = "Run the tests"
@@ -310,6 +316,27 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && (byId("p2")?["repos"] as? [String]) == []
           && (byId("")?["paths"] as? [String]) == ["/w/loose"]
           && (byId("")?["repos"] as? [String]) == [])
+    let overlapping: [[String: Any]] = [
+        ["id": "outer", "repos": [String](), "dirs": ["/src"]],
+        ["id": "inner", "repos": ["explicit"], "dirs": ["/src/lib"]],
+    ]
+    let groupedTrees: [[String: Any]] = [
+        ["project": "nested", "main": true, "path": "/src/lib/main"],
+        ["project": "explicit", "main": true, "path": "/src/lib/other"],
+        ["project": "nested", "path": "/elsewhere", "agent": "working"],
+        ["project": "loose", "path": "/src2"],
+        ["project": "loose", "path": "/src/local"],
+    ]
+    let grouped = buildProjectList(saved: overlapping, trees: groupedTrees, dark: true)
+    check("projects: explicit repos win, first folder owns the repo, misses fall back per path",
+          grouped.compactMap { $0["id"] as? String } == ["outer", "inner", ""]
+          && grouped.first?["paths"] as? [String] == ["/src/lib/main", "/elsewhere", "/src/local"]
+          && grouped.first?["busy"] as? Int == 1
+          && grouped.last?["paths"] as? [String] == ["/src2"]
+          && grouped.compactMap { $0["repos"] as? [String] } == [["nested"], ["explicit"], []])
+    let regrouped = buildProjectList(saved: Array(overlapping.reversed()), trees: groupedTrees, dark: true)
+    check("projects: the next refresh respects changed folder precedence",
+          regrouped.first?["repos"] as? [String] == ["nested", "explicit"])
     let fallbackProjs = buildProjectList(saved: savedProjs, trees: [], dark: false, fallback: true)
     check("projects: fallback preserves saved repos/dirs when dash.py trees fails",
           (fallbackProjs.first { $0["id"] as? String == "p1" }?["repos"] as? [String]) == ["acme/widgets"]
@@ -383,6 +410,86 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && dwimCandidate("fix for CI #42") && dwimCandidate("put #42 on ice")
           && !dwimCandidate("what's on fire?") && !dwimCandidate("merge #42") && !dwimCandidate("parking lot ideas") && !dwimCandidate("")
           && !dwimCandidate("park\nthe auth ones") && voiceCommand("Undo that.") == .undo && voiceCommand("undo #42") == nil && voiceCommand("cancel #42") == nil && voiceCommand("undo the deploy") == nil)
+    check("runway: only one line starting “send …” goes to the page", sendWords("send tile-cache") && sendWords("  Send everything in review") && !sendWords("send")
+          && !sendWords("sender is wrong") && !sendWords("please send it") && !sendWords("send a\nand b") && !sendWords("send " + String(repeating: "x", count: 400)))
+    do {
+        let ask: [String: Any] = ["cmd": "offer", "items": [["key": "k1", "name": "a", "word": "In review", "on": true], ["key": "k2", "name": "b", "word": "In checks", "on": false], ["key": "k3", "name": "bad\nname"], ["name": "no-key"]]]
+        guard case .offer(let items)? = DashboardCommand.decode(ask) else { return check("runway: an offer decodes", false) }
+        check("runway: an offer keeps the workspaces it can name", items.map(\.id) == ["k1", "k2"] && items.map(\.on) == [true, false] && DashboardCommand.decode(["cmd": "offer"]) == nil)
+        let id = UUID().uuidString
+        if case .sendBack(let got)? = DashboardCommand.decode(["cmd": "sendBack", "id": id]) { check("runway: an Undo names its send", got == id) } else { check("runway: an Undo names its send", false) }
+        check("runway: an Undo without a real id is dropped", DashboardCommand.decode(["cmd": "sendBack", "id": "x"]) == nil && DashboardCommand.decode(["cmd": "sendBack"]) == nil)
+        let core = Core(), web = WKWebView(), savedJS = callJSObserver
+        var calls = [String]()
+        callJSObserver = { w, fn, json in if w === web { calls.append(fn + " " + json) } }
+        defer { callJSObserver = savedJS }
+        core.board = { web.dashboardJS }
+        core.offered(items)
+        let first = core.offerPicked
+        core.offerTick("k1", false); core.offerTick("k2", true)
+        core.offered(items)  // the page posts the list again after a scan
+        check("runway: one you kept back starts unticked, and a new list keeps your ticks", first == ["k1"] && core.offerPicked == ["k2"])
+        core.offered([items[1]]); core.offered(items)
+        check("runway: one you unticked stays so when it leaves the card a while and comes back", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([items[1]])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, items[1]])  // sent by hand meanwhile, and taken back
+        check("runway: one you took back from the Runway comes back unticked", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([RunwayOffer(["key": "k1", "name": "a", "on": true])!])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, RunwayOffer(["key": "k3", "name": "c", "on": true])!])  // Not now, just as another got ready
+        check("runway: one you said Not now to is unticked, though the card stays for another", core.offerPicked == ["k3"])
+        core.offered([]); core.offered(items)
+        check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
+        calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
+        check("runway: nothing ticked sends nothing", calls.isEmpty)
+        let showed = core.offerShows; core.queue = [Core.Queued(text: "next")]
+        check("runway: the offer waits while Chief has a message to get to", showed && !core.offerShows); core.queue = []
+        core.offerOff = []; core.offerSend(); core.offerSend()
+        check("runway: a double-click on the offer's Send sends once", calls.filter { $0.contains("offerSend") }.count == 1)
+        core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
+        check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
+        core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []
+        core.pointed = Pointed(path: "/w/a", name: "a", host: "h")
+        let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
+        check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
+        check("runway: a “send …” the page reads is a newer message: an earlier reply doesn't carry on by itself", core.pointed == nil)
+        var pageUp = false  // the page is up before the stall, as in the app: a WebContent process still starting would answer late whatever the order
+        web.evaluateJavaScript("window.mc = {sendMatch: () => 1, sendSay: () => ({reply: 'Sent.'})}; true") { _, _ in pageUp = true }
+        let upBy = Date() + 30
+        while !pageUp && Date() < upBy { RunLoop.main.run(until: Date() + 0.02) }
+        check("runway: the test page is up", pageUp)
+        core.msgs = []; core.input = "send a"
+        let stall = Timer(timeInterval: 0, repeats: false) { _ in _ = core.sendSaid("send a"); Thread.sleep(forTimeInterval: 2.2) }  // the app's main thread, held past the page's time
+        RunLoop.main.add(stall, forMode: .default)
+        let until = Date() + 10
+        while core.msgs.isEmpty && Date() < until { RunLoop.main.run(until: Date() + 0.02) }
+        check("runway: after a stall of the app's own, the page's answer still comes before giving up on it (\(core.msgs.map(\.text)))", core.msgs.map(\.text) == ["send a", "Sent."])
+        core.msgs = []; let m = Msg(.greenlight, "Sent 2."); core.msgs = [m]; core.offerSaid = ["o": m.id]
+        core.sentBack("o"); let offerGone = core.msgs.isEmpty
+        core.sentBack("typed")
+        check("runway: Undo takes an offer's reply away, and leaves a line under what you typed", offerGone && core.msgs.count == 1 && core.msgs[0].role == .note)
+        let app = App(); var ran = [String](), done = [() -> Void]()
+        for n in ["on", "off"] { app.inOrder("h\na") { next in ran.append(n); done.append(next) } }
+        app.inOrder("h\nb") { _ in ran.append("other") }
+        let held = ran; done[0]()
+        let after = ran; done[1]()
+        check("runway: an Undo waits for its own send to finish, and holds no other workspace up", held == ["on", "other"] && after == ["on", "other", "off"] && app.fsRuns["h\na"] == nil)
+        let mine = NSObject(), other = NSObject()
+        app.wsHostByName["ws-u"] = "srv"
+        let to = { (op: String, named: String?, undo: Bool, page: NSObject) in app.fullSendTo(op, "ws-u", named: named, undo: undo, page: ObjectIdentifier(page), fallback: "srv") }
+        let went = to("on", nil, false, mine)
+        app.wsHostByName["ws-u"] = "local"  // the second host loaded, with one of that name
+        let theirs = to("on", nil, false, other)
+        check("runway: an Undo goes to the host its page's send went to, whoever has the name by then", went?.host == "srv" && theirs?.host == "local"
+              && to("off", nil, true, mine)?.host == "srv" && to("off", nil, false, mine)?.host == "local" && to("off", "local", true, mine)?.host == "local")
+        let undone = to("off", nil, true, mine), again = to("on", nil, false, mine)  // sent, undone and sent again, all before the first has an answer
+        went?.over = true
+        check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.over == true && to("off", nil, true, mine) === again && again != nil)
+        again?.over = true
+        check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", to("off", nil, true, mine) == nil && to("off", nil, true, other)?.host == "local")
+        let namedOn = to("on", "srv", false, mine), namedOff = to("off", "srv", true, mine); namedOn?.over = true
+        check("runway: an Undo that names its host goes nowhere either once its send failed, and after a relaunch goes where it says",
+              namedOff?.over == true && to("off", "srv", true, mine) == nil && to("off", "srv", true, other)?.host == "srv")
+    }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)
     check("dwim: scope excludes other projects", dwimScopedPucks([["name": "a", "path": "/a", "repo": "A"], ["name": "b", "path": "/b", "repo": "B"]], #"{"paths":["/a"],"repos":["A"]}"#).count == 1)
@@ -498,8 +605,22 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           safeJSON(#"{"ok":true,"n":1}"#).contains("\"ok\":true")
           && safeJSON("not json", fallback: ["a": 1]) == #"{"a":1}"#
           && safeJSON("[1,2]", fallback: [:]) == "{}")
-    check("config: shellQuote escapes single quotes safely",
-          shellQuote("plain") == "'plain'" && shellQuote("a'b") == "'a'\\''b'")
+    check("config: shellQuote escapes single quotes safely including before combining marks",
+          shellQuote("plain") == "'plain'" && shellQuote("a'b") == "'a'\\''b'"
+          && Array(shellQuote("/tmp/Alice'\u{0301}s/repo").utf8) == Array("'/tmp/Alice'\\''\u{0301}s/repo'".utf8))
+    do {
+        let probes = [
+            "/tmp/Alice's Projects/repo",
+            "/tmp/Alice'\u{0301}s/repo",
+            "/tmp/cafe\u{0301}/R&D/[team]/v1..v2/repo",
+            "'\u{0301}'; echo pwn; #",
+        ]
+        let roundTripOK = probes.allSatisfy { probe in
+            let res = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "printf '%s' " + shellQuote(probe)], timeout: 5)
+            return res.exitCode == 0 && Array(res.stdout.utf8) == Array(probe.utf8)
+        }
+        check("config: shellQuote round-trips exact argument bytes through /bin/sh including apostrophe + combining mark", roundTripOK)
+    }
     check("config: runsScripts: workspaces, the home and @local can be asked how a turn ended; another @host can't",
           runsScripts("/w/ok") && runsScripts("") && runsScripts("@local") && runsScripts("@" + host) && (host == "devbox-other" || !runsScripts("@devbox-other")) && (host == "localhost" || !runsScripts("@localhost")))
     do {  // each host's pane states are published once: the other fetch's publish doesn't replay them
@@ -616,6 +737,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
           && devArgs.contains("devbox") && devArgs.contains("ControlMaster=no")
           && devArgs.contains("ControlPath=none") && devArgs.contains("ControlPersist=no"))
+    let rpcArgs = SshMux.rpcArgs(host: "devbox", sockPath: "/tmp/gl-mux.sock", devArgs: [], remoteCmd: "echo 1")
+    check("config: remoteArgv and SshMux.rpcArgs set tight ServerAlive keepalives (10s x 2) for prompt dead-socket detection",
+          devArgs.contains("ServerAliveInterval=10") && devArgs.contains("ServerAliveCountMax=2")
+          && rpcArgs.contains("ServerAliveInterval=10") && rpcArgs.contains("ServerAliveCountMax=2"))
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"
@@ -1137,6 +1262,329 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           badLabelStatus.contains("label") && badCheckStatus.contains("CI check") && badOptStatus.contains("backticks")
           && rs.autoOn["ci"] == 0 && rs.reviewOwn && rs.reviewVars.contains("{mr}") && rs.notes.count == 1 && rs.note.isEmpty)
     do {
+        let savedName = ud.object(forKey: "name")
+        let savedAppearance = ud.object(forKey: "appearance")
+        defer {
+            if let savedName { ud.set(savedName, forKey: "name") } else { ud.removeObject(forKey: "name") }
+            if let savedAppearance { ud.set(savedAppearance, forKey: "appearance") } else { ud.removeObject(forKey: "appearance") }
+        }
+        ud.set("", forKey: "name")
+        let s = AppSettings()
+        let look = ChromeLook()
+        let healedOnInit = s.name == "Greenlight" && look.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+        var published: [String] = []
+        let sub = s.nameDidChange.sink { published.append($0) }
+        defer { sub.cancel() }
+        // Repair a corrupted empty stored preference even when in-memory name is already "Greenlight"
+        ud.set("", forKey: "name")
+        let repairCore = Core(settings: s)
+        repairCore.editingName = true
+        repairCore.doneNaming()
+        let repairedOnCommit = ud.string(forKey: "name") == "Greenlight" && !repairCore.editingName && published == ["Greenlight"]
+        s.name = "  Jarvis  "
+        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis" && published == ["Greenlight", "Jarvis"]
+        s.name = "Jarvis"
+        let noopSilent = published == ["Greenlight", "Jarvis"]
+        s.name = "My Bot"
+        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" && published == ["Greenlight", "Jarvis", "My Bot"]
+        s.name = ""
+        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published == ["Greenlight", "Jarvis", "My Bot", "Greenlight"]
+        s.name = "   \t\n  "
+        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published.count == 4
+        check("assistant name: launch heals empty preference, explicit commit repairs stale ud, and normalization publishes once",
+              healedOnInit && repairedOnCommit && trimmed && noopSilent && spaced && emptyFallback && wsFallback)
+
+        // Mount real AssistantNameField and ChatNameField sharing one AppSettings instance across two NSWindows
+        struct AssistantFieldHost: View {
+            @ObservedObject var s: AppSettings
+            var body: some View { AssistantNameField(name: $s.name, look: s.look).padding(12) }
+        }
+        struct ChatFieldHost: View {
+            @ObservedObject var s: AppSettings
+            let onDone: () -> Void
+            var body: some View { ChatNameField(name: $s.name, font: .system(size: 13), onDone: onDone).padding(12) }
+        }
+        func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
+        func editableField(in h: NSView) -> NSTextField? {
+            allViews(h).compactMap { $0 as? NSTextField }.first(where: { $0.isEditable })
+        }
+        func focusEditor(_ tf: NSTextField, in w: NSWindow) -> NSTextView? {
+            if let ed = tf.currentEditor() as? NSTextView, w.firstResponder === ed { return ed }
+            guard w.makeFirstResponder(tf) else { return nil }
+            return tf.currentEditor() as? NSTextView
+        }
+        func replaceWithRealEditor(_ tf: NSTextField, in w: NSWindow, _ text: String) -> Bool {
+            guard let ed = focusEditor(tf, in: w) else { return false }
+            ed.selectAll(nil)
+            if text.isEmpty {
+                ed.deleteBackward(nil)
+            } else {
+                ed.insertText(text, replacementRange: ed.selectedRange())
+            }
+            return true
+        }
+        func meanLuma(_ v: NSView) -> CGFloat {
+            v.layoutSubtreeIfNeeded()
+            _ = spin(until: { false }, secs: 0.12)
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return -1 }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            var sum: CGFloat = 0, n = 0
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+                for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        sum += 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+                        n += 1
+                    }
+                }
+            }
+            return n > 0 ? sum / CGFloat(n) : -1
+        }
+
+        // 0) AssistantNameDraft direct check: same-tick external rename after local edit never clobbered on commit
+        var draftShared = "Jarvis"
+        let directDraft = AssistantNameDraft(draftShared)
+        directDraft.text = "Local"
+        directDraft.handleTextChange("Local") { draftShared = $0 }
+        let localApplied = draftShared == "Local"
+        draftShared = "Friday"  // external rename lands before onChange(of: name) runs
+        directDraft.commit(currentName: draftShared) { draftShared = $0 }
+        let sameTickExternalWon = draftShared == "Friday" && directDraft.text == "Friday"
+        check("assistant name draft: same-tick external rename after local edit is never clobbered on commit",
+              localApplied && sameTickExternalWon)
+
+        NSApp.finishLaunching()
+        // 1) Two-window cross-field sync sharing AppSettings: focused dirty Settings field syncs from Chat rename without clobbering on blur/close
+        s.name = "Jarvis"
+        var chatDone = 0
+        let hSet = NSHostingView(rootView: AssistantFieldHost(s: s))
+        let wSet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        wSet.isReleasedWhenClosed = false; wSet.colorSpace = .sRGB; wSet.contentView = hSet; wSet.orderBack(nil)
+        let hChat = NSHostingView(rootView: ChatFieldHost(s: s, onDone: { chatDone += 1 }))
+        let wChat = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        wChat.isReleasedWhenClosed = false; wChat.contentView = hChat; wChat.orderBack(nil)
+        defer { wSet.orderOut(nil); wSet.contentView = nil; wChat.orderOut(nil); wChat.contentView = nil }
+
+        var setDirtyOK = false, chatRenamedOK = false, setSyncedOK = false, setCloseNoClobber = false
+        var chatDirtyOK = false, setRenamedBackOK = false, chatSyncedOK = false, chatSubmitOK = false
+        var chatMultiWordOK = false, chatBlankSubmitOK = false
+        if spin(until: { hSet.layoutSubtreeIfNeeded(); return editableField(in: hSet)?.stringValue == "Jarvis" }, secs: 2),
+           spin(until: { hChat.layoutSubtreeIfNeeded(); return editableField(in: hChat)?.stringValue == "Jarvis" }, secs: 2),
+           let tfSet = editableField(in: hSet), let tfChat = editableField(in: hChat) {
+            // Focus Settings field and type a dirty draft with trailing space
+            let typedLocal = replaceWithRealEditor(tfSet, in: wSet, "Local ")
+            setDirtyOK = typedLocal && tfSet.currentEditor() != nil
+                && spin(until: { s.name == "Local" }, secs: 2)
+                && (tfSet.currentEditor()?.string ?? tfSet.stringValue) == "Local "
+            // While Settings stays mounted and focused in its own window, type in Chat field
+            let typedChat = replaceWithRealEditor(tfChat, in: wChat, "Friday")
+            chatRenamedOK = typedChat && tfChat.currentEditor() != nil
+                && spin(until: { s.name == "Friday" && ud.string(forKey: "name") == "Friday" }, secs: 2)
+            setSyncedOK = spin(until: {
+                hSet.layoutSubtreeIfNeeded()
+                return (tfSet.currentEditor()?.string ?? tfSet.stringValue) == "Friday"
+            }, secs: 2)
+            // Blur and unmount Settings immediately after Chat's rename; drain runloop so onDisappear runs
+            wSet.makeFirstResponder(nil)
+            wSet.contentView = nil
+            _ = spin(until: { false }, secs: 0.1)
+            setCloseNoClobber = s.name == "Friday" && ud.string(forKey: "name") == "Friday"
+
+            // Reverse direction: focus Chat with a dirty draft, rename from a fresh Settings window, and verify Chat syncs & submits cleanly
+            let hSet2 = NSHostingView(rootView: AssistantFieldHost(s: s))
+            let wSet2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+            wSet2.isReleasedWhenClosed = false; wSet2.contentView = hSet2; wSet2.orderBack(nil)
+            defer { wSet2.orderOut(nil); wSet2.contentView = nil }
+            let typedChatDirty = replaceWithRealEditor(tfChat, in: wChat, "Draft ")
+            chatDirtyOK = typedChatDirty && tfChat.currentEditor() != nil
+                && spin(until: { s.name == "Draft" }, secs: 2)
+                && (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Draft "
+            if spin(until: { hSet2.layoutSubtreeIfNeeded(); return editableField(in: hSet2) != nil }, secs: 2),
+               let tfSet2 = editableField(in: hSet2) {
+                let typedSetBack = replaceWithRealEditor(tfSet2, in: wSet2, "Nova")
+                setRenamedBackOK = typedSetBack && spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 2)
+                chatSyncedOK = spin(until: {
+                    hChat.layoutSubtreeIfNeeded()
+                    return (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Nova"
+                }, secs: 2)
+                if let edChat = focusEditor(tfChat, in: wChat) {
+                    let beforeDone = chatDone
+                    edChat.insertNewline(nil)
+                    chatSubmitOK = spin(until: { chatDone > beforeDone }, secs: 2) && s.name == "Nova" && ud.string(forKey: "name") == "Nova"
+                }
+            }
+            // ChatNameField multi-word trimming and whitespace-only submission fallback
+            chatMultiWordOK = replaceWithRealEditor(tfChat, in: wChat, "  My Bot  ")
+                && spin(until: { s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" }, secs: 2)
+            let chatWsTyped = replaceWithRealEditor(tfChat, in: wChat, "   ")
+                && spin(until: { (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "   " }, secs: 2)
+            if chatWsTyped, let edChat = focusEditor(tfChat, in: wChat) {
+                let beforeDone = chatDone
+                edChat.insertNewline(nil)
+                chatBlankSubmitOK = spin(until: {
+                    hChat.layoutSubtreeIfNeeded()
+                    return chatDone > beforeDone && s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+                        && (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Greenlight"
+                }, secs: 2)
+            }
+        }
+        check("assistant name UI: two mounted fields sharing AppSettings sync focused dirty edits across windows without clobbering on blur/close",
+              setDirtyOK && chatRenamedOK && setSyncedOK && setCloseNoClobber && chatDirtyOK && setRenamedBackOK && chatSyncedOK && chatSubmitOK)
+        check("assistant name UI: ChatNameField trims multi-word input and falls back to Greenlight on whitespace submit",
+              chatMultiWordOK && chatBlankSubmitOK)
+
+        // 2) AssistantNameField: spaces preserved while typing, blank falls back via Return (isolated) and via blur (isolated), and live light/dark re-inking
+        s.name = "Jarvis"
+        ud.set("light", forKey: "appearance")
+        let h2 = NSHostingView(rootView: AssistantFieldHost(s: s))
+        let w2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        w2.isReleasedWhenClosed = false; w2.colorSpace = .sRGB; w2.contentView = h2; w2.orderBack(nil)
+        defer { w2.orderOut(nil); w2.contentView = nil }
+        var spacePreserved = false, multiWordSaved = false, blankWhileTyping = false, snapOnReturnOnly = false, snapOnBlurOnly = false
+        if spin(until: { h2.layoutSubtreeIfNeeded(); return editableField(in: h2)?.stringValue == "Jarvis" }, secs: 2),
+           let tf2 = editableField(in: h2) {
+            spacePreserved = replaceWithRealEditor(tf2, in: w2, "My ")
+                && spin(until: { s.name == "My" }, secs: 2)
+                && (tf2.currentEditor()?.string ?? tf2.stringValue) == "My "
+            multiWordSaved = replaceWithRealEditor(tf2, in: w2, "My Bot")
+                && spin(until: { s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" }, secs: 2)
+            blankWhileTyping = replaceWithRealEditor(tf2, in: w2, "")
+                && spin(until: { s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" }, secs: 2)
+                && (tf2.currentEditor()?.string ?? tf2.stringValue) == ""
+            // Isolate Return (.onSubmit) without resigning first responder
+            if let ed2 = focusEditor(tf2, in: w2) {
+                ed2.insertNewline(nil)
+                snapOnReturnOnly = spin(until: {
+                    h2.layoutSubtreeIfNeeded()
+                    return (tf2.currentEditor()?.string ?? tf2.stringValue) == "Greenlight"
+                }, secs: 2) && s.name == "Greenlight"
+            }
+            // Isolate blur/disappear without pressing Return
+            if replaceWithRealEditor(tf2, in: w2, "   ") {
+                let wsEntered = spin(until: { (tf2.currentEditor()?.string ?? tf2.stringValue) == "   " }, secs: 2)
+                w2.makeFirstResponder(nil)
+                snapOnBlurOnly = wsEntered
+                    && spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2)
+                    && s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+            }
+        }
+        check("assistant name UI: AssistantNameField preserves spaces while typing and snaps blank back to Greenlight on Return and blur independently",
+              spacePreserved && multiWordSaved && blankWhileTyping && snapOnReturnOnly && snapOnBlurOnly)
+
+        let lightLuma = meanLuma(h2)
+        ud.set("dark", forKey: "appearance")
+        s.look += 1
+        let darkLuma = meanLuma(h2)
+        check("assistant name UI: AssistantNameField re-inks DSField on live light/dark appearance flip (light=\(String(format: "%.2f", lightLuma)) dark=\(String(format: "%.2f", darkLuma)))",
+              lightLuma >= 0 && darkLuma >= 0 && (lightLuma - darkLuma) > 0.15)
+    }
+    do {
+        // lifecycleFlagOn parity with scripts/gl_core/lifecycle.py:flag_on
+        let onVals = ["", " ", "true", "TRUE", "yes", "YES", "1", "on", "custom"]
+        let offVals: [String?] = [nil, "false", "FALSE", " false ", "no", "NO", "off", "OFF", "0", " 0\n"]
+        let flagParity = onVals.allSatisfy { lifecycleFlagOn($0) } && offVals.allSatisfy { !lifecycleFlagOn($0) }
+
+        // optBinding, optChoice & humanApprovalBinding on RulesStore with explicit =false/=no/=off/=0 opt-outs and padded choices
+        let optRS = RulesStore()
+        optRS.repo = "demo"
+        optRS.got([
+            "stages": [["key": "merge", "req": "merge", "done": ""]],
+            "builtins": ["merge": "Merge"],
+            "options": [
+                "automerge": "false",
+                "solo": "no",
+                "merge_any_base": "off",
+                "auto_rebase": "0",
+                "no_human_approval": "false",
+                "merge_method": " SQUASH ",
+            ],
+            "rules": "", "intro": "", "source": "yours",
+        ])
+        let autoBind = SettingsView.optBinding("automerge", in: optRS)
+        let soloBind = SettingsView.optBinding("solo", in: optRS)
+        let anyBaseBind = SettingsView.optBinding("merge_any_base", in: optRS)
+        let rebaseBind = SettingsView.optBinding("auto_rebase", in: optRS)
+        let methodBind = SettingsView.optChoice("merge_method", in: optRS)
+        let haBind = SettingsView.humanApprovalBinding(in: optRS)
+
+        let allStartOff = !autoBind.wrappedValue && !soloBind.wrappedValue
+            && !anyBaseBind.wrappedValue && !rebaseBind.wrappedValue
+            && methodBind.wrappedValue == "squash" && haBind.wrappedValue == ""
+
+        // optChoice trims whitespace/case, keeps no-ops clean, restores loaded spelling on round-trip, and clears on ""
+        methodBind.wrappedValue = "squash"
+        let choiceNoopClean = optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
+        methodBind.wrappedValue = "rebase"
+        let choiceChanged = methodBind.wrappedValue == "rebase" && optRS.options["merge_method"] == "rebase" && optRS.lifecycleEdited
+        methodBind.wrappedValue = "squash"
+        let choiceRestored = methodBind.wrappedValue == "squash" && optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
+        methodBind.wrappedValue = ""
+        let choiceCleared = methodBind.wrappedValue == "" && optRS.options["merge_method"] == nil
+        methodBind.wrappedValue = "squash"
+        let choiceRestoredAfterClear = optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
+
+        // Re-setting false on automerge=false keeps the opt-out (never deletes it to fall back to global auto_merge=true)
+        autoBind.wrappedValue = false
+        let keptOffOnNoop = optRS.options["automerge"] == "false" && !optRS.lifecycleEdited
+
+        // Toggling automerge ON then back OFF restores the original explicit automerge=false opt-out
+        autoBind.wrappedValue = true
+        let turnedOn = autoBind.wrappedValue && optRS.options["automerge"] == ""
+        autoBind.wrappedValue = false
+        let restoredOptOut = !autoBind.wrappedValue && optRS.options["automerge"] == "false" && !optRS.lifecycleEdited
+
+        // Custom truthy value survives an OFF -> ON round-trip without dirtying lifecycleEdited
+        let customRS = RulesStore()
+        customRS.repo = "custom"
+        customRS.got(["stages": [["key": "merge", "req": "merge", "done": ""]], "builtins": ["merge": "Merge"], "options": ["solo": "custom"], "rules": "", "intro": "", "source": "yours"])
+        let customSolo = SettingsView.optBinding("solo", in: customRS)
+        customSolo.wrappedValue = false
+        let customOff = !customSolo.wrappedValue && customRS.options["solo"] == nil && customRS.lifecycleEdited
+        customSolo.wrappedValue = true
+        let customRestored = customSolo.wrappedValue && customRS.options["solo"] == "custom" && !customRS.lifecycleEdited
+
+        // Fresh unset option toggles ON to "" and OFF back to nil
+        let freshRS = RulesStore()
+        freshRS.repo = "fresh"
+        freshRS.got(["stages": [["key": "merge", "req": "merge", "done": ""]], "builtins": ["merge": "Merge"], "options": [:], "rules": "", "intro": "", "source": "default"])
+        let freshAuto = SettingsView.optBinding("automerge", in: freshRS)
+        freshAuto.wrappedValue = true
+        let freshOn = freshAuto.wrappedValue && freshRS.options["automerge"] == ""
+        freshAuto.wrappedValue = false
+        let freshOff = !freshAuto.wrappedValue && freshRS.options["automerge"] == nil && !freshRS.lifecycleEdited
+
+        // humanApprovalBinding respects no_human_approval flag_on semantics, round-trips loaded keys, and explicit human_approval precedence
+        let haNoopKept = {
+            haBind.wrappedValue = ""
+            return optRS.options["no_human_approval"] == "false" && !optRS.lifecycleEdited
+        }()
+        haBind.wrappedValue = "true"
+        let haPickedRequired = optRS.options["human_approval"] == "true" && optRS.options["no_human_approval"] == nil && optRS.lifecycleEdited
+        haBind.wrappedValue = ""
+        let haRoundTripRestored = optRS.options["human_approval"] == nil && optRS.options["no_human_approval"] == "false" && !optRS.lifecycleEdited
+        optRS.options["no_human_approval"] = ""
+        let legacyBareOff = haBind.wrappedValue == "false"
+        optRS.options["no_human_approval"] = "yes"
+        let legacyYesOff = haBind.wrappedValue == "false"
+        optRS.options["no_human_approval"] = "no"
+        let legacyNoDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = "off"
+        let legacyOffDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = "0"
+        let legacyZeroDefault = haBind.wrappedValue == ""
+        optRS.options["no_human_approval"] = ""
+        optRS.options["human_approval"] = " TRUE "
+        let explicitWins = haBind.wrappedValue == "true"
+        haBind.wrappedValue = "false"
+        let setExplicitFalse = optRS.options["human_approval"] == "false" && optRS.options["no_human_approval"] == nil
+
+        check("lifecycle options: flag_on parity, optBinding/optChoice round-trips, and humanApprovalBinding respect falsy values",
+              flagParity && allStartOff && choiceNoopClean && choiceChanged && choiceRestored
+              && choiceCleared && choiceRestoredAfterClear && keptOffOnNoop && turnedOn && restoredOptOut
+              && customOff && customRestored && freshOn && freshOff && haNoopKept && haPickedRequired
+              && haRoundTripRestored && legacyBareOff && legacyYesOff && legacyNoDefault
+              && legacyOffDefault && legacyZeroDefault && explicitWins && setExplicitFalse)
+    }
+    do {
         let t0 = Date(timeIntervalSince1970: 1000), old = t0, new = t0.addingTimeInterval(60)
         check("treesFresh: the stream's frames keep the sidebar fresh only while every host it lists sends them; a fetch always does",
               treesFresh(fetch: old, server: new, local: .distantPast, needsLocal: false) == new  // greenlight on this Mac: its frames
@@ -1203,7 +1651,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           abs(Date().timeIntervalSince1970 - autoSince) < 60 && ud.double(forKey: "bugAutoSince") == 1)
     ["bugReports", "bugAutoSince"].forEach { ud.removeObject(forKey: $0) }
     func parkOf(_ b: [String: Any]) -> [String] {
-        guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
+        guard case .park(let name, let on, let h, _)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]
     }
     if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
@@ -1236,6 +1684,57 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
     } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // two windows: this one's send is taken back in the other, and goes again from there
+        let saved = defaultExecutor, app = App(), here = WKWebView(), there = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0) }
+        defaultExecutor = mock
+        defer { defaultExecutor = saved }
+        let say = { (op: String, w: WKWebView, undo: Bool) in app.dashMessage(["cmd": "fullsend", "op": op, "name": "ws-two", "host": "local", "undo": undo], from: w) }
+        say("on", here, false); say("off", there, false); say("on", there, false); say("off", here, true)
+        let old = mock.calls.count; say("off", there, true)
+        check("runway: an old Undo leaves another window's newer send alone, and that one's own Undo works (\(old), \(mock.calls.count))", old == 3 && mock.calls.count == 4)
+        // Undone and sent again before the Undo's answer: the new send waits behind it, and its own Undo still works
+        var ran = [String](), waiting = [(RPCResult) -> Void]()
+        final class Held: RemoteExecutor {  // answers when the test says so, as a slow host would
+            let onRun: (String, @escaping (RPCResult) -> Void) -> Void
+            init(_ onRun: @escaping (String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process { onRun(remote, onFinish); return Process() }
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process { onFinish(RPCResult(stdout: "", exitCode: 0)); return Process() }
+        }
+        defaultExecutor = Held { cmd, done in ran.append(cmd.contains("fullsend on") ? "on" : "off"); waiting.append(done) }
+        let finish = { if !waiting.isEmpty { waiting.removeFirst()(RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0)) } }
+        say("on", here, false); finish(); say("off", here, true); say("on", here, false); say("off", here, true)
+        finish(); finish(); finish()
+        check("runway: an Undo still on its way doesn't count against the send after it (\(ran))", ran == ["on", "off", "on", "off"])
+        // Send -> Undo -> resend before first reply: first fails, queued undo is refused, second succeeds; origin gets seq on each reply, peer gets peer:true without seq
+        let savedJS = callJSObserver
+        defer { callJSObserver = savedJS }
+        var originReplies = [[String: Any]](), peerReplies = [[String: Any]]()
+        let firstObj: (String) -> [String: Any]? = { ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [Any])?.first as? [String: Any] }
+        let origin = app.fluid
+        let peerWin = NSWindow(); peerWin.contentView = there
+        app.viewWindows["agents"] = peerWin
+        app.readyDash.insert(ObjectIdentifier(origin)); app.readyDash.insert(ObjectIdentifier(there))
+        callJSObserver = { w, fn, json in
+            guard fn.contains("mc.fullsend"), let obj = firstObj(json) else { return }
+            if w === origin { originReplies.append(obj) } else if w === there { peerReplies.append(obj) }
+        }
+        ran = []; waiting = []
+        let popRun: (RPCResult) -> Void = { res in if !waiting.isEmpty { waiting.removeFirst()(res) } }
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 1], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 2], from: origin)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "seq": 3], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": false, "op": "on", "name": "ws-seq", "error": "network timed out"}"#, exitCode: 1))
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "on", "name": "ws-seq", "full_send": true}"#, exitCode: 0))
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-seq", "host": "local", "path": "/w/ws-seq", "undo": true, "seq": 4], from: origin)
+        popRun(RPCResult(stdout: #"{"ok": true, "op": "off", "name": "ws-seq", "full_send": false}"#, exitCode: 0))
+        let oSeqs = originReplies.compactMap { $0["seq"] as? Int }
+        let pHasSeq = peerReplies.contains { $0["seq"] != nil }
+        let pAllPeer = !peerReplies.isEmpty && peerReplies.allSatisfy { ($0["peer"] as? Bool) == true }
+        check("runway: fullsend replies echo seq to origin across error/notGone/success and broadcast peer:true without seq (\(oSeqs), ran=\(ran), peers=\(peerReplies.count))",
+              oSeqs == [1, 2, 3, 4] && ran == ["on", "on", "off"] && !pHasSeq && pAllPeer && peerReplies.count == 2)
+    }
     do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
         let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
         let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
@@ -1244,6 +1743,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
         defer { defaultExecutor = saved; callJSObserver = savedJS }
         let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        let refusedObs = callJSObserver; var refused = [String]()
+        callJSObserver = { w, fn, json in if fn.contains("fullsend") { refused.append(json) } }
+        app.fullSendTo("on", "ws-refused", named: "local", undo: false, page: ObjectIdentifier(web), fallback: "srv")?.over = true
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-refused", "host": "local", "undo": true], from: web)
+        callJSObserver = refusedObs
+        check("runway: an Undo with nothing to undo says so for the host it named (\(refused))", refused.count == 1 && refused[0].contains("\"host\":\"local\"") && refused[0].contains("nothing to undo"))
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
         let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
         check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
@@ -1312,6 +1817,152 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
         check("bridge: the sidebar's merge passes its MR on stdin too",
               mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)
+
+        // Dual-host twin & duplicate-name routing for steward, park, fullsend, transcript, logextras, logshare, suggest
+        mock.reset()
+        // Simulate merged snapshot where the second twin overwrites wsHostByName["twin"] = "other-box",
+        // while the explicit target copy lives on "local" at "/mac/repoB/twin".
+        app.indexSnapshotHosts([
+            "pucks": [
+                ["name": "twin", "path": "/mac/repoB/twin", "_runHost": "local"],
+                ["name": "twin", "path": "/srv/repoB/twin", "_runHost": "other-box"],
+            ]
+        ], fallbackHost: "other-box")
+        var bridgeReplies = [(String, [String: Any])]()
+        let firstObj: (String) -> [String: Any]? = { ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [Any])?.first as? [String: Any] }
+        callJSObserver = { w, fn, json in
+            guard w === web, let arg = firstObj(json) else { return }
+            bridgeReplies.append((fn, arg))
+        }
+        app.readyDash.insert(ObjectIdentifier(web))
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "park", "name": "twin", "on": true, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "logextras", "name": "twin", "req": 3, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "logshare", "name": "twin", "text": "hello", "req": 4, "host": "local", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "suggest", "name": "twin", "host": "local", "path": "/mac/repoB/twin"], from: web)
+        check("bridge: steward, park, fullsend, transcript, logextras, logshare, and suggest route to explicit host with --path despite clobbered wsHostByName",
+              mock.calls.count == 7
+              && mock.calls.allSatisfy { $0.host == "local" && $0.remote.contains("--path '/mac/repoB/twin'") }
+              && mock.calls[0].remote.contains("dash.py steward confirm 'twin'")
+              && mock.calls[1].remote.contains("dash.py park 'twin' on")
+              && mock.calls[2].remote.contains("dash.py fullsend on 'twin'")
+              && mock.calls[3].remote.contains("dash.py transcript 'twin'")
+              && mock.calls[4].remote.contains("dash.py logextras 'twin'")
+              && mock.calls[5].remote.contains("dash.py logshare 'twin'")
+              && mock.calls[6].remote.contains("dash.py suggest 'twin'")
+              && bridgeReplies.allSatisfy { $0.1["host"] as? String == "local" && $0.1["path"] as? String == "/mac/repoB/twin" })
+        mock.reset(); bridgeReplies = []
+        var rawSuggestArgs = [[Any]]()
+        callJSObserver = { w, fn, json in
+            guard w === web else { return }
+            if let arg = firstObj(json) { bridgeReplies.append((fn, arg)) }
+            if fn.contains("mc.suggest"), let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [Any] {
+                rawSuggestArgs.append(arr)
+            }
+        }
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "park", "name": "twin", "on": true, "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "fullsend", "op": "on", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "suggest", "name": "twin", "retry": "t-fixci-1", "host": "gone-host", "path": "/mac/repoB/twin"], from: web)
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/mac/bad\0path"], from: web)
+        app.dashMessage(["cmd": "steward", "op": "confirm", "name": "twin", "host": "local", "path": "/" + String(repeating: "a", count: 5000)], from: web)
+        check("bridge: steward, park, fullsend, transcript, and suggest refuse removed host, NUL path, or over-long path without falling back, and suggest error echoes retry ticket",
+              mock.calls.isEmpty && bridgeReplies.count == 7
+              && bridgeReplies.allSatisfy { ($0.1["error"] as? String)?.isEmpty == false }
+              && rawSuggestArgs.count == 1 && rawSuggestArgs[0].count >= 2 && rawSuggestArgs[0][1] as? String == "t-fixci-1")
+
+        // Background page & suggest queues keep dual-host twins independent by (host, path) and skip removed hosts without falling back
+        var twinWork = DashboardWork()
+        twinWork.replaceRows([
+            ["name": "twin", "path": "/srv/twin", "_runHost": "box", "sig": "s1", "suggest_key": "k1", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "s1", "suggest_key": "k2", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/gone/twin", "_runHost": "removed-box", "sig": "s1", "suggest_key": "k3", "built": false, "suggestion": NSNull()],
+        ])
+        let allowedHosts: Set<String> = ["box", "local"]
+        let startedPages = twinWork.startPages(limit: 4) { p in p.host.flatMap { allowedHosts.contains($0) ? $0 : nil } }
+        check("bridge: DashboardWork startPages keeps identical-sig twins distinct by host/path, publishes display names, and skips removed hosts",
+              startedPages.count == 2
+              && startedPages[0].host == "box" && startedPages[0].path == "/srv/twin"
+              && startedPages[1].host == "local" && startedPages[1].path == "/mac/twin"
+              && twinWork.buildingNames == ["twin", "twin"])
+        for p in startedPages { twinWork.finishPage(p) }
+        check("bridge: DashboardWork finishPage clears per-target flight keys and prevents redundant rebuilds on same signature",
+              twinWork.building.isEmpty
+              && twinWork.startPages(limit: 4) { p in p.host.flatMap { allowedHosts.contains($0) ? $0 : nil } }.isEmpty)
+        let twinItems = twinWork.dueSuggestionItems(now: Date(timeIntervalSince1970: 1_000_000), limit: 4) { item in
+            item.host.flatMap { allowedHosts.contains($0) ? $0 : nil }
+        }
+        check("bridge: DashboardWork background suggestions keep dual-host twins distinct by host/path and skip removed hosts",
+              twinItems.count == 2
+              && twinItems[0].host == "box" && twinItems[0].path == "/srv/twin"
+              && twinItems[1].host == "local" && twinItems[1].path == "/mac/twin")
+
+        // End-to-end App.kickBackgroundWork routes buildPage and suggest by host + --path, rejects malformed fields, and skips removed hosts
+        mock.reset()
+        app.indexSnapshotHosts(["pucks": [["name": "stale-inferred", "path": "/stale/ws", "_runHost": "stale-box"]]], fallbackHost: "stale-box")
+        app.dashboardWork = DashboardWork()
+        app.dashboardWork.replaceRows([
+            ["name": "twin", "path": "/srv/twin", "_runHost": host, "sig": "ps1", "suggest_key": "sk1", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/mac/twin", "_runHost": "local", "sig": "ps1", "suggest_key": "sk2", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/old/twin", "_runHost": "removed-host", "sig": "ps1", "suggest_key": "sk3", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/bad\0path", "_runHost": "local", "sig": "ps2", "suggest_key": "sk4", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/" + String(repeating: "z", count: 5000), "_runHost": "local", "sig": "ps3", "suggest_key": "sk5", "built": false, "suggestion": NSNull()],
+            ["name": "twin", "path": "/ok/twin", "_runHost": "bad\0host", "sig": "ps4", "suggest_key": "sk6", "built": false, "suggestion": NSNull()],
+            ["name": "stale-inferred", "path": "/stale/ws", "sig": "ps5", "suggest_key": "sk7", "built": false, "suggestion": NSNull()],
+        ])
+        app.kickBackgroundWork(force: true)
+        let bgPageCalls = mock.calls.filter { $0.remote.contains("dash.py page ") }
+        let bgSuggestCalls = mock.calls.filter { $0.remote.contains("dash.py suggest ") }
+        check("bridge: App.kickBackgroundWork executes buildPage and suggest for valid twins and rejects malformed or stale-host rows",
+              bgPageCalls.count == 2
+              && app.dashboardWork.building.isEmpty
+              && bgPageCalls.contains { $0.host == host && $0.remote.contains("dash.py page 'twin' --path '/srv/twin'") }
+              && bgPageCalls.contains { $0.host == "local" && $0.remote.contains("dash.py page 'twin' --path '/mac/twin'") }
+              && !bgPageCalls.contains { $0.remote.contains("/old/twin") || $0.remote.contains("/ok/twin") || $0.remote.contains("stale-inferred") }
+              && bgSuggestCalls.count == 2
+              && bgSuggestCalls.contains { $0.host == host && $0.remote.contains("dash.py suggest 'twin' --path '/srv/twin'") }
+              && bgSuggestCalls.contains { $0.host == "local" && $0.remote.contains("dash.py suggest 'twin' --path '/mac/twin'") }
+              && !bgSuggestCalls.contains { $0.remote.contains("/old/twin") || $0.remote.contains("/ok/twin") || $0.remote.contains("stale-inferred") })
+
+        // Transcript "new" fetches cancel across workspaces while "older" cursors remain distinct per (host, path, name, before)
+        final class DeferredExecutor: RemoteExecutor {
+            var pending = [(remote: String, finish: (RPCResult) -> Void)]()
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                pending.append((remote, onFinish)); return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                pending.append((remote, onFinish)); return Process()
+            }
+        }
+        let deferred = DeferredExecutor()
+        var trDelivered = [[String: Any]]()
+        defaultExecutor = deferred
+        callJSObserver = { w, fn, json in
+            guard w === web, fn.contains("mc.transcript"), let obj = firstObj(json) else { return }
+            trDelivered.append(obj)
+        }
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/a"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "host": "local", "path": "/mac/b"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "before": "s1:10", "host": "local", "path": "/mac/a"], from: web)
+        app.dashMessage(["cmd": "transcript", "name": "twin", "before": "s1:10", "host": "local", "path": "/mac/b"], from: web)
+        for item in deferred.pending {
+            let b = item.remote.contains("--before 's1:10'") ? "\"s1:10\"" : "null"
+            item.finish(RPCResult(stdout: "{\"entries\":[],\"before\":\(b)}", exitCode: 0))
+        }
+        defaultExecutor = mock
+        check("bridge: transcript new fetch cancels prior workspace while older cursors deliver independently per path",
+              trDelivered.count == 3
+              && trDelivered.contains { $0["path"] as? String == "/mac/b" && $0["before"] is NSNull }
+              && !trDelivered.contains { $0["path"] as? String == "/mac/a" && $0["before"] is NSNull }
+              && trDelivered.contains { $0["path"] as? String == "/mac/a" && $0["before"] as? String == "s1:10" }
+              && trDelivered.contains { $0["path"] as? String == "/mac/b" && $0["before"] as? String == "s1:10" })
     }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
@@ -1514,6 +2165,46 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && editorOpenFile(bid: cursor, host: "devbox", path: "/srv/a.swift", line: 7) == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/a.swift:7").map(EditorOpen.url)
           && editorOpenFile(bid: zed, host: "local", path: "rel/foo.py") == nil
           && editorOpenFile(bid: zed, host: "local", path: "/w/../etc/passwd") == nil)
+    let fakeLocalHosts: Set<String> = ["workbox.local"]
+    check("Open file URI (.openFile): accepts empty, localhost, local hostname, and remote pane hostname (full, short, or .local); rejects foreign/mismatched FQDNs and malformed/unsafe URIs",
+          parseOpenFileURI("file:///srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://localhost/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://127.0.0.1/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://workbox/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://WORKBOX.LOCAL./srv/gl/my%20file.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/my file.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/fix-%231.md", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/fix-#1.md"
+          && parseOpenFileURI("file://workbox.local/srv/gl/report%3A42", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/report:42"
+          && parseOpenFileURI("file://workbox.local/srv/gl/report)", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/report)"
+          && parseOpenFileURI("file://workbox.local/srv/gl/README.md#L10", paneHost: "local", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://other-box.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.local/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.corp.internal/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "devbox.corp.internal", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.local/srv/gl/README.md", paneHost: "devbox.corp.internal", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://devbox.staging.example/srv/gl/README.md", paneHost: "devbox.production.example", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox.evil.example/srv/gl/README.md", paneHost: "devbox.corp.internal", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox.staging.local/srv/gl/README.md", paneHost: "devbox.production.local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox/srv/gl/README.md", paneHost: "ops@devbox", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://10.0.0.1/srv/gl/README.md", paneHost: "10.0.0.1", localHosts: fakeLocalHosts) == "/srv/gl/README.md"
+          && parseOpenFileURI("file://10.0.0.2/srv/gl/README.md", paneHost: "10.0.0.1", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://evil.example/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://_devbox/srv/gl/README.md", paneHost: "_devbox", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://devbox_/srv/gl/README.md", paneHost: "devbox_", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/../etc/passwd", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/%2e%2e/etc/passwd", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/foo%00bar", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/foo%0abar", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/a%2fb", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local/srv/gl/a%5cb", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file:////server/share/file.txt", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local\\srv\\gl\\README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://acct@devbox/srv/gl/README.md", paneHost: "devbox", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("file://workbox.local:8080/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && parseOpenFileURI("smb://workbox.local/srv/gl/README.md", paneHost: "local", localHosts: fakeLocalHosts) == nil
+          && !currentLocalHostNames().isEmpty)
     do {
         var peSrv: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-s1"]]]
         var peMac: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-m1"]]]

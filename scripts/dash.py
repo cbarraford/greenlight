@@ -5,8 +5,9 @@
     dash.py stream [secs] [--trees]  a snapshot every `secs` (default 10); records state changes as history. --trees: each
                               also carries the Basement's `dash.py trees` payload as `basement` (the app's one feed)
     dash.py page <ws> [--fresh] [--quick] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that
-                              workspace's page. --quick: never waits on the model; a layout due for a redesign comes as
-                              cached with stale: true (ask again without --quick for the new one)
+                              workspace's page. --quick: fast open from cached/local facts (no fleet scan, live forge call,
+                              or model wait); a layout due for a redesign comes as cached with stale: true (ask again without
+                              --quick for live forge facts and the new layout)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> [--path P] < prompt            launch an agent in that workspace with the prompt on stdin
@@ -78,6 +79,7 @@ from dash_rpc.source import (  # noqa: E402
     TREE_PATH_RE,
     DashDataSource,
     resolve as _resolve,
+    valid_tree_path,
 )
 
 _TREE_OPS = frozenset({
@@ -620,16 +622,34 @@ def _cli_ask_answer(a: list[str]) -> None:
         print(json.dumps({"name": a[1], "error": str(e)[:200]}))
 
 
-def _cli_log_op(a: list[str]) -> None:
+CARD_KEY_RE = re.compile(r"^[\w .@+~(),/#=%:-]{1,240}\Z")
+
+
+def _opt_path(rest: list[str]) -> tuple[str | None, list[str]]:
+    """Extract an optional ``--path <value>`` from ``rest``, returning ``(path, remaining_args)``."""
+    if "--path" not in rest:
+        return None, rest
+    i = rest.index("--path")
+    if i + 1 >= len(rest) or not rest[i + 1] or "\x00" in rest[i + 1]:
+        sys.exit("bad --path")
+    return rest[i + 1], rest[:i] + rest[i + 2 :]
+
+
+def _cli_log_op(a: list[str], rest: list[str], path: str | None) -> None:
     import log_view  # noqa: PLC0415
     from dash_rpc.transcripts import _ws_path, log_extras as _log_extras  # noqa: PLC0415
 
-    req = int(a[3]) if len(a) == 4 else None
-    base: dict[str, Any] = {"name": a[1], **({"req": req} if req is not None else {})}
+    req = int(rest[2]) if len(rest) == 3 else None
+    base: dict[str, Any] = {
+        "name": rest[0],
+        **({"req": req} if req is not None else {}),
+        **({"path": path} if path else {}),
+    }
+    kw = {"path": path} if path else {}
     if a[0] == "logextras":
-        fn = lambda: _resolve("log_extras", _log_extras)(a[1])
+        fn = lambda: _resolve("log_extras", _log_extras)(rest[0], **kw)
     else:
-        fn = lambda: dict(zip(("text", "removed"), log_view.redact(sys.stdin.read(4 << 20), (a[1], _resolve("_ws_path", _ws_path)(a[1]) or "")), strict=True))
+        fn = lambda: dict(zip(("text", "removed"), log_view.redact(sys.stdin.read(4 << 20), (rest[0], _resolve("_ws_path", _ws_path)(rest[0], **kw) or "")), strict=True))
     _cli_json(a, fn, base)
 
 
@@ -665,8 +685,18 @@ def _cli_tree(a: list[str]) -> None:
         base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
         return _resolve("tree_new", tmod.tree_new)(arg, o)
 
+    def info() -> Any:
+        import contextvars  # noqa: PLC0415
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        info_fn = _resolve("tree_info", tmod.tree_info)
+        sess_fn = _resolve("tree_session", tmod.tree_session)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            f_sess = pool.submit(contextvars.copy_context().run, sess_fn, arg)
+            return {**info_fn(arg), **f_sess.result()}
+
     dispatch: dict[str, Any] = {
-        "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
+        "info": info,
         "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False, expected=_read_merge_expected()),
         "auto-merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=True),
         "ready": lambda: _resolve("tree_ready", tmod.tree_ready)(arg),
@@ -699,7 +729,12 @@ def _cli_named_ws(a: list[str]) -> bool:
     elif cmd == "suggest":
         from dash_rpc.page_design import suggest as _suggest  # noqa: PLC0415
 
-        _cli_json(a, lambda: _resolve("suggest", _suggest)(a[1], **_model_opts(a)), {"name": a[1]})
+        path, rest = _opt_path(a[1:])
+        if not rest or rest[0] in ("--model", "--effort", "--fallback", "--no-fallback", "--path") or not NAME_RE.match(rest[0]):
+            return False
+        base: dict[str, Any] = {"name": rest[0], **({"path": path} if path else {})}
+        kw = {"path": path} if path else {}
+        _cli_json(a, lambda: _resolve("suggest", _suggest)(rest[0], **kw, **_model_opts(rest)), base)
     elif cmd == "run":
         _cli_run(a)
     elif cmd in ("ask", "answer"):
@@ -707,10 +742,15 @@ def _cli_named_ws(a: list[str]) -> bool:
     elif cmd == "transcript":
         from dash_rpc.transcripts import transcript as _transcript  # noqa: PLC0415
 
-        before = a[a.index("--before") + 1] if "--before" in a[:-1] else None
+        path, rest = _opt_path(a[1:])
+        if not rest or rest[0] in ("--before", "--path") or not NAME_RE.match(rest[0]):
+            return False
+        before = rest[rest.index("--before") + 1] if "--before" in rest[:-1] else None
         if before and not re.fullmatch(r"[\w.-]{1,200}:\d{1,9}", before):
             sys.exit("bad --before")
-        _cli_json(a, lambda: _resolve("transcript", _transcript)(a[1], before), {"name": a[1]})
+        base = {"name": rest[0], **({"path": path} if path else {})}
+        kw = {"path": path} if path else {}
+        _cli_json(a, lambda: _resolve("transcript", _transcript)(rest[0], before, **kw), base)
     else:
         return False
     return True
@@ -719,15 +759,7 @@ def _cli_named_ws(a: list[str]) -> bool:
 def _cli_admin_ops(a: list[str]) -> bool:
     import ws_state  # noqa: PLC0415
 
-    if a[:1] == ["steward"] and len(a) == 3 and a[1] in ("on", "off", "confirm", "log") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
-        from dash_rpc.admin import steward_op as _steward_op  # noqa: PLC0415
-
-        _cli_json(a, lambda: _resolve("steward_op", _steward_op)(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300)
-    elif a[:1] == ["fullsend"] and len(a) == 3 and a[1] in ("on", "off") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
-        from dash_rpc.admin import fullsend_op as _fullsend_op  # noqa: PLC0415
-
-        _cli_json(a, lambda: _resolve("fullsend_op", _fullsend_op)(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300, err_extra={"ok": False})
-    elif a[:2] == ["fullsend", "config"]:
+    if a[:2] == ["fullsend", "config"]:
         import fullsend  # noqa: PLC0415
 
         try:
@@ -743,22 +775,49 @@ def _cli_admin_ops(a: list[str]) -> bool:
                     }
                 )
             )
-    else:
+        return True
+    path, rest = _opt_path(a[1:])
+    if len(rest) != 2 or not (CARD_KEY_RE.match(rest[1]) or ws_state.MR_REF_RE.match(rest[1])):
         return False
-    return True
+    base: dict[str, Any] = {"op": rest[0], "name": rest[1], **({"path": path} if path else {})}
+    kw = {"path": path} if path else {}
+    if a[0] == "steward" and rest[0] in ("on", "off", "confirm", "log"):
+        from dash_rpc.admin import steward_op as _steward_op  # noqa: PLC0415
+
+        _cli_json(a, lambda: _resolve("steward_op", _steward_op)(rest[0], rest[1], **kw), base, cap=300)
+        return True
+    if a[0] == "fullsend" and rest[0] in ("on", "off"):
+        from dash_rpc.admin import fullsend_op as _fullsend_op  # noqa: PLC0415
+
+        _cli_json(a, lambda: _resolve("fullsend_op", _fullsend_op)(rest[0], rest[1], **kw), base, cap=300, err_extra={"ok": False})
+        return True
+    return False
+
+
+def _cli_park_or_log(a: list[str]) -> bool:
+    path, rest = _opt_path(a[1:])
+    if a[0] == "park":
+        if len(rest) != 2 or not NAME_RE.match(rest[0]) or rest[1] not in ("on", "off"):
+            return False
+        from dash_rpc.run_ops import park as _park  # noqa: PLC0415
+
+        base: dict[str, Any] = {"name": rest[0], **({"path": path} if path else {})}
+        kw = {"path": path} if path else {}
+        _cli_json(a, lambda: _resolve("park", _park)(rest[0], rest[1] == "on", **kw), base)
+        return True
+    if len(rest) in (1, 3) and NAME_RE.match(rest[0]) and (len(rest) == 1 or (rest[1] == "--req" and rest[2].isdigit())):
+        _cli_log_op(a, rest, path)
+        return True
+    return False
 
 
 def _cli_misc(a: list[str]) -> bool:
-    if a[:1] == ["park"] and len(a) == 3 and NAME_RE.match(a[1]) and a[2] in ("on", "off"):
-        from dash_rpc.run_ops import park as _park  # noqa: PLC0415
-
-        _cli_json(a, lambda: _resolve("park", _park)(a[1], a[2] == "on"), {"name": a[1]})
-    elif a[:1] == ["task"] and len(a) == 3 and NAME_RE.match(a[2]):
+    if a[:1] in (["park"], ["logextras"], ["logshare"]):
+        return _cli_park_or_log(a)
+    if a[:1] == ["task"] and len(a) == 3 and NAME_RE.match(a[2]):
         from dash_rpc.admin import task as _task  # noqa: PLC0415
 
         _cli_json(a, lambda: _resolve("task", _task)(a[1], a[2], sys.stdin.read().strip()[: 20 << 20]), {"op": a[1], "arg": a[2]}, cap=300)
-    elif a[:1] in (["logextras"], ["logshare"]) and len(a) in (2, 4) and NAME_RE.match(a[1]) and (len(a) == 2 or (a[2] == "--req" and a[3].isdigit())):
-        _cli_log_op(a)
     elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
         from dash_rpc.turn import turn as _turn  # noqa: PLC0415
 
@@ -776,7 +835,7 @@ def _cli_misc(a: list[str]) -> bool:
             cap=300,
             err_extra={"ok": False, "status": "uncertain", "uncertain": True},
         )
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and TREE_PATH_RE.match(a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and valid_tree_path(a[2]):
         _cli_tree(a)
     elif a[:1] in (["steward"], ["fullsend"]):
         return _cli_admin_ops(a)
@@ -822,9 +881,11 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
 def _cli_core(a: list[str]) -> bool:
     if a[:1] == ["snapshot"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.snapshot import snapshot as _snapshot  # noqa: PLC0415
 
-        print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("snapshot", _snapshot)(), separators=(",", ":")))
     elif a[:1] == ["stream"]:
         from dash_rpc.stream import _stream as _stream_fn  # noqa: PLC0415
 
@@ -834,9 +895,11 @@ def _cli_core(a: list[str]) -> bool:
             every = 10.0
         _resolve("_stream", _stream_fn)(every, with_trees="--trees" in a)
     elif a[:1] == ["trees"]:
+        import usage  # noqa: PLC0415
         from dash_rpc.trees import trees_payload as _trees_payload  # noqa: PLC0415
 
-        print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
+        with usage.nonblocking(detached=True):
+            print(json.dumps(_resolve("trees_payload", _trees_payload)(), separators=(",", ":")))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
         from dash_rpc.admin import stats as _stats  # noqa: PLC0415
 
@@ -857,7 +920,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(__doc__)
 
 
-__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main"]
+__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main", "valid_tree_path"]
 
 if __name__ == "__main__":
     if _fast_cli_turn(sys.argv[1:]):

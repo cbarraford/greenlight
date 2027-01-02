@@ -245,6 +245,10 @@ def test_config_store_update_dict_and_callable(gl_home: Path) -> None:
     with pytest.raises(ValueError, match="JSON object"):
         config_store.update({"name": "x"})
 
+    cfg_file.write_text("null", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        config_store.update({"name": "x"})
+
 
 def test_config_store_validate_config() -> None:
     assert config_store.validate_config({"merge_method": "squash", "forge_concurrency": 4, "auto_merge": True}) == []
@@ -275,6 +279,31 @@ def test_config_store_validate_config() -> None:
 
     warns = config_store.validate_config({"peers": ["buildbox", "192.0.2.10", "dev@buildbox", 3]})
     assert len(warns) == 2 and "'dev@buildbox' isn't an ssh host alias" in warns[0]
+
+
+def test_config_store_hook_relay_schema(gl_home: Path) -> None:
+    assert config_store.validate_config({"hook_relay": {"enabled": True}}) == []
+    assert config_store.validate_config({"hook_relay": {"enabled": False}}) == []
+    assert config_store.validate_config({"hook_relay": {}}) == []
+    assert config_store.usable({"hook_relay": {"enabled": True}}) == {"hook_relay": {"enabled": True}}
+
+    for bad in (True, "yes", 1, None, ["enabled"]):
+        warns = config_store.validate_config({"hook_relay": bad})
+        assert len(warns) == 1
+        assert "'hook_relay'" in warns[0] and "expected dict" in warns[0]
+        assert "hook_relay" not in config_store.usable({"hook_relay": bad})
+
+    (gl_home / "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}), encoding="utf-8")
+    p = subprocess.run(
+        [sys.executable, str(Path(config_store.__file__).parents[1] / "diag.py"), "doctor", "--quick"],
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "unknown key 'hook_relay'" not in p.stderr
+    checks = {c["check"]: c for c in json.loads(p.stdout)["checks"]}
+    assert checks["config_schema"] == {"check": "config_schema", "ok": True, "n": 0}
 
 
 def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
@@ -397,6 +426,9 @@ def test_proc_forge_slot_and_busy(gl_home: Path) -> None:
 def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc._backoff["spent"] = 0.0
     proc._slots["starved"] = False
+    monkeypatch.setenv("GLAB_CONFIG_DIR", str(gl_home / "no-glab-cfg"))
+    for var in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
 
     # Success
     ok = subprocess.CompletedProcess(["echo", "hi"], 0, "hi\n", "")
@@ -462,3 +494,154 @@ def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.
         assert d["slot_busy"] == proc.SLOT_BUSY_TRIES
         assert proc._slots["starved"] is True
     proc._slots["starved"] = False
+
+
+def test_settings_writers_preserve_disjoint_updates_and_raw_sections(gl_home):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    import autonomy
+    import decide
+    import fullsend
+
+    path = gl_home / "config.json"
+    raw = {"other": 42, "system_one": "jev", "full_send": {"extra": True}, "orchestrator": {"keep": 1},
+           "delivery": {"Audit Blocked": "banner", "other": "desk"}}
+    path.write_text(json.dumps(raw))
+    assert config_store.config(path=path)["other"] == 42  # prime stat_cached_json before writes
+
+    barrier = threading.Barrier(4)
+
+    def run_synced(fn, *args, **kwargs):
+        barrier.wait(timeout=5)
+        return fn(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        confidence = pool.submit(run_synced, fullsend.set_min_confidence, 0.8)
+        model = pool.submit(run_synced, fullsend.set_conf, effort="high")
+        provider = pool.submit(run_synced, decide.set_conf, fallback="haiku")
+        delivery = pool.submit(run_synced, autonomy.set_delivery, [("audit-blocked", "board")])
+        assert confidence.result()["min_confidence"] == 0.8
+        assert model.result() == fullsend.conf()
+        assert provider.result() == decide.conf()
+        assert delivery.result() == {"other": "desk", "audit-blocked": "board"}
+    raw["orchestrator"]["min_confidence"] = 0.8
+    raw["full_send"]["effort"] = "high"
+    raw["system_one"] = {"provider": "jev", "fallback": "haiku"}
+    raw["delivery"] = delivery.result()
+    assert path.read_text() == json.dumps(raw, indent=2) + "\n"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    cached = config_store.config(path=path)
+    assert cached["orchestrator"]["min_confidence"] == 0.8
+    assert cached["full_send"]["effort"] == "high"
+    assert cached["system_one"] == {"provider": "jev", "fallback": "haiku"}
+    assert cached["delivery"] == delivery.result()
+
+
+def test_decide_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
+    import decide
+
+    path = gl_home / "config.json"
+    path.write_text('{"system_one":{"provider":"jev","fallback":"haiku"}}')
+    update = config_store.update
+
+    def followed_by_another_writer(edit, *, path, **kwargs):
+        committed = update(edit, path=path, **kwargs)
+        assert json.loads(path.read_text()) == {"system_one": {"provider": "jev"}}
+        update({"system_one": {"provider": "local"}}, path=path)
+        return committed
+
+    monkeypatch.setattr(config_store, "update", followed_by_another_writer)
+    saved = decide.set_conf(fallback=None)
+    assert saved["provider"] == "jev" and saved["fallback"] is None
+    assert decide.conf()["provider"] == "local"
+
+
+def test_fullsend_returns_its_own_commit_without_rereading(gl_home, monkeypatch):
+    import fullsend
+
+    path = gl_home / "config.json"
+    path.write_text('{"full_send":{"effort":"medium","extra":true}}')
+    update = config_store.update
+
+    def followed_by_another_writer(edit, *, path, **kwargs):
+        committed = update(edit, path=path, **kwargs)
+        assert json.loads(path.read_text()) == {"full_send": {"effort": "high", "extra": True}}
+        update({"full_send": {"effort": "low"}}, path=path)
+        return committed
+
+    monkeypatch.setattr(config_store, "update", followed_by_another_writer)
+    saved = fullsend.set_conf(effort="high")
+    assert saved["effort"] == "high"
+    assert fullsend.conf()["effort"] == "low"
+
+
+def test_settings_replace_failure_leaves_no_scratch_file(gl_home):
+    import fullsend
+
+    path = gl_home / "config.json"
+    path.write_text("{}")
+    with mock.patch.object(os, "replace", side_effect=OSError("failed")), pytest.raises(OSError):
+        fullsend.set_min_confidence(0.5)
+    assert path.read_text() == "{}"
+    assert {p.name for p in gl_home.iterdir()} <= {"config.json", "config.lock"}
+
+
+def test_settings_preserve_read_errors(gl_home):
+    import autonomy
+    import decide
+    import fullsend
+
+    path = gl_home / "config.json"
+    setters = (
+        decide.set_conf,
+        fullsend.set_conf,
+        lambda: fullsend.set_min_confidence(0.5),
+        lambda: autonomy.set_delivery([("watch", "desk")]),
+    )
+    path.write_text("{broken")
+    for setter in setters:
+        with pytest.raises(json.JSONDecodeError):
+            setter()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError), pytest.raises(PermissionError):
+            setter()
+    assert path.read_text() == "{broken"
+
+    path.write_text("[]")
+    for setter in setters:
+        with pytest.raises(ValueError, match="expected a JSON object"):
+            setter()
+    assert path.read_text() == "[]"
+
+
+def test_settings_preserve_inaccessible_symlink_target(gl_home):
+    import autonomy
+    import decide
+    import fullsend
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 000 directory permissions")
+    hidden = gl_home / "hidden"
+    hidden.mkdir()
+    target = hidden / "config.json"
+    target.write_text('{"keep": 1}\n', encoding="utf-8")
+    path = gl_home / "config.json"
+    path.symlink_to(target)
+    hidden.chmod(0o000)
+    try:
+        for setter in (
+            lambda: fullsend.set_conf(effort="high"),
+            lambda: fullsend.set_min_confidence(0.8),
+            lambda: decide.set_conf(fallback="haiku"),
+            lambda: autonomy.set_delivery([("watch", "desk")]),
+        ):
+            with pytest.raises(PermissionError):
+                setter()
+        with pytest.raises(ValueError, match="invalid"):
+            config_store.update({"name": "x"})
+        assert path.is_symlink()
+        assert os.readlink(path) == str(target)
+        assert not list(gl_home.glob(".config.json.*"))
+    finally:
+        hidden.chmod(0o700)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"keep": 1}

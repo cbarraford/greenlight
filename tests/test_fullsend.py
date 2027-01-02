@@ -3510,6 +3510,46 @@ def test_only_an_answer_that_pushes_a_rewritten_branch_waits(waiting, monkeypatc
     assert not asks._awaits_push_yes(rec | {"key": fullsend.hold_key(r, head, "diverged")}, r, push)
     assert not asks._awaits_push_yes(rec | {"sha": "0" * 40}, r, push)
     assert not asks._awaits_push_yes(rec | {"answered": int(time.time()) - asks.LATE_SECS - 5}, r, push)
+    # Real audit push objections in the repo's cache: a contract objection suppresses the publish question so don't deadlock,
+    # recoverable Audit unavailable errors (fresh or expired, tried < MAX_AUTO_ATTEMPTS) keep waiting for publish approval,
+    # and exhausted Audit unavailable errors (tried >= MAX_AUTO_ATTEMPTS) emit a human audit hold instead so don't deadlock.
+    import audit
+    import orchestrate
+    import ws_state
+    target = git("rev-parse", "origin/main")
+    audit.push_objection(r, head, target, result={"failed": [{"contract": "NoScopeCreep"}]})
+    assert not asks._awaits_push_yes(rec, r, push)
+    audit.push_objection(r, head, target, result={"failed": [], "error": "provider unavailable"})
+    assert asks._awaits_push_yes(rec, r, push)
+    status_path = audit.state_dir() / f"{audit.key(r['path'], head, action='push_status')}.json"
+    expired = json.loads(status_path.read_text(encoding="utf-8"))
+    expired["ts"] = int(time.time()) - audit.RETRY - 60
+    status_path.write_text(json.dumps(expired), encoding="utf-8")
+    assert asks._awaits_push_yes(rec, r, push)
+    card = ws_state.load(r["card"])
+    orig_dispatches = list(card.get("dispatches") or [])
+    # Marked quota deaths are refunded and never exhaust publish attempts (both _recover_local and _awaits_push_yes agree)
+    card["dispatches"] = orig_dispatches + [
+        {"sig": f"publish@{head}:{r['mr']['sha']}:q{i}", "ts": int(time.time()) - 300, "judged": True, "quota": True}
+        for i in range(orchestrate.MAX_AUTO_ATTEMPTS)
+    ]
+    ws_state.save(card)
+    rec_quota = orchestrate._recover_local(r, ws_state.load(r["card"]))
+    assert rec_quota and rec_quota.get("state") != "audit", rec_quota
+    assert asks._awaits_push_yes(rec, r, push)
+    # Cross-head one_turn publish dispatches share the per-PR-head cap and exhaust Audit unavailable into a human audit hold
+    card["dispatches"] = orig_dispatches + [
+        {"sig": f"publish@{'1' * 40}:{r['mr']['sha']}:t{i}", "ts": int(time.time()) - 300, "judged": True, "one_turn": True}
+        for i in range(orchestrate.MAX_AUTO_ATTEMPTS)
+    ]
+    ws_state.save(card)
+    rec_act = orchestrate._recover_local(r, ws_state.load(r["card"]))
+    assert rec_act and rec_act.get("state") == "audit" and ":audit:" in (rec_act.get("local_hold") or ""), rec_act
+    assert not asks._awaits_push_yes(rec, r, push)
+    card["dispatches"] = orig_dispatches
+    ws_state.save(card)
+    audit.push_objection(r, head, target, result={"ok": True, "failed": []})
+    assert asks._awaits_push_yes(rec, r, push)
     _plan_act(r)
     _reply("Leave it")
     assert asks._awaits_push_yes(rec, r, push)
@@ -3553,7 +3593,10 @@ def test_a_parked_rewritten_row_asks_push_it_launches_and_the_gate_takes_it(wait
     monkeypatch.setattr(time, "time", lambda: real() + 200)
     assert audit._recorded_push_allowed(r, head, target)  # also once it has settled
     monkeypatch.setattr(time, "time", real)
+    before_withdrawal = ws_state.decision_records()
+    assert not orchestrate.parked(r, {}, before_withdrawal)
     _edit("@stuck:ws-7:fork", answer="leave it", answered=int(time.time()) + 5, answer_via=next(iter(decisions.REPLY)), choice=1)
+    assert orchestrate.parked(r, {}, before_withdrawal)  # the planner still has its earlier snapshot
     assert orchestrate.parked(r, {}, ws_state.decision_records()) and not audit._recorded_push_allowed(r, head, target)
 
 
@@ -6232,6 +6275,61 @@ def test_stack_root_and_rebase_only_repo_stay_on_managed_rebase(monkeypatch):
     assert fullsend._integration_method({**base_row, "stack": {"depth": 0, "parent": None, "children": 1}}) == "rebase"
     monkeypatch.setattr(greenlight, "gh", lambda *a: {"protected": False, "commit": {"sha": "abc"}} if "branches/" in a[-1] else rebase_only)
     assert fullsend._integration_method(base_row) == "rebase"
+
+
+def test_github_integration_policy_respects_ruleset_allowed_merge_methods(monkeypatch):
+    base_row = {"forge": "github", "project": "acme/repo", "mr": {"target_branch": "main", "source_branch": "feat", "sha": "abc", "fork": False}}
+    monkeypatch.setattr(greenlight, "repo_merge_method", lambda *a: "merge")
+    allow_all = {"data": {"repository": {"viewerPermission": "ADMIN", "mergeCommitAllowed": True, "squashMergeAllowed": True,
+                                         "defaultBranchRef": {"name": "main", "branchProtectionRule": {"requiresLinearHistory": False}}}}}
+    merge_only_repo = {"data": {"repository": {"viewerPermission": "ADMIN", "mergeCommitAllowed": True, "squashMergeAllowed": False,
+                                               "defaultBranchRef": {"name": "main", "branchProtectionRule": {"requiresLinearHistory": False}}}}}
+
+    def set_env(repo_resp, rules):
+        monkeypatch.setattr(greenlight, "gh", lambda *a: {"protected": False, "commit": {"sha": "abc"}} if "branches/" in a[-1] else repo_resp)
+        monkeypatch.setattr(greenlight, "gh_branch_rules", lambda *a: rules)
+
+    # Single ruleset restricting to rebase-only -> must rebase
+    set_env(allow_all, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Intersecting rulesets leaving only rebase -> must rebase
+    set_env(allow_all, [
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "rebase"]}},
+        {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}},
+    ])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Repo disables squash while ruleset disables merge -> only rebase left -> must rebase
+    set_env(merge_only_repo, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash", "rebase"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+    assert fullsend._integration_method(base_row) == "rebase"
+
+    # Empty or malformed rules/parameters/allowed_merge_methods fail closed to rebase
+    for bad_rules in (
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": []}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["fast_forward"]}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": None}}],
+        [{"type": "pull_request", "parameters": {"allowed_merge_methods": "rebase"}}],
+        [{"type": "pull_request", "parameters": None}],
+        [{"type": "pull_request"}],
+        [{"type": "pull_request", "parameters": "bad"}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": "2"}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": -1}}],
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": True}}],
+        [{"type": 123}],
+        [{"type": "   "}],
+    ):
+        set_env(allow_all, bad_rules)
+        assert fullsend._github_integration_policy("acme/repo", "main") == ("main", False)
+        assert fullsend._integration_method(base_row) == "rebase"
+
+    # Ruleset allowing squash when repo allows squash -> non-rebase merge still permitted
+    set_env(allow_all, [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}])
+    assert fullsend._github_integration_policy("acme/repo", "main") == ("main", True)
+    assert fullsend._integration_method(base_row) == "merge"
 
 
 def test_undo_already_done_publication_revokes_push_approval(rewritten, gl_home, monkeypatch):

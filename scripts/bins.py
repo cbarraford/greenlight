@@ -6,12 +6,30 @@ manager's folder (`npm i -g @openai/codex` under nvm) on PATH.
 ensure_path() appends those folders to os.environ's PATH, so every subprocess finds them; find() resolves one tool to
 an absolute path, config.json's "bins" ({"wt": "/path/to/wt"}) first.
 """
-import glob
+from __future__ import annotations
+
 import json
 import os
 import re
-import shutil
+import sys
+import threading
 from pathlib import Path
+
+
+def _shutil():
+    m = globals().get("shutil")
+    if m is None:
+        import shutil as mod
+
+        globals()["shutil"] = mod
+        return mod
+    return m
+
+
+def __getattr__(name):
+    if name == "shutil":
+        return _shutil()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Where `npm i -g` (or mise, asdf, `pnpm add -g`) puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
 # is the same list.
@@ -47,6 +65,8 @@ DIRS = (
 
 def _versions(pattern):
     """The folders a `*` pattern matches: nvm's default version first when its alias names one, then the newest first."""
+    import glob
+
     try:
         default = Path("~/.nvm/alias/default").expanduser().read_text().strip().lstrip("v")
     except (OSError, ValueError, RuntimeError):
@@ -79,15 +99,45 @@ def _clean_override(val):
     return s
 
 
+_CONF_LOCK = threading.Lock()
+_CONF_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, object] | None]] = {}
+
+
+def _bins_config() -> dict[str, object] | None:
+    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag; open+fstat avoids extra stat() calls
+    cfg = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "config.json"
+    cfg_key = str(cfg)
+    try:
+        with cfg.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            with _CONF_LOCK:
+                cached = _CONF_CACHE.get(cfg_key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+            data = fh.read()
+    except OSError:
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
+    try:
+        raw = json.loads(data).get("bins")
+    except (ValueError, AttributeError):
+        with _CONF_LOCK:
+            _CONF_CACHE.pop(cfg_key, None)
+        return None
+    conf = raw if isinstance(raw, dict) else None
+    with _CONF_LOCK:
+        if len(_CONF_CACHE) >= 32:
+            _CONF_CACHE.clear()
+        _CONF_CACHE[cfg_key] = (sig, conf)
+    return conf
+
+
 def configured(name):
     """config.json's bins.<name>, "~" expanded; None when unset, invalid, or relative."""
-    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag
-    home = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-    try:
-        conf = json.loads((home / "config.json").read_text()).get("bins")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return _clean_override(conf.get(name)) if isinstance(conf, dict) else None
+    conf = _bins_config()
+    return _clean_override(conf.get(name)) if conf is not None else None
 
 
 def find(name, env=None, override=None):
@@ -100,7 +150,49 @@ def find(name, env=None, override=None):
 
 
 def _lookup(name):
-    return shutil.which(name) or next((p for d in _dirs() if is_executable(p := os.path.join(d, name))), None)
+    return _shutil().which(name) or next((p for d in _dirs() if is_executable(p := os.path.join(d, name))), None)
+
+
+def _abs_executable(p):
+    return bool(p) and os.path.isabs(p) and is_executable(p)
+
+
+def python():
+    """An absolute path to a stable Python matching this runtime, or None.
+
+    Prefers config.json's bins.python3, then a `python3` on PATH or in DIRS resolving to sys.executable
+    (e.g. /opt/homebrew/bin/python3 instead of a versioned Cellar path), then sys.executable itself.
+    """
+    ov = configured("python3")
+    if ov:
+        p = ov if os.sep in ov else _lookup(ov)
+        if _abs_executable(p):
+            return p
+    exe = sys.executable or ""
+    if not _abs_executable(exe):
+        p = _lookup("python3")
+        return p if _abs_executable(p) else None
+    exe_real = os.path.realpath(exe)
+    candidates = (_shutil().which("python3"), *(os.path.join(d, "python3") for d in _dirs()))
+    for cand in candidates:
+        if cand and _abs_executable(cand) and os.path.realpath(cand) == exe_real:
+            return cand
+    return exe
+
+
+def python_script_cmd(script: str, *args: str) -> str:
+    """Shell command running `script` with Greenlight's resolved Python, falling back to `python3` on PATH.
+
+    Skips silently if `script` is gone; preserves the script's exit code via `exec`.
+    """
+    import shlex
+
+    py = str(python() or "")
+    return shlex.join([
+        "/bin/sh", "-c",
+        's=$1; p=$2; shift 2; if [ -f "$s" ]; then py=python3; if [ -f "$p" ] && [ -x "$p" ]; then py="$p"; fi; exec "$py" "$s" "$@"; fi',
+        "_", script, py, *args,
+    ])
 
 
 def ensure_path(environ=None):

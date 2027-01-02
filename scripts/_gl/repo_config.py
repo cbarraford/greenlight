@@ -8,11 +8,11 @@ default: what you set wins. Precedence, lowest to highest:
   keys you set)  <  your per-repo override `$GREENLIGHT_HOME/repos/<org>__<repo>.json` (and `by-host/<host>__<org>__<repo>.json`
   for hooks/host-specific overrides)  <  env (GREENLIGHT_IOS_HOST, …)
 
-Files are read from the repo's main checkout (web/ios/macos also from the worktree, above the main checkout's), never
-through a symlink, never past CAP. The sections in GATED steer or run agents (prompts, the lifecycle's automerge and
-approval knobs, Auto-run), so trust.py hashes them with the playbook and callers use them only once you approved it;
-this module only reads, validates and layers. Stdlib-only leaf module (Tier 0): must not import any top-level
-`scripts/*.py` module.
+Files are read only from the repo's main checkout (never a linked worktree's branch), never through a symlink, never
+past CAP. The sections in GATED steer or run agents (prompts, the lifecycle's automerge and approval knobs, Auto-run),
+start dev servers/env (`web`), or direct SSH/build bridges (`ios`, `macos`), so trust.py hashes them with the playbook
+and callers use them only once you approved it; this module only reads, validates and layers. Stdlib-only leaf module
+(Tier 0): must not import any top-level `scripts/*.py` module.
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ HOST_MODES: tuple[str, ...] = ("server", "mac", "auto")
 KIND_RE = re.compile(r"[\w-]{1,64}")
 DOC_RE = re.compile(r"\.greenlight/[\w.-][\w./-]{0,199}\.md")
 STEM_RE = re.compile(r"[\w.-]{1,200}")
-GATED: tuple[str, ...] = ("lifecycle", "prompts", "automation")
+GATED: tuple[str, ...] = ("lifecycle", "prompts", "automation", "web", "ios", "macos")
 HOOKS: tuple[str, ...] = ("setup", "teardown")
 TRUST_GATED: tuple[str, ...] = (*GATED, *HOOKS)
 PROMPT_CAP = 8192  # characters, one prompt
@@ -868,16 +868,23 @@ def set_override(stem: str, key: str, value: Any = None, *, reset: bool = False,
 # ---- layering: what applies
 
 def section(name: str, root: str | Path, main: str | Path | None = None, project: str | None = None,
-            *, also: tuple[str, ...] = ()) -> dict[str, Any]:
-    """One object section (web, ios, macos) as it applies to the checkout at root, lowest first: the main checkout's
-    files, root's own (a worktree's branch), your config.json's section (only what you set), your override's. Each
-    layer's section updates the one below key by key; all layers of each `also` section apply beneath all layers of
-    `name` (so a user's `ios` override never clobbers a repo's `macos` keys). Env comes last, in callers."""
+            *, also: tuple[str, ...] = (), repo: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One object section (web, ios, macos) as it applies to the checkout at root, lowest first: the repo's
+    (main checkout only, and only when approved by trust.py for TRUST_GATED sections), your config.json's section
+    (only what you set), your override's. Each layer's section updates the one below key by key; all layers of each
+    `also` section apply beneath all layers of `name` (so a user's `ios` override never clobbers a repo's `macos`
+    keys). Env comes last, in callers.
+
+    Pass `repo=snap["config"]` from `trust.trusted(main)` so the already-hashed bytes apply without re-reading disk.
+    For TRUST_GATED sections, omitting `repo` fails closed (omits the repo layer).
+    """
     names = (*also, name)
-    layers: list[dict[str, Any]] = []
-    if main and os.path.realpath(main) != os.path.realpath(root):
-        layers.append(read_repo(main) or {})
-    layers += [read_repo(root) or {}, global_config(), override_for(main or root, project)]
+    repo_layer: dict[str, Any] = {}
+    if repo is not None:
+        repo_layer = repo
+    elif not any(n in TRUST_GATED for n in names):
+        repo_layer = read_repo(main or root) or {}
+    layers: list[dict[str, Any]] = [repo_layer, global_config(), override_for(main or root, project)]
     out: dict[str, Any] = {}
     for n in names:
         for layer in layers:

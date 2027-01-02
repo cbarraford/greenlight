@@ -42,7 +42,7 @@ RUN_ENV = frozenset({
     "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_PERSONS_COREDUMP_FILTER",
     "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_EFFORT",
     "CLAUDE_PID", "GREENLIGHT_CHAT_DIR", "GREENLIGHT_FROM", "GREENLIGHT_REQUEST", "GREENLIGHT_REQUEST_FILE", "GREENLIGHT_RUN",
-    *(var for var, _ in diag.HARNESS_ENV)})
+    "GREENLIGHT_SESSION", *(var for var, _ in diag.HARNESS_ENV)})
 
 
 def run_vars(env):
@@ -94,8 +94,10 @@ def wanted(socket):
 
 def plist(tmux, socket, env=None):
     env = os.environ if env is None else env  # the caller's: term_bridge passes the env it gives panes
+    env_vars = {k: env[k] for k in ENV_KEYS if env.get(k)}
+    env_vars["GREENLIGHT_TMUX_SOCKET"] = socket
     return {"Label": LABEL, "ProgramArguments": [tmux, "-L", socket, "-f", "/dev/null", "-D"],
-            "EnvironmentVariables": {k: env[k] for k in ENV_KEYS if env.get(k)}, "ProcessType": "Interactive",
+            "EnvironmentVariables": env_vars, "ProcessType": "Interactive",
             "SoftResourceLimits": {"NumberOfFiles": NOFILE}}
 
 
