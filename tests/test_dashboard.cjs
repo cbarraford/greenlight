@@ -10347,7 +10347,7 @@ test("Agent log view phase 1: status strip, per-line relative-time gutter, and '
   // Pane log styling and per-line relative-time gutter
   assert.equal(await page.evaluate(() => document.getElementById("aout-log").classList.contains("pane")), true);
   assert.deepEqual(await page.$$eval("#aout-list .aoe.line .aots", es => es.map(e => e.textContent)), ["10m ago", "3m ago"]);
-  assert.equal(await page.$eval("#aout-list .aoe.line .aots", e => getComputedStyle(e).userSelect), "none", "gutter is non-selectable so copy grabs only log lines");
+  assert.equal(await page.$eval("#aout-list .aoe.line .aots", e => getComputedStyle(e).webkitUserSelect), "none", "gutter is non-selectable so copy grabs only log lines");
   assert.equal(await page.$("#aout-looked"), null, "first visit has no 'Since you last looked' divider");
 
   // Basement shortcut posts {cmd: "basement", path}
