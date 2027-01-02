@@ -1,4 +1,5 @@
 """checklist.py: which checks a change must pass, read from `.greenlight/checklist.md` and `.greenlight/checklist/*.md`."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -163,15 +164,17 @@ def test_symlinks_are_ignored_in_worktree_and_base(repo, tmp_path, capsys):
     outside_dir.mkdir()
     (outside_dir / "ext.md").write_text("- `scripts/*.py`: Leaked outside dir.\n")
 
-    # 1) Symlinked file inside .greenlight/checklist/
+    # 1) Symlinked file inside .greenlight/checklist/ (including a target that looks like a bullet)
     folder = repo / checklist.DIR
     folder.mkdir()
     (folder / "leak.md").symlink_to(outside)
+    (folder / "bullet-link.md").symlink_to("- `scripts/*.py`: Leaked symlink target.")
     _git(repo, "checkout", "-q", "base")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "add symlink file")
     _git(repo, "checkout", "-q", "feat")
     _git(repo, "merge", "-q", "base")
+    assert checklist._base_files(str(repo), "base") == [checklist.FILE]
     assert all("Leaked" not in i for i in checklist.read(repo))
     (repo / "scripts" / "a.py").write_text("changed\n")
     out = run(capsys)
@@ -179,6 +182,7 @@ def test_symlinks_are_ignored_in_worktree_and_base(repo, tmp_path, capsys):
 
     # 2) Symlinked .greenlight/checklist directory
     (folder / "leak.md").unlink()
+    (folder / "bullet-link.md").unlink()
     folder.rmdir()
     folder.symlink_to(outside_dir)
     assert all("Leaked" not in i for i in checklist.read(repo))
@@ -190,11 +194,18 @@ def test_symlinks_are_ignored_in_worktree_and_base(repo, tmp_path, capsys):
     assert checklist.read(repo) == []
 
 
-def test_unreadable_worktree_checklist_is_an_error(repo, capsys):
+def test_unreadable_worktree_checklist_is_an_error(repo, capsys, monkeypatch):
     folder = repo / checklist.DIR
     folder.mkdir()
     bad = folder / "unreadable.md"
     bad.write_text("- `scripts/*.py`: Unreadable.\n")
+    if getattr(os, "geteuid", lambda: 1)() == 0:
+        orig = Path.read_text
+        monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if self == bad else orig(self, *a, **kw))
+        assert checklist.main(["--base", "base"]) == 1
+        got = capsys.readouterr()
+        assert got.out == "" and "can't read worktree checklist" in got.err
+        return
     bad.chmod(0o000)
     try:
         assert checklist.main(["--base", "base"]) == 1

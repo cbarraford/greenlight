@@ -399,7 +399,11 @@ def _match_lifecycle_checklist(repo_dir: Path, recent_files: set[str]) -> list[s
         if checklist.files(repo_dir):
             bullets = checklist.read(repo_dir)
         else:
-            path = next((p for rel in (".greenlight/lifecycle.md", "lifecycles/greenlight.md") if (p := repo_dir / rel).is_file()), None)
+            path = next(
+                (p for rel in (".greenlight/lifecycle.md", "lifecycles/greenlight.md")
+                 if not (p := repo_dir / rel).parent.is_symlink() and not p.is_symlink() and p.is_file()),
+                None,
+            )
             bullets = _extract_checklist_section(path.read_text(encoding="utf-8", errors="replace")) if path else []
     except OSError:
         return []

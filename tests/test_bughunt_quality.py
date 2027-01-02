@@ -135,6 +135,15 @@ def test_match_lifecycle_checklist_reads_combined_checklist_files(git_repo, gl_h
     assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == []
 
 
+def test_match_lifecycle_checklist_rejects_symlinked_fallback(git_repo, tmp_path, gl_home):
+    repo = git_repo("symlink-fallback")
+    outside = tmp_path / "outside-gl"
+    outside.mkdir()
+    (outside / "lifecycle.md").write_text("## Checklist\n- `scripts/*.py`: External leak.\n")
+    (repo / ".greenlight").symlink_to(outside)
+    assert bq._match_lifecycle_checklist(repo, {"scripts/foo.py"}) == []
+
+
 def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch, gl_home):
     repo = git_repo("cov-json-repo")
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "empty-tmp"))
