@@ -495,6 +495,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._tell(m[1], device)
         if path == "/v1/chief/tabs":
             return self._chief_tab_add(device)
+        if path == "/v1/chief/tabs/fork":
+            return self._chief_tab_fork(device)
+        if path == "/v1/chief/tabs/reorder":
+            return self._chief_tab_reorder(device)
         if m := CHIEF_PATH.fullmatch(path):
             return self._chief(m[1], device)
         m = ANSWER_PATH.fullmatch(path)
@@ -575,6 +579,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if res.get("ok"):
             return self._reply(200, {"did": "created", "tab": res["tab"], "tabs": res["tabs"], "rev": res.get("rev", 0)})
         return self._reply(409, {"did": "failed", "why": res.get("error") or "Couldn't add a tab."})
+
+    def _chief_tab_fork(self, device: str) -> None:
+        if (doc := self._said()) is None:
+            return None
+        source = doc.get("from")
+        if not isinstance(source, str) or not chat_tabs.valid_id(source):
+            return self._refuse(400, "bad_request", "A tab fork needs a valid source tab id.")
+        title = doc.get("title")
+        if title is not None and (not isinstance(title, str) or len(title) > chat_tabs.MAX_TITLE * 2):
+            return self._refuse(400, "bad_request", "A tab title must be short text.")
+        with diag.span("phone", op="chief_tab_fork", name_h=diag.h(device)) as sp:
+            res = chat_tabs.fork(source, title=title)
+            sp["did"] = "forked" if res.get("ok") else "failed"
+        if res.get("ok"):
+            return self._reply(200, {"did": "forked", "tab": res["tab"], "tabs": res["tabs"], "rev": res.get("rev", 0)})
+        return self._reply(409, {"did": "failed", "why": res.get("error") or "Couldn't fork that tab."})
+
+    def _chief_tab_reorder(self, device: str) -> None:
+        if (doc := self._said()) is None:
+            return None
+        order = doc.get("order")
+        if not isinstance(order, list) or not (1 <= len(order) <= chat_tabs.MAX_TABS) or not all(chat_tabs.valid_id(t) for t in order):
+            return self._refuse(400, "bad_request", "A tab reorder needs a list of valid tab ids.")
+        with diag.span("phone", op="chief_tab_reorder", name_h=diag.h(device)) as sp:
+            res = chat_tabs.reorder(order)
+            sp["did"] = "reordered" if res.get("ok") else "failed"
+        if res.get("ok"):
+            return self._reply(200, {"did": "reordered", "tabs": res["tabs"], "rev": res.get("rev", 0)})
+        return self._reply(409, {"did": "failed", "why": res.get("error") or "Couldn't reorder tabs."})
 
     def _chief(self, op: str, device: str) -> None:
         if (doc := self._said()) is None:

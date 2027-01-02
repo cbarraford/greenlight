@@ -1713,6 +1713,8 @@ extension UITestServer {
         guard let win = window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
+        } else if what.hasPrefix("drag:") {
+            return dragControl(win, String(what.dropFirst(5)))
         } else if what.hasPrefix("pick:") {
             return pick(win, String(what.dropFirst(5)))
         } else if what == "find" {
@@ -1751,6 +1753,33 @@ extension UITestServer {
         NSApp.postEvent(up, atStart: true)
         win.sendEvent(down)
         if let e = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) { win.sendEvent(e) }  // no tracking loop took it
+        return nil
+    }
+
+    /// "drag:<src>-><dst>": a real AppKit mouse drag from `src`'s centre to `dst`'s centre through NSWindow.sendEvent.
+    private func dragControl(_ win: NSWindow, _ spec: String) -> String? {
+        guard win.isVisible else { return "window not visible" }
+        let parts = spec.components(separatedBy: "->")
+        guard parts.count == 2 else { return "bad drag: \(spec)" }
+        win.contentView?.superview?.layoutSubtreeIfNeeded()
+        guard let src = UITestServer.viewFrame(win, parts[0]) else { return "no control: \(parts[0])" }
+        guard let dst = UITestServer.viewFrame(win, parts[1]) else { return "no control: \(parts[1])" }
+        let from = NSPoint(x: src.midX, y: src.midY), to = NSPoint(x: dst.midX, y: dst.midY)
+        func ev(_ type: NSEvent.EventType, _ p: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                               pressure: type == .leftMouseUp ? 0 : 1)
+        }
+        guard let down = ev(.leftMouseDown, from) else { return "no event" }
+        win.sendEvent(down)
+        let steps = max(4, Int((hypot(to.x - from.x, to.y - from.y) / 6).rounded(.up)))
+        for i in 1...steps {
+            let frac = CGFloat(i) / CGFloat(steps)
+            let p = NSPoint(x: from.x + (to.x - from.x) * frac, y: from.y + (to.y - from.y) * frac)
+            if let moved = ev(.leftMouseDragged, p) { win.sendEvent(moved) }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
+        if let up = ev(.leftMouseUp, to) { win.sendEvent(up) }
         return nil
     }
 

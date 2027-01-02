@@ -550,31 +550,48 @@ enum API {
         return try decode(Turn.self, data)
     }
 
+    private struct RawTab: Decodable {
+        let id: String, title: String
+        var chatTab: ChatTab { ChatTab(id: id, title: title, running: false, asking: false, reply_at: 0) }
+    }
+
     /// Add a new Chief chat tab on `h`.
     static func addChatTab(_ h: Host, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab], rev: Int) {
-        struct Created: Decodable {
-            struct RawTab: Decodable { let id: String, title: String }
-            let tab: RawTab, tabs: [RawTab], rev: Int?
-        }
+        struct Created: Decodable { let tab: RawTab, tabs: [RawTab], rev: Int? }
         let body: [String: String] = title.map { ["title": $0] } ?? [:]
         let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs"), token: h.token, body: body)
         guard code == 200 else { throw fault(code, data) }
         let c = try decode(Created.self, data)
-        let tab = ChatTab(id: c.tab.id, title: c.tab.title, running: false, asking: false, reply_at: 0)
-        let list = c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
-        return (tab, list, c.rev ?? 0)
+        return (c.tab.chatTab, c.tabs.map(\.chatTab), c.rev ?? 0)
     }
 
     /// Close a Chief chat tab on `h`.
     static func closeChatTab(_ h: Host, _ tabID: String) async throws(Trouble) -> (tabs: [ChatTab], rev: Int) {
-        struct Closed: Decodable {
-            struct RawTab: Decodable { let id: String, title: String }
-            let tabs: [RawTab], rev: Int?
-        }
+        struct Closed: Decodable { let tabs: [RawTab], rev: Int? }
         let (code, data, _) = try await call("DELETE", h.url.appending(path: "v1/chief/tabs/\(tabID)"), token: h.token, secs: 30)
         guard code == 200 else { throw fault(code, data) }
         let c = try decode(Closed.self, data)
-        return (c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }, c.rev ?? 0)
+        return (c.tabs.map(\.chatTab), c.rev ?? 0)
+    }
+
+    /// Reorder Chief chat tabs on `h`.
+    static func reorderChatTabs(_ h: Host, order: [String]) async throws(Trouble) -> (tabs: [ChatTab], rev: Int) {
+        struct Reordered: Decodable { let tabs: [RawTab], rev: Int? }
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs/reorder"), token: h.token, body: ["order": order])
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Reordered.self, data)
+        return (c.tabs.map(\.chatTab), c.rev ?? 0)
+    }
+
+    /// Fork an existing Chief chat tab on `h`, copying its context and conversation history into a new tab.
+    static func forkChatTab(_ h: Host, from sourceID: String, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab], rev: Int) {
+        struct Forked: Decodable { let tab: RawTab, tabs: [RawTab], rev: Int? }
+        var body: [String: String] = ["from": sourceID]
+        if let title { body["title"] = title }
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs/fork"), token: h.token, body: body)
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Forked.self, data)
+        return (c.tab.chatTab, c.tabs.map(\.chatTab), c.rev ?? 0)
     }
 
     /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.

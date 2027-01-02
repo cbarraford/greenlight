@@ -333,20 +333,43 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         timeout=20.0,
     )
     assert st_t2_reply["activeChatTab"] == "tab-1", st_t2_reply
+    # Rearrange tabs by dragging tab-1 across main via real AppKit mouse events, and verify host order updates
+    press(ui1, "drag:id:chat-tab-tab-1->id:chat-tab-main@dashboard")
+    st_reordered = wait_state(
+        ui1,
+        lambda s: [t["id"] for t in s.get("chatTabs") or []] == ["tab-1", "main"],
+        desc="dragged tab-1 before main",
+        timeout=10.0,
+    )
+    assert [t["id"] for t in st_reordered["chatTabs"]] == ["tab-1", "main"], st_reordered
+    # Switch to main and verify tab-1 still highlights when Chief asks a question there
+    assert ui1.action("sendChat", text="Ask uitest-chat-question-one")["ok"]
+    st_t1_ask = wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and any(t["id"] == "tab-1" and t.get("asking") for t in s.get("chatTabs") or []),
+        desc="tab-1 waiting on Chief question",
+        timeout=20.0,
+    )
+    assert st_t1_ask["activeChatTab"] == "tab-1", st_t1_ask
+    press(ui1, "click:id:chat-tab-main@dashboard")
+    st_main_hl = wait_state(
+        ui1,
+        lambda s: (
+            s.get("activeChatTab") == "main"
+            and "Context cleared" in s.get("lastChatText", "")
+            and any(t["id"] == "tab-1" and t.get("asking") for t in s.get("chatTabs") or [])
+        ),
+        desc="switched back to isolated main tab while tab-1 stays highlighted as asking",
+        timeout=10.0,
+    )
+    assert st_main_hl["activeChatTab"] == "main", st_main_hl
+    assert "Context cleared" in st_main_hl.get("lastChatText", ""), st_main_hl
     for mode in ("light", "dark"):
         assert ui1.action("setAppearance", to=mode)["ok"]
         s_tabs = shot_dir / f"chat-tabs-{mode}.png"
         assert ui1.screenshot(s_tabs, window="dashboard")["ok"]
         assert_png(s_tabs)
     assert ui1.action("setAppearance", to="system")["ok"]
-    press(ui1, "click:id:chat-tab-main@dashboard")
-    st_main = wait_state(
-        ui1,
-        lambda s: s.get("activeChatTab") == "main" and "Context cleared" in s.get("lastChatText", ""),
-        desc="switched back to isolated main tab",
-        timeout=10.0,
-    )
-    assert st_main["activeChatTab"] == "main", st_main
     press(ui1, "click:id:chat-tab-tab-1@dashboard")
     wait_state(ui1, lambda s: s.get("activeChatTab") == "tab-1", desc="switched back to tab-1", timeout=10.0)
     press(ui1, "click:id:chat-tab-close-tab-1@dashboard")
@@ -357,7 +380,7 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         timeout=15.0,
     )
     assert st_closed["activeChatTab"] == "main", st_closed
-    print(f"ok  Chief chat tabs: add, isolated chat, switch, screenshot, close verified ({s_tabs.stat().st_size} bytes)")
+    print(f"ok  Chief chat tabs: add, isolated chat, drag-reorder, question-highlight screenshot, switch, close verified ({s_tabs.stat().st_size} bytes)")
 
     # Inbox flow: ping x2 -> openInbox -> inboxConfirm -> clearInbox -> closeInbox
     ws_fix = str(ui1.root / "worktrees" / "fix-auth")

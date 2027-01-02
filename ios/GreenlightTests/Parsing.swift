@@ -2139,8 +2139,14 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             if req.method == "POST", req.path == "/v1/chief/tabs" {
                 return .json(200, #"{"did":"created","rev":2,"tab":{"id":"tab-1","title":"Tab 2"},"tabs":[{"id":"main","title":"Main"},{"id":"tab-1","title":"Tab 2"}]}"#)
             }
+            if req.method == "POST", req.path == "/v1/chief/tabs/reorder" {
+                return .json(200, #"{"did":"reordered","rev":3,"tabs":[{"id":"tab-1","title":"Tab 2"},{"id":"main","title":"Main"}]}"#)
+            }
+            if req.method == "POST", req.path == "/v1/chief/tabs/fork" {
+                return .json(200, #"{"did":"forked","rev":4,"tab":{"id":"tab-2","title":"Main (fork)"},"tabs":[{"id":"tab-1","title":"Tab 2"},{"id":"main","title":"Main"},{"id":"tab-2","title":"Main (fork)"}]}"#)
+            }
             if req.method == "DELETE", req.path == "/v1/chief/tabs/tab-1" {
-                return .json(200, #"{"did":"closed","rev":3,"tabs":[{"id":"main","title":"Main"}]}"#)
+                return .json(200, #"{"did":"closed","rev":5,"tabs":[{"id":"main","title":"Main"}]}"#)
             }
             if req.path.hasPrefix("/v1/chief/turns/") {
                 return .json(200, #"{"turn":"t1","rev":2,"state":"running","text":"","status":"Thinking","steps":[],"options":[],"approvals":[],"tabs_rev":4,"selected":"tab-1","select_seq":3,"tabs":[{"id":"main","title":"Main","running":true,"asking":false,"reply_at":0},{"id":"tab-1","title":"Tab 2","running":false,"asking":false,"reply_at":0}]}"#)
@@ -2163,8 +2169,20 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let polled = try #require(try await API.turn(host, "t1", tab: "main", after: 1, tabsRev: 2))
         #expect(polled.tabs_rev == 4 && polled.selected == "tab-1" && polled.select_seq == 3 && polled.tabs?.count == 2)
 
+        let reordered = try await API.reorderChatTabs(host, order: ["tab-1", "main"])
+        #expect(reordered.tabs.map(\.id) == ["tab-1", "main"] && reordered.rev == 3)
+
+        let forked = try await API.forkChatTab(host, from: "main")
+        #expect(forked.tab.id == "tab-2" && forked.tab.title == "Main (fork)" && forked.tabs.map(\.id) == ["tab-1", "main", "tab-2"] && forked.rev == 4)
+
         let closed = try await API.closeChatTab(host, "tab-1")
-        #expect(closed.tabs.map(\.id) == ["main"] && closed.rev == 3)
+        #expect(closed.tabs.map(\.id) == ["main"] && closed.rev == 5)
+
+        let sample = [ChatTab.main, ChatTab(id: "tab-1", title: "A", running: false, asking: true, reply_at: 1), ChatTab(id: "tab-2", title: "B", running: false, asking: false, reply_at: 2)]
+        let moved = try #require(ChiefTabMetaSync.reordered(sample, moving: "tab-2", to: 0))
+        #expect(moved.map(\.id) == ["tab-2", "main", "tab-1"] && moved[2].asking == true)
+        #expect(ChiefTabMetaSync.reordered(sample, moving: "main", to: 0) == nil)
+        #expect(ChiefTabMetaSync.reordered(sample, moving: "tab-99", to: 1) == nil)
 
         let s1 = Saying.next("Hi", after: nil, tab: "tab-1")
         let s2 = Saying.next("Hi", after: s1, tab: "tab-1")

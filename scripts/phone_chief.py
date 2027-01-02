@@ -41,7 +41,7 @@ LOST = "This reply stopped before it finished."
 STOPPED = "Stopped"  # chat.py's word for it, for a runner stopped before it could say so
 NOT_STARTED = {"did": "failed", "why": "Chief couldn't be started on the host."}
 LISTS = ("messages", "ids", "denied", "stopped_untaken")  # what thread.json holds
-OWN = frozenset({"model", "accepted", "took"})  # of a turn, for this module only
+OWN = frozenset({"model", "accepted", "took", "asks"})  # of a turn, for this module only
 CHAT = Path(__file__).resolve().with_name("chat.py")
 # What Chief writes for the Mac's screen: its marks (StageProtocol.swift reads them there), and a drawing
 MARKS = re.compile(r"\[(?:hexe?s?|task|voice|console|open|chat|stage):(?:[^\[\]\n]|\[[^\[\]\n]*\])*(?:\]|$)", re.I | re.M)
@@ -78,7 +78,7 @@ def _whole(doc: Any) -> bool:
 
     def reply(r: Any) -> bool:
         return has(r, turn=str, rev=int, state=str, text=str, status=str, steps=list, options=list, approvals=list, model=str, accepted=bool, took=bool) and strings(
-            r, "options") and all(has(i, id=str, tool=str, what=str, held=bool) for i in r["approvals"]) and all(has(i, title=str) for i in r["steps"])
+            r, "options") and ("asks" not in r or isinstance(r["asks"], bool)) and all(has(i, id=str, tool=str, what=str, held=bool) for i in r["approvals"]) and all(has(i, title=str) for i in r["steps"])
 
     def message(m: Any) -> bool:
         return has(m, id=str, kind=str, text=str) and type(m.get("at")) in (int, float) and strings(m, "denied") and (
@@ -242,9 +242,10 @@ def read_turn(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> dict[str, Any]:
     took = took or bool(done and done.get("ok")) or done is None and not alive and bool(model)
     if done is None and not alive:
         words, options = (STOPPED, []) if _stop_mark(tid, tab_id).exists() else ("\n\n".join(p for p in (words, LOST) if p), options)
+    asks = bool(done and done.get("ok") and done.get("question_status") == "saved")
     return {"turn": tid, "rev": len(events) + (state in OVER), "state": state, "text": words, "status": status if state == "running" else "",
             "steps": list(steps.values())[-MAX_STEPS:], "options": options, "approvals": items if done else [], "model": model, "accepted": accepted,
-            "took": took}
+            "took": took, "asks": asks}
 
 
 def _public(r: dict[str, Any]) -> dict[str, Any]:
@@ -262,7 +263,7 @@ def _tab_summary(tab: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
     running = _running(doc, tid)
     last = doc["messages"][-1] if doc["messages"] else {}
     r = last.get("reply") or {}
-    asking = _asking(doc, tid) or (r.get("state") == "done" and bool(r.get("options")) and not last.get("stopped"))
+    asking = _asking(doc, tid) or (r.get("state") == "done" and not last.get("stopped") and (bool(r.get("options")) or bool(r.get("asks"))))
     reply_at = 0.0
     for m in reversed(doc["messages"]):
         if m.get("reply"):

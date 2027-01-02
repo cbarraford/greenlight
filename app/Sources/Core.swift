@@ -114,6 +114,8 @@ final class Core: ObservableObject {
     var tabSelectSeqByHost: [String: Int] = [:]
     var tabsRevByHost: [String: Int] = [:]
     var syncedTabHosts: Set<String> = []
+    var reorderInFlightByHost: Set<String> = []
+    var pendingReorderByHost: [String: ([ChatTabInfo], [ChatTabInfo], Int)] = [:]
     var tabStates: [String: ChatTabState] = [:]
     var localNextTab = 1
     var switchingTabs = false
