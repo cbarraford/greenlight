@@ -18,7 +18,6 @@ def test_unrelated_diffs_skip_iphone_ci():
         ["scripts/dash.py", "tests/test_dash.py"],
         ["app/Sources/App.swift", "app/dashboard.html"],
         ["ios/README.md"],
-        ["ios/.gitignore"],
     ):
         assert iphone_ci.select_shards(paths) == [], paths
 
@@ -26,7 +25,6 @@ def test_unrelated_diffs_skip_iphone_ci():
 def test_unit_only_and_scoped_diffs_select_minimal_shards():
     assert iphone_ci.select_shards(["ios/GreenlightTests/Parsing.swift"]) == ["unit"]
     assert iphone_ci.select_shards(["ios/GreenlightTests/Widget.swift", "ios/GreenlightUITests/Notifications.swift"]) == ["unit"]
-    assert iphone_ci.select_shards(["ios/Greenlight/Assets.xcassets/Contents.json", "ios/Greenlight/PrivacyInfo.xcprivacy"]) == ["unit"]
     assert iphone_ci.select_shards(["scripts/phone_center.py"]) == ["remaining", "board", "live"]
     assert iphone_ci.select_shards(["scripts/phone_chief.py", "ios/Greenlight/Chief.swift"]) == ["remaining", "board", "chief", "live"]
     assert iphone_ci.select_shards(["scripts/phone_chief.py"]) == ["chief", "live"]

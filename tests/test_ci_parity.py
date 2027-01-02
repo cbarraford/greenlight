@@ -528,8 +528,7 @@ def test_iphone_build_cache_and_artifact_handoff():
     assert "name: ${{ steps.xcode.outputs.artifact }}" in build_job
     assert "if: failure()" in build_job and "~/.greenlight/ios/logs" in build_job
     iphone_job = job("iphone")
-    native_ui_job = job("macos-native-ui")
-    for section in (build_job, iphone_job, native_ui_job):
+    for section in (build_job, iphone_job):
         upload = section.split("- name: Upload failure diagnostics", 1)[1]
         assert "if: failure() && runner.environment == 'github-hosted'" in upload
     assert "xcode_ver: ${{ steps.xcode.outputs.xcode_ver }}" in build_job

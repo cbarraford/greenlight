@@ -96,12 +96,16 @@ def test_native_ci(tmp_path):
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     iphone_section = WORKFLOW.split("\n  iphone:\n", 1)[1].split("    steps: &iphone-test-steps\n", 1)[0]
     iphone_if = iphone_section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
-    assert "needs.changes.outputs.iphone == 'true'" in iphone_if
-    assert "needs.iphone-test-route.outputs.iphone_hosted_matrix" in iphone_section
+    assert "needs.changes.outputs.iphone == 'true'" in iphone_if and iphone_if.count("needs.changes.outputs.") == 2
     assert "fromJSON(needs.iphone-test-route.outputs.iphone_hosted_matrix || needs.changes.outputs.iphone_matrix)" in iphone_section
+    assert iphone_section.count("needs.changes.outputs.") == 3
+    assert iphone_section.count("needs.iphone-test-route.outputs.iphone_hosted_matrix") == 2
     iphone_self_section = WORKFLOW.split("\n  iphone-self:\n", 1)[1].split("    steps: *iphone-test-steps", 1)[0]
-    assert "needs.changes.outputs.iphone == 'true'" in iphone_self_section
+    iphone_self_if = iphone_self_section.split("    if:", 1)[1].split("    runs-on:", 1)[0]
+    assert "needs.changes.outputs.iphone == 'true'" in iphone_self_if and iphone_self_if.count("needs.changes.outputs.") == 1
     assert "fromJSON(needs.iphone-test-route.outputs.iphone_self_matrix || '[]')" in iphone_self_section
+    assert iphone_self_section.count("needs.changes.outputs.") == 1
+    assert iphone_self_section.count("needs.iphone-test-route.outputs.iphone_self_matrix") == 3
     for job, flag in flags.items():
         for result, ok in (("skipped", True), ("success", False)):
             one = {**env, **dict.fromkeys(flags, "success"), **dict.fromkeys(flags.values(), "true"), flag: "false", job: result}
@@ -158,6 +162,8 @@ def test_main_and_nightly(tmp_path):
         if ios == "true":
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped"), cwd=tmp_path).returncode != 0
             assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_BUILD="skipped"), cwd=tmp_path).returncode != 0
+            subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_UI="skipped", IPHONE_SELF="success"), cwd=tmp_path, check=True)
+            assert subprocess.run(["bash", "-euc", GATE], env=dict(env, IPHONE_SELF="failure"), cwd=tmp_path).returncode != 0
         env["PY"] = "failure"
         assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0
 

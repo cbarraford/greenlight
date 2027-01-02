@@ -107,7 +107,6 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/Greenlight/Lock.swift": ("remaining",),
     "ios/Greenlight/Alerts.swift": ("unit", "pair-and-answer"),
     "ios/Greenlight/Push.swift": ("unit", "pair-and-answer"),
-    "ios/Greenlight/PrivacyInfo.xcprivacy": ("unit",),
     "ios/Greenlight/Face.swift": ("remaining",),
     "ios/GreenlightUITests/PairAndAnswer.swift": ("pair-and-answer",),
     "ios/GreenlightUITests/CenterBoard.swift": ("board",),
@@ -134,7 +133,6 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
 
 SCOPED_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("ios/GreenlightTests/", ("unit",)),
-    ("ios/Greenlight/Assets.xcassets/", ("unit",)),
     ("ios/Live/", ("unit", "live")),
     ("ios/Notify/", ("unit", "pair-and-answer")),
     ("ios/Widget/", ("remaining",)),
@@ -226,7 +224,7 @@ def select_shards(paths: list[str], *, workflow_affects_iphone: bool = True) -> 
             selected.update(matched_prefix)
             continue
         if path.startswith("ios/"):
-            if not path.endswith((".md", ".txt", ".gitignore")):
+            if not path.endswith((".md", ".txt")):
                 selected.update(ALL_UI_SHARDS)
             continue
         if path.startswith("scripts/phone_") and path.endswith(".py"):

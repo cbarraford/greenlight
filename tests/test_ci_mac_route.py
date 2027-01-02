@@ -319,10 +319,12 @@ def test_cmd_route_live_http_and_fallbacks(monkeypatch, capsys):
             monkeypatch.setenv(k, v)
         assert ci_mac_route.cmd_route() == 0
         out, err = capsys.readouterr()
+        assert out.startswith("mac_routes=")
         parsed = _parse_route_outputs(out)["mac_routes"]
         assert parsed["swift"] == ci_mac_route.SELF_HEADLESS
         assert parsed["native"]["multi"] == ci_mac_route.SELF_GUI
         assert parsed["native"]["floors"] == "xcode-27"
+        assert parsed["native"]["settings"] == "xcode-27"
         assert "m1" not in err and "m2" not in err  # never leak runner names in public notice
 
         # Fork / missing token -> all hosted, exit 0
@@ -768,8 +770,10 @@ def test_workflow_fork_isolation_and_shard_parity():
     assert "max-parallel: 2" in iphone_section
     assert "runs-on: xcode-27" in iphone_section
     iphone_self_section = WORKFLOW.split("\n  iphone-self:\n", 1)[1].split("\n\n", 1)[0]
+    assert "fail-fast: false" in iphone_self_section
     assert f"if: {SAME_REPO_GUARD} && " in iphone_self_section
-    assert f"runs-on: ${{{{ {SAME_REPO_GUARD} && fromJSON('[\"self-hosted\", \"macOS\", \"mac-headless\"]') || 'xcode-27' }}}}" in iphone_self_section
+    self_runs_on = next(line for line in iphone_self_section.splitlines() if line.strip().startswith("runs-on:"))
+    assert self_runs_on.strip() == f"runs-on: ${{{{ {SAME_REPO_GUARD} && fromJSON('[\"self-hosted\", \"macOS\", \"mac-headless\"]') || 'xcode-27' }}}}"
     assert "steps: *iphone-test-steps" in iphone_self_section
 
     route_steps = WORKFLOW.split("steps: &iphone-routing", 1)[1].split("\n  iphone-build:", 1)[0]
