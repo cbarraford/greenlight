@@ -1,5 +1,6 @@
 """Tests for scripts/adopt.py: which MRs adopt.py creates workspaces for, on canned GitLab/GitHub/Orca data."""
 import json
+import os
 import subprocess
 from unittest import mock
 
@@ -1592,6 +1593,10 @@ def test_single_branch_clone_adopt_creates_remote_tracking_ref(gl_home, tmp_path
 def test_colliding_origin_tag_does_not_block_adopt(gl_home, tmp_path, monkeypatch):
     """A local tag named `origin/<branch>` must not make worktree creation, ancestor checks, trust, or upstream ambiguous."""
     import worktree_trust
+
+    # a developer's global tag.gpgsign makes a bare `git tag` ask for a message and fail
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def sh(*a, cwd=None):
         return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
