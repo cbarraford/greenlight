@@ -396,8 +396,17 @@ def is_publish_key(key):
     return ":publish@" in str(key or "")
 
 
-def situation_fingerprint(rec, ws=()):
-    """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
+_MISSING = object()
+
+
+def _ci_retry_key(rec):
+    vw = rec.get("valid_while") if isinstance(rec.get("valid_while"), dict) else None
+    import ping_validity  # noqa: PLC0415
+    return ping_validity.ci_target_key(vw, rec)
+
+
+def situation_fingerprint(rec, ws=(), *, _ci_key=_MISSING):
+    """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, normalised options, and any CI retry target.
     Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
     kind = slug(rec.get("kind") or "") or "other"
     if rec.get("workspaces"):
@@ -421,13 +430,28 @@ def situation_fingerprint(rec, ws=()):
         target = ("publish", key, *(rec.get(f) for f in ("worktree_id", "forge", "repo", "branch", "mr", "goal", "target_branch", "sha", "fs_generation")))
         step = ""
     opts = norm_options(rec.get("options"))
-    raw = json.dumps([kind, target, step, opts], separators=(",", ":"))
+    ci_key = _ci_retry_key(rec) if _ci_key is _MISSING else _ci_key
+    parts: list = [kind, target, step, opts]
+    if ci_key is not None:
+        parts.append(ci_key)
+    raw = json.dumps(parts, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _matching_pings(recs, fp):
-    return [r for r in recs if r.get("via") == "ping" and (
-        situation_fingerprint(r) if PUBLISH_KEY.search(str(r.get("key") or "")) else (r.get("situation") or situation_fingerprint(r))) == fp]
+    out = []
+    for r in recs:
+        if r.get("via") != "ping":
+            continue
+        if PUBLISH_KEY.search(str(r.get("key") or "")):
+            rfp = situation_fingerprint(r)
+        elif (ci_key := _ci_retry_key(r)) is not None:
+            rfp = situation_fingerprint(r, _ci_key=ci_key)
+        else:
+            rfp = r.get("situation") or situation_fingerprint(r, _ci_key=None)
+        if rfp == fp:
+            out.append(r)
+    return out
 
 
 def _user_answered_streak(matching):
@@ -515,6 +539,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
     so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
     Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
     cand = record(text, "ping", key, ws, kind, infer_ws=infer_ws)
+    if isinstance(valid_while, dict) and valid_while:
+        cand["valid_while"] = valid_while
     fp = situation_fingerprint(cand, ws=ws)
     now_ts = time.time() if now is None else now
     cut = now_ts - window

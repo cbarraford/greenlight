@@ -2115,3 +2115,167 @@ def test_close_stale_releases_already_closed_stuck_keys_without_closing_open_rep
                 r.update(ts=1000, last_ts=1000, answer="Leave it", answered=1005, closed="answered")
     greenlight.close_stale([], scan_started=1020, scanned_ids={wid})
     assert key not in greenlight.pinged()
+
+
+def test_ci_retry_multi_target_mixed_action_and_repeated_retry_dedupe(
+    make_home,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover both round-2 verification defects:
+    1. Multi-run and mixed-action prompts (with arbitrary other verbs) are never parsed as single-target retries.
+    2. Repeated retries on the same workspace/head with identical options bind dedupe to the current CI target.
+    """
+    from _gl import forge_limit
+
+    monkeypatch.setattr(forge_limit, "held", lambda *a, **kw: None)
+
+    def fake_gh(cmd: list[str], **kw: object) -> str:
+        if "53164554373" in cmd[-1]:
+            return json.dumps({"status": "completed", "conclusion": "success"})
+        return json.dumps({"status": "completed", "conclusion": "failure"})
+
+    monkeypatch.setattr(greenlight, "run", fake_gh)
+
+    # 1. Extraction rejects multi-run & mixed-action prompts and accepts unambiguous single-target prompts
+    for ambiguous in (
+        "Retry GitHub Actions run 53164554373 and GitHub Actions run 53239527741?",
+        "Should I retry GitHub Actions run 53164554373 or rotate the credentials?",
+        "Should I rotate the credentials or retry GitHub Actions run 53164554373?",
+        "Retry https://github.com/cbarraford/greenlight/actions/runs/53164554373 and https://github.com/cbarraford/greenlight/actions/runs/53239527741?",
+        "Retry https://github.com/cbarraford/greenlight/actions/runs/53164554373 or rotate the credentials?",
+        "GitHub Actions run 53164554373 failed — retry it or rotate the credentials?",
+        "GitHub Actions run 53164554373 failed — rotate the credentials or retry it?",
+        "Retry GitHub Actions run 53164554373? Also rotate the credentials.",
+        "Retry GitHub Actions run 53164554373 (and run 53239527741)?",
+        "Retry GitHub Actions run 53164554373 (job failed; rotate credentials)?",
+        "Retry GitHub Actions run 53164554373 or instead: retry GitHub Actions run 53239527741?",
+        "Rotate credentials: retry GitHub Actions run 53164554373?",
+        "Deploy: retry GitHub Actions run 53164554373?",
+        "deploy-prod: retry GitHub Actions run 53164554373?",
+        "Retry GitHub Actions run 53164554373? Retry the previous run 53239527741.",
+        "Retry GitHub Actions run 53164554373? Then retry the previous run 53239527741.",
+        "Retry GitHub Actions run 53164554373? The previous run was red, so retry run 53239527741 too.",
+        "Retry GitHub Actions run 53164554373? The previous run was 53239527741 so retry it too.",
+        "Retry GitHub Actions run 53164554373? Please deploy after running tests.",
+        "gh run rerun 53164554373 and deploy",
+        "Should I run gh run rerun 53164554373 or deploy?",
+        "gh run rerun 53164554373 53239527741",
+        "gh run rerun 53164554373 --job 987654321",
+        "gh run rerun 53164554373 -R a/b -R c/d",
+        "gh run rerun --job 11111 --job 22222",
+    ):
+        assert ping_validity.extract_ci_retry(ambiguous) is None, ambiguous
+
+    for unambiguous, extra_row in (
+        ("Should I retry GitHub Actions run 53164554373?", None),
+        ("check: an agent here asked you this, and its session ended before you answered:\n\nRetry GitHub Actions run 53164554373?", None),
+        ("ci-ws: agent is waiting on you: retry run 53164554373? https://github.com/cbarraford/greenlight/pull/1448", {"name": "ci-ws"}),
+    ):
+        got = ping_validity.extract_ci_retry(unambiguous, row=extra_row)
+        assert got is not None and got.get("run_id") == "53164554373", unambiguous
+
+    # 2. Separate fresh homes: multi-run and mixed-action @stuck:check:asked@<ts> pings survive scan
+    for prompt in (
+        "Retry GitHub Actions run 53164554373 and GitHub Actions run 53239527741?",
+        "Should I retry GitHub Actions run 53164554373 or rotate the credentials?",
+    ):
+        home = make_home()
+        repo = home / "check"
+        sha = _init_git_repo(repo)
+        wid = f"repo::{repo}"
+        row = {
+            "id": wid, "name": "check", "card": "check", "path": str(repo),
+            "project": "cbarraford/greenlight", "forge": "github", "branch": "feat/check",
+            "next": {"owner": "me", "step": "ci_green", "action": "agent waiting"},
+            "mr": {"iid": 1448, "ref": "#1448", "state": "opened", "sha": sha, "pipeline": "failed",
+                   "web_url": "https://github.com/cbarraford/greenlight/pull/1448"},
+            "agent": {"state": "idle", "type": "claude", "asking": {"kind": "permission", "cmd": "gh run rerun 53164554373 --failed"}},
+        }
+        (home / "last.json").write_text(json.dumps({"rows": [row]}), encoding="utf-8")
+        # Rejected prompt never falls back to stale row["agent"]["asking"]["cmd"]
+        assert ping_validity.extract_ci_retry(prompt, row=row) is None
+        greenlight.remember_ask(wid, prompt)
+        saved_ts = greenlight.asked()[wid]["ts"]
+        key = f"@stuck:check:asked@{saved_ts}"
+        res = greenlight.ping(f"{prompt}\nOptions: Retry | Hold", key=key, ws=[wid], kind="agent-waiting")
+        assert res and res.get("asked")
+        greenlight.close_stale([row], scan_started=saved_ts + 10)
+        assert key in greenlight.pinged(), prompt
+        assert decisions.is_open(next(r for r in decisions.load() if r["id"] == res["asked"])), prompt
+        assert greenlight.asked().get(wid, {}).get("q") == prompt, prompt
+        assert not any(e.get("resolve") == key for e in greenlight.outbox_events()), prompt
+
+    # 3. Same workspace & head: passed 53164554373 closes, then new @stuck:check:asked@<ts2> for failed 53239527741
+    #    with identical Retry | Hold options creates a fresh decision bound to 53239527741 and stays open!
+    home2 = make_home()
+    repo2 = home2 / "check"
+    sha2 = _init_git_repo(repo2)
+    wid2 = f"repo::{repo2}"
+    row2 = {
+        "id": wid2, "name": "check", "card": "check", "path": str(repo2),
+        "project": "cbarraford/greenlight", "forge": "github", "branch": "feat/check",
+        "next": {"owner": "me", "step": "ci_green", "action": "agent waiting"},
+        "mr": {"iid": 1448, "ref": "#1448", "state": "opened", "sha": sha2, "pipeline": "failed",
+               "web_url": "https://github.com/cbarraford/greenlight/pull/1448"},
+        "agent": {"state": "idle", "type": "claude"},
+    }
+    (home2 / "last.json").write_text(json.dumps({"rows": [row2]}), encoding="utf-8")
+
+    q1 = "Retry GitHub Actions run 53164554373?"
+    greenlight.remember_ask(wid2, q1)
+    ts1 = greenlight.asked()[wid2]["ts"]
+    key1 = f"@stuck:check:asked@{ts1}"
+    res1 = greenlight.ping(f"{q1}\nOptions: Retry | Hold", key=key1, ws=[wid2], kind="agent-waiting")
+    assert res1 and res1.get("asked")
+    greenlight.close_stale([row2], scan_started=ts1 + 10)
+    assert key1 not in greenlight.pinged()
+    assert wid2 not in greenlight.asked()
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == res1["asked"]))
+
+    q2 = "Retry GitHub Actions run 53239527741?"
+    greenlight.remember_ask(wid2, q2)
+    ts2 = ts1 + 5
+    (home2 / "asked.json").write_text(json.dumps({wid2: {"q": q2, "ts": ts2}}), encoding="utf-8")
+    key2 = f"@stuck:check:asked@{ts2}"
+    res2 = greenlight.ping(f"{q2}\nOptions: Retry | Hold", key=key2, ws=[wid2], kind="agent-waiting")
+    assert res2 and res2.get("asked") and res2["asked"] != res1["asked"]
+    rec2 = next(r for r in decisions.load() if r["id"] == res2["asked"])
+    assert rec2["key"] == key2 and "53239527741" in rec2["question"]
+
+    greenlight.close_stale([row2], scan_started=ts2 + 10)
+    assert key2 in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == res2["asked"]))
+    assert greenlight.asked().get(wid2, {}).get("q") == q2
+    assert not any(e.get("resolve") == key2 for e in greenlight.outbox_events())
+
+    # Same failed run 53239527741 re-pinged with identical options still dedupes cleanly
+    res2_dup = greenlight.ping(f"{q2}\nOptions: Retry | Hold", key=key2, ws=[wid2], kind="agent-waiting")
+    assert res2_dup and res2_dup.get("deduped") == res2["asked"]
+
+    # Legacy cached situation (without CI target) on a CI-retry record never collides with a non-CI Retry | Hold prompt
+    q_non_ci = "Should I rotate the credentials?"
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == res1["asked"]:
+                r["situation"] = decisions.situation_fingerprint(
+                    decisions.record(f"{q_non_ci}\nOptions: Retry | Hold", "ping", f"@stuck:check:asked@{ts2 + 10}", [wid2], "agent-waiting"),
+                    ws=[wid2],
+                )
+    res3 = greenlight.ping(f"{q_non_ci}\nOptions: Retry | Hold", key=f"@stuck:check:asked@{ts2 + 10}", ws=[wid2], kind="agent-waiting")
+    assert res3 and res3.get("asked") and res3["asked"] not in (res1["asked"], res2["asked"])
+
+    # Prompts citing different CI runs with extra prose (declined by strict auto-close) still get distinct fingerprints
+    for q_a, q_b in (
+        ("Retry GitHub Actions run 12345 due to a timeout?", "Retry GitHub Actions run 67890 due to a timeout?"),
+        ("Should I run gh run rerun 12345 after the timeout?", "Should I run gh run rerun 67890 after the timeout?"),
+        ('Should I run gh run rerun "11111" after the timeout?', 'Should I run gh run rerun "22222" after the timeout?'),
+    ):
+        fp_a = decisions.situation_fingerprint(
+            decisions.record(f"{q_a}\nOptions: Retry | Hold", "ping", f"@stuck:check:asked@{ts2 + 20}", [wid2], "agent-waiting"),
+            ws=[wid2],
+        )
+        fp_b = decisions.situation_fingerprint(
+            decisions.record(f"{q_b}\nOptions: Retry | Hold", "ping", f"@stuck:check:asked@{ts2 + 21}", [wid2], "agent-waiting"),
+            ws=[wid2],
+        )
+        assert fp_a != fp_b, (q_a, q_b)

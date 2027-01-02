@@ -38,26 +38,60 @@ CI_RUN_RESOLVED_TTL = 3600
 _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _GH_RERUN_RE = re.compile(r"\bgh\s+run\s+rerun\b([^\n;|&`\"')]+)", re.I)
 _GLAB_RETRY_RE = re.compile(r"\bglab\s+ci\s+retry\b([^\n;|&`\"')]+)", re.I)
-_RETRY_VERB_RE = re.compile(r"\b(?:re-?run(?:ning)?|retr(?:y|ying)|re-?trigger(?:ing)?)\b", re.I)
+_LEAD_IN = (
+    r"(?:(?:please\s+)?(?:(?:should|can|may|shall)\s+(?:i|we)|(?:do\s+you\s+)?want\s+(?:me|us)\s+to|"
+    r"would\s+you\s+like(?:\s+(?:me|us))?\s+to|(?:is\s+it\s+)?ok(?:ay)?\s+(?:for\s+(?:me|us)\s+)?to|"
+    r"permission\s+to))"
+)
 _CLI_PREFIX_RE = re.compile(
-    r"^(?:(?:please\s+)?(?:(?:should|can|may)\s+i\s+|(?:do\s+you\s+)?want\s+me\s+to\s+|"
-    r"would\s+you\s+like(?:\s+me)?\s+to\s+|(?:is\s+it\s+)?ok(?:ay)?\s+to\s+|permission\s+to\s+)?"
+    rf"^(?:{_LEAD_IN}\s+|please\s+)?"
     r"(?:allow|approve|confirm|run|running|execute|executing|retry|retrying|rerun|re-run)"
-    r"(?:\s+(?:running|executing|this\s+command|the\s+command|command))?)$",
+    r"(?:\s+(?:running|executing|this\s+command|the\s+command|command))?$",
     re.I,
 )
 _CLI_TAIL_OK_RE = re.compile(r"^(?:(?:now|again|please)\s*)*[.!?]*$", re.I)
-_COMPOUND_ACTION_RE = re.compile(
-    r"(?<![/-])\b(?:deploy|merge|push|release|ship|publish|rebase|delete|revert)\b(?![/-])",
+_WAITING_PREFIX_RE = re.compile(r"^agent\s+is\s+waiting\s+on\s+you:\s*", re.I)
+_ASKED_HEADER_RE = re.compile(
+    r"^[^:\n]{1,80}:\s+an\s+agent\s+here\s+asked\s+you\s+this,\s+and\s+its\s+session\s+ended\s+before\s+you\s+answered:\s*$",
     re.I,
 )
-_HISTORICAL_CI_RE = re.compile(
-    r"\b(?:i|we|it|already)\s+(?:already\s+)?(?:ran|reran|re-ran|retried|retriggered|re-triggered|executed|tried)\b"
-    r"|\b(?:earlier|previous|prior|old|original|last)\s+(?:command|run|job|pipeline|attempt|retry|rerun)\b"
-    r"|\b(?:command|run|job|pipeline)\s+was\b"
-    r"|\b(?:was|were|has\s+been|had\s+been)\s+(?:ran|run|reran|re-ran|retried|retriggered|re-triggered|executed)\b"
-    r"|\b(?:and\s+it|it|that|which)\s+(?:already\s+)?(?:passed|succeeded|completed|is\s+green)\b"
-    r"|\bafter\s+(?:running|retrying|rerunning|re-running)\b",
+_PR_URL_ONLY_RE = re.compile(
+    r"^https?://[^/\s]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/(?:pull|(?:-/)?merge_requests)/\d+/?$",
+    re.I,
+)
+_ANY_CI_REF_RE = re.compile(
+    r"\b(?:gh\s+run\s+rerun|glab\s+ci\s+retry)\b[^\n;|&`\"'?)!]{0,120}"
+    r"|https?://[^/\s]+/[^\s]+/(?:actions/runs|(?:-/)?(?:jobs|pipelines))/\d+"
+    r"|\b(?:run|job|pipeline)\s*(?:#|id\s*)?[`'\"]?\d{5,}[`'\"]?\b",
+    re.I,
+)
+_PROSE_PREFIX_RE = re.compile(
+    rf"^(?:{_LEAD_IN}(?:\s+(?:allow|approve|confirm|please)(?:\s+(?:me|us)\s+to)?)?"
+    r"|(?:please\s+)?(?:allow|approve|confirm|please)(?:\s+(?:me|us)\s+to)?)$",
+    re.I,
+)
+_URL_PREFIX_RE = re.compile(
+    rf"^(?:{_LEAD_IN}\s+|please\s+)?"
+    r"(?:(?:allow|approve|confirm|please)\s+(?:(?:me|us)\s+to\s+)?)?"
+    r"(?:re-?run(?:ning)?|retr(?:y|ying)|re-?trigger(?:ing)?)"
+    r"(?:\s+(?:the|this|that|failed|flaky|only|all|jobs?|in|on|for|of|run|pipeline))*$",
+    re.I,
+)
+_PAREN_NOTE_RE = re.compile(
+    r"\(\s*(?:(?:(?:from|for|on|at)\s+)?(?:commit|sha)\s+[0-9a-f]{6,40}"
+    r"|(?:on\s+)?branch\s+[A-Za-z0-9_./-]+"
+    r"|(?:pr\s*#\d+|mr\s*!\d+)"
+    r"|(?:only\s+)?(?:failed|flaky)(?:\s+jobs?)?)\s*\)",
+    re.I,
+)
+_HISTORICAL_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?(?:earlier|previous|prior|old|original|last)\s+"
+    r"(?:command|run|job|pipeline|attempt|retry|rerun)\s+was\s+",
+    re.I,
+)
+_HISTORICAL_REF_RE = re.compile(r"^(?:(?:run|job|pipeline)\s*)?#?\d{5,}$", re.I)
+_PROSE_TAIL_OK_RE = re.compile(
+    r"^(?:\s*(?:--failed|failed(?:\s+jobs?)?|(?:from|for)\s+commit\s+[0-9a-f]{6,40}|now|again|please))*\s*[.!?]*$",
     re.I,
 )
 _GH_URL_RE = re.compile(
@@ -70,16 +104,19 @@ _GL_URL_RE = re.compile(
 )
 _RETRY_RUN_RE = re.compile(
     r"\b(?:re-?run(?:ning)?|retr(?:y|ying)|re-?trigger(?:ing)?)\b"
-    r"[^.!?\n]{0,80}?"
-    r"\b(?P<kind>(?:github\s+actions?\s+|workflow\s+|actions?\s+|ci\s+|gitlab\s+)?(?:run|job|pipeline))"
+    r"(?:\s+(?:the|this|that|failed|flaky|only|all|jobs?|in|on|for|of))*\s+"
+    r"(?P<kind>(?:github\s+actions?\s+|workflow\s+|actions?\s+|ci\s+|gitlab\s+)?(?:run|job|pipeline))"
     r"\s*(?:#|id\s*)?[`'\"]?(?P<id>\d{5,})[`'\"]?\b",
     re.I,
 )
 _RUN_THEN_RETRY_RE = re.compile(
     r"\b(?P<kind>(?:github\s+actions?\s+|workflow\s+|actions?\s+|ci\s+|gitlab\s+)(?:run|job|pipeline))"
     r"\s*(?:#|id\s*)?[`'\"]?(?P<id>\d{5,})[`'\"]?\b"
-    r"[^.!?\n]{0,60}\b(?:re-?run|retry|re-?trigger)"
-    r"(?:\s+(?:it|that|this|the\s+(?:run|job|pipeline)|failed(?:\s+jobs?)?))?(?:\s*[?]|$)",
+    r"\s+(?:(?:has|is|was)\s+)?(?:failed|failing|errored|timed\s+out|cancell?ed|is\s+red)(?:\s+again)?"
+    r"\s*[-—–:,;]\s*"
+    r"(?:(?:should|can|may|shall)\s+(?:i|we)\s+|(?:do\s+you\s+)?want\s+(?:me|us)\s+to\s+|please\s+|ok(?:ay)?\s+to\s+)?"
+    r"(?:re-?run|retry|re-?trigger)"
+    r"(?:\s+(?:it|that|this|the\s+(?:run|job|pipeline)|failed(?:\s+jobs?)?))?",
     re.I,
 )
 _GH_RESOLVED_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -175,34 +212,63 @@ def _split_repo_spec(raw: str, *, is_github: bool) -> tuple[str, str]:
     return "", _valid_repo(rest)
 
 
+def _apply_cli_flag(
+    flag: str,
+    val: str,
+    *,
+    allow_job_flag: bool,
+    state: dict[str, str],
+) -> bool:
+    if flag in ("-R", "--repo"):
+        rh, repo = _split_repo_spec(val, is_github=allow_job_flag)
+        if not repo or (state["repo"] and state["repo"].lower() != repo.lower()):
+            return False
+        if rh and state["host"] and state["host"].lower() != rh.lower():
+            return False
+        state["repo"] = repo
+        state["host"] = state["host"] or rh
+        return True
+    if flag == "--hostname":
+        if not (host := _forge.clean_host(val)) or (state["host"] and state["host"].lower() != host.lower()):
+            return False
+        state["host"] = host
+        return True
+    if val.isdigit():
+        if state["job_id"] and state["job_id"] != val:
+            return False
+        state["job_id"] = val
+        return True
+    return False
+
+
 def _parse_cli_retry_args(args: str, *, allow_job_flag: bool) -> tuple[str, str, str, str] | None:
     """Return `(host, repo, bare_id, flag_job_id)` from `gh run rerun` / `glab ci retry` trailing arguments."""
     toks = [t.strip(",:?.") for t in args.split() if t.strip(",:?.")]
-    host, repo, bare_id, job_id = "", "", "", ""
+    state = {"host": "", "repo": "", "bare_id": "", "job_id": ""}
     value_flags = {"-R", "--repo", "--hostname", *({"-j", "--job"} if allow_job_flag else ())}
+    bool_flags = {"--failed", "--debug", "-d"} if allow_job_flag else set()
     i = 0
     while i < len(toks):
         tok = toks[i]
         flag, eq, eq_val = tok.partition("=")
         if eq and flag in value_flags:
-            val, step = eq_val, 1
-        elif tok in value_flags and i + 1 < len(toks):
-            flag, val, step = tok, toks[i + 1], 2
-        else:
-            if not tok.startswith("-") and tok.isdigit() and len(tok) >= 4 and not bare_id:
-                bare_id = tok
-            i += 1
-            continue
-        if flag in ("-R", "--repo"):
-            rh, repo = _split_repo_spec(val, is_github=allow_job_flag)
-            host = host or rh
-        elif flag == "--hostname":
-            if not (host := _forge.clean_host(val)):
+            if not _apply_cli_flag(flag, eq_val, allow_job_flag=allow_job_flag, state=state):
                 return None
-        elif val.isdigit():
-            job_id = val
-        i += step
-    return host, repo, bare_id, job_id
+            i += 1
+        elif tok in value_flags and i + 1 < len(toks):
+            if not _apply_cli_flag(tok, toks[i + 1], allow_job_flag=allow_job_flag, state=state):
+                return None
+            i += 2
+        elif tok in bool_flags:
+            i += 1
+        elif not tok.startswith("-") and tok.isdigit() and len(tok) >= 4:
+            if state["bare_id"] and state["bare_id"] != tok:
+                return None
+            state["bare_id"] = tok
+            i += 1
+        else:
+            return None
+    return state["host"], state["repo"], state["bare_id"], state["job_id"]
 
 
 def _parse_gh_rerun(args: str) -> dict[str, str] | None:
@@ -210,7 +276,7 @@ def _parse_gh_rerun(args: str) -> dict[str, str] | None:
     if parsed is None:
         return None
     host, run_repo, run_id, job_id = parsed
-    if not run_id and not job_id:
+    if (not run_id and not job_id) or (run_id and job_id):
         return None
     out: dict[str, str] = {"forge": "github"}
     if host:
@@ -239,14 +305,48 @@ def _parse_glab_retry(args: str) -> dict[str, str] | None:
     return out
 
 
-def _cli_match_in_sentence(sent: str, pattern: re.Pattern[str], parser: Any) -> list[dict[str, str]]:
+def _known_ws_labels(row: dict[str, Any] | None, rec: dict[str, Any] | None) -> frozenset[str]:
+    names: set[str] = set()
+    if isinstance(row, dict):
+        for k in ("name", "card"):
+            if isinstance(v := row.get(k), str) and v.strip():
+                names.add(v.strip().lower())
+    if isinstance(rec, dict):
+        if isinstance(v := rec.get("workspace"), str) and v.strip():
+            names.add(v.strip().lower())
+    return frozenset(names)
+
+
+def _strip_label_prefix(prefix: str, *, ws_labels: Collection[str] = ()) -> str:
+    s = prefix.strip()
+    if ws_labels and ":" in s:
+        head, _, rest = s.partition(":")
+        if head.strip().lower() in ws_labels:
+            s = rest.lstrip()
+    s = _WAITING_PREFIX_RE.sub("", s, count=1)
+    return s.strip("`'\"( ")
+
+
+def _is_benign_tail(tail: str) -> bool:
+    t = tail.lstrip("`'\" ").strip()
+    while m := _PAREN_NOTE_RE.match(t):
+        t = t[m.end():].strip()
+    return bool(_PROSE_TAIL_OK_RE.fullmatch(t))
+
+
+def _cli_match_in_sentence(
+    sent: str,
+    pattern: re.Pattern[str],
+    parser: Any,
+    *,
+    ws_labels: Collection[str] = (),
+) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for m in pattern.finditer(sent):
         tail = sent[m.end():].lstrip("`'\" )")
         if not _CLI_TAIL_OK_RE.fullmatch(tail):
             continue
-        prefix = sent[:m.start()].strip()
-        prefix = re.sub(r"^[^:\n]{1,80}:\s*", "", prefix).strip("`'\"( ")
+        prefix = _strip_label_prefix(sent[:m.start()], ws_labels=ws_labels)
         if prefix and not _CLI_PREFIX_RE.fullmatch(prefix):
             continue
         if parsed := parser(m[1]):
@@ -254,42 +354,48 @@ def _cli_match_in_sentence(sent: str, pattern: re.Pattern[str], parser: Any) -> 
     return out
 
 
-def _parse_url_ci_retry_sentence(sent: str) -> list[dict[str, str]]:
-    if not _RETRY_VERB_RE.search(sent):
-        return []
+def _parse_url_ci_retry_sentence(sent: str, *, ws_labels: Collection[str] = ()) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    for m in _GH_URL_RE.finditer(sent):
+    for pat, is_gh in ((_GH_URL_RE, True), (_GL_URL_RE, False)):
+        matches = list(pat.finditer(sent))
+        if len(matches) != 1:
+            if len(matches) > 1:
+                return []
+            continue
+        m = matches[0]
+        prefix = _strip_label_prefix(sent[:m.start()], ws_labels=ws_labels)
+        if not prefix or not _URL_PREFIX_RE.fullmatch(prefix) or not _is_benign_tail(sent[m.end():]):
+            continue
         host = _forge.clean_host(m[1])
         if not host:
             continue
-        item: dict[str, str] = {"forge": "github", "host": host, "run_id": m[3]}
-        if repo := _valid_repo(m[2]):
-            item["repo"] = repo
-        if m[4]:
-            item["job_id"] = m[4]
-        out.append(item)
-    for m in _GL_URL_RE.finditer(sent):
-        host = _forge.clean_host(m[1])
-        if not host:
-            continue
-        key = "pipeline_id" if m[3].lower() == "pipelines" else "job_id"
-        item = {"forge": "gitlab", "host": host, key: m[4]}
-        if repo := _valid_repo(m[2]):
-            item["repo"] = repo
+        if is_gh:
+            item: dict[str, str] = {"forge": "github", "host": host, "run_id": m[3]}
+            if repo := _valid_repo(m[2]):
+                item["repo"] = repo
+            if m[4]:
+                item["job_id"] = m[4]
+        else:
+            key = "pipeline_id" if m[3].lower() == "pipelines" else "job_id"
+            item = {"forge": "gitlab", "host": host, key: m[4]}
+            if repo := _valid_repo(m[2]):
+                item["repo"] = repo
         out.append(item)
     return out
 
 
-_MULTI_ID_TAIL_RE = re.compile(r"^\s*(?:,|/|\bor\b|\band\b)\s*(?:#|(?:run|job|pipeline)\s+)?\d{5,}\b", re.I)
-
-
-def _parse_prose_ci_retry_sentence(sent: str) -> tuple[list[dict[str, str]], bool]:
+def _parse_prose_ci_retry_sentence(sent: str, *, ws_labels: Collection[str] = ()) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    ambiguous = False
-    for pat in (_RETRY_RUN_RE, _RUN_THEN_RETRY_RE):
+    for pat, run_first in ((_RETRY_RUN_RE, False), (_RUN_THEN_RETRY_RE, True)):
         for m in pat.finditer(sent):
-            if _MULTI_ID_TAIL_RE.match(sent[m.end():]):
-                ambiguous = True
+            prefix = _strip_label_prefix(sent[:m.start()], ws_labels=ws_labels)
+            if run_first:
+                if prefix and prefix.lower() not in ("the", "this", "that"):
+                    continue
+            elif prefix and not _PROSE_PREFIX_RE.fullmatch(prefix):
+                continue
+            if not _is_benign_tail(sent[m.end():]):
+                continue
             kind_low = m.group("kind").lower()
             cid = m.group("id")
             forge = ""
@@ -308,7 +414,7 @@ def _parse_prose_ci_retry_sentence(sent: str) -> tuple[list[dict[str, str]], boo
             if forge:
                 item["forge"] = forge
             out.append(item)
-    return out, ambiguous
+    return out
 
 
 def _ci_target_identity(target: dict[str, str]) -> tuple[str, str, str]:
@@ -336,30 +442,45 @@ def _merge_ci_targets(targets: list[dict[str, str]]) -> dict[str, str] | None:
     return next(iter(by_id.values())) if len(by_id) == 1 else None
 
 
-def _parse_text_ci_retry(text: str) -> dict[str, str] | None:
+def _is_historical_note(sent: str) -> bool:
+    if sent.endswith("?"):
+        return False
+    m = _HISTORICAL_PREFIX_RE.match(sent)
+    if not m:
+        return False
+    rest = sent[m.end():].rstrip(".").strip().strip("`'\"")
+    if not rest:
+        return False
+    if _GH_URL_RE.fullmatch(rest) or _GL_URL_RE.fullmatch(rest) or _HISTORICAL_REF_RE.fullmatch(rest):
+        return True
+    low = rest.lower()
+    if low.startswith("gh run rerun "):
+        return _parse_gh_rerun(rest[len("gh run rerun "):]) is not None
+    if low.startswith("glab ci retry "):
+        return _parse_glab_retry(rest[len("glab ci retry "):]) is not None
+    return False
+
+
+def _parse_text_ci_retry(text: str, *, ws_labels: Collection[str] = ()) -> dict[str, str] | None:
     if not text:
         return None
     body = "\n".join(ln for ln in text.splitlines() if not re.match(r"^\s*Options:\s*", ln, re.I))
     found: list[dict[str, str]] = []
-    has_other_question = False
     for raw_sent in re.split(r"\n+|(?<=[.!?])\s+", body):
         sent = raw_sent.strip()
         if not sent:
             continue
+        if _ASKED_HEADER_RE.fullmatch(sent) or _PR_URL_ONLY_RE.fullmatch(sent) or _is_historical_note(sent):
+            continue
         sent_targets: list[dict[str, str]] = []
-        if not _HISTORICAL_CI_RE.search(sent) and not _COMPOUND_ACTION_RE.search(sent):
-            sent_targets.extend(_cli_match_in_sentence(sent, _GH_RERUN_RE, _parse_gh_rerun))
-            sent_targets.extend(_cli_match_in_sentence(sent, _GLAB_RETRY_RE, _parse_glab_retry))
-            sent_targets.extend(_parse_url_ci_retry_sentence(sent))
-            prose_targets, ambiguous = _parse_prose_ci_retry_sentence(sent)
-            if ambiguous:
-                return None
-            sent_targets.extend(prose_targets)
-        if sent_targets:
-            found.extend(sent_targets)
-        elif sent.endswith("?"):
-            has_other_question = True
-    if has_other_question or not found:
+        sent_targets.extend(_cli_match_in_sentence(sent, _GH_RERUN_RE, _parse_gh_rerun, ws_labels=ws_labels))
+        sent_targets.extend(_cli_match_in_sentence(sent, _GLAB_RETRY_RE, _parse_glab_retry, ws_labels=ws_labels))
+        sent_targets.extend(_parse_url_ci_retry_sentence(sent, ws_labels=ws_labels))
+        sent_targets.extend(_parse_prose_ci_retry_sentence(sent, ws_labels=ws_labels))
+        if not sent_targets or _merge_ci_targets(sent_targets) is None:
+            return None
+        found.extend(sent_targets)
+    if not found:
         return None
     return _merge_ci_targets(found)
 
@@ -432,9 +553,12 @@ def extract_ci_retry(
             candidates.append(nxt["action"])
     if isinstance(rec, dict):
         candidates.extend(val for f in ("raw", "question") if isinstance(val := rec.get(f), str) and val)
+    ws_labels = _known_ws_labels(row, rec)
     for cand in candidates:
-        if parsed := _parse_text_ci_retry(cand):
+        if parsed := _parse_text_ci_retry(cand, ws_labels=ws_labels):
             return _normalize_ci_target(parsed, row=row, rec=rec)
+        if _ANY_CI_REF_RE.search(cand):
+            return None
     return None
 
 
@@ -819,6 +943,35 @@ def _ci_retry_target(
         if norm := _normalize_ci_target(pred["ci_run"], row=row, rec=rec):
             return norm
     return extract_ci_retry(text, row=row, rec=rec, include_row_text=include_row_text)
+
+
+def ci_target_key(
+    pred: dict[str, Any] | None,
+    rec: dict[str, Any] | None,
+) -> tuple[str, ...] | None:
+    """Canonical CI retry target tuple for binding decision dedupe to the current run/job/pipeline."""
+    pred_d = pred or {}
+    if not _ci_retry_eligible(pred_d, rec):
+        return None
+    if target := _ci_retry_target(pred_d, rec, None, include_row_text=False):
+        forge = (target.get("forge") or "").lower()
+        host = (target.get("host") or _default_host(forge)).lower()
+        repo = (target.get("repo") or "").lower()
+        return (
+            "ci",
+            forge,
+            host,
+            repo,
+            target.get("run_id") or "",
+            target.get("job_id") or "",
+            target.get("pipeline_id") or "",
+        )
+    if isinstance(rec, dict):
+        text = "\n".join(val for f in ("raw", "question") if isinstance(val := rec.get(f), str) and val)
+        if _ANY_CI_REF_RE.search(text) and (ids := sorted(set(re.findall(r"\b\d{4,}\b", text)))):
+            refs = sorted({" ".join(m.group(0).lower().split()) for m in _ANY_CI_REF_RE.finditer(text)})
+            return ("ci_refs", *refs, *ids)
+    return None
 
 
 def _agent_waiting_lag_reason(pred: dict[str, Any], row: dict[str, Any], kind_s: str) -> tuple[str, str]:
