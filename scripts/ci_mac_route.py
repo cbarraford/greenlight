@@ -46,7 +46,8 @@ _API_ERRORS = (
 _SELF_GUI_LABELS = frozenset(lab.lower() for lab in SELF_GUI)
 _SELF_HEADLESS_LABELS = frozenset(lab.lower() for lab in SELF_HEADLESS)
 NATIVE_SHARDS = ("multi", "floors", "settings")
-IPHONE_SHARDS = ("remaining", "live", "board", "chief", "pair-and-answer", "widgets", "unit")
+# Home Screen tests depend on SpringBoard and WidgetKit responding together on a cold simulator.
+IPHONE_SHARDS = ("widgets", "remaining", "live", "board", "chief", "pair-and-answer", "unit")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})

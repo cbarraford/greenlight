@@ -140,12 +140,22 @@ def test_plan_routes_iphone_only_uses_headless_and_dual_longest_first():
                                                selected=set(ci_mac_route.IPHONE_SHARDS))
     assert routes["swift"] == "xcode-27"
     assert all(v == "xcode-27" for v in routes["native"].values())
+    assert routes["iphone"]["widgets"] == ci_mac_route.SELF_HEADLESS
     assert routes["iphone"]["remaining"] == ci_mac_route.SELF_HEADLESS
-    assert routes["iphone"]["live"] == ci_mac_route.SELF_HEADLESS
+    assert routes["iphone"]["live"] == "xcode-27"
     assert routes["iphone"]["board"] == "xcode-27"
     assert routes["iphone"]["chief"] == "xcode-27"
     assert routes["iphone"]["pair-and-answer"] == "xcode-27"
     assert summary["iphone_self"] == 2
+
+
+def test_one_headless_slot_prioritizes_home_screen_tests():
+    routes, _ = ci_mac_route.plan_routes(
+        [_runner("laptop", labels=("mac-headless",))], want_app=False, want_native=False,
+        want_iphone=True, selected={"remaining", "widgets"},
+    )
+    assert routes["iphone"]["widgets"] == ci_mac_route.SELF_HEADLESS
+    assert routes["iphone"]["remaining"] == "xcode-27"
 
 
 def test_plan_routes_sleeping_laptop_and_busy_gui_falls_back_cleanly():
