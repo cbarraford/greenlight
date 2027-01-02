@@ -12,13 +12,23 @@ WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text()
 
 
 def test_widget_failures_can_retry_without_the_catch_all():
-    path = "ios/GreenlightUITests/AnswersOnHome.swift"
-    assert iphone_ci.select_shards([path]) == ["widgets"]
-    assert iphone_ci.select_shards([path, "ios/GreenlightTests/Widget.swift"]) == ["unit", "widgets"]
+    for path in (
+        "ios/GreenlightUITests/AnswersOnHome.swift",
+        "ios/GreenlightUITests/RunwayOnHome.swift",
+        "ios/GreenlightUITests/CenterRedraw.swift",
+    ):
+        assert iphone_ci.select_shards([path]) == ["widgets"], path
+    assert iphone_ci.select_shards(["ios/GreenlightUITests/AnswersOnHome.swift", "ios/GreenlightTests/Widget.swift"]) == ["unit", "widgets"]
     assert iphone_ci.select_shards(["ios/Greenlight/Push.swift"]) == ["unit", "pair-and-answer", "widgets"]
     shard = iphone_ci.SHARDS["widgets"]
-    assert shard["flag"] == "--only" and shard["tests"] == "GreenlightUITests/AnswersOnHome"
-    assert shard["tests"] in iphone_ci.SHARDS["remaining"]["tests"].split(",")
+    expected = [
+        "GreenlightUITests/AnswersOnHome",
+        "GreenlightUITests/RunwayOnHome",
+        "GreenlightUITests/CenterOnHome",
+        "GreenlightUITests/CenterRedraw",
+    ]
+    assert shard["flag"] == "--only" and shard["tests"].split(",") == expected
+    assert set(expected) <= set(iphone_ci.SHARDS["remaining"]["tests"].split(","))
 
 
 def test_unrelated_diffs_skip_iphone_ci():
