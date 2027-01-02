@@ -53,6 +53,208 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     reset(); ask("ws-b", "r2"); interrupt("r2", "someday", 2); interrupt("r-unknown", "blocking", 2); c.ping(#"{"interrupt": "r2"}"#)
     check("interrupt: an unknown reason, an unknown question and a missing reason stay silent", c.lastBanner == nil && open("ws-b").first?.interrupt == nil)
 
+    // What the notification says and the answers it offers
+    func asked(_ text: String, _ options: [String], pick: String? = nil, key: String? = "ws-1") -> Question {
+        var q = Question(text: text, options: options, ping: true, key: key)
+        q.suggest = pick.map { Suggest(choice: $0, prob: 0.9, count: 7, agree: 6) }
+        return q
+    }
+    let short = bannerWords(asked("Drop the old orders table?", ["Yes", "No"], pick: "No"), name: "Greenlight")
+    let shortMR = bannerWords(asked("auth-fix (!91): Rebase on main?", ["Yes", "No"], pick: "Yes", key: "auth-fix"), name: "Greenlight")
+    let shortGlobal = bannerWords(asked("Drop the old orders table?", ["Yes", "No"], pick: "No", key: nil), name: "Greenlight")
+    let long = bannerWords(asked("auth-fix (!91): " + String(repeating: "Drop it? ", count: 12), ["Yes", "No"], pick: "No", key: "auth-fix"), name: "Greenlight")
+    let crlf = bannerWords(asked("Line one?\r\nLine two?", ["Yes", "No"], pick: "No"), name: "Greenlight")
+    let bare = bannerWords(asked("Drop it?", ["Yes", "No"]), name: "Greenlight")
+    check("notification words: short suggested leads with the question and keeps workspace/MR scope; long and CRLF go under scope; no pick changes nothing",
+          short.title == "Drop the old orders table?" && short.body == "ws-1 · I’d say “No”."
+          && shortMR.title == "Rebase on main?" && shortMR.body == "auth-fix !91 · I’d say “Yes”."
+          && shortGlobal.title == "Drop the old orders table?" && shortGlobal.body == "I’d say “No”."
+          && long.title == "auth-fix !91" && long.body.hasPrefix("Drop it?") && long.body.hasSuffix("\nI’d say “No”.")
+          && crlf.title == "ws-1" && crlf.body.contains("\r\n")
+          && bare.title == "Greenlight" && bare.body == "Drop it?")
+    check("notification answers: two at most, the pick first; three or more, or none, get no buttons",
+          bannerAnswers(asked("?", ["Yes", "No"], pick: "No")) == ["No", "Yes"] && bannerAnswers(asked("?", ["Yes", "No"])) == ["Yes", "No"]
+          && bannerAnswers(asked("?", ["OK"])) == ["OK"] && bannerAnswers(asked("?", ["A", "B", "C"], pick: "A")).isEmpty && bannerAnswers(asked("?", [])).isEmpty)
+    check("notification category plan: single source of truth for canReply and <3 options",
+          BannerCategory.plan(for: asked("?", ["Yes", "No"]), canReply: false) == nil
+          && BannerCategory.plan(for: asked("?", ["A", "B", "C"]), canReply: true) == nil
+          && BannerCategory.plan(for: asked("?", []), canReply: true)?.id == BannerCategory.plain
+          && BannerCategory.plan(for: asked("?", ["Yes", "No"], pick: "No"), canReply: true)?.answers == ["No", "Yes"])
+    let cat = BannerCategory.category(["No", "Yes"])
+    check("notification answers: each is a button that leaves the app where it is, then Reply, with collision-free IDs",
+          cat.actions.map(\.identifier) == ["answer.0", "answer.1", "reply"] && cat.actions.prefix(2).map(\.title) == ["No", "Yes"]
+          && cat.actions.allSatisfy { !$0.options.contains(.foreground) } && cat.identifier != BannerCategory.id(["Yes", "No"])
+          && BannerCategory.id(["A\u{1f}B"]) != BannerCategory.id(["A", "B"]) && BannerCategory.id([]) == BannerCategory.plain)
+    // Category coordinator: pre-install queuing, launch serialization, fresh-install plain wait, concurrent options, in-flight/live pruning protection
+    do {
+        var now = Date(timeIntervalSince1970: 2_000_000)
+        var loadDone: ((Set<String>, [UNNotificationCategory]) -> Void)?
+        var savedSets: [Set<String>] = []
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var posted: [String] = []
+        let coord = BannerCategoryCoordinator(
+            load: { loadDone = $0 },
+            save: { savedSets.append(Set($0.map(\.identifier))) },
+            now: { now },
+            schedule: { delay, work in scheduled.append((delay, work)) }
+        )
+        let keptOld = BannerCategory.category(["OldA", "OldB"])
+        // Enqueue BEFORE install() is even called (e.g. App.tick -> flushAwayHeld before BannerCategory.install): must queue without wiping macOS categories
+        coord.enqueue(answers: []) { posted.append("pre-plain") }
+        let noPreInstallSave = savedSets.isEmpty && posted.isEmpty
+        coord.install()
+        // Enqueue while install() is still reading delivered notifications: must also queue without overwriting
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q1") }
+        let noEarlySave = savedSets.isEmpty && posted.isEmpty
+        loadDone?(Set([keptOld.identifier]), [keptOld])  // fresh install: plain wasn't registered yet, keptOld is still shown
+        let mergedPreserved = savedSets.count == 1
+            && savedSets[0].contains(keptOld.identifier)
+            && savedSets[0].contains(BannerCategory.id(["Yes", "No"]))
+            && savedSets[0].contains(BannerCategory.plain)
+            && scheduled.count == 2 && abs(scheduled[0].0 - BannerCategoryCoordinator.settleDelay) < 0.001
+        // Second identical-option question arriving 0.05s later must also wait the remaining 0.25s, never posting early
+        now = now.addingTimeInterval(0.05)
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q2") }
+        let secondWaits = posted.isEmpty && scheduled.count == 3 && abs(scheduled[2].0 - 0.25) < 0.001
+        // Fresh-install plain notification arriving mid-settle also waits the remaining 0.25s
+        coord.enqueue(answers: []) { posted.append("plain-mid") }
+        let plainMidWaits = posted.isEmpty && scheduled.count == 4 && abs(scheduled[3].0 - 0.25) < 0.001
+        // Once past settleDelay, another identical-option notification posts synchronously
+        now = now.addingTimeInterval(0.30)
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q3") }
+        let readyImmediate = posted == ["q3"]
+        for (_, work) in scheduled { work() }
+        scheduled.removeAll()
+        // Pruning protects both live waiting categories AND in-flight scheduled callbacks even after readyAt passes
+        let liveID = BannerCategory.id(["LiveA", "LiveB"])
+        coord.enqueue(answers: ["LiveA", "LiveB"]) {}
+        for (_, work) in scheduled { work() }
+        scheduled.removeAll()
+        let inFlightID = BannerCategory.id(["InFlightA", "InFlightB"])
+        coord.enqueue(answers: ["InFlightA", "InFlightB"]) { posted.append("inflight") }  // scheduled callback held back
+        let heldInFlight = scheduled.removeLast().1
+        for i in 0..<(BannerCategoryCoordinator.maxCategories + 10) {
+            now = now.addingTimeInterval(1.0)
+            coord.enqueue(answers: ["Opt\(i)"], live: [liveID]) {}
+            for (_, work) in scheduled { work() }
+            scheduled.removeAll()
+        }
+        let liveAndInFlightKept = coord.knownIDs.contains(liveID)
+            && coord.knownIDs.contains(inFlightID)
+            && coord.knownIDs.contains(BannerCategory.plain)
+            && coord.knownIDs.count <= BannerCategoryCoordinator.maxCategories
+        heldInFlight()
+        check("banner category coordinator: queues before/during install, waits on concurrent options and mid-settle plain, protects live & in-flight categories",
+              noPreInstallSave && noEarlySave && mergedPreserved && secondWaits && plainMidWaits && readyImmediate
+              && posted == ["q3", "pre-plain", "q1", "q2", "plain-mid", "inflight"] && liveAndInFlightKept)
+    }
+    // End-to-end Core.notify delivery wiring: answers, supersede cancel, retract cancel (including id == nil), live category retention, and zero token leak
+    let main = Core(session: 0)  // the chat an answer goes to: only its notifications offer any
+    main.awayCalendar = cal; main.awayClock = { clock }
+    main.ping("#start 0")
+    do {
+        var now = Date(timeIntervalSince1970: 3_000_000)
+        var scheduled: [() -> Void] = []
+        var delivered: [UNNotificationRequest] = []
+        let coord = BannerCategoryCoordinator(
+            load: { done in done([], []) },
+            save: { _ in },
+            now: { now },
+            schedule: { _, work in scheduled.append(work) }
+        )
+        coord.install()
+        main.bannerCoordinator = coord
+        main.bannerSink = { delivered.append($0) }
+        defer { main.bannerCoordinator = nil; main.bannerSink = nil }
+
+        main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
+        let firstAnswers = main.lastBanner?["answers"] as? [String]
+        let firstCatID = BannerCategory.id(["Yes", "No"])
+        // Superseding interrupt on the same workspace key invalidates the first delayed post so only the newer reminder delivers
+        main.ping(#"{"interrupt": "r9", "why": "reminder", "stuck": 3}"#)
+        let reminderAnswers = main.lastBanner?["answers"] as? [String]
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let supersededDeliveredOnce = delivered.count == 1
+            && delivered[0].content.subtitle == "Still waiting: 3 workspaces are stuck behind this"
+            && main.pendingBannerCount == 0
+        // Retracting a pending banner before its delayed callback fires cancels delivery even while the question stays waiting
+        delivered.removeAll()
+        main.ping(#"{"text": "Keep cache?\nOptions: Keep | Clear", "key": "ws-k", "record": "r10", "ws": ["ws-k"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        main.ping(#"{"interrupt": "r10", "why": "blocking", "stuck": 2}"#)
+        main.retractBanners(["ws-k"])
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let retractedDropped = delivered.isEmpty && main.waiting.contains(where: { $0.key == "ws-k" }) && main.pendingBannerCount == 0
+        // Identifier-less notification (id == nil, e.g. failed chat turn): retractChatBanners cancels its delayed post too
+        delivered.removeAll()
+        main.notify(title: "Greenlight", body: "Turn failed", subtitle: nil, reply: true, id: nil, questionID: nil, freeform: true, pingKind: "chat")
+        main.retractChatBanners()
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let anonRetracted = delivered.isEmpty && main.pendingBannerCount == 0
+        // Real Core.notify forwards waiting questions' live category IDs so pruning never evicts ws-n's ["Yes", "No"] category
+        for i in 0..<(BannerCategoryCoordinator.maxCategories + 5) {
+            now = now.addingTimeInterval(1.0)
+            main.ping(#"{"text": "Q\#(i)?\nOptions: A\#(i) | B\#(i)", "key": "ws-burst-\#(i)", "record": "rb\#(i)", "ws": ["ws-burst-\#(i)"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+            main.ping(#"{"interrupt": "rb\#(i)", "why": "blocking", "stuck": 1}"#)
+            for work in scheduled { work() }
+            scheduled.removeAll()
+            main.ping(#"{"resolve_record": "rb\#(i)", "answered": true}"#)
+        }
+        let liveRetained = coord.knownIDs.contains(firstCatID) && main.pendingBannerCount == 0
+        check("notification answers: carries answers and real notify path cancels on supersede/retract (incl. id == nil) and retains live categories",
+              firstAnswers == ["Yes", "No"] && reminderAnswers == ["Yes", "No"]
+              && supersededDeliveredOnce && retractedDropped && anonRetracted && liveRetained)
+    }
+    // Core.handledToday counts today's auto-answered questions only (excludes yesterday and user-answered questions)
+    let todayOneAM = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
+    let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: todayOneAM) ?? todayOneAM.addingTimeInterval(-86400)
+    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: todayOneAM, key: "h1"); qAutoToday.auto = "Yes"
+    var qAutoYest = Question(text: "Auto yesterday?", options: ["Yes"], ping: true, ts: yesterday, key: "h2"); qAutoYest.auto = "Yes"
+    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: todayOneAM, key: "h3"); qUserToday.answer = "Yes"
+    main.questions = [qAutoToday, qAutoYest, qUserToday]
+    check("handledToday: counts today's auto-handled questions only", main.handledToday == 1)
+    main.questions = []
+
+    // A machine that stopped answering, unconfirmed connecting grace, hidden pucks, and retryLostHosts
+    let realNow = Core.outboxNow, t0 = Date().addingTimeInterval(-600)
+    Core.outboxNow = { t0 }; Core.outboxGrace = 30
+    c.lastBanner = nil; c.loseHost(secs: 10)
+    let brief = c.lostHosts(), briefConnecting = c.connectingHosts()
+    c.loseHost(secs: 360)
+    c.pucks = [
+        ["name": "a", "state": "working"],
+        ["name": "b", "state": "working"],
+        ["name": "parked", "state": "working", "hidden": true],
+        ["name": "c", "state": "idle"],
+    ]
+    let lost = c.lostHosts(), lostConnecting = c.connectingHosts()
+    check("lost machine: brief drop stays in connectingHosts, past grace moves to lostHosts ignoring hidden pucks; never a notification",
+          brief.isEmpty && briefConnecting.count == 1
+          && lost.count == 1 && lostConnecting.isEmpty
+          && lost[0].since == t0.addingTimeInterval(-360) && lost[0].working == 2 && c.lastBanner == nil)
+    // Wake grace moves a lost host back to connecting (not confirmed answering) until grace passes or #start arrives
+    c.outboxWoke()
+    let wakeLost = c.lostHosts(), wakeConnecting = c.connectingHosts()
+    check("lost machine: wake grace keeps an unconfirmed host in connectingHosts rather than reporting it answering",
+          wakeLost.isEmpty && wakeConnecting.count == 1)
+    Core.outboxNow = { t0.addingTimeInterval(35) }
+    var retriedHosts: [String] = []
+    sshOverride = { _, h, _, onLine, _ in
+        retriedHosts.append(hostNorm(h))
+        onLine("#start 0 0")
+        return Process()
+    }
+    c.retryLostHosts()
+    let recoveredAfterRetry = retriedHosts == [hostNorm(host)] && c.lostHosts().isEmpty && c.connectingHosts().isEmpty
+    retriedHosts = []
+    c.retryLostHosts()  // no lost hosts left: should not re-spawn tailOutbox
+    check("retryLostHosts: reconnects lost host via tailOutbox and is a no-op once answering", recoveredAfterRetry && retriedHosts.isEmpty)
+    sshOverride = priorSSH
+    c.pucks = []; Core.outboxNow = realNow; Core.outboxGrace = 0; c.ping("#start 0")
+
     // Answered before the interrupt arrives
     interrupt("r2", "blocking", 2); c.lastBanner = nil
     c.ping(#"{"resolve_record": "r2", "answered": true}"#); interrupt("r2", "reminder", 3)
@@ -217,4 +419,156 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
         .replacingOccurrences(of: #""interrupt":"#, with: #""interruptGone":"#).utf8))
     check("interrupt: kept across a relaunch, absent in an older file",
           back?.first?.interrupt == Interrupt(why: "blocking", stuck: 2) && old?.count == 1 && old?.first?.interrupt == nil)
+
+    // Identical blocking pings carry their exact @record ID through decisions.py answer and chat follow-up; stale and malformed IDs stop before chat
+    do {
+        reset()
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
+        ask("ws1", "18f5fc830445ab31-14694c", text: "Deploy now?")
+        ask("ws2", "18f5fc8350ee1a30-146b9a", text: "Deploy now?")
+        ask("ws3", "bad id", text: "Deploy now?")
+        interrupt("18f5fc830445ab31-14694c", "blocking", 1)
+        interrupt("18f5fc8350ee1a30-146b9a", "blocking", 1)
+        let q1 = open("ws1").first, q2 = open("ws2").first, qBad = open("ws3").first
+        var answerStdins: [String] = []
+        var chatStdins: [String] = []
+        var callCount = 0
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                answerStdins.append(stdin)
+                callCount += 1
+                if callCount == 1 { onLine(#"{"did":"chief","id":"18f5fc830445ab31-14694c"}"#) }
+                else { onLine(#"{"did":"stale","why":"it was already answered"}"#) }
+            } else if remote.contains("chat.py send") {
+                chatStdins.append(stdin)
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        if let q1 { c.answer(q1, "Yes") }
+        _ = spin { c.run == nil && !chatStdins.isEmpty }
+        if let q2 { c.answer(q2, "No") }
+        _ = spin { answerStdins.count == 2 && c.questions.first { $0.id == q2?.id }?.sending == nil }
+        if let qBad { c.answer(qBad, "Yes") }
+        let expected1 = "(Replying to your question@18f5fc830445ab31-14694c: \"Deploy now?\")\nYes"
+        let expected2 = "(Replying to your question@18f5fc8350ee1a30-146b9a: \"Deploy now?\")\nNo"
+        let q2Stale = c.questions.first { $0.id == q2?.id }?.answer == "(resolved: it was already answered)"
+        let qBadStale = c.questions.first { $0.id == qBad?.id }?.answer == "(resolved: invalid question id)"
+            && c.questions.first { $0.id == qBad?.id }?.sending == nil
+        check("interrupt: ping answer carries @record to decisions.py answer and chat.py, and stale/malformed IDs stop before chat",
+              answerStdins == [expected1, expected2] && chatStdins == [expected1] && q2Stale && qBadStale)
+    }
+
+    // Same key, text, and options moving to a new record/workspace must supersede the old Question UUID so an old banner cannot answer the replacement
+    do {
+        reset()
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
+        var deliveredStdins: [String] = []
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                deliveredStdins.append(stdin)
+                onLine(#"{"did":"chief","id":"r-shared-2"}"#)
+            } else if remote.contains("chat.py send") {
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared", "record": "r-shared-1", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        interrupt("r-shared-1", "blocking", 2)
+        let firstQ = open("@shared").first
+        let firstBannerID = c.lastBanner?["questionID"] as? String
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared", "record": "r-shared-2", "ws": ["add-metrics"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let replacementQ = open("@shared").first
+        let secondBannerID = c.lastBanner?["questionID"] as? String
+        let oldSuperseded = firstQ.flatMap { fq in c.questions.first { $0.id == fq.id }?.answer } == "(superseded)"
+        let newUUID = firstQ != nil && replacementQ != nil && firstQ?.id != replacementQ?.id
+            && firstBannerID == firstQ?.id.uuidString && secondBannerID == replacementQ?.id.uuidString
+            && (c.lastBanner?["ws"] as? [String]) == ["add-metrics"]
+        if let fq = firstQ {
+            c.reply(to: fq.text, "Yes", questionID: fq.id, freeform: false)
+        }
+        let replacementUntouched = open("@shared").count == 1 && open("@shared").first?.id == replacementQ?.id
+            && open("@shared").first?.record == "r-shared-2" && open("@shared").first?.answer == nil
+            && deliveredStdins.isEmpty
+        if let rq = replacementQ { c.answer(rq, "No") }
+        _ = spin { c.run == nil && !deliveredStdins.isEmpty }
+        let settledReplacement = open("@shared").isEmpty && deliveredStdins == ["(Replying to your question@r-shared-2: \"Proceed now?\")\nNo"]
+
+        // Same workspace, different record also supersedes the old UUID and rejects stale banner replies
+        reset(); deliveredStdins = []
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-samews", "record": "r-sw-1", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        interrupt("r-sw-1", "blocking", 2)
+        let sameWsFirst = open("@shared-samews").first
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-samews", "record": "r-sw-2", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let sameWsSecond = open("@shared-samews").first
+        if let fq = sameWsFirst { c.reply(to: fq.text, "Yes", questionID: fq.id, freeform: false) }
+        let sameWsFresh = sameWsFirst != nil && sameWsSecond != nil && sameWsFirst?.id != sameWsSecond?.id
+            && c.questions.first { $0.id == sameWsFirst?.id }?.answer == "(superseded)"
+            && open("@shared-samews").count == 1 && open("@shared-samews").first?.record == "r-sw-2"
+            && open("@shared-samews").first?.answer == nil && deliveredStdins.isEmpty
+
+        // Recordless same-key workspace move also gets a fresh UUID
+        reset()
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-norec", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let noRecFirst = open("@shared-norec").first
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-norec", "ws": ["add-metrics"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let noRecSecond = open("@shared-norec").first
+        let noRecFresh = noRecFirst != nil && noRecSecond != nil && noRecFirst?.id != noRecSecond?.id
+            && c.questions.first { $0.id == noRecFirst?.id }?.answer == "(superseded)"
+
+        check("interrupt: same-key repeat on a new record or workspace supersedes the old UUID and blocks stale banner answers",
+              oldSuperseded && newUUID && replacementUntouched && settledReplacement && sameWsFresh && noRecFresh)
+    }
+
+    // Trailing LF, CRLF, and whitespace-only lines must normalize identically to decisions.split_options so tagged answers match
+    do {
+        let lf = splitOptions("Deploy?\nOptions: Yes | No\n")
+        let wsLines = splitOptions("Deploy?\n   \nOptions: Yes | No\n   \n\t\n")
+        let crlf = splitOptions("Deploy?\r\nOptions: Yes | No\r\n")
+        let backtick = splitOptions("Deploy?\n`Options: Yes | No | `\n")
+        let plainLF = splitOptions("Deploy?\n  \n")
+        let onlyWS = splitOptions("  \n\t\n ")
+        let splitOK = lf.0 == "Deploy?" && lf.1 == ["Yes", "No"]
+            && wsLines.0 == "Deploy?" && wsLines.1 == ["Yes", "No"]
+            && crlf.0 == "Deploy?" && crlf.1 == ["Yes", "No"]
+            && backtick.0 == "Deploy?" && backtick.1 == ["Yes", "No"]
+            && plainLF.0 == "Deploy?" && plainLF.1.isEmpty
+            && onlyWS.0.isEmpty && onlyWS.1.isEmpty
+
+        reset()
+        c.deliverPings = true
+        defer { c.deliverPings = !selftest }
+        var deliveredStdins: [String] = []
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                deliveredStdins.append(stdin)
+                let id = stdin.contains("@r-lf-2:") ? "r-lf-2" : "r-lf-1"
+                onLine("{\"did\":\"chief\",\"id\":\"\(id)\"}")
+            } else if remote.contains("chat.py send") {
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        c.ping(#"{"text": "Deploy?\nOptions: Yes | No\n", "key": "@test-lf", "record": "r-lf-1", "ping_kind": "goal", "delivery": "banner"}"#)
+        c.ping(#"{"text": "Deploy?\nOptions: Yes | No\n   \n", "key": "@test-ws", "record": "r-lf-2", "ping_kind": "goal", "delivery": "banner"}"#)
+        let q1 = open("@test-lf").first
+        let q2 = open("@test-ws").first
+        let parsedOK = q1?.text == "Deploy?" && q1?.options == ["Yes", "No"]
+            && q2?.text == "Deploy?" && q2?.options == ["Yes", "No"]
+        if let q1 { c.answer(q1, "Yes") }
+        _ = spin { c.run == nil && deliveredStdins.count == 1 }
+        if let q2 { c.answer(q2, "No") }
+        _ = spin { c.run == nil && deliveredStdins.count == 2 }
+        let expectedStdins = [
+            "(Replying to your question@r-lf-1: \"Deploy?\")\nYes",
+            "(Replying to your question@r-lf-2: \"Deploy?\")\nNo",
+        ]
+        check("interrupt: splitOptions trims trailing LF and whitespace-only lines so Core.answer quotes match decisions.py",
+              splitOK && parsedOK && deliveredStdins == expectedStdins && open("@test-lf").isEmpty && open("@test-ws").isEmpty)
+    }
 }

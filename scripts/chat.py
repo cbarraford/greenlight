@@ -1066,7 +1066,7 @@ def new_instruction(message):
     "yes do it"), one that leads with an answer ("yes, and watch it"), a quoted answer, or anything naming a commit-bound
     action (merge, approve, push, delete, …) keeps the notice."""
     flat = " ".join((message or "").split())
-    if len(flat.split()) < 4 or flat.startswith(tuple(decisions.REPLY.values())) or decisions.turn_kind(flat) or \
+    if len(flat.split()) < 4 or decisions.is_ping_reply(flat) or decisions.turn_kind(flat) or \
             _ANSWER_LEAD_RE.match(flat.lstrip("\"'([*-> ")):
         return False
     return not head_bound(flat)
@@ -3219,7 +3219,7 @@ def turn_source(text):
             body = body.lstrip("\n")
         else:
             break
-    if body.startswith(tuple(decisions.REPLY.values())) or _CHAT_REPLY_RE.match(body):
+    if decisions.is_ping_reply(body) or _CHAT_REPLY_RE.match(body):
         return "reply"
     return "voice" if is_voice else "chat"
 
@@ -3229,7 +3229,7 @@ def _settle_question_unlocked(request, reply):
     answered = None
     before = decisions.open_chat(chat_identity())
     if ((not request.kind and not request.stale_note)
-            or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
+            or decisions.is_ping_reply(decisions.reply_of(request.text))):
         answered = decisions.quiet("heard", request.text, chat=chat_identity())
     if before and not request.kind and not decisions.button_prompt(request.text):
         if decisions.CHAT_MARK_RE.search(reply or ""):
@@ -3311,7 +3311,7 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    is_reply = not compact and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values()))
+    is_reply = not compact and decisions.is_ping_reply(decisions.reply_of(text))
     if is_reply and not files and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
     if is_reply:

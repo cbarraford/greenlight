@@ -141,6 +141,40 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           && menuBarTitle(devName: nil, chiefElapsed: nil, bannerWaiting: 2) == " 2"
           && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 0) == " 0:12"
           && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 2) == " 0:12 · 2")
+    check("menu bar mark: a lost machine wins over lit and needs",
+          menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: true) == .lost
+          && menuBarMarkState(agentsWorking: false, bannerWaiting: 2, lost: true) == .lost && MenuBarMarkState.lost.token == "lost")
+    check("menu bar status key: flips when badgeCount crosses 0 while a host is lost and Chief runs",
+          menuBarStatusKey(markState: .lost, chiefRunning: true, badgeCount: 0)
+          != menuBarStatusKey(markState: .lost, chiefRunning: true, badgeCount: 1)
+          && menuBarStatusKey(markState: .lost, chiefRunning: true, badgeCount: 1)
+          == menuBarStatusKey(markState: .lost, chiefRunning: true, badgeCount: 2))
+    let lostImg = GreenlightMark.menuBarImage(working: false, needs: false, lost: true)
+    let lostWorkingImg = GreenlightMark.menuBarImage(working: true, needs: false, lost: true)
+    check("menu bar image: the lost mark is a template of its own and always uses the resting mark",
+          lostImg.isTemplate && lostImg.size == NSSize(width: 16, height: 16)
+          && lostImg.tiffRepresentation == lostWorkingImg.tiffRepresentation
+          && lostImg.tiffRepresentation != GreenlightMark.menuBarImage(working: false, needs: false).tiffRepresentation
+          && lostImg.tiffRepresentation != GreenlightMark.menuBarImage(working: false, needs: true).tiffRepresentation)
+    // Verify the lost × has an opaque center/arms and a >= 1px transparent cutout around its inner-diagonal arm (no blade collision, §9.2)
+    let lostHi = GreenlightMark.menuBarImage(working: false, needs: false, lost: true, size: 32)
+    let lostClearOk: Bool = {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        lostHi.draw(in: NSRect(x: 0, y: 0, width: 32, height: 32), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        func alphaAt(_ x: Int, _ yAppKit: Int) -> CGFloat {
+            let yTop = rep.pixelsHigh - 1 - yAppKit
+            return rep.colorAt(x: x, y: yTop)?.alphaComponent ?? -1
+        }
+        // At size 32 (scale = 2), center is (26, 26), arm reaches (22.2, 22.2) with half-stroke 1.4px (tip at ~21.2, 21.2);
+        // halo extends 2.2px past the stroke to ~(19.7, 19.7), so (20, 20) sits inside the cutout ring over Blade 6.
+        return alphaAt(26, 26) > 0.8 && alphaAt(22, 22) > 0.5 && alphaAt(20, 20) < 0.05
+    }()
+    check("menu bar image: lost × cutout separates the × arms from the underlying mark blades", lostClearOk)
     let needsImg = GreenlightMark.menuBarImage(working: true, needs: true)
     check("#650 menu bar image: template monochrome mark composes cleanly for needs state",
           needsImg.isTemplate && needsImg.size == NSSize(width: 16, height: 16))

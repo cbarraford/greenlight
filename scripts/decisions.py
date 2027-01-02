@@ -71,7 +71,22 @@ def __getattr__(name: str):
 FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "mr_host", "_stale_forge", "goal", "sha", "target_branch")
 # what the app sends for an answer to a ping: Greenlight.swift answer() and reply(to:)
 REPLY = {"inbox": '(Replying to your question: "', "notification": '(Replying to your notification: "'}
-REPLY_RE = re.compile(r'\(Replying to your (?:question|notification): "(.*)"\)\n(.*)', re.S)
+_PING_ID_PAT = r"[A-Za-z0-9_.-]+"
+REPLY_RE = re.compile(rf'\(Replying to your (?:question|notification)(?:@{_PING_ID_PAT})?: "(.*)"\)\n(.*)', re.S)
+_PING_REPLY_HEAD_RE = re.compile(rf'^\(Replying to your (question|notification)(?:@({_PING_ID_PAT}))?: "')
+
+
+def ping_reply_head(message: str) -> tuple[str, str | None, str] | None:
+    """Parse a ping reply prefix into `(via, record_id_or_None, exact_prefix)`, or None."""
+    m = _PING_REPLY_HEAD_RE.match(message or "")
+    if not m:
+        return None
+    return ("inbox" if m[1] == "question" else "notification"), m[2], m[0]
+
+
+def is_ping_reply(message: str) -> bool:
+    """True when `message` begins with a ping reply prefix (with or without `@record_id`)."""
+    return ping_reply_head(message) is not None
 
 # Tier-1 decision action helpers & dependency-inversion hooks (breaks static cycle with asks/autonomy/fullsend).
 LATE_SECS = 24 * 3600
@@ -736,17 +751,50 @@ def _publish_recorded_ping_retirement(rec_id: str, ans_text: str, reason: str = 
     return True
 
 
-def retire_delivered_ping(message: str) -> str | None:
-    """Emit resolve_record once when Chief starts acting on a ping answer that deliver() already recorded."""
-    m = REPLY_RE.fullmatch(reply_of(message))
+def _ping_by_id(recs: list[dict[str, Any]], rec_id: str) -> dict[str, Any] | None:
+    return next((x for x in reversed(recs) if x.get("via") == "ping" and x.get("id") == rec_id), None)
+
+
+def _quoted_body(message: str, prefix: str, rec: dict[str, Any]) -> str | None:
+    """Return stripped answer text when `message` quotes `rec["question"]` after `prefix`, else None."""
+    head = f'{prefix}{rec["question"]}")'
+    if message == head:
+        return ""
+    expected = f"{head}\n"
+    return message[len(expected):].strip() if message.startswith(expected) else None
+
+
+def _recorded_ping_match(recs: list[dict[str, Any]], message: str, prefix: str, rec_id: str | None) -> tuple[dict[str, Any], str] | None:
+    """Find an already-answered ping matching `message` (exact `id` when `rec_id` is given)."""
+    if rec_id is not None:
+        r = _ping_by_id(recs, rec_id)
+        if r is None or r.get("answer") is None:
+            return None
+        ans_text = _quoted_body(message, prefix, r)
+        return (r, ans_text) if ans_text and r.get("answer") == ans_text else None
+    m = REPLY_RE.fullmatch(message)
     if not m or not m[2].strip():
         return None
     ans_text = m[2].strip()
-    prior = _find_recorded_ping_answer(load(), m[1], ans_text)
-    if prior is None or prior.get("retired"):
+    prior = _find_recorded_ping_answer(recs, m[1], ans_text)
+    return (prior, ans_text) if prior is not None else None
+
+
+def retire_delivered_ping(message: str) -> str | None:
+    """Emit resolve_record once when Chief starts acting on a ping answer that deliver() already recorded."""
+    body = reply_of(message)
+    head = ping_reply_head(body)
+    if not head:
         return None
-    rec_id = str(prior["id"])
-    return rec_id if _publish_recorded_ping_retirement(rec_id, ans_text) else None
+    _, rec_id, prefix = head
+    hit = _recorded_ping_match(load(), body, prefix, rec_id)
+    if hit is None:
+        return None
+    prior, ans_text = hit
+    if prior.get("retired"):
+        return None
+    rec_id_str = str(prior["id"])
+    return rec_id_str if _publish_recorded_ping_retirement(rec_id_str, ans_text) else None
 
 
 def _ask_chat_record(rec, chat):
@@ -979,14 +1027,19 @@ def chat_reply_target(message, recs=None, chat=None):
     return candidates[index] if 0 <= index < len(candidates) else None
 
 
-def _quoted(message, prefix, recs):
+def _quoted(message, prefix, recs, rec_id=None):
     """(record, answer) of the unanswered ping a reply quotes, or None."""
+    if rec_id is not None:
+        r = _ping_by_id(recs, rec_id)
+        if r is None or not is_open(r):
+            return None
+        ans = _quoted_body(message, prefix, r)
+        return (r, ans) if ans else None
     pings = [r for r in recs if r["via"] == "ping" and r["answer"] is None]
     # the question is quoted whole and may itself hold quotes and newlines: match it against what was asked
     for r in sorted(pings, key=lambda r: (is_open(r), r["ts"]), reverse=True):  # an open one first, then a closed one answered late
-        head = f'{prefix}{r["question"]}")\n'
-        if message.startswith(head) and message[len(head):].strip():
-            return r, message[len(head):].strip()
+        if ans := _quoted_body(message, prefix, r):
+            return r, ans
     return None
 
 
@@ -1091,10 +1144,21 @@ def deliver(message):
     if phone_origin.here():  # the phone's answers come through phone_answers.py, which holds what the Mac must answer
         return {"did": "held", "why": phone_origin.WHY}
     message = reply_of(message)
-    via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
+    head = ping_reply_head(message)
+    via, rec_id, prefix = head if head else (None, None, None)
 
     def find(recs):
-        hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
+        if not via or prefix is None:
+            return {"did": "chief"}
+        if rec_id is not None:
+            r = _ping_by_id(recs, rec_id)
+            if r is None:
+                return {"did": "stale", "why": "that question is no longer open"}
+            answer = _quoted_body(message, prefix, r)
+            if answer is None:
+                return {"did": "stale", "why": "the question changed"}
+            return (r, answer) if answer else {"did": "stale", "why": "empty answer"}
+        hits = [r for r in recs if r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
         r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
         answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
         return (r, answer) if r and answer else {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
@@ -1179,13 +1243,14 @@ def tick_answer(message):
     say, so no Chief turn acts on it as well. None: a reply for Chief (typed words, a kind the tick doesn't read, no orchestrator)."""
     import microtick  # noqa: PLC0415
     message = reply_of(message)
-    via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    if not via or phone_origin.here():
+    head = ping_reply_head(message)
+    if not head or phone_origin.here():
         return None
+    via, rec_id, prefix = head
     promo_done = None
     settled_id = settled_ans = None
     with book() as recs:
-        hit = _quoted(message, prefix, recs)
+        hit = _quoted(message, prefix, recs, rec_id=rec_id)
         if not hit or not is_open(hit[0]):
             return None
         if (promo := _apply_promotion_reply(hit[0], hit[1], via)) is not None:
@@ -1219,15 +1284,14 @@ def heard(message, chat=None):
     if button_prompt(message):
         return None
     message = reply_of(message)
-    for via, prefix in REPLY.items():
-        if not message.startswith(prefix):
-            continue
+    if head := ping_reply_head(message):
+        via, rec_id, prefix = head
         if phone_origin.here():  # typed into the phone's chat, or one phone_answers.py recorded already
             return None
         delivered_hit: tuple[str, str] | None = None
         settled_ping: dict[str, Any] | None = None
         with book() as recs:
-            if hit := _quoted(message, prefix, recs):
+            if hit := _quoted(message, prefix, recs, rec_id=rec_id):
                 if _stale_diagnostic(hit[0]):
                     return None
                 late = not is_open(hit[0])
@@ -1236,18 +1300,18 @@ def heard(message, chat=None):
                     hit[0]["did"] = "late"
                 settled_ping = hit[0]
             else:
-                m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
-                if not m or not m[2].strip():
-                    return None
-                ans_text = m[2].strip()
-                prior = _find_recorded_ping_answer(recs, m[1], ans_text)
-                if prior is not None:
+                recorded = _recorded_ping_match(recs, message, prefix, rec_id)
+                if recorded is not None:
+                    prior, ans_text = recorded
                     if not prior.get("retired") and _retire_outbox(str(prior["id"]), "answered", answered=ans_text):
                         prior["retired"] = True
                     delivered_hit = (str(prior["id"]), ans_text)
-                else:
+                elif rec_id is None:
+                    m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
+                    if not m or not m[2].strip():
+                        return None
                     r = record(m[1], "ping")
-                    settle(r, ans_text, via)
+                    settle(r, m[2].strip(), via)
                     recs.append(r)
                     settled_ping = r
         if delivered_hit is not None or settled_ping is None:

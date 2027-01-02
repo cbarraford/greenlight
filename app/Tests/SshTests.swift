@@ -502,21 +502,21 @@ func sshTest() -> Never {
         check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
 
         // 9. Either side updated first: the host refuses a command from an app it can't serve, and the app updates only what's older
-        let made = out + "/greenlight-backend-main-2-abcdef0.tar.gz", mine = appProtocol, told = onMisfit
+        let made = out + "/greenlight-backend-main-2-abcdef0.tar.gz", mine = appProtocol, nextProto = mine + 1, told = onMisfit
         let next = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", "-I", "-c", """
             import pathlib, sys, tarfile
-            src, tmp, dst = sys.argv[1:]
+            src, tmp, dst, proto = sys.argv[1:]
             tarfile.open(src).extractall(tmp, filter="data")
             root, = pathlib.Path(tmp).iterdir()
-            (root / "PROTOCOLS").write_text((root / "PROTOCOLS").read_text() + "2\\n")
+            (root / "PROTOCOLS").write_text((root / "PROTOCOLS").read_text() + proto + "\\n")
             (root / "VERSION").write_text("main-2-abcdef0\\n")
             with tarfile.open(dst, "w:gz") as t:
                 t.add(root, "greenlight-main-2-abcdef0")
-            """, ui.archive?.path ?? "", out + "/next", made], timeout: 60)
+            """, ui.archive?.path ?? "", out + "/next", made, "\(nextProto)"], timeout: 60)
         var turnedDown = [String]()
         onMisfit = { turnedDown.append($0) }
         let trees = "\(pyCmd(on: host))/dash.py trees", fits = rpc(trees)
-        appProtocol = 2
+        appProtocol = nextProto
         let ahead = rpc(trees)
         ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
         check("compat: a newer app gets no answer from an older host, and offers to update it", fits.result?.exitCode == 0 && ahead.result?.exitCode == misfit && ahead.out.isEmpty
@@ -524,16 +524,55 @@ func sshTest() -> Never {
         ui.archive = URL(fileURLWithPath: made)
         ui.install(); spin(90, until: { ui.busy.isEmpty })
         let both = rpc(trees)
-        appProtocol = 1
+        appProtocol = mine
         let behind = rpc(trees)
         check("compat: once updated it serves the new app and the one before", ui.stage == .done && [both, behind].allSatisfy { $0.result?.exitCode == 0 },
               "\(ui.error) \(ui.detail) \(said(both)) \(said(behind))")
         appProtocol = 0
         let old = rpc(trees)
         ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
-        check("compat: an app too old for the host is told to update, and leaves the host alone", old.result?.exitCode == misfit && ui.facts?.fit == .appOld && ui.facts?.serves == [1, 2] && !ui.canInstall,
+        let expectedServes = Array(1...nextProto)
+        check("compat: an app too old for the host is told to update, and leaves the host alone", old.result?.exitCode == misfit && ui.facts?.fit == .appOld && ui.facts?.serves == expectedServes && !ui.canInstall,
               "\(said(old)) \(String(describing: ui.facts))")
         appProtocol = mine; onMisfit = told
+    }
+
+    // 10. Real loopback outbox outage through grace, wake, and retryLostHosts recovery
+    do {
+        let savedNow = Core.outboxNow, savedGrace = Core.outboxGrace, savedPucks = c.pucks
+        defer {
+            c.stopOutbox()
+            Core.outboxNow = savedNow
+            Core.outboxGrace = savedGrace
+            c.pucks = savedPucks
+        }
+        var clock = Date()
+        Core.outboxNow = { clock }
+        Core.outboxGrace = 30
+        c.pucks = [["name": "ws-live", "state": "working", "_runHost": host]]
+        c.lastBanner = nil
+        c.tailOutbox(on: host, home: "\(there)/.greenlight")
+        let started = spin(15, until: { c.lostHosts().isEmpty && c.connectingHosts().isEmpty })
+        machine("stop")
+        let droppedToConnecting = spin(15, until: { c.connectingHosts().count == 1 })
+        let silentDuringGrace = c.lostHosts().isEmpty && c.lastBanner == nil
+        clock = clock.addingTimeInterval(35)
+        let lostState = c.hostLinkState()
+        let markLost = menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: !lostState.lost.isEmpty)
+        let lostAfterGrace = lostState.lost.count == 1 && lostState.connecting.isEmpty
+            && lostState.lost[0].name == host && lostState.lost[0].working == 1
+            && markLost == .lost && c.lastBanner == nil
+        c.outboxWoke()
+        let wakeGrace = c.lostHosts().isEmpty && c.connectingHosts().count == 1
+        clock = clock.addingTimeInterval(35)
+        let lostAfterWake = c.lostHosts().count == 1 && c.connectingHosts().isEmpty
+        machine("start")
+        c.retryLostHosts()
+        let recovered = spin(15, until: { c.lostHosts().isEmpty && c.connectingHosts().isEmpty })
+        let markBack = menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: !c.lostHosts().isEmpty)
+        check("outbox loopback: real sshd stop moves through connecting grace to lost without a banner, honors wake grace, and recovers on retryLostHosts",
+              started && droppedToConnecting && silentDuringGrace && lostAfterGrace && wakeGrace && lostAfterWake && recovered && markBack == .lit,
+              "started=\(started) dropped=\(droppedToConnecting) grace=\(silentDuringGrace) lost=\(lostAfterGrace) wake=\(wakeGrace) afterWake=\(lostAfterWake) recovered=\(recovered) mark=\(markBack)")
     }
 
     c.modelFallbacks = keep

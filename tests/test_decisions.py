@@ -50,6 +50,38 @@ def decisions_env(gl_home):
 def test_split_options():
     assert decisions.split_options("a?\n`Options: x | y |`") == ("a?", ["x", "y"])
     assert decisions.split_options("no options here") == ("no options here", [])
+    assert decisions.split_options("Deploy?\nOptions: Yes | No\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n   \nOptions: Yes | No\n   \n\t\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\r\nOptions: Yes | No\r\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n`Options: Yes | No | `\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n  \n") == ("Deploy?", [])
+    assert decisions.split_options("  \n\t\n ") == ("", [])
+
+
+def test_ping_trailing_newline_tagged_answer_roundtrip(decisions_env):
+    """A ping ending in a trailing newline or whitespace-only lines settles under strict @record matching."""
+    greenlight.ping("Deploy?\nOptions: Yes | No\n", key="@test", kind="goal")
+    greenlight.ping("Deploy?\nOptions: Yes | No\n   \n\t\n", key="@test-ws", kind="goal")
+    recs = {r["key"]: r for r in decisions.load()}
+    r1, r2 = recs["@test"], recs["@test-ws"]
+    assert r1["question"] == "Deploy?" and r1["options"] == ["Yes", "No"]
+    assert r2["question"] == "Deploy?" and r2["options"] == ["Yes", "No"]
+
+    # Strict @record quote check still rejects unstripped raw outbox text or wrong ID
+    assert decisions.deliver(f'(Replying to your question@{r1["id"]}: "Deploy?\nOptions: Yes | No\n")\nYes') == {
+        "did": "stale",
+        "why": "the question changed",
+    }
+    assert decisions.deliver('(Replying to your question@unknown-id: "Deploy?")\nYes') == {
+        "did": "stale",
+        "why": "that question is no longer open",
+    }
+
+    # Normalized quote with exact @record settles each record cleanly
+    assert decisions.deliver(f'(Replying to your question@{r1["id"]}: "Deploy?")\nYes') == {"did": "chief", "id": r1["id"]}
+    assert decisions.deliver(f'(Replying to your question@{r2["id"]}: "Deploy?")\nNo') == {"did": "chief", "id": r2["id"]}
+    by_key = {r["key"]: r for r in decisions.load()}
+    assert by_key["@test"]["answer"] == "Yes" and by_key["@test-ws"]["answer"] == "No"
 
 
 def test_ping_inbox_answer_and_inferred_kinds(decisions_env):
@@ -766,3 +798,109 @@ def test_decisions_malformed_utf8_resilience(decisions_env):
     f.write_bytes(b"\xff\xfe\x80\x81")
     decisions.clear_cache()
     assert decisions.load() == []
+
+
+def test_deliver_ping_record_id_both_orders_and_stale_replay(decisions_env):
+    """Identical blocking pings across two workspaces settle only the targeted record in both orders,
+    and stale/unknown/mismatched record IDs reject without falling back to another open workspace."""
+    import chat
+
+    def by_id():
+        return {r["id"]: r for r in decisions.load()}
+
+    # Order 1: older (ws1) answered first, then newer (ws2); chat follow-up must not touch ws2.
+    r1 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws1", ws=["ws1"], kind="goal")
+    r2 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws2", ws=["ws2"], kind="goal")
+    msg1 = f'(Replying to your question@{r1}: "Deploy now?")\nYes'
+    msg2 = f'(Replying to your question@{r2}: "Deploy now?")\nNo'
+
+    assert chat.turn_source(msg1) == "reply"
+    assert chat.new_instruction(msg1) is False
+    assert decisions.deliver(msg1) == {"did": "chief", "id": r1}
+    recs = by_id()
+    assert recs[r1]["answer"] == "Yes" and recs[r2]["answer"] is None
+
+    # Chief's follow-up turn runs tick_answer, retire_delivered_ping, and heard on msg1: ws2 must stay open.
+    assert decisions.tick_answer(msg1) is None
+    assert decisions.retire_delivered_ping(msg1) == r1
+    assert decisions.retire_delivered_ping(msg1) is None
+    assert decisions.heard(msg1) is None
+    recs = by_id()
+    assert recs[r1]["answer"] == "Yes" and recs[r1].get("retired") is True
+    assert recs[r2]["answer"] is None and not recs[r2].get("retired")
+
+    # Answering ws2 settles ws2 without altering ws1.
+    assert decisions.deliver(msg2) == {"did": "chief", "id": r2}
+    recs = by_id()
+    assert recs[r1]["answer"] == "Yes" and recs[r2]["answer"] == "No"
+
+    # Order 2: newer (ws4) answered first, then older (ws3).
+    r3 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws3", ws=["ws3"], kind="goal")
+    r4 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws4", ws=["ws4"], kind="goal")
+    msg3 = f'(Replying to your question@{r3}: "Deploy now?")\nYes'
+    msg4 = f'(Replying to your question@{r4}: "Deploy now?")\nNo'
+
+    assert decisions.deliver(msg4) == {"did": "chief", "id": r4}
+    recs = by_id()
+    assert recs[r4]["answer"] == "No" and recs[r3]["answer"] is None
+    assert decisions.deliver(msg3) == {"did": "chief", "id": r3}
+    recs = by_id()
+    assert recs[r3]["answer"] == "Yes" and recs[r4]["answer"] == "No"
+
+    # Stale, unknown, mismatched, and closed IDs reject cleanly and never fall back to another open ping.
+    r5 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws5", ws=["ws5"], kind="goal")
+    r6 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws6", ws=["ws6"], kind="goal")
+    unknown = '(Replying to your question@deadbeef-0000: "Deploy now?")\nYes'
+    assert decisions.deliver(unknown)["did"] == "stale"
+    assert decisions.heard(unknown) is None
+    wrong_text = f'(Replying to your question@{r5}: "Different question?")\nYes'
+    assert decisions.deliver(wrong_text)["did"] == "stale"
+    recs = by_id()
+    assert recs[r5]["answer"] is None and recs[r6]["answer"] is None
+    assert len(recs) == 6  # unknown ID did not synthesize a new record
+
+    # Replay of already-answered r5 with a different answer rejects without touching open r6.
+    assert decisions.deliver(f'(Replying to your question@{r5}: "Deploy now?")\nYes') == {"did": "chief", "id": r5}
+    assert decisions.deliver(f'(Replying to your question@{r5}: "Deploy now?")\nNo') == {
+        "did": "stale",
+        "why": "it was already answered",
+    }
+    assert by_id()[r6]["answer"] is None
+
+    # Closed record replay rejects in BOTH deliver() and heard(), even while a newer identical ping (r7) is open.
+    decisions.dismiss("Deploy now?\nOptions: Yes | No", key="ws6", ping=True)
+    r7 = decisions.asked("Deploy now?\nOptions: Yes | No", via="ping", key="ws7", ws=["ws7"], kind="goal")
+    closed_msg = f'(Replying to your question@{r6}: "Deploy now?")\nYes'
+    assert decisions.deliver(closed_msg)["did"] == "stale"
+    assert decisions.heard(closed_msg) is None
+    assert by_id()[r6]["answer"] is None and by_id()[r6]["closed"] == "dismissed"
+    assert by_id()[r7]["answer"] is None
+
+    # Empty answer on a tagged ping rejects cleanly as stale.
+    assert decisions.deliver(f'(Replying to your question@{r7}: "Deploy now?")\n   ') == {
+        "did": "stale",
+        "why": "empty answer",
+    }
+    assert by_id()[r7]["answer"] is None
+
+    # Notification prefix with @record settles r7 with answer_via == "notification".
+    assert decisions.deliver(f'(Replying to your notification@{r7}: "Deploy now?")\nYes') == {"did": "chief", "id": r7}
+    assert by_id()[r7]["answer"] == "Yes" and by_id()[r7]["answer_via"] == "notification"
+
+    # Tick-eligible identical pings: tick_answer() with @record settles only the targeted older record.
+    import microtick
+
+    orig_enabled = microtick.orchestrator_enabled
+    microtick.orchestrator_enabled = lambda: True
+    try:
+        acts = [{"id": "park", "label": "Park it", "does": "Parked."}, {"id": "o1", "label": "Leave it", "does": "Left."}]
+        t1 = decisions.asked("Stuck now?\nOptions: Park it | Leave it", via="ping", key="tw1", ws=["tw1"], kind="agent-stuck",
+                             extra={"acts": acts, "shown": ["Park it", "Leave it"]})
+        t2 = decisions.asked("Stuck now?\nOptions: Park it | Leave it", via="ping", key="tw2", ws=["tw2"], kind="agent-stuck",
+                             extra={"acts": acts, "shown": ["Park it", "Leave it"]})
+        said = decisions.tick_answer(f'(Replying to your question@{t1}: "Stuck now?")\nPark it')
+        assert said == "Park it: Parked."
+        recs = by_id()
+        assert recs[t1]["answer"] == "Park it" and recs[t2]["answer"] is None
+    finally:
+        microtick.orchestrator_enabled = orig_enabled

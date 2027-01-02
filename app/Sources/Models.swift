@@ -403,14 +403,15 @@ let support: URL = {
 let transcript = support.appendingPathComponent(selftest ? "transcript-test.json" : "transcript.json")
 let questionsFile = support.appendingPathComponent(selftest ? "questions-test.json" : "questions.json")
 
-/// Splits a trailing "Options: a | b" line off greenlight's text.
+/// Splits a trailing "Options: a | b" line off greenlight's text (matching decisions.split_options).
 func splitOptions(_ text: String) -> (String, [String]) {
-    var lines = text.components(separatedBy: "\n")
-    guard let last = lines.last?.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "`")),
-          last.lowercased().hasPrefix("options:") else { return (text, []) }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var lines = trimmed.components(separatedBy: "\n")
+    guard let last = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "`")),
+          last.lowercased().hasPrefix("options:") else { return (trimmed, []) }
     lines.removeLast()
     return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
-            last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+            last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
 }
 
 /// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil. "Merge it?" asks back.
@@ -1105,13 +1106,14 @@ struct DeskStatus: Equatable {
     let line: String
     let detail: String
     let nextRound: String?
+    let awayUntil: String?
     let workingCount: Int
     let roundDecisions: Int
     let bannerWaiting: Int
     let budgetLeft: Int?
     let budgetTotal: Int
 
-    static let empty = DeskStatus(state: .clear, line: "All clear", detail: "", nextRound: nil,
+    static let empty = DeskStatus(state: .clear, line: "All clear", detail: "", nextRound: nil, awayUntil: nil,
                                   workingCount: 0, roundDecisions: 0, bannerWaiting: 0, budgetLeft: nil, budgetTotal: -1)
 }
 
@@ -1205,7 +1207,7 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         let line = hasShort ? "\(head) · \(short!)" : "\(head)\(workingSuffix)"
         let full = topBannerReason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = (full.map { !$0.isEmpty } == true ? full! : budgetDetail)
-        return DeskStatus(state: .bannerWaiting, line: line, detail: detail, nextRound: nextRound,
+        return DeskStatus(state: .bannerWaiting, line: line, detail: detail, nextRound: nextRound, awayUntil: awayUntil,
                           workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: banners,
                           budgetLeft: budgetLeft, budgetTotal: budgetTotal)
     }
@@ -1214,13 +1216,13 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         let slotTime = slot.split(separator: " ").last.map(String.init) ?? slot
         if pendingDecisions > 0 {
             let line = "\(pendingDecisions) \(pendingDecisions == 1 ? "decision" : "decisions") in the \(slotTime) round"
-            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime, awayUntil: awayUntil,
                               workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
                               budgetLeft: budgetLeft, budgetTotal: budgetTotal)
         }
         if pendingRoundSettled > 0 {
             let line = "\(slotTime) round · \(pendingRoundSettled) settled without you"
-            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime, awayUntil: awayUntil,
                               workingCount: working, roundDecisions: 0, bannerWaiting: 0,
                               budgetLeft: budgetLeft, budgetTotal: budgetTotal)
         }
@@ -1236,34 +1238,62 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         } else {
             line = "\(pendingDecisions) \(noun) on the Desk\(workingSuffix)"
         }
-        return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: nextRound,
+        return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: nextRound, awayUntil: awayUntil,
                           workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
                           budgetLeft: budgetLeft, budgetTotal: budgetTotal)
     }
 
     let until = nextRound ?? awayUntil
     let line = until.map { "All clear until \($0)\(workingSuffix)" } ?? "All clear\(workingSuffix)"
-    return DeskStatus(state: .clear, line: line, detail: budgetDetail, nextRound: until,
+    return DeskStatus(state: .clear, line: line, detail: budgetDetail, nextRound: until, awayUntil: awayUntil,
                       workingCount: working, roundDecisions: 0, bannerWaiting: 0,
                       budgetLeft: budgetLeft, budgetTotal: budgetTotal)
 }
 
-/// One meaning per menu bar mark state (#650): lit means agents are working; needs-you appears only when a banner-level item waits.
+/// A machine that stopped answering: what its agents ask can't reach you, so silence proves nothing until it's back.
+struct LostHost: Equatable { let key: String; let name: String; let since: Date; let working: Int }
+/// A machine we haven't confirmed answering yet (connecting at launch, after wake, or during a brief drop).
+struct HostRef: Equatable { let key: String; let name: String }
+
+/// What the notification of a question says: the question as its title when it fits there, its workspace/MR scope, and what greenlight would pick.
+func bannerWords(_ q: Question, name: String) -> (title: String, body: String) {
+    let (mr, text) = q.label, pick = q.suggest.map { "I’d say “\($0.choice)”." }
+    guard let pick else { return (name, q.text) }
+    let scope: String? = q.about.map { ws in mr.map { "\(ws) \($0)" } ?? ws }
+        ?? q.ws.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+    let fits = text.count <= 48 && !text.contains(where: \.isNewline)
+    return fits
+        ? (text, scope.map { "\($0) · \(pick)" } ?? pick)
+        : (scope ?? q.title(name), "\(text)\n\(pick)")
+}
+
+/// The answers a question's notification offers itself, the suggested one first. macOS shows two at most, so three or more get none:
+/// a click shows them all.
+func bannerAnswers(_ q: Question) -> [String] {
+    guard (1...2).contains(q.options.count) else { return [] }
+    guard let s = q.suggest?.choice, q.options.contains(s) else { return q.options }
+    return [s] + q.options.filter { $0 != s }
+}
+
+/// One meaning per menu bar mark state (#650): lit means agents are working; needs-you appears only when a banner-level item waits;
+/// lost means a machine stopped answering, and wins over both (the count still says how many need you).
 enum MenuBarMarkState: Equatable {
     case idle
     case lit
     case needs(working: Bool)
+    case lost
 
     var token: String {
         switch self {
         case .idle: return "idle"
         case .lit: return "lit"
         case .needs: return "needs"
+        case .lost: return "lost"
         }
     }
     var isWorking: Bool {
         switch self {
-        case .idle: return false
+        case .idle, .lost: return false
         case .lit: return true
         case .needs(let working): return working
         }
@@ -1274,7 +1304,8 @@ enum MenuBarMarkState: Equatable {
     }
 }
 
-func menuBarMarkState(agentsWorking: Bool, bannerWaiting: Int) -> MenuBarMarkState {
+func menuBarMarkState(agentsWorking: Bool, bannerWaiting: Int, lost: Bool = false) -> MenuBarMarkState {
+    if lost { return .lost }
     if bannerWaiting > 0 { return .needs(working: agentsWorking) }
     return agentsWorking ? .lit : .idle
 }
@@ -1285,6 +1316,11 @@ func menuBarTitle(devName: String?, chiefElapsed: String?, bannerWaiting: Int) -
         return dev + (bannerWaiting > 0 ? " \(elapsed) · \(bannerWaiting)" : " \(elapsed)")
     }
     return dev + (bannerWaiting > 0 ? " \(bannerWaiting)" : "")
+}
+
+/// Change-detection key for the status bar icon and fixed/variable width; includes whether `badgeCount` is zero even when `.lost` masks `.needs`.
+func menuBarStatusKey(markState: MenuBarMarkState, chiefRunning: Bool, badgeCount: Int) -> String {
+    "\(markState)|\(chiefRunning)|\(badgeCount == 0)"
 }
 
 /// Tracks user check-ins (glance opens and app activations) to measure check-ins per day and short no-action checks (#650).

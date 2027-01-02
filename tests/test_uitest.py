@@ -1706,7 +1706,9 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     shot("almost")
     assert found("os Linux\n")["command"] == ""
     shot("other-linux")
-    r = found(ready + "code git\n")
+    # appProtocol is 2 (tagged notification/decision replies), so a fitting git checkout reports serves [1, 2].
+    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
+    r = found(ready + speaks.format("git", 2, "1, 2"))
     assert r["code"] == "git" and not r["canInstall"], r
     until("Done in Install's place", lambda r: "setup:close" in r["drawn"] and "setup:install" not in r["drawn"])
     shot("checkout")
@@ -1730,7 +1732,6 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     until("installed", lambda r: r["stage"] == "done" and "setup:reopen" in r["drawn"])
     shot("done")
 
-    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
     r = found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": true}', secs=2)
     assert r["canInstall"], r
     until("Update", lambda r: "setup:install" in r["drawn"])
@@ -1756,7 +1757,8 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert found(ready + speaks.format("versions", 2, "1, 2"), protocol=1)["visible"]
     until("one that serves both fits", lambda r: "setup:close" in r["drawn"])
 
-    ui1.action("setup", stage="move")
+    # Restore appProtocol=2 (tagged notification/decision replies) after the protocol=1 check above.
+    ui1.action("setup", stage="move", protocol=2)
     until("move it", lambda r: "setup:quit" in r["drawn"])
     shot("move")
     click("setup:stay")
@@ -3524,6 +3526,223 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
             ui1.action("toggleChat")
 
 
+def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Silence as the promise: an answer picked on the notification settles its question and clears the icon; a click opens the
+    glance on that question with every answer; a machine that stops answering changes the icon and nothing else; the glance's
+    question, quiet and can't-see states, light and dark."""
+    run = uuid.uuid4().hex[:6]
+    keys = [f"@silence-{n}-{run}" for n in ("two", "many", "scroll", "free1", "free2")]
+    box, scan = ui1.home / "outbox.jsonl", ui1.home / "last.json"
+    orig = scan.read_text()
+
+    def cli(*args: str) -> None:
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def wait_decision_answer(rec_id: str, expected: str, timeout: float = 15.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last: dict = {}
+        while time.monotonic() < deadline:
+            out = subprocess.run([sys.executable, str(ROOT / "scripts" / "decisions.py"), "list", "--json"],
+                                 env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=30)
+            assert out.returncode == 0, out.stderr
+            matches = [r for r in json.loads(out.stdout) if r.get("id") == rec_id]
+            last = matches[-1] if matches else {}
+            if last.get("answer") == expected:
+                return last
+            time.sleep(0.2)
+        raise AssertionError(f"decision {rec_id!r} never recorded {expected!r}: {last!r}")
+
+    def ask(key: str, text: str, options: str = "", ws: str = "", prev_qid: str = "", suggest: dict | None = None) -> dict:
+        """A question whose host says it can't wait: its notification."""
+        ui1.action("lastBanner", clear=True)
+        if options and suggest is not None:
+            rec = _in_home(str(ui1.home), SEED_ASK, f"{text}\nOptions: {options}", key, ws or "ws-1").strip()
+            ev = {"ts": time.time(), "text": f"{text}\nOptions: {options}", "key": key, "record": rec,
+                  "ping_kind": "goal", "delivery": "banner", "suggest": suggest}
+            if ws:
+                ev["ws"] = [ws]
+            with open(box, "a") as f:
+                f.write(json.dumps(ev) + "\n")
+        elif options:
+            args = ["ping", "--key", key, "--kind", "goal"]
+            if ws:
+                args += ["--ws", ws]
+            args.append(f"{text}\nOptions: {options}")
+            cli(*args)
+            rec = [e for e in map(json.loads, box.read_text().splitlines()) if e.get("key") == key and e.get("record")][-1]["record"]
+        else:
+            rec = f"free-{uuid.uuid4().hex[:8]}"
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "text": text, "key": key, "record": rec, "ping_kind": "goal", "delivery": "banner"}) + "\n")
+        with open(box, "a") as f:
+            f.write(json.dumps({"ts": time.time(), "interrupt": rec, "why": "blocking", "stuck": 2}) + "\n")
+        got: dict = {}
+
+        def shown(_s: dict) -> bool:
+            got.clear()
+            got.update(ui1.action("lastBanner")["info"] or {})
+            return text in got.get("text", "") and (not prev_qid or got.get("questionID") != prev_qid)
+        wait_state(ui1, shown, f"the notification of {text!r}", timeout=20)
+        got["record"] = rec
+        return got
+
+    def shoot(tag: str) -> dict:
+        last: dict = {}
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            r = ui1.action("glanceControls")
+            assert r["ok"], r
+            last = r
+            shot = shot_dir / f"glance-{tag}-{theme}.png"
+            assert ui1.screenshot(shot, window="glance")["ok"]
+            assert_png(shot)
+        assert ui1.action("setAppearance", to="system")["ok"]
+        return last
+
+    try:
+        before = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] in ("idle", "lit"), "nothing waiting to start", timeout=20)
+        o = json.loads(orig)  # one of the fixture's workspaces is waiting on you: without it, nothing is
+        clear_rows = [r for r in o["rows"] if (r.get("next") or {}).get("owner") != "me"]
+        shared_ws = [r["name"] for r in clear_rows if r.get("name")]
+        assert len(shared_ws) >= 2, shared_ws
+        # Seed one auto-handled decision today so the quiet glance proves both last-heard timestamp and handled-today count
+        auto_key = f"@auto-today-{run}"
+        with open(box, "a") as f:
+            f.write(json.dumps({"ts": time.time(), "text": "Auto-merged clean PR?\nOptions: Merge | Hold", "key": auto_key,
+                                "record": f"auto-{run}", "ws": [shared_ws[0]],
+                                "auto": {"id": f"aud-{run}", "choice": "Merge", "prob": 0.97}}) + "\n")
+        scan.write_text(json.dumps(o | {"rows": clear_rows}))
+        poke_stream(ui1)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear" and ui1.action("glanceControls").get("handledToday", 0) >= 1,
+                   "no decision left and auto-handled counted", timeout=20)
+        quiet_res = shoot("quiet")
+        assert "glance:quiet" in quiet_res["tags"], quiet_res["tags"]
+        quiet_texts = quiet_res.get("texts") or []
+        quiet_blob = "\n".join(quiet_texts)
+        assert quiet_res.get("heard") is not None and quiet_res.get("handledToday", 0) >= 1, f"quiet_res={quiet_res!r}"
+        assert "Nothing needs you" in quiet_blob, f"quiet_blob={quiet_blob!r}"
+        assert any("is answering: " in t and t.split("is answering: ", 1)[1].strip() for t in quiet_texts), f"quiet_texts={quiet_texts!r}"
+        assert f"Handled without you today: {quiet_res['handledToday']}" in quiet_blob, f"quiet_blob={quiet_blob!r}"
+        quiet = len(quiet_res["controls"])
+
+        b = ask(keys[0], "Drop the old orders table?", "Keep it | Drop it", ws=shared_ws[0],
+                suggest={"choice": "Drop it", "prob": 0.9, "count": 5, "agree": 4})
+        assert b["answers"] == ["Drop it", "Keep it"], b  # recommendation first
+        assert b["title"] == "Drop the old orders table?" and "I’d say “Drop it”." in b["body"] and shared_ws[0] in b["body"], b
+        assert ui1.state()["menuBarMark"] == "needs"
+        assert ui1.action("bannerClick", info=b, action="answer.0")["answered"] is True
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"], "answered: the mark clears", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[0]][-1] == "Drop it", st["inbox"]
+        wait_decision_answer(b["record"], "Drop it")
+        r = ui1.action("bannerClick", info=b, action="answer.1", glance=True)  # its other button, pressed after: nothing left to answer
+        assert r["answered"] is False and r["glance"] == "", r
+        ui1.action("closeInbox")
+
+        # Same key, text, and options moving to a new record & workspace must get a new questionID so an old banner cannot answer the replacement
+        shared_key = f"@shared-{run}"
+        keys.append(shared_key)
+        b_old = ask(shared_key, "Proceed with shared rollout?", "Yes | No", ws=shared_ws[0])
+        assert b_old["answers"] == ["Yes", "No"], b_old
+        b_new = ask(shared_key, "Proceed with shared rollout?", "Yes | No", ws=shared_ws[1], prev_qid=b_old["questionID"])
+        assert b_new["questionID"] != b_old["questionID"], (b_old, b_new)
+        r_stale = ui1.action("bannerClick", info=b_old, action="answer.0", glance=True)
+        assert r_stale["answered"] is False, r_stale
+        st_untouched = ui1.state()
+        assert st_untouched["waitingCount"] == 1 and [q["answer"] for q in st_untouched["inbox"] if q["key"] == shared_key][-1] == "", st_untouched["inbox"]
+        ui1.action("closeInbox")
+        assert ui1.action("bannerClick", info=b_new, action="answer.1")["answered"] is True
+        st_new = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"], "replacement answered", timeout=20)
+        assert [q["answer"] for q in st_new["inbox"] if q["key"] == shared_key][-1] == "No", st_new["inbox"]
+
+        b = ask(keys[1], "Which export format should it use?", "CSV | JSON | Parquet | Excel", ws=shared_ws[0],
+                suggest={"choice": "Parquet", "prob": 0.9, "count": 7, "agree": 6})
+        assert "answers" not in b, "three or more answers don't fit a notification"
+        r = ui1.action("bannerClick", info=b, glance=True)
+        assert r["answered"] is False and r["glance"] == b["questionID"], r
+        # CSV (#0), JSON (#1), Parquet (#2), Excel (#3), Open (#4)
+        q_res = shoot("question")
+        assert len(q_res["controls"]) == quiet + 5, "the glance shows every answer and Open"
+        q_blob = "\n".join(q_res.get("texts") or [])
+        assert shared_ws[0] in q_blob and "I’d say “Parquet”: you picked it 6 of 7 times." in q_blob, f"q_blob={q_blob!r}"
+        assert all(opt in q_blob for opt in ("CSV", "JSON", "Parquet", "Excel")), f"q_blob={q_blob!r}"
+        # Real-click the 4th option (Excel, #3): settles the question with Excel on disk too
+        press(ui1, "click:GlanceView#3@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
+                        "4th option clicked in glance settles question", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[1]][-1] == "Excel", st["inbox"]
+        wait_decision_answer(b["record"], "Excel")
+
+        # Attention state: a crashed workspace with .clear desk shows glance:attention (never "All clear") in light and dark
+        crashed_rows = [
+            {**r, "hidden": False, "agent": {"state": "idle"}, "next": {"step": "error", "owner": "agent", "action": "agent crashed"}}
+            if i == 0 else r for i, r in enumerate(clear_rows)
+        ]
+        scan.write_text(json.dumps(o | {"rows": crashed_rows}))
+        poke_stream(ui1)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear" and "glance:attention" in ui1.action("glanceControls")["tags"],
+                   "crashed row renders glance:attention", timeout=20)
+        att_res = shoot("attention")
+        assert "glance:attention" in att_res["tags"] and "glance:quiet" not in att_res["tags"], att_res["tags"]
+        scan.write_text(json.dumps(o | {"rows": clear_rows}))
+        poke_stream(ui1)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear" and "glance:quiet" in ui1.action("glanceControls")["tags"],
+                   "back to quiet", timeout=20)
+
+        # Scrolling question (10 options > 240pt viewport): verify the 10th option starts clipped outside the scroll view, then scroll-click it
+        opts10 = " | ".join(f"Opt {i}" for i in range(1, 11))
+        bs = ask(keys[2], "Which config format should it emit?", opts10)
+        assert ui1.action("bannerClick", info=bs, glance=True)["glance"] == bs["questionID"]
+        scroll_res = shoot("question-scroll")
+        assert "glance:ans:9" in scroll_res["clippedTags"], f"Opt 10 must start outside the 240pt scroll clip: {scroll_res['clippedTags']}"
+        press(ui1, "click:id:glance:ans:9@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
+                        "10th option scrolled and clicked in glance settles question", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[2]][-1] == "Opt 10", st["inbox"]
+
+        # Two freeform questions: clicking the 2nd's notification then Answer… (#0) focuses the 2nd question in the inbox
+        ask(keys[3], "First freeform question?")
+        b2 = ask(keys[4], "Second freeform question?")
+        assert ui1.action("bannerClick", info=b2, glance=True)["glance"] == b2["questionID"]
+        press(ui1, "click:GlanceView#0@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["inboxOpen"] and s["inboxFocusID"] == b2["questionID"],
+                        "Answer… focuses the clicked freeform question in the inbox", timeout=15)
+        assert st["inboxFocusID"] == b2["questionID"], st
+        ui1.action("closeInbox")
+        for k in (keys[3], keys[4]):
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
+        wait_state(ui1, lambda s: s["waitingCount"] == 0, "freeform questions resolved", timeout=20)
+
+        ui1.action("lastBanner", clear=True)
+        assert ui1.action("loseHost", secs=10)["lost"] == [], "a dropped connection gets time to come back"
+        conn_res = shoot("connecting")
+        assert "glance:connecting" in conn_res["tags"], conn_res["tags"]
+        lost_names = ui1.action("loseHost", secs=360)["lost"]
+        assert len(lost_names) == 1, lost_names
+        st = ui1.state()
+        assert st["menuBarMark"] == "lost" and st["menuBarCount"] == 0 and ui1.action("lastBanner")["info"] is None, st["menuBarMark"]
+        cant_res = shoot("cant-see")
+        assert len(cant_res["controls"]) == quiet + 1, "Try again"
+        cant_blob = "\n".join(cant_res.get("texts") or [])
+        assert "I can’t promise quiet" in cant_blob and lost_names[0] in cant_blob and "No answer for 6m" in cant_blob and "Try again" in cant_blob, f"cant_blob={cant_blob!r}"
+        # Real click on Try again (#0): exercises retryLostHosts -> tailOutbox -> #start recovery
+        press(ui1, "click:GlanceView#0@glance", timeout=5)
+        wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "Try again reconnects and restores the mark", timeout=15)
+        print("ok  silence: answered on notification, 4th/10th-scroll/Answer…/Try again real clicks, glance shot in 5 states")
+    finally:
+        scan.write_text(orig)
+        poke_stream(ui1)
+        ui1.action("setAppearance", to="system")
+        ui1.action("loseHost", secs=0)
+        ui1.action("dropQuestion", key=f"@auto-today-{run}")
+        for k in keys:
+            cli("resolve", k, "uitest done")
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
+
+
 def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
     and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
@@ -4495,6 +4714,7 @@ def floors(binary: Path, shot_dir: Path) -> None:
         verify_away_hours(ui1)
         verify_morning_brief(ui1)
         verify_all_clear_until(ui1, shot_dir)
+        verify_silence_promise(ui1, shot_dir)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

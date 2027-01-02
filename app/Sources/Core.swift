@@ -781,6 +781,44 @@ final class Core: ObservableObject {
         if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
         return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
     }
+    /// The machines whose questions this app listens for.
+    static var outboxHosts: [String] { macSide && !sameHost(host, "local") ? [host, "local"] : [host] }
+    /// Classifies `outboxHosts` from one timestamp and one puck scan so lost and connecting views never disagree at a grace boundary.
+    func hostLinkState() -> (lost: [LostHost], connecting: [HostRef]) {
+        let now = Self.outboxNow()
+        let inWakeGrace = outboxWokeAt.map { now.timeIntervalSince($0) < Self.outboxGrace } ?? false
+        var lost: [LostHost] = [], connecting: [HostRef] = []
+        for h in Self.outboxHosts {
+            let k = hostNorm(h)
+            guard outboxStarted[k] == nil else { continue }
+            let shown = isLocalHost(h) ? localShown : h
+            let since = outboxDown[k] ?? outboxSince
+            if !inWakeGrace && now.timeIntervalSince(since) >= Self.outboxGrace {
+                let working = pucks.filter {
+                    $0["hidden"] as? Bool != true
+                    && $0["state"] as? String == "working"
+                    && sameHost(($0["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? host, h)
+                }.count
+                lost.append(LostHost(key: k, name: shown, since: since, working: working))
+            } else {
+                connecting.append(HostRef(key: k, name: shown))
+            }
+        }
+        return (lost, connecting)
+    }
+    /// The ones that stopped answering, once a dropped connection had its grace to come back (and a wake had its own).
+    func lostHosts() -> [LostHost] { hostLinkState().lost }
+    /// Machines we haven't heard `#start` from yet (connecting at launch, after wake, or during a brief drop before `lostHosts()` flags them).
+    func connectingHosts() -> [HostRef] { hostLinkState().connecting }
+    /// Try again: connect to the lost machines now rather than at the next retry.
+    func retryLostHosts() {
+        let lost = Set(lostHosts().map(\.key))
+        for h in Self.outboxHosts where lost.contains(hostNorm(h)) { tailOutbox(on: h) }
+    }
+    /// Questions answered for you since midnight.
+    var handledToday: Int { questions.filter { $0.auto != nil && Calendar.current.isDateInToday($0.ts) }.count }
+    /// Marks the current host's outbox stream as down since `secs` ago.
+    func loseHost(secs: TimeInterval) { outboxStarted[hostNorm(host)] = nil; outboxDown[hostNorm(host)] = Self.outboxNow() - secs }
     // MARK: Window, host, vim & appearance settings (forwarded to shared AppSettings)
 
     var bugReports: String { get { settings.bugReports } set { settings.bugReports = newValue } }
@@ -1380,6 +1418,9 @@ final class Core: ObservableObject {
         return changed
     }
 
+    /// When false, ping answers fall back to chat send instead of `decisions.py answer`.
+    var deliverPings = !selftest
+
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true, replyTo targetCore: Core? = nil) {
@@ -1411,14 +1452,32 @@ final class Core: ObservableObject {
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         let chatTarget = targetCore.flatMap { ($0 !== self && !$0.closed) ? $0 : nil }
         if doSend {
-            let tag = q.decisionID.map { "@\($0)" } ?? ""
-            let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
+            let pingTag: String
+            if q.ping, let rawRecord = q.record {
+                guard let valid = Self.validRecordTag(rawRecord) else {
+                    answersSending.removeValue(forKey: q.id)
+                    unmarkSending(q.id)
+                    for i in questions.indices where questions[i].id == q.id { questions[i].answer = "(resolved: invalid question id)" }
+                    onAnswer(q, text, "stale", "invalid question id")
+                    return
+                }
+                pingTag = valid
+            } else {
+                pingTag = ""
+            }
+            let chatTag = q.decisionID.map { "@\($0)" } ?? ""
+            let prefix = q.ping ? "(Replying to your question\(pingTag): " : "(Replying to your chat question #\(number)\(chatTag): "
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
-            if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
+            if q.ping && deliverPings { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
             (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
+    }
+
+    private static func validRecordTag(_ id: String) -> String? {
+        guard !id.isEmpty, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }) else { return nil }
+        return "@\(id)"
     }
     /// A ping's answer is recorded by the host that asked before anything else (decisions.py deliver, about a second, never behind a
     /// running turn): one the tick carries out starts there now with no Chief turn; Chief still gets a typed reply, or a kind only it
@@ -2718,18 +2777,15 @@ final class Core: ObservableObject {
         let deadline = Self.parseDeadline(j["deadline"])
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
-        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery }) {
-            let nextWs = ws?.isEmpty == false ? ws : nil
+        let nextWs = ws?.isEmpty == false ? ws : nil
+        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery && (recId == nil || $0.record == recId) && $0.ws == nextWs }) {
             let kindChanged = questions[i].kind != pk
             let exemptChanged = (questions[i].budgetExempt == true) != exempt
-            let wsChanged = questions[i].ws != nextWs
-            if let r = recId, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
-            if wsChanged { questions[i].ws = nextWs }
             if questions[i].deadline != deadline { questions[i].deadline = deadline }
             if kindChanged || exemptChanged {
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
             }
-            if kindChanged || exemptChanged || wsChanged {  // re-classified or moved projects: drop cached banner so flushAwayHeld rebuilds from the question
+            if kindChanged || exemptChanged {  // re-classified: drop cached banner so flushAwayHeld rebuilds from the question
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
             if kindChanged || deadline != nil {  // another kind of question, or has a deadline: its host weighs it afresh
@@ -2883,6 +2939,7 @@ final class Core: ObservableObject {
     func retractBanners(_ ids: [String]) {
         let unique = Array(Set(ids.filter { !$0.isEmpty }))
         guard !unique.isEmpty else { return }
+        for id in unique { pendingBanners.removeValue(forKey: id) }
         let idSet = Set(unique)
         untrackBannerIDs(idSet)
         heldBanners.removeAll { idSet.contains($0.id) }
@@ -3636,6 +3693,21 @@ final class Core: ObservableObject {
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
+    var bannerCoordinator: BannerCategoryCoordinator?  // nil uses BannerCategory.shared
+    var bannerSink: ((UNNotificationRequest) -> Void)?  // custom request sink; nil posts to UNUserNotificationCenter
+    private var pendingBanners = [String: UUID]()  // bid -> token of the sole in-flight delayed post; removed on delivery, supersede, or retract
+    var pendingBannerCount: Int { pendingBanners.count }
+    func beginPendingBanner(bid: String) -> UUID {
+        let token = UUID()
+        pendingBanners[bid] = token
+        return token
+    }
+    func consumePendingBanner(bid: String, token: UUID, questionID: UUID?) -> Bool {
+        guard pendingBanners[bid] == token else { return false }
+        pendingBanners.removeValue(forKey: bid)
+        if let questionID, !waiting.contains(where: { $0.id == questionID }) { return false }
+        return true
+    }
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
                 budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date? = nil, calendar: Calendar? = nil,
@@ -3711,11 +3783,16 @@ final class Core: ObservableObject {
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
         trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
-        var info: [String: Any] = ["title": title, "text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
+        let asks = qIdx.map { questions[$0] }.flatMap { !freeform && pane == nil && canReply ? $0 : nil }
+        let plan = BannerCategory.plan(for: asks, canReply: canReply)
+        let answers = plan?.answers ?? []
+        let words = asks.flatMap { $0.interrupt == nil ? nil : bannerWords($0, name: name) } ?? (title: title, body: body)
+        var info: [String: Any] = ["text": body, "title": words.title, "body": words.body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let effectiveSubtitle { info["subtitle"] = effectiveSubtitle }
         if let r = breakWhy?.banner { info["bannerReason"] = r }
         if let sr = breakWhy?.short { info["bannerShortReason"] = sr }
         if let questionID { info["questionID"] = questionID.uuidString }
+        if !answers.isEmpty { info["answers"] = answers }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
         if let roundMeta { info["round"] = roundMeta }
@@ -3725,17 +3802,33 @@ final class Core: ObservableObject {
         if let ws, !ws.isEmpty { info["ws"] = ws }
         if let pingHost, !pingHost.isEmpty { info["pingHost"] = pingHost }
         if session > 0 { info["session"] = session }
+        pendingBanners.removeValue(forKey: bid)  // any earlier delayed post for this bid is now superseded
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
-        if selftest || uitest || unittest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        let deliverRequest: (UNNotificationRequest) -> Void
+        if let sink = bannerSink {
+            deliverRequest = sink
+        } else if selftest || uitest || unittest {
+            return  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        } else {
+            deliverRequest = { UNUserNotificationCenter.current().add($0) }
+        }
         let c = UNMutableNotificationContent()
-        c.title = title
+        c.title = words.title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }
-        c.body = body
+        c.body = words.body
         if passive { c.interruptionLevel = .passive } else { c.sound = .default }
-        if canReply { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
         c.userInfo = info
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil))
+        let post = { deliverRequest(UNNotificationRequest(identifier: bid, content: c, trigger: nil)) }
+        guard let plan else { return post() }  // a banner reply goes to the main chat; >=3 options show no buttons (click opens glance)
+        c.categoryIdentifier = plan.id
+        let token = beginPendingBanner(bid: bid)
+        let liveIDs = Set(waiting.compactMap { BannerCategory.plan(for: $0, canReply: canReply)?.id })
+        let coord = bannerCoordinator ?? BannerCategory.shared
+        coord.enqueue(answers: plan.answers, live: liveIDs) { [weak self] in
+            guard let self, self.consumePendingBanner(bid: bid, token: token, questionID: questionID) else { return }
+            post()
+        }
     }
 
     // MARK: DWIM (forwarded to DwimStore)
@@ -3761,3 +3854,153 @@ final class Core: ObservableObject {
     func undoToast(_ id: UUID? = nil) { dwimStore.undoToast(id) }
 }
 
+/// The buttons under a question's notification: one category per set of answers, since macOS takes a button's title from its category.
+enum BannerCategory {
+    static let plain = "greenlight"
+    nonisolated(unsafe) static let shared = BannerCategoryCoordinator()  // main thread only
+
+    /// Single source of truth for whether a notification carries category actions (`nil`: none, e.g. non-main window or >=3 options).
+    static func plan(for q: Question?, canReply: Bool) -> (id: String, answers: [String])? {
+        guard canReply, (q?.options.count ?? 0) < 3 else { return nil }
+        let answers = q.map(bannerAnswers) ?? []
+        return (id(answers), answers)
+    }
+
+    static func id(_ answers: [String]) -> String {
+        guard !answers.isEmpty else { return plain }
+        let raw = (try? JSONEncoder().encode(answers)).flatMap { String(data: $0, encoding: .utf8) } ?? answers.joined(separator: "\u{1f}")
+        return "answers:" + raw
+    }
+
+    static func category(_ answers: [String]) -> UNNotificationCategory {
+        let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Answer greenlight…")
+        let picks = answers.enumerated().map { UNNotificationAction(identifier: "answer.\($0.offset)", title: $0.element, options: []) }
+        return UNNotificationCategory(identifier: id(answers), actions: picks + [reply], intentIdentifiers: [])
+    }
+
+    static func install() { shared.install() }
+    static func enqueue(answers: [String], live: Set<String>, post: @escaping () -> Void) {
+        shared.enqueue(answers: answers, live: live, post: post)
+    }
+}
+
+/// Serializes category restoration, registration and bounded pruning on the main thread so macOS never drops action buttons.
+final class BannerCategoryCoordinator {
+    static let settleDelay: TimeInterval = 0.3
+    static let maxCategories = 32
+    typealias LoadFn = (@escaping (_ shown: Set<String>, _ existing: [UNNotificationCategory]) -> Void) -> Void
+    typealias SaveFn = (Set<UNNotificationCategory>) -> Void
+    typealias ScheduleFn = (TimeInterval, @escaping () -> Void) -> Void
+
+    private let load: LoadFn
+    private let save: SaveFn
+    private let now: () -> Date
+    private let schedule: ScheduleFn
+    private var known: [String: UNNotificationCategory] = [BannerCategory.plain: BannerCategory.category([])]
+    private var order: [String] = []
+    private var readyAt: [String: Date] = [:]
+    private var inFlightCounts: [String: Int] = [:]  // scheduled posts not yet executed: never evict their category
+    private var installing = false
+    private var installed = false
+    private var pending: [(id: String, run: () -> Void)] = []
+
+    init(
+        load: @escaping LoadFn = { done in
+            let un = UNUserNotificationCenter.current()
+            un.getDeliveredNotifications { ns in
+                let shown = Set(ns.map(\.request.content.categoryIdentifier))
+                un.getNotificationCategories { cs in
+                    DispatchQueue.main.async { done(shown, Array(cs)) }
+                }
+            }
+        },
+        save: @escaping SaveFn = { UNUserNotificationCenter.current().setNotificationCategories($0) },
+        now: @escaping () -> Date = { Date() },
+        schedule: @escaping ScheduleFn = { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }
+    ) {
+        self.load = load; self.save = save; self.now = now; self.schedule = schedule
+    }
+
+    /// At launch: keep the categories of notifications still in Notification Center, register any new ones, then flush queued posts.
+    func install() {
+        guard !installing && !installed else { return }
+        installing = true
+        load { [weak self] shown, existing in
+            guard let self else { return }
+            let t = self.now()
+            let kept = existing.filter { shown.contains($0.identifier) }
+            for c in kept {
+                if self.known[c.identifier] == nil {
+                    self.known[c.identifier] = c
+                    if c.identifier != BannerCategory.plain { self.touch(c.identifier) }
+                }
+                self.readyAt[c.identifier] = .distantPast
+            }
+            if existing.contains(where: { $0.identifier == BannerCategory.plain }) {
+                self.readyAt[BannerCategory.plain] = .distantPast
+            }
+            let missing = self.known.keys.filter { self.readyAt[$0] == nil }
+            self.save(Set(self.known.values))
+            for cid in missing { self.readyAt[cid] = t.addingTimeInterval(Self.settleDelay) }
+            self.installing = false
+            self.installed = true
+            let queued = self.pending
+            self.pending.removeAll()
+            for item in queued { self.deliver(cid: item.id, now: t, post: item.run) }
+        }
+    }
+
+    /// Ensures `answers`'s category is registered and invokes `post` only once `install()` completes and macOS has had its settle window.
+    func enqueue(answers: [String], live: Set<String> = [], post: @escaping () -> Void) {
+        let cid = BannerCategory.id(answers)
+        if known[cid] == nil { known[cid] = BannerCategory.category(answers) }
+        if cid != BannerCategory.plain { touch(cid) }
+        let t = now()
+        if !installed {
+            pending.append((cid, post))
+            return
+        }
+        prune(keeping: cid, live: live, now: t)
+        if readyAt[cid] == nil {
+            save(Set(known.values))
+            readyAt[cid] = t.addingTimeInterval(Self.settleDelay)
+        }
+        deliver(cid: cid, now: t, post: post)
+    }
+
+    var knownIDs: Set<String> { Set(known.keys) }
+
+    private func deliver(cid: String, now t: Date, post: @escaping () -> Void) {
+        let wait = max(0, (readyAt[cid] ?? .distantPast).timeIntervalSince(t))
+        if wait == 0 {
+            post()
+            return
+        }
+        inFlightCounts[cid, default: 0] += 1
+        schedule(wait) { [weak self] in
+            if let self {
+                let left = (self.inFlightCounts[cid] ?? 1) - 1
+                if left <= 0 { self.inFlightCounts.removeValue(forKey: cid) } else { self.inFlightCounts[cid] = left }
+            }
+            post()
+        }
+    }
+
+    private func touch(_ cid: String) {
+        order.removeAll { $0 == cid }
+        order.append(cid)
+    }
+
+    private func prune(keeping keep: String, live: Set<String>, now t: Date) {
+        let active = Set(pending.map(\.id))
+            .union(inFlightCounts.keys)
+            .union(readyAt.compactMap { $0.value > t ? $0.key : nil })
+            .union(live)
+            .union([BannerCategory.plain, keep])
+        while known.count > Self.maxCategories, let drop = order.first(where: { !active.contains($0) }) {
+            order.removeAll { $0 == drop }
+            known.removeValue(forKey: drop)
+            readyAt.removeValue(forKey: drop)
+        }
+    }
+}
