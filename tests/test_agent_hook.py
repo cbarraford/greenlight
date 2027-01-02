@@ -619,6 +619,8 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     t0 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("rm -rf /tmp/" + "/" * 8000 + "x") is None
     assert time.monotonic() - t0 < 0.2
+    tracer = sys.gettrace()
+    sys.settrace(None)  # the nightly's coverage tracer on Python 3.12 doubles the time: time the parser, not the tracer
     t1 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("((1<<X))\n" * 4000) is None
     assert agent_hook.detect_unsafe_rm("xargs echo" + " rm" * 4000) is None
@@ -629,6 +631,7 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf /tmp/verify-ok/sub", cwd=tmp_path) is None
     assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf sub", cwd=tmp_path)  # capped possible_dirs fails closed on relative rm
     assert time.monotonic() - t1 < 1.0
+    sys.settrace(tracer)
 
     # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
     rig_dir = tmp_path / "rig"

@@ -45,6 +45,9 @@ def test_agent_of():
     assert external.agent_of(["node", "/srv/n/@anthropic-ai/claude-agent-sdk/cli.js", "--output-format", "stream-json"]) == "claude"  # T3's Claude
     assert external.agent_of(["/Applications/T3.app/Contents/MacOS/T3", "/srv/n/@anthropic-ai/claude-agent-sdk/cli.js"]) == "claude"  # as node
     assert external.agent_of(["node", "/srv/n/@anthropic-ai/claude-code/cli.js", "mcp", "serve"]) is None
+    framework = "/opt/homebrew/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"  # macOS's python3 in ps
+    assert external.agent_of([framework, "/srv/bin/claude"]) == "claude"
+    assert external.agent_of([framework, "-m", "http.server", "claude"]) is None
     assert external.agent_of(["codex", "mcp-server"]) is None and external.agent_of(["codex", "exec", "fix it"]) == "codex"
 
 
