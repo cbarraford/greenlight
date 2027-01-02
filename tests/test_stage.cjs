@@ -2105,6 +2105,61 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 29m",
       "whitespace-only partial_note preserves complete total");
 
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Truncated note only timeline",
+        truncated_note: "Earlier phases omitted",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 16m (partial data)",
+      "nonblank truncated_note without truncated=true qualifies subtotal");
+    assert.match(await bp.textContent(".foot"), /Earlier phases omitted/);
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After truncated note", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 1h 16m (partial data)",
+      "Back navigation preserves qualified subtotal on truncated_note timeline");
+    assert.match(await bp.textContent(".foot"), /Earlier phases omitted/);
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Truncated note missing timeline",
+        truncated_note: "Earlier phases omitted",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: null },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, measured subtotal 29m (2 of 3 phases, partial data)",
+      "nonblank truncated_note combines with missing phase duration");
+
+    await bp.evaluate(() => {
+      stage.spec({
+        kind: "timeline",
+        title: "Whitespace truncated note timeline",
+        truncated_note: "   \n ",
+        items: [
+          { label: "Build", duration_min: 18 },
+          { label: "Review", duration_min: 47 },
+          { label: "Merge", duration_min: 11 },
+        ],
+      });
+    });
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m",
+      "whitespace-only truncated_note preserves complete total");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After whitespace truncated note", items: ["ok"] }));
+    await bp.locator('#hist button[data-go="back"]').click();
+    assert.equal(await bp.getAttribute(".phases", "aria-label"), "Phase durations, total 1h 16m",
+      "Back navigation preserves complete total on whitespace-only truncated_note timeline");
+
     // Direct stage.chart separates upstream truncation from local display caps (including across Back)
     await bp.evaluate(() => {
       stage.chart({

@@ -528,7 +528,9 @@ const TEMPLATES = {
     const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d >= 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;
-    const partialFlag = o.partial === true || o.truncated === true || !!(o.partial_note && str(o.partial_note).trim());
+    const partialFlag = o.partial === true || o.truncated === true
+      || !!(o.partial_note && str(o.partial_note).trim())
+      || !!(o.truncated_note && str(o.truncated_note).trim());
     let bar = null;
     if (knownDurs.length >= 2 && totDur > 0) {
       const incomplete = knownDurs.length < rawItems.length || partialFlag;
