@@ -73,7 +73,7 @@ def test_shadow():
                jobs=[job(name, i) for i, name in enumerate(names)])
     report = b.score([run], b.stamp(at(0)), b.stamp(at(30)))
     assert report["replay"]["complete_shadow"] == {"desktop": 1, "ios": 1}
-    assert report["replay"]["omitted_first_attempt_demand_min"] == 15
+    assert report["replay"]["omitted_first_attempt_demand_min"] == 18
     assert b.score([run], b.stamp(at(4)), b.stamp(at(30)))["replay"]["complete_shadow"] == {"desktop": 1, "ios": 1}
     assert not b.score([run], b.stamp(at(0)), b.stamp(at(4)))["replay"]["complete_shadow"]
     assert b.stamp(at(4)[:-1]) == b.stamp(at(4))

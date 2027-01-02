@@ -13,6 +13,7 @@ import tryout
     (["app/terminal.html", "app/Sources/CommandPalette.swift"], {"floors", "multi"}, None),
     (["app/dashboard.html", "ios/Greenlight/Answer.swift"], {"floors", "multi"}, {"pair-and-answer"}),
     (["scripts/phone_chief.py", "ios/GreenlightUITests/CenterBoard.swift"], None, {"board", "live", "chief"}),
+    (["ios/GreenlightUITests/AnswersOnHome.swift"], None, {"widgets"}),
     (["app/Sources/App.swift", "app/terminal.html", "ios/Greenlight/API.swift"], None, None),
     (["scripts/ci_matrix.py", "app/terminal.html", "ios/Greenlight/Answer.swift"], None, None),
     ([], None, None),
@@ -42,7 +43,7 @@ def test_emit(tmp_path, monkeypatch, event, rc):
     out = dict(line.split("=", 1) for line in dest.read_text().splitlines())
     desktop, phone = out["shadow"].split("/")
     assert desktop == ("floors,multi,swift" if event == "pull_request" and not rc else "floors,multi,settings,swift")
-    assert phone == "board,chief,live,pair-and-answer,remaining"
+    assert phone == "board,chief,live,pair-and-answer,remaining,widgets"
 
 
 def test_shadow_names_match_workflow():

@@ -74,15 +74,24 @@ import XCTest
 
     // ---- the Home Screen
 
-    /// Pairs the app, and answers what iOS asks.
+    /// Pairs the app without asking for notification permission: this shard runs right after a cold simulator boot,
+    /// where a delayed SpringBoard permission alert can appear mid-test and cover the Home Screen during teardown.
     private func ready(_ words: String) throws {
         vault = ""
-        launch("-fresh", "1")
+        launch("-fresh", "1", "-notifications", "off")
         try pair()
         title(words)
-        let allow = phone.alerts.buttons["Allow"]
-        if allow.waitForExistence(timeout: 8) { allow.tap() }  // asked once for each install, after the host first answers
+        dismissAlerts()
         removeWidgets()  // one that a killed run left behind
+    }
+
+    /// Clears any lingering SpringBoard alert (e.g. if iOS cold-launched the app from a widget tap without launch args).
+    private func dismissAlerts() {
+        let allow = phone.alerts.buttons["Allow"]
+        if allow.exists {
+            allow.tap()
+            _ = allow.goes(5)
+        }
     }
 
     private func widget(_ words: String) -> XCUIElement {
@@ -144,6 +153,7 @@ import XCTest
     }
 
     private func openGallery() {
+        dismissAlerts()
         phone.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).press(forDuration: 2)  // an empty part of the Home Screen
         press(phone.buttons["Edit"])
         press(phone.buttons["Add Widget"])
@@ -158,6 +168,7 @@ import XCTest
         #if targetEnvironment(simulator)  // on a phone they'd be your own
         XCUIDevice.shared.press(.home)  // closes the gallery too
         RunLoop.current.run(until: .now + 1)
+        dismissAlerts()
         for _ in 0..<4 {
             guard var w = installed else { return }
             for _ in 0..<3 where w.frame.minX >= phone.frame.width {  // Home, pressed on the Home Screen, turns to its first page

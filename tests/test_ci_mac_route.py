@@ -64,7 +64,7 @@ def test_default_routes_are_all_hosted():
     assert r["swift"] == "xcode-27"
     assert set(r["native"]) == {"settings", "floors", "multi"}
     assert all(v == "xcode-27" for v in r["native"].values())
-    assert set(r["iphone"]) == {"remaining", "live", "board", "chief", "pair-and-answer", "unit"}
+    assert set(r["iphone"]) == {"remaining", "live", "board", "chief", "pair-and-answer", "widgets", "unit"}
     assert all(v == "xcode-27" for v in r["iphone"].values())
 
 

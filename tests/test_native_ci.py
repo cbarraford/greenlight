@@ -90,7 +90,7 @@ def test_native_ci(tmp_path):
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/ci_matrix.py")],
                    cwd=tmp_path, env=dict(env, GREENLIGHT_HOME=str(tmp_path / "gl"),
                                           GREENLIGHT_ME="ci"), check=True)
-    assert out.read_text() == "shadow=floors,multi/board,chief,live,pair-and-answer,remaining\n"
+    assert out.read_text() == "shadow=floors,multi/board,chief,live,pair-and-answer,remaining,widgets\n"
 
     # Each job's `if:` (and the gate) reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}

@@ -51,22 +51,29 @@ SHARDS: dict[str, dict[str, Any]] = {
         "tests": "GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale",
         "show_secs": 30,
     },
+    "widgets": {
+        "shard": "widgets",
+        "flag": "--only",
+        "tests": "GreenlightUITests/AnswersOnHome",
+        "show_secs": 15,
+    },
     "remaining": {
         "shard": "remaining",
         "flag": "--skip",
         "tests": (
             "GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,"
             "GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,"
-            "GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications"
+            "GreenlightUITests/WithoutTailscale,GreenlightUITests/AnswersOnHome,"
+            "GreenlightUITests/Notifications"
         ),
         "show_secs": 15,
     },
 }
 
-ALL_UI_SHARDS: tuple[str, ...] = ("remaining", "pair-and-answer", "board", "chief", "live")
+ALL_UI_SHARDS: tuple[str, ...] = ("remaining", "pair-and-answer", "board", "chief", "live", "widgets")
 SHARD_ORDER: tuple[str, ...] = ("unit", *ALL_UI_SHARDS)
 
-# Files whose changes require the full 5-shard iPhone matrix.
+# Files whose changes require the full iPhone matrix.
 ALL_SHARDS_EXACT: frozenset[str] = frozenset({
     "app/Sources/Tokens.swift",
     "ios/project.yml",
@@ -106,14 +113,14 @@ SCOPED_EXACT: dict[str, tuple[str, ...]] = {
     "ios/Greenlight/ProjectFilter.swift": ("remaining",),
     "ios/Greenlight/Lock.swift": ("remaining",),
     "ios/Greenlight/Alerts.swift": ("unit", "pair-and-answer"),
-    "ios/Greenlight/Push.swift": ("unit", "pair-and-answer"),
+    "ios/Greenlight/Push.swift": ("unit", "pair-and-answer", "widgets"),
     "ios/Greenlight/Face.swift": ("remaining",),
     "ios/GreenlightUITests/PairAndAnswer.swift": ("pair-and-answer",),
     "ios/GreenlightUITests/CenterBoard.swift": ("board",),
     "ios/GreenlightUITests/ChiefChat.swift": ("chief",),
     "ios/GreenlightUITests/LiveChat.swift": ("live",),
     "ios/GreenlightUITests/WithoutTailscale.swift": ("live",),
-    "ios/GreenlightUITests/AnswersOnHome.swift": ("remaining",),
+    "ios/GreenlightUITests/AnswersOnHome.swift": ("widgets",),
     "ios/GreenlightUITests/AwayHours.swift": ("remaining",),
     "ios/GreenlightUITests/Locking.swift": ("remaining",),
     "ios/GreenlightUITests/LoftGoals.swift": ("remaining",),
@@ -232,6 +239,8 @@ def select_shards(paths: list[str], *, workflow_affects_iphone: bool = True) -> 
     # `remaining` runs GreenlightTests too, so a standalone `unit` shard is redundant whenever `remaining` runs.
     if "remaining" in selected:
         selected.discard("unit")
+        # Keep the old catch-all coverage, but let SpringBoard failures retry independently.
+        selected.add("widgets")
     return [s for s in SHARD_ORDER if s in selected]
 
 
