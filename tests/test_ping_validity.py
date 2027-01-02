@@ -1348,15 +1348,18 @@ def test_agent_waiting_local_head_lags_remote_expires_and_no_mismatched_stamp(
     )
     assert "lags PR head" in why and token == "head_moved"
 
-    # Unfetched remote SHA (not in local git repo) also counts as lagging
+    # Unfetched remote SHA (not in local git repo), missing path, or git error fail open (never close valid unpushed work)
     row_unfetched = {**row_behind, "mr": {**row_behind["mr"], "sha": "2b1bfb3ff5000000000000000000000000000000"}}
-    why_u, tok_u = ping_validity.evaluate(
+    assert ping_validity.evaluate(
         {"ws_id": wid, "mr_state": "opened", "head_sha": row_unfetched["mr"]["sha"], "local_head_sha": sha_old},
         {"id": rid, "ts": 1000, "kind": "agent-waiting"},
         by_key={wid: row_unfetched},
         scan_started=1050,
-    )
-    assert "lags PR head" in why_u and tok_u == "head_moved"
+    ) == ("", "")
+    assert ping_validity.local_lags_remote(str(d / "nonexistent-ws"), sha_old, sha_new) is False
+    with monkeypatch.context() as mp:
+        mp.setattr(ping_validity, "_local_ahead_count", lambda *a, **kw: None)
+        assert ping_validity.local_lags_remote(str(repo), sha_old, sha_new) is False
 
     # Without local_head_sha in predicate, falls back to live local_head_sha(row["path"])
     why_live, tok_live = ping_validity.evaluate(
@@ -1420,6 +1423,33 @@ def test_agent_waiting_local_head_lags_remote_expires_and_no_mismatched_stamp(
     assert orchestrate.phase_me([row_behind], {}) == []
     assert wid not in greenlight.pinged()
     assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == open_lag))
+
+    # phase_me must NOT close an unrelated non-agent-waiting open decision (e.g. merge-held) under r["id"]
+    greenlight.pinged({wid: int(time.time())})
+    open_merge = decisions.asked("coming-back: ready to merge?", "ping", wid, [wid], "merge-held", extra={"worktree_id": wid})
+    assert orchestrate.phase_me([row_behind], {}) == []
+    assert wid in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == open_merge))
+    greenlight.resolve(wid, "test cleanup")
+
+    # phase_me uses only=cur so a concurrently replaced decision under r["id"] is NOT closed
+    greenlight.pinged({wid: int(time.time())})
+    stale_rec = decisions.asked("coming-back: stale question?", "ping", wid, [wid], "agent-waiting", extra={"worktree_id": wid})
+    orig_same = orchestrate._same_open_situation
+    replaced_id: list[str] = []
+    def _same_with_concurrent_replace(row, text, kind, decs):
+        if not replaced_id:
+            greenlight.resolve(wid, "superseded concurrently")
+            greenlight.pinged({wid: int(time.time())})
+            replaced_id.append(decisions.asked("coming-back: brand new question?", "ping", wid, [wid], "agent-waiting", extra={"worktree_id": wid}))
+        return orig_same(row, text, kind, decs)
+    monkeypatch.setattr(orchestrate, "_same_open_situation", _same_with_concurrent_replace)
+    assert orchestrate.phase_me([row_behind], {}) == []
+    monkeypatch.setattr(orchestrate, "_same_open_situation", orig_same)
+    assert replaced_id and wid in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == replaced_id[0]))
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == stale_rec))
+    greenlight.resolve(wid, "test cleanup")
 
     # user_reopened open ping is preserved by phase_me
     greenlight.pinged({wid: int(time.time())})
@@ -1515,9 +1545,10 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     ):
         assert ping_validity.extract_ci_retry(non_retry) is None, non_retry
 
-    # build_for_row attaches ci_run automatically from asking.cmd / text
+    # build_for_row attaches ci_run only for CI-retry-eligible kinds (never for merge-held/threads)
     pred = ping_validity.build_for_row(base_row, kind="agent-waiting")
     assert pred["ci_run"] == {"forge": "github", "repo": "cbarraford/greenlight", "run_id": "53164554373"}
+    assert "ci_run" not in ping_validity.build_for_row(base_row, kind="merge-held")
 
     # 2. Zero forge API churn when cited run is still in row["mr"]["failed_jobs"]
     calls: list[list[str]] = []
@@ -1525,12 +1556,17 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert ping_validity.evaluate(pred, {"ts": 1000, "kind": "agent-waiting"}, by_key={wid: base_row}, scan_started=1050) == ("", "")
     assert calls == []
 
-    # 3. Zero forge API churn when mr["pipeline"] == "success" and failed_jobs == [] on same SHA
+    # 3. Aggregate green MR pipeline does NOT blindly prove a specific GitHub run_id succeeded (another workflow may still be failed)
     green_row = {**base_row, "mr": {**base_row["mr"], "pipeline": "success", "failed_jobs": []}}
-    why_g, tok_g = ping_validity.evaluate(pred, {"ts": 1000, "kind": "agent-waiting"}, by_key={wid: green_row}, scan_started=1050)
-    assert "succeeded" in why_g and tok_g == "ci_ok" and calls == []
+    responses: list[str] = [json.dumps({"status": "completed", "conclusion": "failure"})]
+    monkeypatch.setattr(greenlight, "run", lambda cmd, **kw: calls.append(cmd) or responses.pop(0))
+    monkeypatch.setattr(forge_limit, "held", lambda *a, **kw: None)
+    assert ping_validity.evaluate(pred, {"ts": 1000, "kind": "agent-waiting"}, by_key={wid: green_row}, scan_started=1050) == ("", "")
+    assert calls == [["gh", "api", "repos/cbarraford/greenlight/actions/runs/53164554373"]]
 
     # 4. Targeted forge API check + TTL caching when not in failed_jobs and pipeline not "success"
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    calls.clear()
     other_fail_row = {
         **base_row,
         "mr": {
@@ -1539,9 +1575,7 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
             "failed_jobs": [{"name": "other", "url": "https://github.com/cbarraford/greenlight/actions/runs/99999999/job/111"}],
         },
     }
-    responses: list[str] = [json.dumps({"status": "completed", "conclusion": "failure"})]
-    monkeypatch.setattr(greenlight, "run", lambda cmd, **kw: calls.append(cmd) or responses.pop(0))
-    monkeypatch.setattr(forge_limit, "held", lambda *a, **kw: None)
+    responses.append(json.dumps({"status": "completed", "conclusion": "failure"}))
 
     # First check queries GitHub API once -> still failed -> stays open
     assert ping_validity.evaluate(pred, {"ts": 1000, "kind": "agent-waiting"}, by_key={wid: other_fail_row}, scan_started=1050) == ("", "")
@@ -1558,18 +1592,47 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
         "ci-ws: Approve retrying GitHub Actions run 53164554373?\nOptions: Yes | No", "ping", wid, [wid], "agent-waiting",
         extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": sha, "local_head_sha": sha}},
     )
+    # An unrelated merge-held decision on the same workspace must NOT close when agent later asks about a green CI run
+    rid_unrelated = decisions.asked(
+        "ci-ws: approve merge?\nOptions: Merge | Hold", "ping", None, [wid], "merge-held",
+        extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": sha, "local_head_sha": sha}},
+    )
     with decisions.book() as recs:
-        next(r for r in recs if r["id"] == rid_legacy).update(ts=1000, last_ts=1000)
+        for r in recs:
+            if r["id"] in (rid_legacy, rid_unrelated):
+                r.update(ts=1000, last_ts=1000)
     greenlight.close_stale([other_fail_row], scan_started=1100)
     assert wid not in greenlight.pinged()
     closed_legacy = next(r for r in decisions.load() if r["id"] == rid_legacy)
     assert not decisions.is_open(closed_legacy) and "completed (success)" in str(closed_legacy.get("closed"))
+    # Unrelated merge-held decision stays open!
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_unrelated))
+    assert ping_validity.reconcile_keyless([other_fail_row], scan_started=1100) == 0
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rid_unrelated))
 
-    # Run now in_progress (already retried -> no longer failed/cancelled) -> auto-closes!
+    # Legacy agent-waiting record about run A (still failed) is NOT closed because live prompt cites green run 53164554373
+    other_run_rec = {
+        "ts": 1000, "kind": "agent-waiting",
+        "question": "ci-ws: Approve retrying GitHub Actions run 88888888888?",
+    }
+    responses.append(json.dumps({"status": "completed", "conclusion": "failure"}))
+    assert ping_validity.evaluate(
+        {"ws_id": wid, "head_sha": sha, "local_head_sha": sha},
+        other_run_rec,
+        by_key={wid: other_fail_row},
+        scan_started=1100,
+    ) == ("", "")
+
+    # Run now in_progress (already retried) -> auto-closes, but uses short CI_RUN_ACTIVE_TTL (not 1h), so a failure 60s later is NOT suppressed!
     ping_validity._ci_cache_path().unlink(missing_ok=True)
-    responses.append(json.dumps({"status": "in_progress", "conclusion": None}))
-    why_ip, tok_ip = ping_validity.evaluate(pred, {"ts": 1000, "kind": "agent-waiting"}, by_key={wid: other_fail_row}, scan_started=1100)
+    responses.extend([
+        json.dumps({"status": "in_progress", "conclusion": None}),
+        json.dumps({"status": "completed", "conclusion": "failure"}),
+    ])
+    why_ip, tok_ip = ping_validity._fetch_ci_run_state(pred["ci_run"], now=2000.0)
     assert "in_progress" in why_ip and tok_ip == "ci_ok"
+    # 60s later (> CI_RUN_ACTIVE_TTL=30s, < CI_RUN_RESOLVED_TTL=3600s), active cache expired -> re-queries and sees failure!
+    assert ping_validity._fetch_ci_run_state(pred["ci_run"], now=2060.0) == ("", "")
 
     # Rate-limited GitHub host fails open without calling greenlight.run
     ping_validity._ci_cache_path().unlink(missing_ok=True)
@@ -1631,9 +1694,36 @@ def test_ci_retry_extraction_and_auto_close_without_forge_churn(
     assert "777888" in why_kl and tok_kl == "ci_ok"
     assert gl_calls[-1] == ["glab", "api", "projects/group%2Fproj/pipelines/777888"]
 
-    # 6. stuck_moot closes @stuck: question citing a CI run once it succeeds
+    # 6. stuck_moot & close_moot_stuck close @stuck: question citing a CI run once it succeeds AND retire asked.json
+    ping_validity._ci_cache_path().unlink(missing_ok=True)
+    monkeypatch.setattr(greenlight, "run", lambda cmd, **kw: json.dumps({"status": "completed", "conclusion": "success"}))
     stuck_rec = {"ts": 1000, "step": "ci_green", "sha": sha, "question": "Retry GitHub Actions run 53164554373?"}
-    assert "succeeded" in greenlight.stuck_moot("@stuck:ci-ws:1", stuck_rec, green_row, {})
+    assert "completed (success)" in greenlight.stuck_moot("@stuck:ci-ws:1", stuck_rec, green_row, {})
+
+    # close_moot_stuck on @stuck:<card>:asked@<ts> clears matching asked.json entry so open_question() unblocks planning
+    greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?")
+    saved_ts = greenlight.asked()[wid]["ts"]
+    asked_key = f"@stuck:ci-ws:asked@{saved_ts}"
+    greenlight.pinged({asked_key: saved_ts})
+    decisions.asked("ci-ws: Retry GitHub Actions run 53164554373?", "ping", asked_key, [wid], "agent-waiting", extra={"worktree_id": wid})
+    asked_rec = next(r for r in decisions.load() if r.get("key") == asked_key)
+    greenlight.close_moot_stuck(asked_key, asked_rec, {**green_row, "card": "ci-ws"})
+    assert asked_key not in greenlight.pinged()
+    assert not orchestrate.open_question(green_row)
+
+    # _ask_unasked also retires stale saved question from asked.json so automation isn't wedged on "Waiting for your answer"
+    greenlight.remember_ask(wid, "Retry GitHub Actions run 53164554373?")
+    assert orchestrate.open_question(green_row)
+    idle_row = {**green_row, "card": "ci-ws", "agent": {"state": "idle"}}
+    orchestrate._ask_unasked(idle_row)
+    assert not orchestrate.open_question(idle_row)
+    assert not any(decisions.is_open(d) and str(d.get("key") or "").startswith("@stuck:ci-ws:asked@") for d in decisions.load())
+
+    # forget_stale_ask never deletes a newer saved question with a different timestamp
+    greenlight.remember_ask(wid, "Newer unrelated question?")
+    newer_ts = greenlight.asked()[wid]["ts"]
+    assert greenlight.forget_stale_ask(wid, expected_ts=newer_ts - 1) is False
+    assert orchestrate.open_question(idle_row) == "Newer unrelated question?"
 
     # 7. phase_me skips pinging an agent-waiting prompt whose cited CI run already succeeded
     monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [{"worktreeId": wid, "branch": "feat/ci", "comment": ""}]})

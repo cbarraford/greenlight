@@ -2127,6 +2127,28 @@ def remember_ask(ws_id, text, created=None, *, kind=None, finished=False):
         os.replace(tmp, STATE / "asked.json")
 
 
+def forget_stale_ask(ws_id, *, expected_ts=None, expected_q=None):
+    """Atomically retire a stale saved question from asked.json only if it still matches expected_ts/expected_q."""
+    if not ws_id:
+        return False
+    _ensure_state_dir()
+    with (STATE / "asked.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cur = asked()
+        rec = cur.get(ws_id)
+        if not isinstance(rec, dict):
+            return False
+        if expected_ts is not None and rec.get("ts") != expected_ts:
+            return False
+        if expected_q is not None and rec.get("q") != expected_q[:600]:
+            return False
+        cur.pop(ws_id, None)
+        tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(json.dumps(cur, indent=1))
+        os.replace(tmp, STATE / "asked.json")
+        return True
+
+
 def _later(rec, created):
     """A session started after the question was saved (ms against s, with a second of slack)."""
     return isinstance(created, (int, float)) and created > (int(rec.get("ts") or 0) + 1) * 1000
@@ -4770,7 +4792,7 @@ def stuck_moot(key, rec, row, card):
         return working
     if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
-    if ci_why := _mod("ping_validity").stale_ci_retry_reason(row, rec=rec)[0]:
+    if ci_why := _mod("ping_validity").stale_ci_retry_reason(row, rec=rec if rec.get("key") else {**rec, "key": key})[0]:
         return ci_why
     return ""
 
@@ -4793,6 +4815,10 @@ def close_moot_stuck(key, rec, row):
         diag.event("close_stale", op="stuck", err=type(e).__name__)
         return
     resolve(key, why)
+    if ":asked@" in key and row and row.get("id") and why not in ("its agent's question was answered", "an agent is working on it again"):
+        ts_s = key.rsplit(":asked@", 1)[1]
+        if ts_s.isdigit():
+            forget_stale_ask(row["id"], expected_ts=int(ts_s))
 
 
 def _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids):

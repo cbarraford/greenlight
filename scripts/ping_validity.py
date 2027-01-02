@@ -28,8 +28,10 @@ import diag  # noqa: E402
 
 THREAD_KINDS = frozenset({"threads", "mr-threads", "review-threads"})
 ASKING_KINDS = frozenset({"trust", "trust-prompt", "agent-waiting", "asking"})
+CI_RETRY_KINDS = frozenset({"agent-waiting", "agent-stuck", "asking"})
 _FAST_HEAD_EXEMPT_PREFIXES = ("@trust:", "@undo:", "@drift:")
 _FAST_HEAD_EXEMPT_SUFFIXES = (":verifier", ":dirty-ahead")
+CI_RUN_ACTIVE_TTL = 30
 CI_RUN_CACHE_TTL = 120
 CI_RUN_RESOLVED_TTL = 3600
 _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
@@ -112,11 +114,14 @@ def _local_ahead_count(path: str, local_sha: str, remote_sha: str) -> int | None
 
 
 def local_lags_remote(path: str, local_sha: str, remote_sha: str) -> bool:
-    """True when `local_sha` differs from `remote_sha` without newer local commits ahead of `remote_sha`."""
+    """True only when git proves `local_sha` has zero commits ahead of `remote_sha` (strictly behind).
+
+    Fails open (`False`) when `path` is inaccessible, git fails/times out, or `remote_sha` is unfetched.
+    """
     if not local_sha or not remote_sha or _same_sha(local_sha, remote_sha):
         return False
     ahead = _local_ahead_count(path, local_sha, remote_sha)
-    return ahead is None or ahead == 0
+    return ahead == 0
 
 
 def _valid_repo(repo: str) -> str:
@@ -274,12 +279,13 @@ def extract_ci_retry(
     *,
     row: dict[str, Any] | None = None,
     rec: dict[str, Any] | None = None,
+    include_row_text: bool = True,
 ) -> dict[str, str] | None:
     """Extract a specific CI run/job/pipeline retry target from question text, prompt cmd, or record."""
     candidates: list[str] = []
     if isinstance(text, str) and text:
         candidates.append(text)
-    if isinstance(row, dict):
+    if include_row_text and isinstance(row, dict):
         ag = row.get("agent")
         if isinstance(ag, dict):
             asking = ag.get("asking")
@@ -349,7 +355,8 @@ def build_for_row(
     asking: dict[str, Any] = raw_asking if isinstance(raw_asking, dict) else {}
     if want_asking and isinstance(asking.get("kind"), str) and asking["kind"]:
         pred["asking_kind"] = asking["kind"]
-    if ci_target := extract_ci_retry(text, row=row):
+    want_ci_retry = kind_s in CI_RETRY_KINDS or (not kind_s and bool(include_asking))
+    if want_ci_retry and (ci_target := extract_ci_retry(text, row=row)):
         pred["ci_run"] = ci_target
     return pred
 
@@ -442,20 +449,13 @@ def _ci_target_in_failed_jobs(target: dict[str, str], mr: dict[str, Any]) -> boo
     return False
 
 
-def _ci_target_proved_green_by_mr(target: dict[str, str], pred: dict[str, Any], mr: dict[str, Any]) -> tuple[str, str]:
+def _ci_target_proved_green_by_mr(target: dict[str, str], mr: dict[str, Any]) -> tuple[str, str]:
+    """Short-circuit only when the MR payload proves the exact cited pipeline ID succeeded."""
     if str(mr.get("pipeline") or "").lower() != "success" or mr.get("failed_jobs"):
         return "", ""
     if pid := target.get("pipeline_id"):
         if str(mr.get("pipeline_url") or "").rstrip("/").endswith(f"/{pid}"):
             return f"CI pipeline {pid} succeeded", "ci_ok"
-        return "", ""
-    mr_sha = str(mr.get("sha") or "")
-    pred_head = str(pred.get("head_sha") or "")
-    pred_local = str(pred.get("local_head_sha") or "")
-    if mr_sha and pred_head and _same_sha(mr_sha, pred_head) and (not pred_local or _same_sha(mr_sha, pred_local)):
-        ref = target.get("job_id") or target.get("run_id") or ""
-        label = "job" if target.get("job_id") else "run"
-        return f"CI {label} {ref} succeeded", "ci_ok"
     return "", ""
 
 
@@ -475,7 +475,10 @@ def _load_ci_cache(now: float) -> dict[str, dict[str, Any]]:
     for k, v in raw.items():
         if not isinstance(k, str) or not isinstance(v, dict) or not is_num(v.get("ts")):
             continue
-        ttl = CI_RUN_RESOLVED_TTL if v.get("why") else CI_RUN_CACHE_TTL
+        if v.get("why"):
+            ttl = CI_RUN_RESOLVED_TTL if v.get("terminal") else CI_RUN_ACTIVE_TTL
+        else:
+            ttl = CI_RUN_CACHE_TTL
         if now - float(v["ts"]) < ttl:
             out[k] = v
     return out
@@ -519,20 +522,20 @@ def _ci_target_query(target: dict[str, str]) -> tuple[str, str, str, list[str]] 
     return None
 
 
-def _interpret_ci_api(forge: str, kind_label: str, cid: str, data: dict[str, Any]) -> tuple[str, str]:
+def _interpret_ci_api(forge: str, kind_label: str, cid: str, data: dict[str, Any]) -> tuple[str, str, bool]:
     status = str(data.get("status") or "").strip().lower()
     if forge == "github":
         conclusion = str(data.get("conclusion") or "").strip().lower()
         if status == "completed" and conclusion in _GH_RESOLVED_CONCLUSIONS:
-            return f"CI {kind_label} {cid} completed ({conclusion})", "ci_ok"
+            return f"CI {kind_label} {cid} completed ({conclusion})", "ci_ok", True
         if status in _GH_ACTIVE_STATUSES:
-            return f"CI {kind_label} {cid} is {status}", "ci_ok"
-        return "", ""
+            return f"CI {kind_label} {cid} is {status}", "ci_ok", False
+        return "", "", False
     if status in _GL_RESOLVED_STATUSES:
-        return f"CI {kind_label} {cid} completed ({status})", "ci_ok"
+        return f"CI {kind_label} {cid} completed ({status})", "ci_ok", True
     if status in _GL_ACTIVE_STATUSES:
-        return f"CI {kind_label} {cid} is {status}", "ci_ok"
-    return "", ""
+        return f"CI {kind_label} {cid} is {status}", "ci_ok", False
+    return "", "", False
 
 
 def _fetch_ci_run_state(target: dict[str, str], *, now: float | None = None) -> tuple[str, str]:
@@ -554,20 +557,19 @@ def _fetch_ci_run_state(target: dict[str, str], *, now: float | None = None) -> 
                 return "", ""
         raw = greenlight.run(cmd, timeout=15, tries=1)
         data = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
-        why, token = _interpret_ci_api(target["forge"], kind_label, cid, data) if isinstance(data, dict) else ("", "")
+        why, token, terminal = _interpret_ci_api(target["forge"], kind_label, cid, data) if isinstance(data, dict) else ("", "", False)
     except Exception as e:  # noqa: BLE001 - fail open on forge lookup errors
         diag.event("ping_validity", op="ci_run", err=type(e).__name__)
-        why, token = "", ""
+        why, token, terminal = "", "", False
     with _CI_CACHE_LOCK:
         cache = _load_ci_cache(now_ts)
-        cache[cache_key] = {"ts": now_ts, "why": why, "token": token}
+        cache[cache_key] = {"ts": now_ts, "why": why, "token": token, "terminal": terminal}
         _save_ci_cache(cache)
     return why, token
 
 
 def _evaluate_ci_run(
     target: dict[str, str],
-    pred: dict[str, Any],
     row: dict[str, Any] | None,
 ) -> tuple[str, str]:
     mr = (row.get("mr") or {}) if isinstance(row, dict) and isinstance(row.get("mr"), dict) else {}
@@ -576,21 +578,36 @@ def _evaluate_ci_run(
     if mr and same_repo:
         if _ci_target_in_failed_jobs(target, mr):
             return "", ""
-        if why := _ci_target_proved_green_by_mr(target, pred, mr):
+        if why := _ci_target_proved_green_by_mr(target, mr):
             if why[0]:
                 return why
     return _fetch_ci_run_state(target)
+
+
+def _ci_retry_eligible(pred: dict[str, Any], rec: dict[str, Any] | None) -> bool:
+    kind_s = str((rec or {}).get("kind") or pred.get("kind") or "").strip().lower()
+    if kind_s:
+        return kind_s in CI_RETRY_KINDS
+    if isinstance(pred.get("ci_run"), dict):
+        return True
+    key = str((rec or {}).get("key") or "")
+    return key.startswith("@stuck:")
 
 
 def _ci_retry_target(
     pred: dict[str, Any],
     rec: dict[str, Any] | None,
     row: dict[str, Any] | None,
+    *,
+    text: str = "",
+    include_row_text: bool = False,
 ) -> dict[str, str] | None:
+    if not include_row_text and not _ci_retry_eligible(pred, rec):
+        return None
     if isinstance(pred.get("ci_run"), dict):
         if norm := _normalize_ci_target(pred["ci_run"], row=row, rec=rec):
             return norm
-    return extract_ci_retry("", row=row, rec=rec)
+    return extract_ci_retry(text, row=row, rec=rec, include_row_text=include_row_text)
 
 
 def _agent_waiting_lag_reason(pred: dict[str, Any], row: dict[str, Any], kind_s: str) -> tuple[str, str]:
@@ -617,12 +634,10 @@ def stale_ci_retry_reason(
         return "", ""
     raw_pred = rec.get("valid_while") if isinstance(rec, dict) and isinstance(rec.get("valid_while"), dict) else None
     pred: dict[str, Any] = dict(raw_pred) if raw_pred else {}
-    if not pred.get("head_sha") and isinstance(rec, dict) and isinstance(rec.get("sha"), str) and rec["sha"]:
-        pred["head_sha"] = rec["sha"]
-    target = _normalize_ci_target(pred.get("ci_run"), row=row, rec=rec) or extract_ci_retry(text, row=row, rec=rec)
+    target = _ci_retry_target(pred, rec, row, text=text, include_row_text=rec is None)
     if not target:
         return "", ""
-    return _evaluate_ci_run(target, pred, row)
+    return _evaluate_ci_run(target, row)
 
 
 def stale_agent_waiting_reason(
@@ -634,21 +649,11 @@ def stale_agent_waiting_reason(
     """Return `(why, token)` if an `agent-waiting` prompt for `row` is already stale (lagging head or resolved CI run)."""
     if not isinstance(row, dict) or row_uncertain(row):
         return "", ""
-    raw_mr = row.get("mr")
-    mr: dict[str, Any] = raw_mr if isinstance(raw_mr, dict) else {}
-    ws_path = row["path"] if isinstance(row.get("path"), str) else ""
-    remote_sha = mr["sha"] if isinstance(mr.get("sha"), str) else ""
-    local_sha = local_head_sha(ws_path) if ws_path else ""
-    if local_sha and remote_sha and local_lags_remote(ws_path, local_sha, remote_sha):
-        return f"local head {local_sha[:12]} lags PR head {remote_sha[:12]}", "head_moved"
-    pred: dict[str, Any] = {}
-    if remote_sha:
-        pred["head_sha"] = remote_sha
-    if local_sha:
-        pred["local_head_sha"] = local_sha
-    if target := extract_ci_retry(text, row=row, rec=rec):
-        return _evaluate_ci_run(target, pred, row)
-    return "", ""
+    raw_pred = rec.get("valid_while") if isinstance(rec, dict) and isinstance(rec.get("valid_while"), dict) else None
+    pred: dict[str, Any] = dict(raw_pred) if raw_pred else {}
+    if (lag := _agent_waiting_lag_reason(pred, row, "agent-waiting")) and lag[0]:
+        return lag
+    return stale_ci_retry_reason(row, text, rec=rec)
 
 
 def _evaluate_mr_predicate(pred: dict[str, Any], row: dict[str, Any], rec: dict[str, Any] | None) -> tuple[str, str]:
@@ -693,7 +698,7 @@ def _evaluate_row_predicate(
         if asking.get("kind") != pred["asking_kind"]:
             return f"{pred['asking_kind']} prompt cleared", "trust_gone"
     if ci_target := _ci_retry_target(pred, rec, row):
-        if (ci_why := _evaluate_ci_run(ci_target, pred, row)) and ci_why[0]:
+        if (ci_why := _evaluate_ci_run(ci_target, row)) and ci_why[0]:
             return ci_why
     return "", ""
 
@@ -744,7 +749,7 @@ def evaluate(
             return "", ""
         return _evaluate_row_predicate(pred, row, remote=bool(os.environ.get("ORCA_ENVIRONMENT")), rec=rec)
     if ci_target := _ci_retry_target(pred, rec, None):
-        return _evaluate_ci_run(ci_target, pred, None)
+        return _evaluate_ci_run(ci_target, None)
     return "", ""
 
 
