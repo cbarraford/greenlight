@@ -2328,6 +2328,75 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     assert.equal(await bp.locator("#s pre").count(), 1, "nested fenced code renders as one pre block");
     assert.equal(await bp.locator("#s h1, #s h2, #s ul, #s li").count(), 0, "literal markdown inside nested fence must not become prose");
     assert.equal(await bp.textContent("#s pre"), nestedMd, "nested fenced code preserves bytes exactly");
+
+    // 289-point CI line ending [9, null]: keeps the latest 288 points (Run 2..Run 289), shifts pins, and announces Run 289 Unknown (not stale Run 288) across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 289 }, (_, i) => `Run ${i + 1}`);
+      const values = Array.from({ length: 287 }, () => 4).concat([9, null]);
+      stage.chart({
+        chart: "line",
+        title: "CI",
+        unit: "min",
+        labels,
+        series: [{ name: "CI", values }],
+        pins: [
+          { index: 0, label: "Dropped early pin" },
+          { index: 287, label: "Spike on Run 288", at: "Run 288" },
+        ],
+      });
+    });
+    const cap289Aria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const cap289Foot = await bp.textContent(".foot") || "";
+    assert.ok(!cap289Aria.includes("latest Run 288 9 min"), `289-point line must not announce stale Run 288 as latest: ${cap289Aria}`);
+    assert.ok(cap289Aria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)"), `289-point line announces true latest Run 289 Unknown: ${cap289Aria}`);
+    assert.ok(cap289Foot.includes("showing 288 of 289"), `289-point line reports cap in footer: ${cap289Foot}`);
+    assert.equal(await bp.locator("ol.pins li").count(), 1, "only in-window pin survives tail cap");
+    assert.ok((await bp.textContent("ol.pins li") || "").includes("Spike on Run 288"), "shifted pin keeps Run 288 label");
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Other card", items: [{ label: "x" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const cap289BackAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const cap289BackFoot = await bp.textContent(".foot") || "";
+    assert.ok(cap289BackAria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)") && !cap289BackAria.includes("latest Run 288 9 min"),
+      `Back navigation preserves true latest Run 289 Unknown: ${cap289BackAria}`);
+    assert.ok(cap289BackFoot.includes("showing 288 of 289"), `Back navigation preserves showing 288 of 289: ${cap289BackFoot}`);
+
+    // Inline-expanded 289-point payload (already tail-sliced to Run 2..Run 289 with partial_note) announces Run 289 Unknown across Back
+    await bp.evaluate(() => {
+      const labels = Array.from({ length: 288 }, (_, i) => `Run ${i + 2}`);
+      const values = Array.from({ length: 286 }, () => 4).concat([9, null]);
+      stage.chart({
+        chart: "line",
+        title: "CI",
+        unit: "min",
+        partial: true,
+        partial_note: "Showing 288 of 289 points",
+        labels,
+        series: [{ name: "CI", values }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "Next card", items: [{ label: "y" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const exp289Aria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    const exp289Foot = await bp.textContent(".foot") || "";
+    assert.ok(exp289Aria.includes("latest Run 289 Unknown (last measured CI Run 288 9 min)") && exp289Foot.includes("Showing 288 of 289 points"),
+      `inline-expanded 289-point payload preserves Run 289 Unknown across Back: ${exp289Aria} | ${exp289Foot}`);
+
+    // Upstream truncated line chart qualifies final point as "last displayed" instead of unqualified "latest" across Back
+    await bp.evaluate(() => {
+      stage.chart({
+        chart: "line",
+        title: "Upstream truncated",
+        unit: "min",
+        truncated: true,
+        labels: ["Mon", "Tue", "Wed"],
+        series: [{ name: "Build", values: [10, 12, 15] }],
+      });
+    });
+    await bp.evaluate(() => stage.spec({ kind: "list", title: "After trunc", items: [{ label: "z" }] }));
+    await bp.locator("#hist [data-go=back]").click();
+    const truncAria = await bp.getAttribute("svg.chart", "aria-label") || "";
+    assert.ok(truncAria.includes("Build last displayed Wed 15 min") && !truncAria.includes("Build latest Wed"),
+      `upstream truncated line qualifies last displayed point across Back: ${truncAria}`);
     await bp.close();
   }
   console.log("stage ok"); await b.close();

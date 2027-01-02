@@ -1558,12 +1558,16 @@ private func parseChartBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta)
     let kind = ["bar", "line", "pie"].contains(rawKind) ? rawKind : "bar"
     let rawLabels = (o["labels"] as? [Any] ?? []).map { cardText($0) }
     let cap = kind == "line" ? 288 : 40
-    let labels = Array(rawLabels.prefix(cap))
+    let offset = (kind == "line" && rawLabels.count > cap) ? (rawLabels.count - cap) : 0
+    let labels = Array(rawLabels[offset..<min(rawLabels.count, offset + cap)])
     let allSeries = o["series"] as? [[String: Any]] ?? []
     let seriesCap = 16
     let series: [ChartSeries] = allSeries.prefix(seriesCap).map { s in
         let rawVals = s["values"] as? [Any] ?? []
-        let vals: [Double?] = labels.indices.map { j in j < rawVals.count ? parseOptionalDouble(rawVals[j]) : nil }
+        let vals: [Double?] = labels.indices.map { j in
+            let idx = offset + j
+            return idx < rawVals.count ? parseOptionalDouble(rawVals[idx]) : nil
+        }
         return ChartSeries(name: cardText(s["name"]), values: vals, color: s["color"] as? String)
     }
     guard !labels.isEmpty && !series.isEmpty else { return nil }
@@ -1580,16 +1584,19 @@ private func parseChartBlock(_ o: [String: Any], meta baseMeta: ReplyVisualMeta)
     if !truncNotes.isEmpty && meta.partialNote == nil {
         meta.partialNote = truncNotes.joined(separator: " · ")
     }
-    let pins: [ChartPin] = (o["pins"] as? [[String: Any]] ?? []).prefix(16).compactMap { p in
-        guard let idx = (p["index"] as? NSNumber)?.intValue, labels.indices.contains(idx) else { return nil }
+    let pins: [ChartPin] = Array((o["pins"] as? [[String: Any]] ?? []).lazy.compactMap { p -> ChartPin? in
+        guard let rawIdx = (p["index"] as? NSNumber)?.intValue, rawIdx >= offset else { return nil }
+        let idx = rawIdx - offset
+        guard labels.indices.contains(idx) else { return nil }
         return ChartPin(index: idx, label: cardText(p["label"]), at: (p["at"] as? String), detail: (p["detail"] as? String))
-    }
+    }.prefix(16))
     let strList = { (keys: [String]) -> [String?] in
         for k in keys {
             if let arr = o[k] as? [Any] {
                 return labels.indices.map { j -> String? in
-                    guard j < arr.count, !(arr[j] is NSNull) else { return nil }
-                    let t = cardText(arr[j])
+                    let idx = offset + j
+                    guard idx < arr.count, !(arr[idx] is NSNull) else { return nil }
+                    let t = cardText(arr[idx])
                     return t.isEmpty ? nil : t
                 }
             }

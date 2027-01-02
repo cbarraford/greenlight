@@ -1605,6 +1605,56 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                   && (lifeSpec["source"] as? String) == "gitlab-ci"
                   && (lifeSpec["observed_at"] as? String)?.isEmpty == false)
 
+            // 289-point line chart preserves the latest 288 observations (Run 2..Run 289) and shifts pins/evidence/causes
+            let labels289 = (1...289).map { "Run \($0)" }
+            let vals289: [Any] = Array(repeating: 4, count: 287) + [9, NSNull()]
+            var ev289: [Any] = Array(repeating: NSNull(), count: 289)
+            ev289[288] = "Runner timed out before reporting"
+            var inf289: [Any] = Array(repeating: NSNull(), count: 289)
+            inf289[288] = "Likely runner preemption"
+            let chart289Obj: [String: Any] = [
+                "chart": "line",
+                "title": "CI",
+                "unit": "min",
+                "labels": labels289,
+                "series": [["name": "CI", "values": vals289]],
+                "pins": [
+                    ["index": Int.min, "label": "Overflow guard pin"],
+                    ["index": 0, "label": "Early pin"],
+                    ["index": 287, "label": "Run 288 spike", "at": "Run 288"],
+                ],
+                "evidence": ev289,
+                "inferred_causes": inf289,
+            ]
+            if let data289 = try? JSONSerialization.data(withJSONObject: chart289Obj),
+               let json289 = String(data: data289, encoding: .utf8) {
+                let blocks289 = parseReplyBlocks("```stage\n\(json289)\n```", streaming: false)
+                var ch289: ChartBlock? = nil
+                if case .chart(_, let ch) = blocks289.first { ch289 = ch }
+                let dict289 = ch289?.stageChartDict() ?? [:]
+                let expLabels289 = dict289["labels"] as? [String] ?? []
+                let expSeries289 = (dict289["series"] as? [[String: Any]])?.first?["values"] as? [Any] ?? []
+                let expPins289 = dict289["pins"] as? [[String: Any]] ?? []
+                check("reply-blocks: 289-point line chart keeps latest 288 points (Run 2..Run 289), trailing null, shifted pins, and evidence across stageChartDict",
+                      ch289?.labels.count == 288
+                      && ch289?.labels.first == "Run 2"
+                      && ch289?.labels.last == "Run 289"
+                      && ch289?.series.first?.values[286] == 9
+                      && ch289?.series.first?.values[287] == nil
+                      && ch289?.pins.count == 1
+                      && ch289?.pins.first?.index == 286
+                      && ch289?.pins.first?.label == "Run 288 spike"
+                      && ch289?.observedEvidence(at: 287) == "Runner timed out before reporting"
+                      && ch289?.inferredCause(at: 287) == "Likely runner preemption"
+                      && ch289?.meta.partial == true
+                      && ch289?.meta.partialNote == "Showing 288 of 289 points"
+                      && expLabels289.last == "Run 289"
+                      && expSeries289.last is NSNull
+                      && (expPins289.first?["index"] as? Int) == 286)
+            } else {
+                check("reply-blocks: 289-point line chart JSON fixture encodes", false)
+            }
+
             // End-to-end native hosted SwiftUI checks for all 5 pinned acceptance scenarios
             func runHosted<V: View>(_ view: V, width: CGFloat = 340, height: CGFloat = 560, body: (NSView, (@escaping ([(String, AnyObject)]) -> Bool) -> [(String, AnyObject)], (String, [(String, AnyObject)]) -> Bool) -> Void) {
                 let h = NSHostingView(rootView: view.frame(width: width))
@@ -1678,7 +1728,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             }
             check("reply-blocks: pin 1 hosted mixed reply wraps, copies exact code, and expands in Canvas", mixedOK)
 
-            // Pin 2: Relaunch persistence after 8 visual replies + legacy plain-text transcript (via production Core.msgs save path)
+            // Pin 2: Relaunch persistence after 8 mixed visual replies (tables, charts, timelines, cards) + legacy plain-text transcript
             let pin2Session = -1322
             let pin2Core = Core(session: pin2Session)
             defer {
@@ -1688,8 +1738,17 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                 try? FileManager.default.removeItem(at: pin2Core.questionsURL)
             }
             var savedMsgs = [Msg(.greenlight, "Legacy plain text reply without blocks")]
-            for i in 1...8 {
-                let txt = "Visual #\(i)\n\n```stage\n{\"chart\":\"line\",\"title\":\"Metric \(i)\",\"unit\":\"min\",\"source\":\"gitlab-ci\",\"observed_at\":\"2027-01-01T10:15:00Z\",\"labels\":[\"A\",\"B\"],\"series\":[{\"name\":\"S\",\"values\":[\(i),0]}]}\n```"
+            let mixedFixtures: [String] = [
+                "Visual #1\n\n```stage\n{\"chart\":\"line\",\"title\":\"Metric 1\",\"unit\":\"min\",\"source\":\"gitlab-ci\",\"observed_at\":\"2027-01-01T10:15:00Z\",\"labels\":[\"A\",\"B\"],\"series\":[{\"name\":\"S\",\"values\":[1,0]}]}\n```",
+                "Visual #2\n\n| Workspace | State |\n|---|---|\n| alpha | Needs me |",
+                "Visual #3\n\n```stage\n{\"kind\":\"timeline\",\"title\":\"Merge 3\",\"source\":\"gitlab-ci\",\"items\":[{\"label\":\"Build\",\"duration_min\":12},{\"label\":\"Merge\",\"duration_min\":5}]}\n```",
+                "Visual #4\n\n```stage\n{\"kind\":\"lifecycle\",\"title\":\"Pipe 4\",\"stages\":[{\"label\":\"ci\",\"state\":\"done\"},{\"label\":\"review\",\"state\":\"now\"}]}\n```",
+                "Visual #5\n\n```stage\n{\"chart\":\"bar\",\"title\":\"Metric 5\",\"unit\":\"min\",\"source\":\"gitlab-ci\",\"labels\":[\"X\",\"Y\"],\"series\":[{\"name\":\"S\",\"values\":[5,null]}]}\n```",
+                "Visual #6\n\n| Repo | CI |\n|---|---|\n| greenlight | Green |",
+                "Visual #7\n\n```stage\n{\"kind\":\"timeline\",\"title\":\"Merge 7\",\"items\":[{\"label\":\"Test\",\"duration_min\":8}]}\n```",
+                "Visual #8\n\n```stage\n{\"chart\":\"line\",\"title\":\"Metric 8\",\"unit\":\"min\",\"source\":\"gitlab-ci\",\"observed_at\":\"2027-01-01T10:15:00Z\",\"labels\":[\"A\",\"B\"],\"series\":[{\"name\":\"S\",\"values\":[8,0]}]}\n```",
+            ]
+            for txt in mixedFixtures {
                 let m = Msg(.greenlight, txt)
                 m.blocks = parseReplyBlocks(txt, streaming: false, observedAt: observed)
                 savedMsgs.append(m)
@@ -1697,20 +1756,36 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             pin2Core.msgs = savedMsgs  // production saveTranscript() runs synchronously under --unittest
             let reloadedCore = Core(session: pin2Session)
             // Inspect persisted `msg.blocks` directly (not `resolvedBlocks`, which would reparse from Markdown)
-            let reloadedVisuals = reloadedCore.msgs.dropFirst().compactMap { msg -> ChartBlock? in
-                for b in msg.blocks { if case .chart(_, let ch) = b { return ch } }
-                return nil
+            let reloadedKinds: [String] = reloadedCore.msgs.dropFirst().map { msg in
+                for b in msg.blocks {
+                    switch b {
+                    case .chart: return "chart"
+                    case .table: return "table"
+                    case .timeline: return "timeline"
+                    case .card: return "card"
+                    default: continue
+                    }
+                }
+                return "none"
             }
-            check("reply-blocks: pin 2 relaunch preserves 8 visual replies in persisted blocks with metadata and reads legacy plain transcript",
+            var firstChartMeta: ReplyVisualMeta? = nil
+            if case .chart(_, let ch) = reloadedCore.msgs.dropFirst().first?.blocks.first(where: { if case .chart = $0 { return true }; return false }) {
+                firstChartMeta = ch.meta
+            }
+            var lastChartMeta: ReplyVisualMeta? = nil
+            if case .chart(_, let ch) = reloadedCore.msgs.last?.blocks.first(where: { if case .chart = $0 { return true }; return false }) {
+                lastChartMeta = ch.meta
+            }
+            check("reply-blocks: pin 2 relaunch preserves 8 mixed visual replies in persisted blocks with metadata and reads legacy plain transcript",
                   reloadedCore.msgs.count == 9
                   && reloadedCore.msgs.first?.blocks.isEmpty == true
                   && reloadedCore.msgs.first?.text == "Legacy plain text reply without blocks"
-                  && reloadedVisuals.count == 8
-                  && reloadedVisuals.first?.meta.title == "Metric 1"
-                  && reloadedVisuals.first?.meta.unit == "min"
-                  && reloadedVisuals.first?.meta.source == "gitlab-ci"
-                  && reloadedVisuals.first?.meta.observedAt != nil
-                  && reloadedVisuals.last?.meta.title == "Metric 8")
+                  && reloadedKinds == ["chart", "table", "timeline", "card", "chart", "table", "timeline", "chart"]
+                  && firstChartMeta?.title == "Metric 1"
+                  && firstChartMeta?.unit == "min"
+                  && firstChartMeta?.source == "gitlab-ci"
+                  && firstChartMeta?.observedAt != nil
+                  && lastChartMeta?.title == "Metric 8")
 
             // Pin 3: Workspace table sort by Age, filter Needs me, select row for blocker, Ask about this without sending or clobbering draft
             let pin3Core = Core(session: -1323)
@@ -1745,12 +1820,32 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
                 let alphaIdx = n2.firstIndex { $0.0.contains("alpha, Needs me") }
                 let sortedOrderOK = (gammaIdx != nil && alphaIdx != nil && gammaIdx! < alphaIdx!)
                 let blockerHiddenBeforeSelect = !n2.contains { $0.0.contains("Waiting for security sign-off") }
+                let copiedMD = press("Copy visible rows as Markdown", n2)
+                _ = waitSnap { $0.contains { $0.0.contains("Copied MD") } }
+                let mdClip = NSPasteboard.general.string(forType: .string) ?? ""
+                let mdGamma = mdClip.range(of: "| gamma | Needs me | 2h |")
+                let mdAlpha = mdClip.range(of: "| alpha | Needs me | 4h |")
+                let mdClipOK = copiedMD
+                    && mdClip.contains("| Workspace | State | Age |")
+                    && mdGamma != nil && mdAlpha != nil && mdGamma!.lowerBound < mdAlpha!.lowerBound
+                    && !mdClip.contains("beta")
+                let copiedCSV = press("Copy visible rows as CSV", n2)
+                _ = waitSnap { $0.contains { $0.0.contains("Copied CSV") } }
+                let csvClip = NSPasteboard.general.string(forType: .string) ?? ""
+                let csvGamma = csvClip.range(of: "gamma,Needs me,2h")
+                let csvAlpha = csvClip.range(of: "alpha,Needs me,4h")
+                let csvClipOK = copiedCSV
+                    && csvClip.contains("Workspace,State,Age")
+                    && csvGamma != nil && csvAlpha != nil && csvGamma!.lowerBound < csvAlpha!.lowerBound
+                    && !csvClip.contains("| Workspace |")
+                    && !csvClip.contains("beta")
                 let selected = press("alpha", n2)
                 let n3 = waitSnap { $0.contains { $0.0.contains("Ask about this") } && $0.contains { $0.0.contains("Waiting for security sign-off") } }
                 let blockerShown = n3.contains { $0.0.contains("Waiting for security sign-off") }
                 let asked = press("Ask about this", n3)
                 _ = waitSnap { _ in pin3Core.visualContexts.count == 1 }
                 pin3OK = sorted && filtered && filteredOutBeta && sortedOrderOK && blockerHiddenBeforeSelect
+                    && mdClipOK && csvClipOK
                     && selected && blockerShown && asked
                     && pin3Core.visualContexts.count == 1
                     && pin3Core.input == "Keep my draft: "

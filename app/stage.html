@@ -1428,9 +1428,10 @@ window.stage = {
       fmtU = v => unit ? (unit === "%" ? `${fmt(v)}%` : `${fmt(v)} ${unit}`) : fmt(v),
       S = (tag, a, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; return e; };
     const kind = ["bar", "line", "pie"].includes(o.chart) ? o.chart : "bar", cap = kind === "line" ? 288 : 40, rawLabels = arr(o.labels),
-      labels = rawLabels.slice(0, cap).map(str), capped = rawLabels.length > cap, upstreamTruncated = o.truncated === true, partial = o.partial === true,
+      capped = rawLabels.length > cap, offset = kind === "line" && capped ? rawLabels.length - cap : 0,
+      labels = rawLabels.slice(offset, offset + cap).map(str), upstreamTruncated = o.truncated === true, partial = o.partial === true,
       rawSeries = arr(o.series).filter(s => s && typeof s === "object"),
-      ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
+      ser = rawSeries.slice(0, 16).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[offset + j])), c: col(s.color, i), c0: s.color}));
     const partialNote = str(o.partial_note).trim(), truncNote = str(o.truncated_note).trim();
     const partialLabel = partialNote || (partial ? "partial data" : "");
     const rawTruncLabel = truncNote || (upstreamTruncated ? "truncated data" : "");
@@ -1501,8 +1502,17 @@ window.stage = {
       const shownVals = stack ? labels.map((_, j) => stackLabel(j)) : every.map(fmtU);
       const vals = kind !== "bar" || wide(shownVals) - 6 <= (stack ? bw : bw * .8 / (ser.length || 1));
       const guides = floorOnly ? [] : (lo ? [lo, max].filter(Boolean) : [max * .5, max]);
-      const validPins = kind === "line" ? arr(o.pins).filter(p => p && typeof p === "object").slice(0, 16)
-        .filter(p => { const j = Number(p.index); return Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null; }) : [];
+      const validPins = [];
+      if (kind === "line") {
+        for (const p of arr(o.pins)) {
+          if (!p || typeof p !== "object") continue;
+          const j = Number(p.index) - offset;
+          if (Number.isInteger(j) && j >= 0 && j < n && ser[0]?.v?.[j] != null) {
+            validPins.push({...p, index: j});
+            if (validPins.length >= 16) break;
+          }
+        }
+      }
       const pinnedCols = new Set(validPins.map(p => Number(p.index)));
       const guideBoxes = kind === "line" ? guides.map(v => [10, 10 + fmtU(v).length * 7.6 + 8, y(v) - 4]) : [];
       if (!vals && guides.length) {
@@ -1641,13 +1651,14 @@ window.stage = {
           pinKey.push({num: pinNum, label: label || labels[j] || `#${pinNum}`, meta}); });
         const titleText = (str(o.title) || "").trim(), titleNorm = titleText.toLowerCase();
         const lastIdx = labels.length - 1, lastLbl = (labels[lastIdx] || "").trim() || `bucket ${lastIdx + 1}`;
+        const endRole = (upstreamTruncated || truncNote) ? "last displayed" : "latest";
         const seriesSummaries = ser.map((s, si) => {
           const sName = s.name.trim() || (ser.length > 1 ? `Series ${si + 1}` : (titleText || "Series 1"));
           const prefix = ser.length > 1 || sName.toLowerCase() !== titleNorm ? `${sName} ` : "";
           const cur = s.v[lastIdx];
-          if (cur !== null) return `${prefix}latest ${lastLbl} ${fmtU(cur)}`;
+          if (cur !== null) return `${prefix}${endRole} ${lastLbl} ${fmtU(cur)}`;
           const lk = s.v.reduce((acc, v, j) => v !== null ? j : acc, -1);
-          const unk = `${prefix}latest ${lastLbl} Unknown`;
+          const unk = `${prefix}${endRole} ${lastLbl} Unknown`;
           if (lk < 0) return unk;
           const lkLbl = (labels[lk] || "").trim() || `bucket ${lk + 1}`;
           return `${unk} (last measured ${sName} ${lkLbl} ${fmtU(s.v[lk])})`;
