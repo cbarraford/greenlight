@@ -2372,3 +2372,67 @@ def test_claude_helpers_do_not_hide_tools():
     assert {"10", "12"} <= guardrails._job_progress(1, "claude", jobs)["cpu"].keys()
     jobs[1] = [(2, "0:00", "codex")]
     assert "3" in guardrails._job_progress(1, "codex", jobs)["cpu"]
+
+
+def test_restart_allows_idle_leftover_children_with_zero_cpu_growth(watch, tmp_path, monkeypatch):
+    import auto
+    import fullsend
+
+    pane = watch[0]
+    repo, sha = _init_author_pr_repo(tmp_path)
+    r = _working() | {
+        "path": str(repo),
+        "mr": {"iid": 9, "role": "author", "sha": sha, "target_branch": "main", "state": "opened"},
+        "next": {"owner": "working", "step": "ci_green", "action": "Working"},
+        "_base_next": {"owner": "agent", "step": "ci_green", "action": "Fix"},
+    }
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    term = pane.orca("terminal", "list")["terminals"][0] | {"worktreeId": r["id"]}
+    card = ws_state.observe(r)[0]
+    card["dispatches"] = [{
+        "ts": 100, "agent": "codex", "step": "ci_green", "sig": f"ci_green@{sha}", "source": "orchestrate",
+        "sha": sha, "mr_iid": 9, "assignment": ws_state.situation_token(card), "pending": False, "role": "build",
+        "generation": gen, "session": term["session"], "handle": term["handle"],
+    }]
+    ws_state.save(card)
+    r["agent"] = {**r["agent"], "type": "codex"}
+    monkeypatch.setattr(ade_basement, "_session_launched", lambda *_: True)
+    monkeypatch.setattr(ade_basement, "_runs_harness", lambda *_: True)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_k: "")
+    monkeypatch.setattr(greenlight, "asked", dict)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_: "mc-0123abcd 0 1 1 1234")
+    kill = mock.Mock()
+    monkeypatch.setattr(auto, "kill_process_tree", kill)
+
+    # A leftover child process whose CPU grew between readings still blocks restart
+    kids = {1234: [(12, "0:01.00", "codex")], 12: [(55, "0:05.00", "node worker.js")]}
+    monkeypatch.setattr(guardrails, "_jobs", lambda: kids)
+    job = guardrails._read_job(r, card, term, {})
+    assert job and job["cpu"] == {"55": 5}
+    fp = guardrails.fingerprint(r, term)
+    assert guardrails._restart(r, {"fp": fp, "job": job, "root": job["root"], "prev_cpu": {"55": 4}}, term, card) is False
+    assert not kill.called
+
+    # Zero CPU growth between readings lets _restart proceed (once per situation) and keeps commits intact
+    head_before = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    rec = {"fp": fp, "job": job, "root": job["root"], "prev_cpu": {"55": 5}}
+    assert guardrails._restart(r, rec, term, card) is True
+    assert kill.called
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() == head_before
+    # One restart per situation still holds
+    assert guardrails._restart(r, rec, term, ws_state.load("ws")) is False
+
+    # Unpushed commits in the worktree are never discarded (restart is refused while ahead)
+    (repo / "app.py").write_text("x = 99\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-am", "unpushed work"], check=True, capture_output=True)
+    unpushed_head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    card2 = ws_state.load("ws")
+    card2["stall_retries"] = []
+    card2["dispatches"][0].pop("stalled", None)
+    ws_state.save(card2)
+    kill.reset_mock()
+    rec2 = {"fp": guardrails.fingerprint(r, term), "job": job, "root": job["root"], "prev_cpu": {"55": 5}}
+    assert guardrails._restart(r, rec2, term, card2) is False
+    assert not kill.called
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() == unpushed_head

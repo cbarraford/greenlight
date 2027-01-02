@@ -513,6 +513,19 @@ def _job_observation(r, card, term, kids, prior, now):
     return job, advanced
 
 
+def _busy_children(job, rec):
+    """True when any child tool is new since the prior reading or used CPU time between readings."""
+    cpu = job.get("cpu") or {}
+    if not cpu:
+        return False
+    prev = rec.get("prev_cpu")
+    if prev is None:
+        prev = rec.get("cpu_base")
+    if not isinstance(prev, dict):
+        return True
+    return any(pid not in prev or seconds > prev[pid] for pid, seconds in cpu.items())
+
+
 def _restart(r, rec, term, card):
     """Reserve one recovery before ending the pane. Only a new scan can authorize the replacement."""
     import ade_basement  # noqa: PLC0415
@@ -521,7 +534,7 @@ def _restart(r, rec, term, card):
     import fullsend  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
     job, mr = rec.get("job"), r.get("mr") or {}
-    if (not job or job["waits"] or job["cpu"] or rec.get("root") != job["root"]
+    if (not job or job["waits"] or _busy_children(job, rec) or rec.get("root") != job["root"]
             or rec.get("pinged") or rec.get("answered") or r.get("rebase") or r["agent"].get("asking")):
         return False
     d = card["dispatches"][0]
@@ -714,11 +727,13 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
         if job and was_waiting and not job["waits"] and rec["changed"] != t:
             rec["changed"] = t  # waiting for infrastructure wasn't idle agent time
             rec.pop("cpu_base", None)
+        prior_job = (prior or {}).get("job") if same_pane else None
+        if isinstance(prior_job, dict) and isinstance(prior_job.get("cpu"), dict):
+            rec["prev_cpu"] = dict(prior_job["cpu"])
+        else:
+            rec.pop("prev_cpu", None)
         rec["job"] = prior["job"] if (was_waiting and not job) else job
         rec["sampled"] = t
-        if job:
-            baseline = rec.get("cpu_base") or {}
-            rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         rec["asleep"] = asleep
         rec.pop("stalled", None)  # _escalate says so again while it lasts
         waiting_job = bool((rec.get("job") or {}).get("waits"))
@@ -727,6 +742,8 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
                 out += _escalate(r, rec, term, opts, mins, card)
         if job:
             rec["root"] = job["root"]
+            baseline = rec.get("cpu_base") or {}
+            rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
     for wid in [w for w in state if w not in seen and w not in skip_ids and (complete or w in observed)]:

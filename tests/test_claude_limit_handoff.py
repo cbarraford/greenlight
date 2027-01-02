@@ -541,3 +541,78 @@ def test_handoff_pane_preserved_when_verified_turn_rewrites_next(
     # Second scan with same exhausted pane is skipped
     acts2 = orchestrate.plan([ws], {ws["card"]: saved}, judge=False)
     assert acts2[0]["do"] == "skip" and "already dispatched" in acts2[0]["why"]
+
+
+def test_finished_handoff_allows_normal_path_on_newer_ci_and_respects_attempt_limit(
+    env_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _row(
+        "ws-handoff-retry",
+        action="Fix CI [claude out of tokens: dispatch with codex]",
+        nxt={"agent": "codex", "quota_agent": "claude"},
+        agent={"state": "done", "type": "claude", "pane_key": "t:exhausted", "last": ""},
+        mr={"failed_jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/runs/1/job/101"}]},
+    )
+    card = ws_state.observe(ws)[0]
+    s = orchestrate.sig(ws)
+    old_ci = orchestrate.ci_jobs(ws)
+    # Finished handoff dispatch on the same commit with an older CI run
+    card["dispatches"] = [{
+        "ts": int(time.time()) - 600,
+        "agent": "codex",
+        "step": "ci_green",
+        "sig": s,
+        "source": "orchestrate",
+        "sha": ws["mr"]["sha"],
+        "mr_iid": ws["mr"]["iid"],
+        "assignment": ws_state.situation_token(card),
+        "pending": False,
+        "judged": True,
+        "handoff_pane": "t:exhausted",
+        "ci": old_ci,
+    }]
+    ws_state.save(card)
+
+    # Newer red CI run on the same commit -> must NOT skip with "already dispatched"
+    ws_newer = _row(
+        "ws-handoff-retry",
+        action="Fix CI [claude out of tokens: dispatch with codex]",
+        nxt={"agent": "codex", "quota_agent": "claude"},
+        agent={"state": "done", "type": "claude", "pane_key": "t:exhausted", "last": ""},
+        mr={"failed_jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/runs/2/job/202"}]},
+    )
+    acts = orchestrate.plan([ws_newer], {ws_newer["card"]: ws_state.load(ws_newer["card"])}, judge=False)
+    assert acts[0]["do"] != "skip" or "already dispatched" not in acts[0].get("why", ""), acts
+    # record_dispatch is not blocked either
+    assert orchestrate.record_dispatch(ws_newer, s, expected=ws_state.situation_token(card)) is not False
+
+    # While a handoff launch is pending or its agent is live, it still skips
+    live_card = ws_state.load(ws_newer["card"])
+    live_card["dispatches"] = [{
+        **card["dispatches"][0],
+        "ts": int(time.time()) - 600,
+        "judged": False,
+        "ci": orchestrate.ci_jobs(ws_newer),
+    }]
+    ws_state.save(live_card)
+    ws_working = {**ws_newer, "agent": {"state": "working", "type": "codex", "pane_key": "t:exhausted", "last": ""}}
+    acts_live = orchestrate.plan([ws_working], {ws_working["card"]: live_card}, judge=False)
+    assert acts_live[0]["do"] == "skip" and "already dispatched" in acts_live[0]["why"], acts_live
+
+    # Attempt limit still applies once MAX_SAME_STEP - 1 dispatches (including the handoff agent) have failed
+    ws_limit = _row(
+        "ws-handoff-limit",
+        action="Fix CI [claude out of tokens: dispatch with codex]",
+        nxt={"agent": "codex", "quota_agent": "claude"},
+        agent={"state": "done", "type": "claude", "pane_key": "t:exhausted", "last": ""},
+        mr={"failed_jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/runs/2/job/202"}]},
+    )
+    card_limit = ws_state.observe(ws_limit)[0]
+    s_lim = orchestrate.sig(ws_limit)
+    card_limit["dispatches"] = [
+        {**card["dispatches"][0], "sig": s_lim, "assignment": ws_state.situation_token(card_limit), "agent": "codex"}
+        for _ in range(orchestrate.MAX_SAME_STEP - 1)
+    ]
+    ws_state.save(card_limit)
+    acts_lim = orchestrate.plan([ws_limit], {ws_limit["card"]: card_limit}, judge=False)
+    assert acts_lim[0]["do"] == "fork", acts_lim

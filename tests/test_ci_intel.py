@@ -178,6 +178,33 @@ assert tmp[0] == tmp[1], tmp
 assert ci_intel.classify("py", "FAILED tests/test_http.py::test_status[404]")["sig"] != ci_intel.classify("py", "FAILED tests/test_http.py::test_status[500]")["sig"]
 assert ci_intel.classify("js", "FAIL waits 5s")["sig"] != ci_intel.classify("js", "FAIL waits 30s")["sig"]
 
+# XCTest failures and 127.0.0.1 loopback connection resets
+loopback_tb = (
+    "Exception occurred during processing of request from ('127.0.0.1', 51234)\n"
+    "Traceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 317, in _handle_request_noblock\n'
+    "    self.process_request(request, client_address)\n"
+    "ConnectionResetError: [Errno 54] Connection reset by peer\n"
+)
+xc1 = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "iPhone tests failed: -[GreenlightPhoneUITests.ChiefTests testReply] : XCTAssertTrue failed",
+)
+xc2 = ci_intel.classify(
+    "iphone-chief",
+    loopback_tb + "iPhone tests failed: -[GreenlightPhoneUITests.ChiefTests testScroll] : XCTAssertEqual failed",
+)
+assert xc1["kind"] == "test" and xc1["infra"] is None and xc1["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testReply]"], xc1
+assert xc2["kind"] == "test" and xc2["infra"] is None and xc2["tests"] == ["-[GreenlightPhoneUITests.ChiefTests testScroll]"], xc2
+assert xc1["sig"] != xc2["sig"], (xc1, xc2)
+# Loopback connection reset alone is never network infra evidence (same-line or traceback); a real network failure still is
+lb_only = ci_intel.classify("iphone-chief", loopback_tb)
+assert lb_only["kind"] == "unknown" and lb_only["infra"] is None, lb_only
+lb_inline = ci_intel.classify("iphone-chief", "ERROR: 127.0.0.1:8080: connection reset by peer")
+assert lb_inline["kind"] == "unknown" and lb_inline["infra"] is None, lb_inline
+real_net = ci_intel.classify("iphone-chief", loopback_tb + "curl: (56) Recv failure: Connection reset by peer")
+assert real_net["kind"] == "infra" and real_net["infra"] == "network", real_net
+
 
 # ---- rows
 
@@ -275,13 +302,26 @@ basebr = row("base", branch="main", jobs=[{"name": "unit", "stage": "test", "url
 basebr["_base_branch"] = "main"
 ci_intel.phase([basebr], run=FakeRun({"8": "FAILED tests/test_a.py::test_a"}))
 assert basebr["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
-# a branch targeted by another open MR (e.g. develop -> main while features target develop) also counts as base
+# a release branch targeted by an open MR (not itself the source of an open PR) still counts as base
 reset()
 rel = row("rel", branch="develop", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 15}])
+rel["mr"]["target_branch"] = None
 feat = row("feat", branch="feat-x", pipeline="running", step="ci_green")
 feat["mr"]["target_branch"] = "develop"
 ci_intel.phase([rel, feat], run=FakeRun({"15": "FAILED tests/test_a.py::test_a"}))
 assert rel["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
+# a stacked parent (itself the source of an open PR) is NOT a base branch: one failing test on it is not base_broken
+reset()
+parent = row("parent", branch="parent", sha="11111111111111", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 18}])
+child = row("child", branch="child", sha="22222222222222", pipeline="running", step="ci_green")
+child["mr"]["target_branch"] = "parent"
+ci_intel.phase([parent, child], run=FakeRun({"18": "FAILED tests/test_a.py::test_a"}))
+assert parent["_ci"]["jobs"][0]["outage"] is None, parent["_ci"]
+# once both parent and child fail the same test, the normal 2-branch threshold still flags an outage
+child_red = row("child", branch="child", sha="22222222222222", jobs=[{"name": "unit", "stage": "test", "url": "u2", "id": 19}])
+child_red["mr"]["target_branch"] = "parent"
+ci_intel.phase([parent, child_red], run=FakeRun({"19": "FAILED tests/test_a.py::test_a"}))
+assert parent["_ci"]["jobs"][0]["outage"]["class"] == "base_broken" and child_red["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
 # a signature that names no failing test (job + "Traceback ..." in one suite's file) is never an outage, even on a base branch:
 # two unrelated uitest failures shared it and held every branch while main was green
 reset()
